@@ -59,5 +59,5 @@ Before committing, check `git status`/diff (pause on unrelated/mixed edits); if 
 - [Product](references/product.md) — part boundaries, contracts, maps, plans.
 - [UI and screens](references/ui-and-screens.md) — `.ui.svg` mockups, layout, events, browser checks.
 - [Ports and native code](references/ports-and-native.md) — CLI boundaries, external effects, adapters, brownfield.
-- [Story harnesses](references/story-harnesses.md) — seed worlds, simulation, faults, `--live-local`, cross-space.
+- [Story harnesses](references/story-harnesses.md) — seed worlds, simulation, faults, local proof (`--mock` to skip), cross-space.
 - [Verification](references/verification.md) (Code Space) & [Review](references/review.md) (reader, premise, blind).

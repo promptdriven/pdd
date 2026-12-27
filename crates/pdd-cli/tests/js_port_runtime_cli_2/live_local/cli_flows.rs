@@ -65,6 +65,7 @@ fn run_pdd_with_stdin(
         .env_remove("AWS_SESSION_TOKEN")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("CI")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in extra_env {
@@ -122,8 +123,7 @@ fn doctor_renders_plain_and_json_checklist_without_running_repo_code() {
     assert!(stdout.contains("Install missing_xyz."), "{stdout}");
     assert!(stdout.contains("Invalid local need: badpg."), "{stdout}");
     assert!(
-        stdout
-            .contains("Approve this repo for live-local. Run pdd test --live-local in a terminal."),
+        stdout.contains("Approve this repo for local proof. Run pdd test in a terminal."),
         "{stdout}"
     );
     assert!(stdout.contains("Optional:"), "{stdout}");
@@ -191,12 +191,15 @@ fn test_live_local_enforces_approval_auto_approve_and_missing_tool_gates() {
         &repo,
         &home,
         &state,
-        &["test", "my-app", "--live-local", "--json"],
+        &["test", "my-app", "--json"],
         &[("PDD_LIVE_LOCAL_INTERACTIVE", "0")],
         Some(b"yes\n"),
     );
     assert_eq!(c1, 3, "{out1}{err1}");
-    assert_eq!(err1, "Live-local is not ready. Run pdd doctor.\n");
+    assert_eq!(
+        err1,
+        "Local proof is not ready. Run pdd doctor, or pass --mock for simulated-only runs.\n"
+    );
     let j1: Value = serde_json::from_str(out1.trim()).unwrap();
     assert_eq!(j1["live_local"]["outcome"], "Not proved");
     assert_eq!(
@@ -204,22 +207,33 @@ fn test_live_local_enforces_approval_auto_approve_and_missing_tool_gates() {
         "Not proved"
     );
 
-    // 2. Interactive run answering "yes" -> prompts, saves approval outside repo, runs inside real sandbox, exits 0!
+    // 1b. `--json` suppresses interactive approval prompting even when terminal is interactive!
+    let (c1b, out1b, err1b) = run_pdd_with_stdin(
+        &repo,
+        &home,
+        &state,
+        &["test", "my-app", "--json"],
+        &[("PDD_LIVE_LOCAL_INTERACTIVE", "1")],
+        Some(b"yes\n"),
+    );
+    assert_eq!(c1b, 3, "{out1b}{err1b}");
+    assert!(!err1b.contains("Approve this repo"), "got: {err1b}");
+
+    // 2. Interactive plain run answering "yes" -> prompts, saves approval outside repo, runs inside real sandbox, exits 0!
     let (c2, out2, err2) = run_pdd_with_stdin(
         &repo,
         &home,
         &state,
-        &["test", "my-app", "--live-local", "--json"],
+        &["test", "my-app"],
         &[("PDD_LIVE_LOCAL_INTERACTIVE", "1")],
         Some(b"yes\n"),
     );
     assert_eq!(c2, 0, "{out2}{err2}");
     assert_eq!(err2, "Approve this repo for sandboxed local proof? [y/N]\n");
-    let j2: Value = serde_json::from_str(out2.trim()).unwrap();
-    assert_eq!(j2["live_local"]["outcome"], "Proved");
-    assert_eq!(
-        j2["live_local"]["coverage"]["check"]["parts"]["app"],
-        "Live-local"
+    assert!(out2.contains("Proved"), "{out2}");
+    assert!(
+        out2.contains("check | app: Live-local | Live-local"),
+        "{out2}"
     );
 
     // 3. Subsequent run reuses saved approval with ZERO prompt!
@@ -227,7 +241,7 @@ fn test_live_local_enforces_approval_auto_approve_and_missing_tool_gates() {
         &repo,
         &home,
         &state,
-        &["test", "my-app", "--live-local", "--json"],
+        &["test", "my-app", "--json"],
         &[("PDD_LIVE_LOCAL_INTERACTIVE", "1")],
         None,
     );
@@ -249,7 +263,7 @@ fn test_live_local_enforces_approval_auto_approve_and_missing_tool_gates() {
         &repo,
         &home,
         &state2,
-        &["test", "my-app", "--live-local", "--json"],
+        &["test", "my-app", "--json"],
         &[
             ("PDD_LIVE_LOCAL_INTERACTIVE", "0"),
             ("PDD_LIVE_LOCAL_REPO_OWNER", "promptdriven"),
@@ -276,7 +290,7 @@ fn test_live_local_enforces_approval_auto_approve_and_missing_tool_gates() {
         &repo,
         &home,
         &state2,
-        &["test", "my-app", "--live-local", "--json"],
+        &["test", "my-app", "--json"],
         &[
             ("PDD_LIVE_LOCAL_INTERACTIVE", "0"),
             ("PDD_LIVE_LOCAL_REPO_OWNER", "promptdriven"),
@@ -306,14 +320,8 @@ fn invalid_declarations_and_forbidden_unsafe_no_sandbox_exit_2() {
     for (idx, cfg) in invalid_configs.iter().enumerate() {
         let repo = tmp.path().join(format!("bad-{idx}"));
         init_repo(&repo, cfg);
-        let (code, stdout, stderr) = run_pdd_with_stdin(
-            &repo,
-            &home,
-            &state,
-            &["test", "my-app", "--live-local"],
-            &[],
-            None,
-        );
+        let (code, stdout, stderr) =
+            run_pdd_with_stdin(&repo, &home, &state, &["test", "my-app"], &[], None);
         assert_eq!(code, 2, "case {idx}: stdout={stdout} stderr={stderr}");
         assert!(stdout.is_empty());
     }
@@ -335,7 +343,7 @@ fn invalid_declarations_and_forbidden_unsafe_no_sandbox_exit_2() {
         &valid_repo,
         &home,
         &state,
-        &["test", "my-app", "--live-local", "--unsafe-no-sandbox"],
+        &["test", "my-app", "--unsafe-no-sandbox"],
         &[("GH_TOKEN", "gho_fake_token")],
         None,
     );
@@ -350,7 +358,7 @@ fn invalid_declarations_and_forbidden_unsafe_no_sandbox_exit_2() {
         &valid_repo,
         &ssh_home,
         &state,
-        &["test", "my-app", "--live-local", "--unsafe-no-sandbox"],
+        &["test", "my-app", "--unsafe-no-sandbox"],
         &[],
         None,
     );
@@ -368,7 +376,7 @@ fn invalid_declarations_and_forbidden_unsafe_no_sandbox_exit_2() {
         &valid_repo,
         &home,
         &auto_state,
-        &["test", "my-app", "--live-local", "--unsafe-no-sandbox"],
+        &["test", "my-app", "--unsafe-no-sandbox"],
         &[],
         None,
     );
@@ -397,11 +405,12 @@ fn invalid_declarations_and_forbidden_unsafe_no_sandbox_exit_2() {
         &valid_repo,
         &home,
         &prof_state,
-        &["test", "my-app", "--live-local"],
+        &["test", "my-app"],
         &[],
         None,
     );
     assert_eq!(c_prof, 2, "{e_prof}");
+    assert!(e_prof.contains("unsafe_no_sandbox"), "{e_prof}");
 }
 
 #[test]
@@ -440,7 +449,6 @@ fn optional_command_manifest_narrows_needs_and_requires_fresh_write_confirmation
         &[
             "test",
             "my-app",
-            "--live-local",
             "--command-manifest",
             excl_manifest.to_str().unwrap(),
             "--json",
@@ -474,7 +482,6 @@ fn optional_command_manifest_narrows_needs_and_requires_fresh_write_confirmation
         &[
             "test",
             "my-app",
-            "--live-local",
             "--command-manifest",
             write_manifest.to_str().unwrap(),
             "--json",
@@ -488,7 +495,7 @@ fn optional_command_manifest_narrows_needs_and_requires_fresh_write_confirmation
         "PDD blocked tool sh: sandboxed write requires fresh confirmation.\n"
     );
 
-    // With --allow-live-writes + fresh "yes\n" -> runs inside sandbox and exits 0!
+    // With --allow-live-writes + fresh "yes\n" (plain terminal mode) -> runs inside sandbox and exits 0!
     let (c3, o3, e3) = run_pdd_with_stdin(
         &legacy_repo,
         &home,
@@ -496,11 +503,9 @@ fn optional_command_manifest_narrows_needs_and_requires_fresh_write_confirmation
         &[
             "test",
             "my-app",
-            "--live-local",
             "--command-manifest",
             write_manifest.to_str().unwrap(),
             "--allow-live-writes",
-            "--json",
         ],
         &[("PDD_LIVE_LOCAL_INTERACTIVE", "1")],
         Some(b"yes\n"),
@@ -516,11 +521,9 @@ fn optional_command_manifest_narrows_needs_and_requires_fresh_write_confirmation
         &[
             "test",
             "my-app",
-            "--live-local",
             "--command-manifest",
             write_manifest.to_str().unwrap(),
             "--allow-live-writes",
-            "--json",
         ],
         &[("PDD_LIVE_LOCAL_INTERACTIVE", "1")],
         Some(b""),
@@ -529,6 +532,28 @@ fn optional_command_manifest_narrows_needs_and_requires_fresh_write_confirmation
     assert_eq!(
         e4,
         "Allow this sandboxed write? [y/N]\nPDD blocked tool sh: sandboxed write requires fresh confirmation.\n"
+    );
+
+    // With `--json`, interactive write prompt is suppressed (blocked without prompting) -> exit 3!
+    let (c5, _, e5) = run_pdd_with_stdin(
+        &legacy_repo,
+        &home,
+        &state,
+        &[
+            "test",
+            "my-app",
+            "--command-manifest",
+            write_manifest.to_str().unwrap(),
+            "--allow-live-writes",
+            "--json",
+        ],
+        &[("PDD_LIVE_LOCAL_INTERACTIVE", "1")],
+        Some(b"yes\n"),
+    );
+    assert_eq!(c5, 3, "{e5}");
+    assert_eq!(
+        e5,
+        "PDD blocked tool sh: sandboxed write requires fresh confirmation.\n"
     );
 }
 
@@ -566,14 +591,7 @@ fn multi_part_coverage_weakest_part_and_failure_precedence() {
         &state_env,
     )
     .unwrap();
-    let (c1, o1, e1) = run_pdd_with_stdin(
-        &ok_repo,
-        &home,
-        &state,
-        &["test", "my-app", "--live-local"],
-        &[],
-        None,
-    );
+    let (c1, o1, e1) = run_pdd_with_stdin(&ok_repo, &home, &state, &["test", "my-app"], &[], None);
     assert_eq!(c1, 0, "{o1}{e1}");
     assert!(o1.contains("Proved"), "{o1}");
     assert!(
@@ -607,7 +625,7 @@ fn multi_part_coverage_weakest_part_and_failure_precedence() {
         &partial_repo,
         &home,
         &state,
-        &["test", "my-app", "--live-local", "--json"],
+        &["test", "my-app", "--json"],
         &[],
         None,
     );
@@ -650,7 +668,7 @@ fn multi_part_coverage_weakest_part_and_failure_precedence() {
         &fail_repo,
         &home,
         &state,
-        &["test", "my-app", "--live-local", "--json"],
+        &["test", "my-app", "--json"],
         &[],
         None,
     );
@@ -658,4 +676,165 @@ fn multi_part_coverage_weakest_part_and_failure_precedence() {
     let j3: Value = serde_json::from_str(o3.trim()).unwrap();
     assert_eq!(j3["live_local"]["outcome"], "Failed");
     assert_eq!(j3["live_local"]["coverage"]["sync"]["status"], "Not proved");
+}
+
+#[test]
+fn default_live_mock_opt_in_conflicts_and_retired_live_local_flag() {
+    let _docker_slot = super::acquire_docker_test_slot();
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    init_repo(
+        &repo,
+        r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {
+    "check": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]}
+  },
+  "verify": {"checks": [{"id": "check", "when": ["**"], "run": "test -f app.txt"}]}
+}"#,
+    );
+    fs::create_dir_all(repo.join("prompts")).unwrap();
+    fs::create_dir_all(repo.join("user_stories")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::write(
+        repo.join("prompts/app.prompt.md"),
+        "# App\n\nReturns ok.\n\n## Rules\n\n### `ping`\n\nReturn `{\"ok\": true}`.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/my-app.md"),
+        "# My app\n\nAs a user, I want ping to return ok, so that health checks work.\n\n## Acceptance criteria\n\n1. **ping-ok** `ping` returns ok true.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/my-app.json"),
+        r#"{"entry_path":"prompts/app.prompt.md","steps":[{"id":"s1","op":"ping","input":{},"checks":{"ping-ok":[["result","/ok","=",true]]}}]}"#,
+    )
+    .unwrap();
+    for args in [&["add", "."][..], &["commit", "-qm", "add story"]] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    // 1. Plain `pdd test my-app --json` defaults to real local execution (unapproved -> exit 3).
+    let (c_def, o_def, e_def) = run_pdd_with_stdin(
+        &repo,
+        &home,
+        &state,
+        &["test", "my-app", "--json"],
+        &[("PDD_LIVE_LOCAL_INTERACTIVE", "0")],
+        None,
+    );
+    assert_eq!(c_def, 3, "{o_def}{e_def}");
+    assert_eq!(
+        e_def,
+        "Local proof is not ready. Run pdd doctor, or pass --mock for simulated-only runs.\n"
+    );
+
+    // 2. `pdd test my-app --mock --files --json` skips local sandbox/approval gate cleanly!
+    let (c_mock_files, o_mock_files, e_mock_files) = run_pdd_with_stdin(
+        &repo,
+        &home,
+        &state,
+        &["test", "my-app", "--mock", "--files", "--json"],
+        &[
+            ("PDD_LIVE_LOCAL_INTERACTIVE", "0"),
+            ("PDD_NO_UPDATE_CHECK", "1"),
+        ],
+        None,
+    );
+    assert_eq!(c_mock_files, 0, "{o_mock_files}{e_mock_files}");
+    assert!(
+        !e_mock_files.contains("Local proof is not ready"),
+        "mock mode must skip local sandbox gate: {e_mock_files}"
+    );
+
+    // 3. Contradictory `--mock` + local proof options exit 2 across test, try, and prove.
+    let conflicts: &[&[&str]] = &[
+        &["test", "my-app", "--mock", "--sandbox", "vm"],
+        &["test", "my-app", "--mock", "--real", "sh"],
+        &["test", "my-app", "--mock", "--command-manifest", "m.json"],
+        &["test", "my-app", "--mock", "--allow-live-writes"],
+        &["test", "my-app", "--mock", "--dangerously-skip-permissions"],
+        &["test", "my-app", "--mock", "--agent-sandbox"],
+        &["test", "my-app", "--mock", "--unsafe-no-sandbox"],
+        &[".", "--mock", "--sandbox", "vm"],
+        &[".", "--mock", "--real", "sh"],
+        &["prove", "--mock", "--sandbox", "vm"],
+        &["prove", "--mock", "--check-mutations"],
+        &["prove", "--mock", "--dangerously-skip-permissions"],
+    ];
+    for argv in conflicts {
+        let (code, stdout, stderr) = run_pdd_with_stdin(&repo, &home, &state, argv, &[], None);
+        assert_eq!(code, 2, "{argv:?}: stdout={stdout} stderr={stderr}");
+        assert!(stdout.is_empty(), "{argv:?}: stdout={stdout}");
+        assert!(!stderr.trim().is_empty(), "{argv:?}: expected stderr");
+    }
+
+    // 4. Retired `--live-local` exits 2 with clear guidance across test, prove, and direct run.
+    let retired: &[&[&str]] = &[
+        &["test", "my-app", "--live-local"],
+        &["test", "--mock", "--live-local"],
+        &["prove", "--live-local"],
+        &[".", "--live-local"],
+        &["--live-local", "."],
+        &["prompts/app.prompt.md", "--live-local"],
+    ];
+    for argv in retired {
+        let (code, stdout, stderr) = run_pdd_with_stdin(&repo, &home, &state, argv, &[], None);
+        assert_eq!(code, 2, "{argv:?}: stdout={stdout} stderr={stderr}");
+        assert!(stdout.is_empty(), "{argv:?}: stdout={stdout}");
+        assert!(
+            stderr.contains("--live-local was removed"),
+            "{argv:?}: stderr={stderr}"
+        );
+    }
+
+    // 5. `pdd prove --mock --json` skips sandbox execution and honestly reports Not proved (exit 3).
+    let (c_pm, o_pm, e_pm) = run_pdd_with_stdin(
+        &repo,
+        &home,
+        &state,
+        &["prove", "--mock", "--json"],
+        &[("PDD_NO_UPDATE_CHECK", "1")],
+        None,
+    );
+    assert_eq!(c_pm, 3, "{o_pm}{e_pm}");
+    let rec: Value = serde_json::from_str(o_pm.trim()).unwrap();
+    assert_eq!(rec["outcome"], "Not proved");
+    assert_eq!(rec["live_local"]["outcome"], "Not proved");
+    assert_eq!(
+        rec["live_local"]["reasons"]["check"],
+        "Skipped local proof (--mock)."
+    );
+
+    // 6. Help text surfaces `--mock` and omits retired `--live-local`.
+    for argv in [
+        &["test", "--help"][..],
+        &["test", "--help", "--all"],
+        &["prove", "--help"],
+        &[".", "--help"],
+        &[".", "--help", "--all"],
+    ] {
+        let (code, stdout, stderr) = run_pdd_with_stdin(&repo, &home, &state, argv, &[], None);
+        assert_eq!(code, 0, "{argv:?}: {stderr}");
+        assert!(
+            stdout.contains("--mock"),
+            "{argv:?} should surface --mock:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("--live-local"),
+            "{argv:?} must not advertise retired --live-local:\n{stdout}"
+        );
+    }
 }

@@ -65,7 +65,7 @@ Non-empty non-directory scenario or Story target(s) are accepted; directory oper
 
 Incompatible flag sets (matching the flag name before any `=`, matching the hosted client's `--scenario-only` flag guard plus local CLI-only flags on the `test` and `lint` routes):
 
-- Incompatible on both `test` and `lint --remote`: `--affected`, `--full`, `--dry-run`, `--files`, `--read`, `--retry`, `--reconcile`, `--reconcile-stale`, `--request`, `--explain-bindings`, `--local`, `--lf`, `--step`, `--journeys`, `--journey`, `--parts`, `--samples`, `--screen`, `--drawing`, `--look`, `--live`, `--live-local`, and `--target`.
+- Incompatible on both `test` and `lint --remote`: `--affected`, `--full`, `--dry-run`, `--files`, `--read`, `--retry`, `--reconcile`, `--reconcile-stale`, `--request`, `--explain-bindings`, `--local`, `--lf`, `--step`, `--journeys`, `--journey`, `--parts`, `--samples`, `--screen`, `--drawing`, `--look`, `--live`, `--command-manifest`, `--allow-live-writes`, `--unsafe-no-sandbox`, `--dangerously-skip-permissions`, `--real`, `--sandbox`, `--agent-sandbox`, and `--target`.
 - Also incompatible on `test`: `--offline`, `--blind-build`, `--jit`, and `--retry-unresolved`.
 - Also incompatible on `lint --remote`: `--ai`, `--graph`, `--diff`, `--base`, `--no-git`, `--fix`, `--fail-on-warning`, and `--max-warnings`.
 

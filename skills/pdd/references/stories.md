@@ -71,7 +71,7 @@ Assert rendered `html_*` on initial `render` and genuine view, screen, modal, or
 
 Aim for 5–8 readable steps (advisory cap 15, `scenario-oversized`). Keep compact single-Story flows (`<12` steps) in one scenario file instead of unnecessarily splitting into 3+ files; split genuinely long flows into `<slug>.<variant>.json` siblings with independent starting worlds. Check coverage across siblings (one variant is partial evidence) and keep negative/security probes.
 
-Run offline `pdd lint` after integrating prompt, Story, and scenario and before [Prompt Space proof](../SKILL.md#3-prove-and-review-in-prompt-space) (checks pointers, operators, mocks, coverage; zero AI/network). See [Story harnesses](story-harnesses.md) for ports/fixtures/`--live-local`/cross-space runs and [Ports and native code](ports-and-native.md) for CLI/native adapters.
+Run offline `pdd lint` after integrating prompt, Story, and scenario and before [Prompt Space proof](../SKILL.md#3-prove-and-review-in-prompt-space) (checks pointers, operators, mocks, coverage; zero AI/network). See [Story harnesses](story-harnesses.md) for ports/fixtures/local proof (default; `--mock` simulated-only)/cross-space runs and [Ports and native code](ports-and-native.md) for CLI/native adapters.
 
 ### Full Story & test coverage
 
@@ -81,4 +81,4 @@ Before reporting done, every requirement rule, UI control/state, error path, and
 
 ### Real dependencies
 
-Draft `pdd.json` (`runtime_parts`, `needs`, `proof_clauses`; [harnesses](story-harnesses.md#live-local-proof-pddjson)) from the PRD—never ask users to edit it. Run `pdd doctor` and surface `You need to do once:` steps (approval, install, AppArmor, `pdd connect`) or manual `--real` steps. `pdd test <STORY> --live-local` runs Prompt/Code Space in a sandbox (`3` = `Not proved`). Report each part `Simulated`, `Live-local`, or `Not proved`; one part never covers another.
+Draft `pdd.json` (`runtime_parts`, `needs`, `proof_clauses`; [harnesses](story-harnesses.md#local-proof-pddjson)) from the PRD—never ask users to edit it. Run `pdd doctor` and surface `You need to do once:` steps (approval, install, AppArmor, `pdd connect`) or manual `--real` steps. `pdd test <STORY>` runs Prompt/Code Space in a sandbox by default (`--mock` for simulated-only; `3` = `Not proved`). Report each part `Simulated`, `Live-local`, or `Not proved`; one part never covers another.

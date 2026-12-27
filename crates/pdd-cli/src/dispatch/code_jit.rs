@@ -756,7 +756,7 @@ fn route(
     let has = |s: &str| plan.options.contains_key(s);
     let surface = surface(plan);
     let test = surface == "test";
-    let forced = has("--no-jit") || has("--interpreter-only");
+    let forced = has("--no-jit") || has("--interpreter-only") || has("--mock");
     if [
         "--read",
         "--retry",
@@ -769,7 +769,8 @@ fn route(
     ]
     .iter()
     .any(|s| has(s))
-        || (!check_blockers_only && has("--live-local"))
+        || (!check_blockers_only
+            && crate::live_local::cli_bridge::has_explicit_local_proof_flags(&plan.options))
         || surface == "mcp"
             && opts
                 .env
@@ -2078,14 +2079,19 @@ fn route(
             }
             base.max_total_calls = Some(total_cap - spent_hosted_calls);
         }
-        let ext = pdd_runtime::CheckOptionsExt {
+        let mut ext = pdd_runtime::CheckOptionsExt {
             base,
             real_code: real_code_handoff(plan, opts, true),
             ..Default::default()
         };
         if has("--json") && (summary.local_turns > 0 || summary.hosted_turns > 0) {
-            let (code, captured) =
+            ext.suppress_stdout = true;
+            let mut run =
                 pdd_runtime::run_check_ext_captured(opts.cwd, &hosted_only_tests, &ext, opts.env);
+            if run.exit_code == 0 {
+                run.save_prompt_verification();
+            }
+            let (code, captured) = (run.exit_code, run.stdout);
             let hosted_json: Option<Value> = captured
                 .as_deref()
                 .and_then(|raw| serde_json::from_str(raw.trim()).ok());
@@ -2692,7 +2698,11 @@ pub(crate) fn real_code_handoff(
     is_check: bool,
 ) -> Option<pdd_runtime::RealCodeHandoff> {
     let has = |s: &str| plan.options.contains_key(s);
-    if has("--no-jit") || has("--interpreter-only") || has("--live-local") {
+    if has("--no-jit")
+        || has("--interpreter-only")
+        || has("--mock")
+        || crate::live_local::cli_bridge::has_explicit_local_proof_flags(&plan.options)
+    {
         return None;
     }
     if plan

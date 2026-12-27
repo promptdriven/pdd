@@ -1927,13 +1927,27 @@ fn live_local_bypasses_jit_interception_with_matching_binding() {
         .env("HOME", home.path())
         .env("PATH", test_path())
         .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
-        .args(["test", "--live-local"])
+        .args(["test", "--sandbox", "os"])
         .output()
         .unwrap();
     let log = stderr(&out);
     assert!(
         !log.contains("unsupported local options") && !log.contains("blocked:"),
-        "pdd test --live-local must bypass JIT interception: {log}"
+        "pdd test --sandbox os must bypass JIT interception: {log}"
+    );
+    let out_mock = Command::new(BIN)
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", test_path())
+        .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+        .args(["test", "--mock"])
+        .output()
+        .unwrap();
+    let mock_log = stderr(&out_mock);
+    assert!(
+        !mock_log.contains("unsupported local options") && !mock_log.contains("blocked:"),
+        "pdd test --mock must bypass JIT interception: {mock_log}"
     );
 }
 
@@ -3097,20 +3111,36 @@ fn live_local_enforces_ci_stale_guard_while_non_ci_bypasses_jit() {
     passed(&run(&["test", "--approve-workspace"]));
     fs::write(repo.join(owner), "# Inc v2 stale\n").unwrap();
 
-    let ci_ll = run(&["test", "--ci", "--live-local"]);
+    let ci_ll = run(&["test", "--ci", "--sandbox", "os"]);
     assert_eq!(ci_ll.status.code(), Some(1), "{}", stderr(&ci_ll));
     assert!(
         stderr(&ci_ll).contains("ci-stale"),
-        "CI --live-local must block stale code: {}",
+        "CI --sandbox os must block stale code: {}",
         stderr(&ci_ll)
     );
 
-    let non_ci_ll = run(&["test", "--live-local"]);
+    let non_ci_ll = run(&["test", "--sandbox", "os"]);
     assert!(
         !stderr(&non_ci_ll).contains("ci-stale")
             && !stderr(&non_ci_ll).contains("unsupported local options"),
-        "non-CI --live-local must bypass JIT: {}",
+        "non-CI --sandbox os must bypass JIT: {}",
         stderr(&non_ci_ll)
+    );
+
+    let ci_mock = run(&["test", "--ci", "--mock"]);
+    assert_eq!(ci_mock.status.code(), Some(1), "{}", stderr(&ci_mock));
+    assert!(
+        stderr(&ci_mock).contains("ci-stale"),
+        "CI --mock must block stale code: {}",
+        stderr(&ci_mock)
+    );
+
+    let non_ci_mock = run(&["test", "--mock"]);
+    assert!(
+        !stderr(&non_ci_mock).contains("ci-stale")
+            && !stderr(&non_ci_mock).contains("unsupported local options"),
+        "non-CI --mock must bypass JIT: {}",
+        stderr(&non_ci_mock)
     );
 }
 

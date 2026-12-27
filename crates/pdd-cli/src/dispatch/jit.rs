@@ -60,6 +60,9 @@ pub fn jit_request_for_plan(plan: &ParsedPlan) -> Result<JitRequest, &'static st
             if has_flag(plan, "--no-jit") {
                 return Err(JIT_BOTH_FLAGS_MESSAGE);
             }
+            if has_flag(plan, "--mock") {
+                return Err("--mock cannot be combined with --jit, --target code, --target both, or --blind-build. Run pdd test --help.");
+            }
             if plan
                 .options
                 .keys()
