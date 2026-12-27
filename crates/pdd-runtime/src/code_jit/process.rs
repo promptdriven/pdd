@@ -2,7 +2,7 @@
 
 use super::{
     builder::{Adapter, Generated, Proof, Request},
-    sandbox::{prepare_builder_command, resolve_builder_read_limit},
+    sandbox::{prepare_builder_command, resolve_build_sandbox, resolve_builder_read_limit},
 };
 use crate::compiled_test::binding::{
     load_code_config, resolve_code_binding, validate_command_spec,
@@ -245,58 +245,118 @@ impl Adapter for ProcessAdapter {
         // The existing Story runner requires a Git root and parity requires a
         // commit. Only empty metadata is created, never a checkout or stash.
         run(
-            Command::new("git").args(["init", "-q", "--template="]),
+            Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["init", "-q", "--template="]),
             copy,
             &[],
             cancel,
         )?;
         if !local {
             run(
-                Command::new("git").args([
-                    "-c",
-                    "user.name=pdd",
-                    "-c",
-                    "user.email=pdd@local",
-                    "-c",
-                    "commit.gpgSign=false",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "commit",
-                    "--allow-empty",
-                    "-qm",
-                    "Temporary verification root",
-                ]),
+                Command::new("git")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .args([
+                        "-c",
+                        "user.name=pdd",
+                        "-c",
+                        "user.email=pdd@local",
+                        "-c",
+                        "commit.gpgSign=false",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "commit",
+                        "--allow-empty",
+                        "-qm",
+                        "Temporary verification root",
+                    ]),
                 copy,
                 &[],
                 cancel,
             )?;
         }
-        // Build once before running the suite. Only start commands belong to
-        // individual Story steps. Keep tool outputs in the disposable tree.
+        // Build once inside the isolated build sandbox (minimal allowlisted env,
+        // zero ambient credentials, zero outbound network, no host/repo access).
+        // Only start commands belong to individual Story steps.
         if let Some(bound) = binding(copy, owner)? {
             if let Some((program, args)) = bound.build.split_first() {
-                let mut build = Command::new(program);
-                build
-                    .args(args)
-                    .env("CARGO_TARGET_DIR", copy.join("target"));
-                if program == "cargo" && !args.iter().any(|a| a == "--target-dir") {
-                    build.arg("--target-dir").arg(copy.join("target"));
+                let mut build_args = args.to_vec();
+                let target_dir = copy.join("target");
+                let is_cargo = Path::new(program)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| {
+                        n.eq_ignore_ascii_case("cargo") || n.eq_ignore_ascii_case("cargo.exe")
+                    });
+                if is_cargo && !build_args.iter().any(|a| a == "--target-dir") {
+                    build_args.push("--target-dir".to_string());
+                    build_args.push(target_dir.to_string_lossy().into_owned());
                 }
+                let scratch_parent = copy.parent().unwrap_or(copy);
+                let build_scratch = tempfile::Builder::new()
+                    .prefix("build-tmp-")
+                    .tempdir_in(scratch_parent)?;
+                let limit = resolve_build_sandbox(
+                    copy,
+                    build_scratch.path(),
+                    program,
+                    dirs::home_dir().as_deref(),
+                    self.repo_root.as_deref(),
+                );
+                let mut build = prepare_builder_command(program, &build_args, &limit)?;
                 run(&mut build, copy, &[], cancel)?;
             }
         }
         let cache = copy.join(".pdd/cache/test");
         copy_answers(answers, &cache)?;
         let target = if local { "code" } else { "both" };
-        let result = run(
-            Command::new(&self.pdd)
-                .args(["test", "--target", target, "--json"])
-                .env("CARGO_TARGET_DIR", copy.join("target"))
-                .env("PDD_JIT_VERIFY", "1"),
-            copy,
-            &[],
-            cancel,
-        );
+        let mut test_cmd = Command::new(&self.pdd);
+        test_cmd.env_clear();
+        for (k, v) in std::env::vars_os() {
+            if let Some(name) = k.to_str() {
+                if name.starts_with("PDD_")
+                    || matches!(
+                        name,
+                        "PATH"
+                            | "HOME"
+                            | "USER"
+                            | "LOGNAME"
+                            | "LANG"
+                            | "LC_ALL"
+                            | "LC_CTYPE"
+                            | "TERM"
+                            | "TZ"
+                            | "TMPDIR"
+                            | "TEMP"
+                            | "TMP"
+                            | "XDG_STATE_HOME"
+                            | "XDG_CONFIG_HOME"
+                            | "XDG_CACHE_HOME"
+                            | "XDG_DATA_HOME"
+                            | "NO_COLOR"
+                            | "CLICOLOR"
+                            | "RUST_BACKTRACE"
+                            | "SSL_CERT_FILE"
+                            | "SSL_CERT_DIR"
+                            | "HTTP_PROXY"
+                            | "HTTPS_PROXY"
+                            | "NO_PROXY"
+                            | "http_proxy"
+                            | "https_proxy"
+                            | "no_proxy"
+                    )
+                {
+                    test_cmd.env(name, v);
+                }
+            }
+        }
+        test_cmd
+            .args(["test", "--target", target, "--json"])
+            .env("CARGO_TARGET_DIR", copy.join("target"))
+            .env("PDD_JIT_VERIFY", "1");
+        let result = run(&mut test_cmd, copy, &[], cancel);
         if !local {
             copy_answers(&cache, answers)?;
         }

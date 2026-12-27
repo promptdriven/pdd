@@ -280,6 +280,16 @@ impl Workspace {
         let _lock = self.lock()?;
         self.grant(true).map(|_| ())
     }
+    /// Check workspace command approval without requiring a specific prompt binding.
+    /// Returns `(approved, ask)` for the current workspace command/config fingerprint.
+    pub fn workspace_approval(&self) -> io::Result<(bool, bool)> {
+        let _lock = self.lock()?;
+        let (grant, ask) = self.grant(false)?;
+        Ok((grant.approved, ask))
+    }
+    pub fn is_approved(&self) -> io::Result<bool> {
+        Ok(self.workspace_approval()?.0)
+    }
     pub fn workspace_trust(&self, stem: &str, now: &Snapshot) -> io::Result<Trust> {
         self.binding(stem)?;
         let _lock = self.lock()?;

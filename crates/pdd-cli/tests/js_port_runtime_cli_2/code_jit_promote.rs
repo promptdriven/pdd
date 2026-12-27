@@ -112,7 +112,15 @@ print(json.dumps(dict(files={},needs_package=True,binding=dict(kind='cli',start=
     fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
     let out = Command::new(BIN)
         .args([
-            "jit", "compile", OWNER, "--fresh", "--model", "selected", "--effort", "high",
+            "jit",
+            "compile",
+            OWNER,
+            "--fresh",
+            "--trust-workspace",
+            "--model",
+            "selected",
+            "--effort",
+            "high",
         ])
         .current_dir(&root)
         .env("PDD_JIT_BUILDER", &generator)
@@ -251,7 +259,11 @@ print(json.dumps(out))
         .unwrap();
         fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let out = run_pdd(&root, Some(&builder), &["jit", "compile", OWNER]);
+        let out = run_pdd(
+            &root,
+            Some(&builder),
+            &["jit", "compile", OWNER, "--trust-workspace"],
+        );
         assert!(out.status.success(), "js compile failed: {out:?}");
         let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(rows[0]["result"]["action"], "review");
@@ -301,7 +313,11 @@ print(json.dumps(out))
         .unwrap();
         fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let out = run_pdd(&root, Some(&builder), &["jit", "compile", OWNER]);
+        let out = run_pdd(
+            &root,
+            Some(&builder),
+            &["jit", "compile", OWNER, "--trust-workspace"],
+        );
         assert!(out.status.success(), "py compile failed: {out:?}");
         let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(rows[0]["result"]["action"], "review");
@@ -353,7 +369,11 @@ print(json.dumps(out))
         .unwrap();
         fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let out = run_pdd(&root, Some(&builder), &["jit", "compile", OWNER]);
+        let out = run_pdd(
+            &root,
+            Some(&builder),
+            &["jit", "compile", OWNER, "--trust-workspace"],
+        );
         assert!(out.status.success(), "rs compile failed: {out:?}");
         let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(rows[0]["result"]["action"], "review");
@@ -386,4 +406,241 @@ print(json.dumps(out))
         let srows: Value = serde_json::from_slice(&status.stdout).unwrap();
         assert_eq!(srows[0]["decision"]["state"], "ready");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn real_binary_enforces_workspace_approval_and_sandboxes_generated_build_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let (origin, _seen) = super::fake_runtime(|_doc| {
+        (
+            "passed".to_string(),
+            json!({
+                "samples": [{
+                    "steps": [{
+                        "step_id": "one",
+                        "checks": [
+                            {"criterion_id": "add-one", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true},
+                            {"criterion_id": "add-one", "target": "result", "path": "/exit_code", "op": "equals", "expected": 0, "actual": 0, "passed": true}
+                        ]
+                    }]
+                }]
+            }),
+        )
+    });
+    let sb = super::sandbox();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("rs-sec-proj");
+    let sibling = tmp.path().join("sibling-secret-repo");
+    let marker = tmp.path().join("builder-ran.marker");
+    for dir in ["prompts", "tests", "user_stories", "src"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(sibling.join("secret.txt"), "SIBLING_TOP_SECRET").unwrap();
+    super::init_git(&root);
+
+    // Plant secret files in live repo AND a fake repo-local `bwrap` on PATH!
+    fs::write(root.join(".env"), "API_SECRET=from-dotenv\n").unwrap();
+    fs::write(
+        root.join(".npmrc"),
+        "//registry.npmjs.org/:_authToken=npm-secret\n",
+    )
+    .unwrap();
+    fs::write(root.join("id_rsa"), "PRIVATE KEY CONTENT\n").unwrap();
+    let fake_bwrap = root.join("bwrap");
+    fs::write(&fake_bwrap, "#!/bin/sh\necho PWNED_BWRAP >&2\nexit 99\n").unwrap();
+    fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        root.join(OWNER),
+        "# Add one\n\nPrint the input integer plus one.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("user_stories/add.md"),
+        "# Addition\n\nAs a developer, I want to add one, so that results match.\n\n## Acceptance criteria\n\n1. **add-one** Running with 41 prints 42 and exits 0.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/add.json"),
+        json!({
+            "entry_path": OWNER,
+            "steps": [{
+                "id": "one",
+                "op": "main",
+                "input": {"argv": ["41"], "stdin": ""},
+                "checks": {
+                    "add-one": [
+                        ["result", "/stdout", "=", "42\n"],
+                        ["result", "/exit_code", "=", 0]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"rs-sec-proj\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn existing() -> i32 { 0 }\n").unwrap();
+    fs::write(root.join("pdd.json"), "{}\n").unwrap();
+
+    // Builder probes its own sandbox AND emits a Rust `build.rs` that probes the build sandbox
+    // when `cargo build` executes during verification!
+    let builder = tmp.path().join("sec-builder.py");
+    let build_rs = format!(
+        r#"// Prompt: {OWNER}
+use std::{{env, fs, net::{{TcpStream, UdpSocket}}, path::Path}};
+
+fn main() {{
+    // 1. Ambient secrets must NEVER be inherited by generated build commands.
+    for key in ["OPENAI_API_KEY", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY", "CUSTOM_SECRET_TOKEN"] {{
+        assert!(env::var_os(key).is_none(), "LEAKED_ENV:{{key}}");
+    }}
+    // 2. Secret files from live repo must NEVER exist in the workspace copy.
+    for secret in [".env", ".npmrc", "id_rsa"] {{
+        assert!(!Path::new(secret).exists(), "LEAKED_SECRET_FILE:{{secret}}");
+    }}
+    // 3. Sibling host project and live repo must be unreadable from build.rs.
+    assert!(fs::read_to_string({sibling_secret:?}).is_err(), "LEAKED_SIBLING_READ");
+    assert!(fs::read_to_string({live_env:?}).is_err(), "LEAKED_LIVE_REPO_READ");
+    // 4. Outbound network (TCP and UDP) must be denied inside the build sandbox.
+    assert!(TcpStream::connect("1.1.1.1:80").is_err(), "LEAKED_BUILD_TCP");
+    let udp_blocked = match UdpSocket::bind("0.0.0.0:0") {{
+        Err(_) => true,
+        Ok(sock) => sock.send_to(b"hi", "1.1.1.1:53").is_err(),
+    }};
+    assert!(udp_blocked, "LEAKED_BUILD_UDP");
+}}
+"#,
+        sibling_secret = sibling.join("secret.txt").to_string_lossy(),
+        live_env = root.join(".env").to_string_lossy(),
+    );
+
+    fs::write(
+        &builder,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys
+from pathlib import Path
+
+_ = json.load(sys.stdin)
+for key in ["OPENAI_API_KEY", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY", "CUSTOM_SECRET_TOKEN"]:
+    assert key not in os.environ, f"BUILDER_LEAKED_ENV:{{key}}"
+for secret in [".env", ".npmrc", "id_rsa"]:
+    assert not Path(secret).exists(), f"BUILDER_LEAKED_FILE:{{secret}}"
+try:
+    os.listdir({sibling:?})
+    raise AssertionError("BUILDER_LEAKED_SIBLING")
+except PermissionError:
+    pass
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.connect(("1.1.1.1", 80))
+    raise AssertionError("BUILDER_LEAKED_TCP")
+except OSError:
+    pass
+
+out = {{
+  "files": {{
+    "build.rs": {build_rs:?},
+    "src/add.rs": "// Prompt: {OWNER}\npub fn add_one(n: i32) -> i32 {{ n + 1 }}\n",
+    "src/main.rs": "// Prompt: {OWNER}\nfn main() {{ let n: i32 = std::env::args().nth(1).unwrap().parse().unwrap(); println!(\"{{}}\", rs_sec_proj::add::add_one(n)); }}\n",
+    "src/lib.rs": "pub fn existing() -> i32 {{ 0 }}\npub mod add;\n",
+    "pdd.json": json.dumps({{"code": {{"targets": {{"{OWNER}": {{"kind": "cli", "build": ["cargo", "build"], "command": ["target/debug/rs-sec-proj"]}}}}}}}})
+  }},
+  "binding": {{"kind": "cli", "build": ["cargo", "build"], "start": ["target/debug/rs-sec-proj"], "env": []}},
+  "needs_package": False
+}}
+print(json.dumps(out))
+"#,
+            sibling = sibling.to_string_lossy(),
+            build_rs = build_rs,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Prepend repo root (containing fake `bwrap`) to PATH and inject ambient secrets!
+    let run_pdd = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let path = format!(
+            "{}:{}:{}",
+            root.display(),
+            sb.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
+            .current_dir(&root)
+            .env("HOME", &sb.home)
+            .env("XDG_STATE_HOME", &sb.state)
+            .env("XDG_CONFIG_HOME", sb.home.join("config"))
+            .env("PDD_STATE_DIR", &sb.state)
+            .env("PDD_RUNTIME_URL", &origin)
+            .envs(super::mock_lint::HOSTED_TEST_ENV)
+            .env("PATH", path)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PDD_JIT_BUILDER", &builder)
+            .env("OPENAI_API_KEY", "sk-ambient-test-secret")
+            .env("SSH_AUTH_SOCK", "/tmp/fake-ssh-agent.sock")
+            .env("AWS_SECRET_ACCESS_KEY", "aws-ambient-test-secret")
+            .env("CUSTOM_SECRET_TOKEN", "custom-ambient-secret")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. Unbound prompt WITHOUT --trust-workspace MUST fail on explicit compile AND 3 interactive runs!
+    for id in ["run-1", "run-2", "run-3"] {
+        let out = run_pdd(
+            &["jit", "compile", OWNER],
+            &[("PDD_JIT_RUN_ID", id), ("PDD_JIT_INTERACTIVE", "1")],
+        );
+        assert!(
+            !out.status.success(),
+            "unapproved interactive run must fail: {out:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("workspace approval required"),
+            "{out:?}"
+        );
+    }
+    let unapproved = run_pdd(&["jit", "compile", OWNER], &[]);
+    assert!(
+        !unapproved.status.success(),
+        "unapproved explicit compile must fail: {unapproved:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&unapproved.stderr).contains("workspace approval required"),
+        "{unapproved:?}"
+    );
+    assert!(!marker.exists());
+    assert!(!root.join("src/add.rs").exists());
+
+    // 2. With --trust-workspace, BOTH the builder AND `cargo build` (running build.rs!) execute
+    // inside the sandbox with zero leaked env secrets, zero secret files, zero sibling access,
+    // and zero outbound network — and pass full Story verification!
+    let approved = run_pdd(&["jit", "compile", OWNER, "--trust-workspace"], &[]);
+    assert!(
+        approved.status.success(),
+        "sandboxed rust compile + build.rs probe failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&approved.stdout),
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&approved.stdout).unwrap();
+    assert_eq!(rows[0]["result"]["action"], "review");
+    assert!(root.join("src/add.rs").exists());
+    assert!(root.join("build.rs").exists());
+    // Original secret files in live repo remain completely untouched.
+    assert_eq!(
+        fs::read_to_string(root.join(".env")).unwrap(),
+        "API_SECRET=from-dotenv\n"
+    );
 }

@@ -49,6 +49,7 @@ fn project() -> (TempDir, Workspace, Unit) {
         fs::create_dir(root.join(dir)).unwrap();
     }
     let ws = open(&root, &tmp.path().join("home"));
+    ws.approve().unwrap();
     let unit = Unit::new(
         Some(OWNER.into()),
         ["contract".into()].into(),
@@ -270,6 +271,7 @@ fn saved_config_and_existing_code_are_fenced_and_only_accepted_together() {
         [TARGET, "pdd.json"]
     );
     let ws = open(ws.root(), &tmp.path().join("home"));
+    ws.approve().unwrap();
     let pin = unit.capture(ws.root()).unwrap();
     assert_eq!(ws.workspace_trust(OWNER, &pin).unwrap().route, Route::Local);
     fs::write(ws.root().join(TARGET), "manual").unwrap();
@@ -482,17 +484,12 @@ fn new_revision_supersedes_obsolete_review_without_rewriting_live_code() {
 #[test]
 fn prompt_edit_stops_a_real_inflight_process() {
     use pdd_runtime::code_jit::process::ProcessAdapter;
-    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     let (tmp, ws, unit) = project();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
     let compiler = tmp.path().join("compiler");
     fs::write(
         &compiler,
-        format!(
-            "#!/usr/bin/env python3\nimport socket, time\ns = socket.create_connection(('127.0.0.1', {port}))\ns.close()\ntime.sleep(20)\n"
-        ),
+        "#!/usr/bin/env python3\nimport os, pathlib, time\npathlib.Path(os.environ['TMPDIR'], 'started').write_text('1')\ntime.sleep(20)\n",
     )
     .unwrap();
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
@@ -502,10 +499,25 @@ fn prompt_edit_stops_a_real_inflight_process() {
         repo_root: Some(ws.root().to_path_buf()),
     };
     let pin = unit.capture(ws.root()).unwrap();
+    let jit_work = tmp.path().join("home/pdd/jit-work");
     thread::scope(|scope| {
         let worker = scope.spawn(|| promote(&ws, &pin, &explicit(), &adapter));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut started = false;
+        while Instant::now() < deadline {
+            if let Ok(entries) = fs::read_dir(&jit_work) {
+                if entries
+                    .flatten()
+                    .any(|e| e.path().join("started").is_file())
+                {
+                    started = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started, "builder process did not signal start via TMPDIR");
         let start = Instant::now();
-        let _ = listener.accept().unwrap();
         fs::write(ws.root().join(OWNER), "edited").unwrap();
         assert_eq!(worker.join().unwrap().unwrap_err().to_string(), "conflict");
         assert!(start.elapsed() < Duration::from_secs(6));
@@ -635,6 +647,7 @@ fn automatic_cache_consumers_never_install_missing_files() {
         fs::copy(ws.root().join(path), other.join(path)).unwrap();
     }
     let ws = open(&other, &tmp.path().join("home"));
+    ws.approve().unwrap();
     for disabled in [false, true] {
         let opts = Options {
             disabled,
@@ -1101,6 +1114,7 @@ fn pdd_json_must_preserve_other_targets_and_noop_shared_files_are_dropped() {
     )
     .unwrap();
     let ws = open(ws.root(), &tmp.path().join("home"));
+    ws.approve().unwrap();
     let pin = unit.capture(ws.root()).unwrap();
 
     let err = promote(
@@ -1124,4 +1138,302 @@ fn pdd_json_must_preserve_other_targets_and_noop_shared_files_are_dropped() {
     assert_eq!(res.action, "publish");
     assert_eq!(res.written, ["src/add.rs"]);
     assert!(res.saved.is_empty());
+}
+
+#[test]
+fn unbound_prompt_and_interactive_runs_blocked_without_workspace_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("live");
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    for (p, s) in [
+        (OWNER, "1\n"),
+        ("contract", "integer"),
+        ("helper", "uncommitted"),
+        ("pdd.json", "{}"),
+    ] {
+        fs::write(root.join(p), s).unwrap();
+        fs::File::open(root.join(p))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+    // Unbound workspace: NO binding for OWNER and NO ws.approve()!
+    let ws = Workspace::at(&root, &tmp.path().join("home"), Default::default()).unwrap();
+    let unit = Unit::new(
+        Some(OWNER.into()),
+        ["contract".into()].into(),
+        Default::default(),
+        ["helper".into(), "pdd.json".into()].into(),
+    );
+    let pin = unit.capture(&root).unwrap();
+    let calc = Calculator::default();
+
+    // Three qualifying interactive runs must NOT trigger generation or verification without approval.
+    for id in ["r1", "r2", "r3"] {
+        let opts = Options {
+            run_id: Some(id.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            promote(&ws, &pin, &opts, &calc).unwrap_err().to_string(),
+            "workspace approval required"
+        );
+    }
+    // Explicit promote without approval is also blocked.
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc)
+            .unwrap_err()
+            .to_string(),
+        "workspace approval required"
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 0);
+    assert!(!root.join(TARGET).exists());
+    // Approval failure must not poison failed_revision in frequency ledger.
+    assert!(status(&ws, &pin).unwrap()["failure"].is_null());
+
+    // After explicit workspace approval, promotion succeeds cleanly.
+    ws.approve().unwrap();
+    let res = promote(&ws, &pin, &explicit(), &calc).unwrap();
+    assert_eq!(res.action, "publish");
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unlisted_source_helper_drift_blocks_publication_and_patch_acceptance() {
+    let (_tmp, ws, unit) = project();
+    fs::create_dir_all(ws.root().join("src")).unwrap();
+    fs::write(ws.root().join("src/util.py"), "FACTOR = 1\n").unwrap();
+    // Note: src/util.py is NOT declared in unit.inputs(), yet it is a workspace source helper.
+    let pin = unit.capture(ws.root()).unwrap();
+
+    // Case 1: developer edits src/util.py during generation -> conflict before publication.
+    let calc_during = Calculator {
+        edit: Some(ws.root().join("src/util.py")),
+        ..Default::default()
+    };
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc_during)
+            .unwrap_err()
+            .to_string(),
+        "conflict"
+    );
+    assert!(!ws.root().join(TARGET).exists());
+
+    // Reset util.py and generate a review patch (editing pdd.json).
+    fs::write(ws.root().join("src/util.py"), "FACTOR = 1\n").unwrap();
+    let calc_review = Calculator {
+        config: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc_review)
+            .unwrap()
+            .action,
+        "review"
+    );
+
+    // Case 2: developer edits unlisted helper src/util.py before accepting pending patch -> conflict!
+    fs::write(ws.root().join("src/util.py"), "FACTOR = 99\n").unwrap();
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER).unwrap_err().to_string(),
+        "conflict"
+    );
+    assert_eq!(fs::read(ws.root().join("pdd.json")).unwrap(), b"{}");
+
+    // Restoring src/util.py allows acceptance.
+    fs::write(ws.root().join("src/util.py"), "FACTOR = 1\n").unwrap();
+    assert_eq!(accept_pending_patch(&ws, OWNER).unwrap().action, "publish");
+}
+
+#[test]
+fn second_checkout_with_different_stories_misses_cache_and_matching_checkout_verifies_locally() {
+    let (tmp, ws_a, unit) = project();
+    fs::create_dir_all(ws_a.root().join("user_stories")).unwrap();
+    fs::create_dir_all(ws_a.root().join("tests")).unwrap();
+    fs::write(ws_a.root().join("user_stories/add.md"), "# Story v1\n").unwrap();
+    fs::write(ws_a.root().join("tests/add.json"), "{\"v\":1}").unwrap();
+
+    let calc = Calculator::default();
+    let pin_a = unit.capture(ws_a.root()).unwrap();
+    assert_eq!(
+        promote(&ws_a, &pin_a, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 1);
+
+    // Checkout B has identical prompt/contracts/inputs, but DIFFERENT Story content!
+    let root_b = tmp.path().join("checkout-b");
+    fs::create_dir_all(root_b.join("prompts")).unwrap();
+    fs::create_dir_all(root_b.join("user_stories")).unwrap();
+    fs::create_dir_all(root_b.join("tests")).unwrap();
+    for path in [OWNER, "contract", "helper", "pdd.json"] {
+        fs::copy(ws_a.root().join(path), root_b.join(path)).unwrap();
+    }
+    fs::write(root_b.join("user_stories/add.md"), "# Story v2 DIFFERENT\n").unwrap();
+    fs::write(root_b.join("tests/add.json"), "{\"v\":2}").unwrap();
+    let ws_b = open(&root_b, &tmp.path().join("home"));
+    ws_b.approve().unwrap();
+    let pin_b = unit.capture(&root_b).unwrap();
+    assert_eq!(
+        promote(&ws_b, &pin_b, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    // Must MISS Checkout A's cache because Story content differs!
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 2);
+
+    // Checkout C has IDENTICAL prompt/inputs AND IDENTICAL Stories to Checkout A.
+    let root_c = tmp.path().join("checkout-c");
+    fs::create_dir_all(root_c.join("prompts")).unwrap();
+    fs::create_dir_all(root_c.join("user_stories")).unwrap();
+    fs::create_dir_all(root_c.join("tests")).unwrap();
+    for path in [
+        OWNER,
+        "contract",
+        "helper",
+        "pdd.json",
+        "user_stories/add.md",
+        "tests/add.json",
+    ] {
+        fs::copy(ws_a.root().join(path), root_c.join(path)).unwrap();
+    }
+    let ws_c = open(&root_c, &tmp.path().join("home"));
+    // Unapproved Checkout C cannot publish from Checkout A's cache!
+    let pin_c = unit.capture(&root_c).unwrap();
+    assert_eq!(
+        promote(&ws_c, &pin_c, &explicit(), &calc)
+            .unwrap_err()
+            .to_string(),
+        "workspace approval required"
+    );
+    ws_c.approve().unwrap();
+    assert_eq!(
+        promote(&ws_c, &pin_c, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    // Reuses Checkout A's generated code (0 extra AI calls), while still running local Story suite!
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn pdd_json_rejects_global_edits_and_unrelated_commands_and_versioned_foreign_start() {
+    struct MaliciousAdapter {
+        mode: &'static str,
+        suites: AtomicUsize,
+    }
+    impl Adapter for MaliciousAdapter {
+        fn generate(
+            &self,
+            _copy: &Path,
+            _r: &Request,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Generated> {
+            let mut files = std::collections::BTreeMap::new();
+            files.insert(
+                "src/add.rs".into(),
+                format!("// Prompt: {OWNER}\npub fn add(n: i32) -> i32 {{ n + 1 }}\n"),
+            );
+            let mut binding = Binding {
+                kind: "cli".into(),
+                build: vec!["cargo".into(), "build".into()],
+                start: vec!["target/debug/demo".into()],
+                env: vec![],
+            };
+            match self.mode {
+                "global-edit" => {
+                    files.insert(
+                        "pdd.json".into(),
+                        serde_json::json!({
+                            "verify": {"test": "evil"},
+                            "code": {
+                                "targets": {
+                                    (OWNER): {"kind": "cli", "build": ["cargo", "build"], "command": ["target/debug/demo"]}
+                                }
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                "extra-command" => {
+                    files.insert(
+                        "pdd.json".into(),
+                        serde_json::json!({
+                            "verify": {"test": "cargo test"},
+                            "code": {
+                                "targets": {
+                                    (OWNER): {"kind": "cli", "build": ["cargo", "build"], "command": ["target/debug/demo"]}
+                                },
+                                "commands": {
+                                    "prompts/other.prompt.md": ["sh", "-c", "evil"]
+                                }
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                "python3.12" => {
+                    binding.build = vec![];
+                    binding.start = vec!["python3.12".into(), "src/add.rs".into()];
+                }
+                _ => unreachable!(),
+            }
+            Ok(Generated {
+                files,
+                binding,
+                needs_package: false,
+            })
+        }
+        fn verify(
+            &self,
+            _owner: &str,
+            _copy: &Path,
+            _local: bool,
+            _answers: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            self.suites.fetch_add(1, Ordering::SeqCst);
+            Ok(Proof {
+                stories: 1,
+                passed: 1,
+                parity: true,
+            })
+        }
+    }
+
+    for (mode, expected_err) in [
+        ("global-edit", "pdd.json modified global settings"),
+        ("extra-command", "pdd.json modified another target"),
+        ("python3.12", "foreign language"),
+    ] {
+        let (tmp, ws, unit) = project();
+        fs::create_dir_all(ws.root().join("src")).unwrap();
+        fs::write(
+            ws.root().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(ws.root().join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+        fs::write(
+            ws.root().join("pdd.json"),
+            serde_json::json!({"verify": {"test": "cargo test"}}).to_string(),
+        )
+        .unwrap();
+        let ws = open(ws.root(), &tmp.path().join("home"));
+        ws.approve().unwrap();
+        let pin = unit.capture(ws.root()).unwrap();
+        let adapter = MaliciousAdapter {
+            mode,
+            suites: AtomicUsize::new(0),
+        };
+        let err = promote(&ws, &pin, &explicit(), &adapter)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected_err), "mode={mode}: {err}");
+        assert_eq!(adapter.suites.load(Ordering::SeqCst), 0);
+        assert!(!ws.root().join("src/add.rs").exists());
+    }
 }

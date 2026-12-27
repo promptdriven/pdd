@@ -1,18 +1,22 @@
 // Prompt: prompts/cli/code-space-jit-promote.prompt.md
 
-//! Workspace-scoped file-read isolation for the Code-Space JIT builder.
+//! Workspace-scoped file, environment, and network isolation for the Code-Space JIT
+//! builder and generated build commands.
 //!
-//! Restricts the builder process to reading only the throwaway `live-copy`,
-//! system libraries, the builder's own runtime/sign-in directory (e.g., Node,
-//! Codex installation, and `CODEX_HOME`), and a private scratch temp dir,
-//! blocking sibling host project directories and unrelated `$HOME` folders
-//! while keeping Node, sign-in, and direct network access intact.
-//!
-//! Backends:
-//! - Linux: kernel Landlock (`pre_exec`, ABI v1+, no userns required), with
-//!   Bubblewrap (`bwrap`, without `--unshare-net`) fallback when Landlock is
-//!   unavailable.
-//! - macOS: Seatbelt (`/usr/bin/sandbox-exec -p <profile>`).
+//! Restricts sandboxed processes to:
+//! - Reading (or writing, for generated build steps) only the throwaway `live-copy`,
+//!   narrowed read-only system runtime subdirs, narrowed tool/runtime paths, and a
+//!   private scratch temp directory.
+//! - A minimal explicitly allowlisted environment (safe `PATH`, locale, sandboxed
+//!   `HOME`/`TMPDIR`/XDG paths — never inheriting ambient credentials such as
+//!   `OPENAI_API_KEY`, `SSH_AUTH_SOCK`, `AWS_*`, or `GH_TOKEN`).
+//! - Zero outbound network access across all three backends:
+//!   - Linux: kernel Landlock ABI v4+ (`FS_TRUNCATE` + `NET_BIND_TCP`/`NET_CONNECT_TCP`)
+//!     plus seccomp-BPF denying `AF_INET`/`AF_INET6`/`AF_PACKET` sockets; falls back to
+//!     trusted root-owned system Bubblewrap (`bwrap --unshare-net`) when Landlock ABI < 4;
+//!     fails closed if neither is available.
+//!   - macOS: Seatbelt (`/usr/bin/sandbox-exec -p <profile>`) with `(deny default)` and
+//!     `(deny network-outbound)`.
 
 use std::{
     collections::BTreeSet,
@@ -29,6 +33,10 @@ pub struct BuilderReadLimit {
     pub extra_rw_paths: Vec<PathBuf>,
     pub real_home: Option<PathBuf>,
     pub real_repo_root: Option<PathBuf>,
+    pub writable_copy: bool,
+    pub codex_home: Option<PathBuf>,
+    pub rustup_home: Option<PathBuf>,
+    pub extra_env: Vec<(String, String)>,
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -52,6 +60,12 @@ fn is_forbidden_prefix(
                     | "/var"
                     | "/var/tmp"
                     | "/private/var/tmp"
+                    | "/usr"
+                    | "/usr/local"
+                    | "/opt"
+                    | "/opt/homebrew"
+                    | "/etc"
+                    | "/private/etc"
             )
         ) {
             return true;
@@ -73,6 +87,8 @@ fn is_forbidden_prefix(
                     ".ssh",
                     ".aws",
                     ".gnupg",
+                    ".kube",
+                    ".docker",
                 ] {
                     let s = h.join(sensitive);
                     if raw == s {
@@ -80,7 +96,13 @@ fn is_forbidden_prefix(
                     }
                     if matches!(
                         sensitive,
-                        ".local/share" | ".local/state" | ".ssh" | ".aws" | ".gnupg"
+                        ".local/share"
+                            | ".local/state"
+                            | ".ssh"
+                            | ".aws"
+                            | ".gnupg"
+                            | ".kube"
+                            | ".docker"
                     ) && raw.starts_with(&s)
                     {
                         return true;
@@ -94,6 +116,83 @@ fn is_forbidden_prefix(
                 if r.starts_with(raw) || raw.starts_with(r) {
                     return true;
                 }
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_project_root(dir: &Path) -> bool {
+    const PROJECT_MARKERS: &[&str] = &[
+        ".git",
+        "pdd.json",
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "CMakeLists.txt",
+        ".env",
+        ".npmrc",
+        "Makefile",
+        "src",
+    ];
+    PROJECT_MARKERS.iter().any(|m| dir.join(m).exists())
+}
+
+fn is_known_toolchain_prefix(dir: &Path) -> bool {
+    if looks_like_project_root(dir) {
+        return false;
+    }
+    if dir.starts_with("/opt/homebrew/Cellar")
+        || dir.starts_with("/opt/homebrew/opt")
+        || dir.starts_with("/usr/local/Cellar")
+        || dir.starts_with("/usr/local/opt")
+    {
+        return true;
+    }
+    dir.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some(
+                "Cellar"
+                    | "toolchains"
+                    | "versions"
+                    | ".nvm"
+                    | ".fnm"
+                    | ".volta"
+                    | ".pyenv"
+                    | ".rustup"
+                    | ".asdf"
+                    | ".mise"
+                    | ".sdkman"
+                    | "jvm"
+            )
+        )
+    })
+}
+
+fn is_user_tool_bin_dir(parent: &Path, real_home: Option<&Path>) -> bool {
+    let parent_c = canonical_or_self(parent);
+    if parent_c.file_name().and_then(|s| s.to_str()) == Some("bin")
+        && parent_c
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| matches!(n, ".cargo" | ".volta" | ".rustup"))
+    {
+        return true;
+    }
+    let Some(home) = real_home else {
+        return false;
+    };
+    let home_c = canonical_or_self(home);
+    for h in [home, home_c.as_path()] {
+        for allowed in [".local/bin", ".cargo/bin", ".volta/bin", ".pyenv/shims"] {
+            let target = h.join(allowed);
+            if parent == target || parent_c == target {
+                return true;
             }
         }
     }
@@ -125,15 +224,37 @@ fn node_modules_package_root(canon: &Path) -> Option<PathBuf> {
     None
 }
 
-fn find_in_path(program: &str) -> Option<PathBuf> {
+fn is_path_inside_repo(candidate: &Path, real_repo_root: Option<&Path>) -> bool {
+    let Some(repo) = real_repo_root else {
+        return false;
+    };
+    let canon = canonical_or_self(candidate);
+    let repo_c = canonical_or_self(repo);
+    candidate.starts_with(repo)
+        || candidate.starts_with(&repo_c)
+        || canon.starts_with(repo)
+        || canon.starts_with(&repo_c)
+}
+
+fn find_in_path_safe(program: &str, real_repo_root: Option<&Path>) -> Option<PathBuf> {
     let direct = Path::new(program);
     if direct.components().count() > 1 {
-        return direct.exists().then(|| direct.to_path_buf());
+        if direct.is_absolute() && direct.is_file() && !is_path_inside_repo(direct, real_repo_root)
+        {
+            return Some(direct.to_path_buf());
+        }
+        return None;
     }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
+        if !dir.is_absolute() || is_path_inside_repo(&dir, real_repo_root) {
+            continue;
+        }
+        if looks_like_project_root(&dir) || dir.parent().is_some_and(looks_like_project_root) {
+            continue;
+        }
         let candidate = dir.join(program);
-        if candidate.is_file() {
+        if candidate.is_file() && !is_path_inside_repo(&candidate, real_repo_root) {
             return Some(candidate);
         }
     }
@@ -180,13 +301,31 @@ fn add_runtime_prefix(
     }
     if let Some(parent) = canon.parent() {
         if parent.file_name().and_then(|s| s.to_str()) == Some("bin") {
-            let grandparent = parent.parent().unwrap_or(parent);
-            if !is_forbidden_prefix(grandparent, real_home, real_repo_root) {
-                push_safe_ro(set, grandparent.to_path_buf(), real_home, real_repo_root);
-                return;
+            if let Some(grandparent) = parent.parent() {
+                if !is_forbidden_prefix(grandparent, real_home, real_repo_root)
+                    && is_known_toolchain_prefix(grandparent)
+                {
+                    // Narrow toolchain grants to standard runtime subdirs only (never the
+                    // whole grandparent tree, and never arbitrary sibling project roots).
+                    for sub in ["bin", "lib", "lib64", "libexec", "share", "include"] {
+                        let subdir = grandparent.join(sub);
+                        if subdir.is_dir() {
+                            push_safe_ro(set, subdir, real_home, real_repo_root);
+                        }
+                    }
+                    return;
+                }
             }
+            if is_user_tool_bin_dir(parent, real_home) {
+                push_safe_ro(set, parent.to_path_buf(), real_home, real_repo_root);
+            }
+            // For any other `.../bin/<tool>` (such as a sibling project's `bin/`),
+            // grant ONLY the executable itself — never climb to parent/grandparent.
+            return;
         }
-        if !is_forbidden_prefix(parent, real_home, real_repo_root) {
+        if is_known_toolchain_prefix(parent)
+            && !is_forbidden_prefix(parent, real_home, real_repo_root)
+        {
             push_safe_ro(set, parent.to_path_buf(), real_home, real_repo_root);
         }
     }
@@ -203,21 +342,21 @@ pub fn resolve_builder_read_limit(
 ) -> BuilderReadLimit {
     let mut ro = BTreeSet::new();
     let mut rw = BTreeSet::new();
+    let mut resolved_codex_home = None;
 
     if let Some(bin) = builder_bin {
         // Custom builder binary/script: allow the executable itself (not its parent dir)
-        // plus standard script interpreter runtime prefixes (node/python3) if installed outside /usr.
+        // plus standard script interpreter runtime prefixes if installed outside /usr.
         add_runtime_prefix(&mut ro, bin, false, real_home, real_repo_root);
         for tool in ["node", "python3", "python"] {
-            if let Some(found) = find_in_path(tool) {
+            if let Some(found) = find_in_path_safe(tool, real_repo_root) {
                 add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
             }
         }
     } else {
-        // Built-in Codex builder: allow Codex install prefix, Node runtime prefix,
-        // and Codex sign-in/session directory (CODEX_HOME or $HOME/.codex).
+        // Built-in Codex builder: allow narrowed Codex/Node runtime paths and Codex session dir.
         for tool in ["codex", "node"] {
-            if let Some(found) = find_in_path(tool) {
+            if let Some(found) = find_in_path_safe(tool, real_repo_root) {
                 add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
             }
         }
@@ -228,10 +367,11 @@ pub fn resolve_builder_read_limit(
         if let Some(dir) = codex_home {
             if dir.exists() && !is_forbidden_prefix(&dir, real_home, real_repo_root) {
                 let canon = canonical_or_self(&dir);
-                rw.insert(dir);
+                rw.insert(dir.clone());
                 if !is_forbidden_prefix(&canon, real_home, real_repo_root) {
-                    rw.insert(canon);
+                    rw.insert(canon.clone());
                 }
+                resolved_codex_home = Some(canon);
             }
         }
         if let Some(home) = real_home {
@@ -253,12 +393,173 @@ pub fn resolve_builder_read_limit(
         extra_rw_paths: rw.into_iter().collect(),
         real_home: real_home.map(Path::to_path_buf),
         real_repo_root: real_repo_root.map(Path::to_path_buf),
+        writable_copy: false,
+        codex_home: resolved_codex_home,
+        rustup_home: None,
+        extra_env: Vec::new(),
     }
 }
 
+/// Resolve sandbox grants for running a generated build command (such as `cargo build`,
+/// `tsc`, or `go build`) inside the throwaway `copy_dir`.
+///
+/// `copy_dir` and `scratch_tmp` are writable; host `$HOME`, live repo, sibling projects,
+/// ambient credentials, and outbound network remain blocked.
+pub fn resolve_build_sandbox(
+    copy_dir: &Path,
+    scratch_tmp: &Path,
+    program: &str,
+    real_home: Option<&Path>,
+    real_repo_root: Option<&Path>,
+) -> BuilderReadLimit {
+    let mut ro = BTreeSet::new();
+    let mut rustup_home = None;
+    let mut extra_env = Vec::new();
+
+    if let Some(found) = find_in_path_safe(program, real_repo_root) {
+        add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
+    }
+
+    let base_name = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let base_name = base_name
+        .strip_suffix(".exe")
+        .or_else(|| base_name.strip_suffix(".cmd"))
+        .unwrap_or(&base_name);
+
+    let copy_canon = canonical_or_self(copy_dir);
+    let scratch_canon = canonical_or_self(scratch_tmp);
+
+    if matches!(base_name, "cargo" | "rustc") {
+        let mut cargo_bin_path: Option<PathBuf> = None;
+        for tool in ["cargo", "rustc", "cc", "gcc", "clang", "ld", "ar"] {
+            if let Some(found) = find_in_path_safe(tool, real_repo_root) {
+                if tool == "cargo" {
+                    cargo_bin_path = Some(found.clone());
+                }
+                add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
+            }
+        }
+        let derived_rustup = cargo_bin_path.as_deref().and_then(|p| {
+            let c = canonical_or_self(p);
+            let bin_dir = c.parent()?;
+            let dot_cargo = bin_dir.parent()?;
+            if dot_cargo.file_name().and_then(|s| s.to_str()) == Some(".cargo") {
+                let candidate = dot_cargo.parent()?.join(".rustup");
+                return candidate.is_dir().then_some(candidate);
+            }
+            None
+        });
+        let candidate_rustup = env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .or_else(|| real_home.map(|h| h.join(".rustup")).filter(|p| p.is_dir()))
+            .or(derived_rustup);
+        if let Some(rh) = candidate_rustup {
+            if rh.is_dir() && !is_forbidden_prefix(&rh, real_home, real_repo_root) {
+                let rh_c = canonical_or_self(&rh);
+                let settings = rh_c.join("settings.toml");
+                if settings.is_file() {
+                    push_safe_ro(&mut ro, settings, real_home, real_repo_root);
+                }
+                let toolchains = rh_c.join("toolchains");
+                if toolchains.is_dir() {
+                    push_safe_ro(&mut ro, toolchains, real_home, real_repo_root);
+                }
+                rustup_home = Some(rh_c);
+            }
+        }
+        let cargo_home = scratch_canon.join("cargo-home");
+        let _ = fs::create_dir_all(&cargo_home);
+        extra_env.push((
+            "CARGO_HOME".into(),
+            cargo_home.to_string_lossy().into_owned(),
+        ));
+        extra_env.push((
+            "CARGO_TARGET_DIR".into(),
+            copy_canon.join("target").to_string_lossy().into_owned(),
+        ));
+        extra_env.push(("CARGO_NET_OFFLINE".into(), "true".into()));
+    } else if matches!(
+        base_name,
+        "node" | "npm" | "pnpm" | "yarn" | "tsc" | "tsx" | "vite" | "esbuild" | "bun" | "deno"
+    ) {
+        for tool in ["node", "npm", "pnpm", "yarn", "tsc", "tsx", "bun", "deno"] {
+            if let Some(found) = find_in_path_safe(tool, real_repo_root) {
+                add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
+            }
+        }
+        let npm_cache = scratch_canon.join("npm-cache");
+        let _ = fs::create_dir_all(&npm_cache);
+        extra_env.push((
+            "npm_config_cache".into(),
+            npm_cache.to_string_lossy().into_owned(),
+        ));
+        extra_env.push(("npm_config_offline".into(), "true".into()));
+    } else if base_name.starts_with("go") {
+        let gocache = scratch_canon.join("go-cache");
+        let gopath = scratch_canon.join("gopath");
+        let _ = fs::create_dir_all(&gocache);
+        let _ = fs::create_dir_all(&gopath);
+        extra_env.push(("GOCACHE".into(), gocache.to_string_lossy().into_owned()));
+        extra_env.push(("GOPATH".into(), gopath.to_string_lossy().into_owned()));
+        extra_env.push(("GOPROXY".into(), "off".into()));
+    } else if base_name.starts_with("python") || matches!(base_name, "uv" | "poetry" | "pytest") {
+        for tool in ["python3", "python"] {
+            if let Some(found) = find_in_path_safe(tool, real_repo_root) {
+                add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
+            }
+        }
+        extra_env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+    } else {
+        for tool in [
+            "cc", "c++", "gcc", "g++", "clang", "clang++", "ld", "ar", "make", "ninja",
+        ] {
+            if let Some(found) = find_in_path_safe(tool, real_repo_root) {
+                add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
+            }
+        }
+    }
+
+    BuilderReadLimit {
+        copy_dir: copy_canon,
+        scratch_tmp: scratch_canon,
+        extra_ro_paths: ro.into_iter().collect(),
+        extra_rw_paths: Vec::new(),
+        real_home: real_home.map(Path::to_path_buf),
+        real_repo_root: real_repo_root.map(Path::to_path_buf),
+        writable_copy: true,
+        codex_home: None,
+        rustup_home,
+        extra_env,
+    }
+}
+
+/// Narrowed read-only Linux system runtime subdirectories (never `/usr` or `/usr/local` wholesale,
+/// so live repositories under `/usr/local` stay unreachable).
+const LINUX_USR_SUBDIRS: &[&str] = &[
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/lib32",
+    "/usr/libexec",
+    "/usr/share",
+    "/usr/include",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    "/usr/local/lib",
+    "/usr/local/lib64",
+    "/usr/local/libexec",
+    "/usr/local/share",
+    "/usr/local/include",
+];
+
 #[cfg(target_os = "linux")]
-const LINUX_SYSTEM_RO_DIRS: &[&str] = &[
-    "/usr",
+const LINUX_SYSTEM_RO_EXTRAS: &[&str] = &[
     "/bin",
     "/sbin",
     "/lib",
@@ -280,16 +581,12 @@ const LINUX_SYSTEM_ETC_RO: &[&str] = &[
     "/etc/ld.so.cache",
     "/etc/ld.so.conf",
     "/etc/ld.so.conf.d",
-    "/etc/resolv.conf",
-    "/etc/hosts",
     "/etc/nsswitch.conf",
     "/etc/passwd",
     "/etc/group",
     "/etc/localtime",
-    "/etc/gai.conf",
     "/etc/protocols",
     "/etc/services",
-    "/etc/gitconfig",
 ];
 
 #[cfg(target_os = "linux")]
@@ -302,19 +599,114 @@ const LINUX_SYSTEM_RW_DEVS: &[&str] = &[
     "/dev/pts",
 ];
 
+/// Narrowed read-only macOS system runtime subdirectories (never `/usr`, `/usr/local`,
+/// or `/opt/homebrew` wholesale).
+const MACOS_SYSTEM_RO_DIRS: &[&str] = &[
+    "/System",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/libexec",
+    "/usr/share",
+    "/usr/include",
+    "/usr/local/bin",
+    "/usr/local/lib",
+    "/usr/local/libexec",
+    "/usr/local/share",
+    "/usr/local/include",
+    "/usr/local/Cellar",
+    "/usr/local/opt",
+    "/bin",
+    "/sbin",
+    "/opt/homebrew/bin",
+    "/opt/homebrew/lib",
+    "/opt/homebrew/libexec",
+    "/opt/homebrew/share",
+    "/opt/homebrew/include",
+    "/opt/homebrew/Cellar",
+    "/opt/homebrew/opt",
+    "/opt/homebrew/Frameworks",
+    "/Library/Developer/CommandLineTools",
+    "/Library/Frameworks",
+    "/private/var/db/dyld",
+    "/private/var/db/timezone",
+    "/private/etc/ssl",
+    "/private/etc/localtime",
+    "/private/etc/protocols",
+    "/private/etc/services",
+    "/private/etc/passwd",
+    "/private/etc/group",
+    "/private/etc/paths",
+    "/private/etc/paths.d",
+];
+
+#[cfg(unix)]
+const TRUSTED_BWRAP_PATHS: &[&str] = &["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"];
+
+/// Verify a system executable is an absolute, root-owned, non-group/world-writable
+/// file inside a standard system directory and never inside the repository.
+#[cfg(unix)]
+pub fn is_trusted_system_executable(path: &Path, real_repo_root: Option<&Path>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    if is_path_inside_repo(&canon, real_repo_root) {
+        return false;
+    }
+    let Some(parent) = canon.parent() else {
+        return false;
+    };
+    if !matches!(
+        parent.to_str(),
+        Some("/usr/bin" | "/bin" | "/usr/sbin" | "/sbin" | "/usr/local/bin")
+    ) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(&canon) else {
+        return false;
+    };
+    if !meta.is_file()
+        || meta.uid() != 0
+        || (meta.mode() & 0o022) != 0
+        || (meta.mode() & 0o111) == 0
+    {
+        return false;
+    }
+    let Ok(pmeta) = fs::metadata(parent) else {
+        return false;
+    };
+    pmeta.is_dir() && pmeta.uid() == 0 && (pmeta.mode() & 0o022) == 0
+}
+
+/// Resolve `bwrap` strictly from trusted root-owned absolute system paths, never from `PATH`.
+#[cfg(unix)]
+pub fn find_trusted_bwrap(real_repo_root: Option<&Path>) -> Option<PathBuf> {
+    TRUSTED_BWRAP_PATHS
+        .iter()
+        .map(Path::new)
+        .find(|p| is_trusted_system_executable(p, real_repo_root))
+        .map(canonical_or_self)
+}
+
 fn sbpl_escape(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
 }
 
-/// Render the macOS Seatbelt profile that limits builder file reads strictly to
-/// the throwaway workspace copy, system runtimes, and Codex sign-in while
-/// preserving Node, sign-in, and direct network access.
+/// Render the macOS Seatbelt profile that restricts filesystem access strictly to the
+/// throwaway workspace copy, narrowed system runtime subdirs, and private scratch temp dir,
+/// and denies all outbound network access.
 pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
     let mut sb = String::new();
     sb.push_str("(version 1)\n");
     sb.push_str("(deny default)\n");
+    sb.push_str("(deny network-outbound)\n");
+    sb.push_str("(deny network-inbound)\n");
     sb.push_str("(allow process-fork)\n");
     sb.push_str("(allow process-exec)\n");
     sb.push_str("(allow file-map-executable)\n");
@@ -322,26 +714,13 @@ pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
     sb.push_str("(allow signal (target same-sandbox))\n");
     sb.push_str("(allow sysctl-read)\n");
     sb.push_str("(allow mach-lookup)\n");
-    sb.push_str("(allow network*)\n");
     sb.push_str("(allow file-read-metadata)\n");
     sb.push_str("(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/tty\"))\n");
 
-    // Read-only system runtimes, workspace copy, and resolved tool prefixes.
+    // Read-only narrowed system runtime subdirs, workspace copy, and resolved tool prefixes.
     sb.push_str("(allow file-read*\n");
     sb.push_str("  (literal \"/\")\n");
-    for sys_dir in [
-        "/System",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/opt/homebrew",
-        "/Library/Developer",
-        "/Library/Frameworks",
-        "/private/etc",
-        "/etc",
-        "/private/var/db",
-        "/var/db",
-    ] {
+    for sys_dir in MACOS_SYSTEM_RO_DIRS {
         sb.push_str(&format!("  (subpath \"{sys_dir}\")\n"));
     }
     sb.push_str(&format!(
@@ -357,8 +736,15 @@ pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
     }
     sb.push_str(")\n");
 
-    // Read-write strictly inside private scratch tmp, Codex auth/state dir, and standard /dev nodes.
+    // Read-write strictly inside private scratch tmp, optional writable copy (for builds),
+    // optional auth/state dir, and standard /dev nodes.
     sb.push_str("(allow file-read* file-write*\n");
+    if limit.writable_copy {
+        sb.push_str(&format!(
+            "  (subpath \"{}\")\n",
+            sbpl_escape(&limit.copy_dir)
+        ));
+    }
     sb.push_str(&format!(
         "  (subpath \"{}\")\n",
         sbpl_escape(&limit.scratch_tmp)
@@ -383,9 +769,9 @@ pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
     sb
 }
 
-/// Build Linux Bubblewrap (`bwrap`) fallback arguments that hide sibling project
-/// folders and unrelated `$HOME` paths while preserving Node, sign-in, and direct
-/// network access (no `--unshare-net`).
+/// Build Linux Bubblewrap (`bwrap`) fallback arguments that isolate the filesystem to
+/// narrowed system runtime subdirs + the throwaway copy and deny all outbound network
+/// access (`--unshare-net`).
 pub fn build_bwrap_read_limit_args(
     limit: &BuilderReadLimit,
     program: &str,
@@ -394,10 +780,21 @@ pub fn build_bwrap_read_limit_args(
     let mut args = vec![
         "--unshare-user".to_string(),
         "--unshare-pid".to_string(),
+        "--unshare-net".to_string(),
         "--die-with-parent".to_string(),
         "--new-session".to_string(),
+        "--dir".to_string(),
+        "/usr".to_string(),
+        "--dir".to_string(),
+        "/usr/local".to_string(),
     ];
-    for sys in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32"] {
+    for sys in LINUX_USR_SUBDIRS {
+        let p = Path::new(sys);
+        if p.exists() {
+            args.extend(["--ro-bind".to_string(), sys.to_string(), sys.to_string()]);
+        }
+    }
+    for sys in ["/bin", "/sbin", "/lib", "/lib64", "/lib32"] {
         let p = Path::new(sys);
         if let Ok(meta) = fs::symlink_metadata(p) {
             if meta.file_type().is_symlink() {
@@ -419,6 +816,11 @@ pub fn build_bwrap_read_limit_args(
             args.extend(["--ro-bind".to_string(), etc.to_string(), etc.to_string()]);
         }
     }
+    let copy_bind = if limit.writable_copy {
+        "--bind"
+    } else {
+        "--ro-bind"
+    };
     args.extend([
         "--dev".to_string(),
         "/dev".to_string(),
@@ -428,7 +830,7 @@ pub fn build_bwrap_read_limit_args(
         "/tmp".to_string(),
         "--tmpfs".to_string(),
         "/home".to_string(),
-        "--ro-bind".to_string(),
+        copy_bind.to_string(),
         limit.copy_dir.to_string_lossy().into_owned(),
         limit.copy_dir.to_string_lossy().into_owned(),
         "--bind".to_string(),
@@ -457,6 +859,34 @@ pub fn build_bwrap_read_limit_args(
     args
 }
 
+/// Minimum Landlock ABI version required for fail-closed filesystem truncation control
+/// (ABI >= 3 adds `LANDLOCK_ACCESS_FS_TRUNCATE`) and TCP network restriction
+/// (ABI >= 4 adds `handled_access_net`).
+pub const MIN_LANDLOCK_ABI: u32 = 4;
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinuxSandboxBackend {
+    Landlock(u32),
+    Bwrap(PathBuf),
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_linux_backend(
+    abi: Option<u32>,
+    trusted_bwrap: Option<PathBuf>,
+) -> io::Result<LinuxSandboxBackend> {
+    if let Some(v) = abi.filter(|&v| v >= MIN_LANDLOCK_ABI) {
+        Ok(LinuxSandboxBackend::Landlock(v))
+    } else if let Some(bwrap) = trusted_bwrap {
+        Ok(LinuxSandboxBackend::Bwrap(bwrap))
+    } else {
+        Err(io::Error::other(
+            "builder sandbox isolation unavailable (requires Landlock ABI >= 4 or trusted bwrap)",
+        ))
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_landlock {
     use super::*;
@@ -479,15 +909,161 @@ mod linux_landlock {
     const FS_REFER: u64 = 1 << 13;
     const FS_TRUNCATE: u64 = 1 << 14;
 
+    const NET_BIND_TCP: u64 = 1 << 0;
+    const NET_CONNECT_TCP: u64 = 1 << 1;
+
     #[repr(C)]
-    struct LandlockRulesetAttr {
+    pub(super) struct LandlockRulesetAttr {
         handled_access_fs: u64,
+        handled_access_net: u64,
     }
 
     #[repr(C, packed)]
     pub(super) struct LandlockPathBeneathAttr {
         allowed_access: u64,
         parent_fd: i32,
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    mod seccomp_net {
+        use std::io;
+
+        #[repr(C)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+
+        const BPF_LD: u16 = 0x00;
+        const BPF_W: u16 = 0x00;
+        const BPF_ABS: u16 = 0x20;
+        const BPF_JMP: u16 = 0x05;
+        const BPF_JEQ: u16 = 0x10;
+        const BPF_K: u16 = 0x00;
+        const BPF_RET: u16 = 0x06;
+
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+        #[cfg(target_arch = "x86_64")]
+        const AUDIT_ARCH: u32 = 0xc000_003e;
+        #[cfg(target_arch = "aarch64")]
+        const AUDIT_ARCH: u32 = 0xc000_00b7;
+
+        const SYS_SOCKET: u32 = libc::SYS_socket as u32;
+        const AF_INET: u32 = libc::AF_INET as u32;
+        const AF_INET6: u32 = libc::AF_INET6 as u32;
+        const AF_PACKET: u32 = libc::AF_PACKET as u32;
+
+        /// Install a seccomp-BPF filter denying `socket(AF_INET | AF_INET6 | AF_PACKET, ...)`
+        /// with `EACCES` so UDP, DNS, ICMP, and raw-socket egress are blocked alongside
+        /// Landlock's TCP rules.
+        ///
+        /// SAFETY: uses only static BPF instructions and async-signal-safe `prctl`.
+        pub(super) unsafe fn install_deny_ip_sockets() -> io::Result<()> {
+            let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
+            let deny_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0x0000_ffff);
+            let filter: [SockFilter; 11] = [
+                // [0] Load seccomp_data.arch (offset 4)
+                SockFilter {
+                    code: BPF_LD | BPF_W | BPF_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: 4,
+                },
+                // [1] If arch == AUDIT_ARCH, skip to [3]
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 1,
+                    jf: 0,
+                    k: AUDIT_ARCH,
+                },
+                // [2] Wrong arch -> EPERM
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: deny_eperm,
+                },
+                // [3] Load seccomp_data.nr (offset 0)
+                SockFilter {
+                    code: BPF_LD | BPF_W | BPF_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: 0,
+                },
+                // [4] If nr == SYS_socket, inspect domain at [5]; else ALLOW at [10]
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 0,
+                    jf: 5,
+                    k: SYS_SOCKET,
+                },
+                // [5] Load seccomp_data.args[0] low u32 (offset 16 on little-endian)
+                SockFilter {
+                    code: BPF_LD | BPF_W | BPF_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: 16,
+                },
+                // [6] If AF_INET -> DENY at [9]
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 2,
+                    jf: 0,
+                    k: AF_INET,
+                },
+                // [7] If AF_INET6 -> DENY at [9]
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 1,
+                    jf: 0,
+                    k: AF_INET6,
+                },
+                // [8] If AF_PACKET -> DENY at [9], else ALLOW at [10]
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 0,
+                    jf: 1,
+                    k: AF_PACKET,
+                },
+                // [9] DENY with EACCES
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: deny_eacces,
+                },
+                // [10] ALLOW
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: SECCOMP_RET_ALLOW,
+                },
+            ];
+            let prog = SockFprog {
+                len: filter.len() as u16,
+                filter: filter.as_ptr(),
+            };
+            let rc = libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &prog as *const SockFprog,
+            );
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
     }
 
     pub(super) fn probe_abi() -> Option<u32> {
@@ -532,7 +1108,10 @@ mod linux_landlock {
                 });
             }
         };
-        for p in LINUX_SYSTEM_RO_DIRS {
+        for p in LINUX_USR_SUBDIRS {
+            push(Path::new(p), false);
+        }
+        for p in LINUX_SYSTEM_RO_EXTRAS {
             push(Path::new(p), false);
         }
         for p in LINUX_SYSTEM_ETC_RO {
@@ -541,7 +1120,7 @@ mod linux_landlock {
         for p in LINUX_SYSTEM_RW_DEVS {
             push(Path::new(p), true);
         }
-        push(&limit.copy_dir, false);
+        push(&limit.copy_dir, limit.writable_copy);
         push(&limit.scratch_tmp, true);
         for p in &limit.extra_ro_paths {
             push(p, false);
@@ -553,19 +1132,18 @@ mod linux_landlock {
     }
 
     pub(super) fn apply(cmd: &mut Command, limit: &BuilderReadLimit, abi: u32) -> io::Result<()> {
+        if abi < MIN_LANDLOCK_ABI {
+            return Err(io::Error::other(format!(
+                "Landlock ABI {abi} is below required minimum {MIN_LANDLOCK_ABI}"
+            )));
+        }
         let rules = collect_rules(limit)?;
-        let mut handled_fs = FS_V1_ALL;
-        if abi >= 2 {
-            handled_fs |= FS_REFER;
-        }
-        if abi >= 3 {
-            handled_fs |= FS_TRUNCATE;
-        }
+        let handled_fs = FS_V1_ALL | FS_REFER | FS_TRUNCATE;
+        let handled_net = NET_BIND_TCP | NET_CONNECT_TCP;
         let ro_dir = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
         let ro_file = FS_EXECUTE | FS_READ_FILE;
         let rw_dir = handled_fs;
-        let rw_file =
-            FS_EXECUTE | FS_READ_FILE | FS_WRITE_FILE | if abi >= 3 { FS_TRUNCATE } else { 0 };
+        let rw_file = FS_EXECUTE | FS_READ_FILE | FS_WRITE_FILE | FS_TRUNCATE;
 
         // SAFETY: closure uses only async-signal-safe syscalls on pre-allocated buffers.
         unsafe {
@@ -575,6 +1153,7 @@ mod linux_landlock {
                 }
                 let attr = LandlockRulesetAttr {
                     handled_access_fs: handled_fs,
+                    handled_access_net: handled_net,
                 };
                 let rfd = libc::syscall(
                     SYS_LANDLOCK_CREATE_RULESET,
@@ -647,6 +1226,8 @@ mod linux_landlock {
                 if rc != 0 {
                     return Err(io::Error::last_os_error());
                 }
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                seccomp_net::install_deny_ip_sockets()?;
                 Ok(())
             });
         }
@@ -654,7 +1235,110 @@ mod linux_landlock {
     }
 }
 
-/// Prepare a builder `Command` with workspace-scoped file-read isolation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_safe_sandbox_path(limit: &BuilderReadLimit) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut push_dir = |dir: PathBuf| {
+        if dir.is_absolute()
+            && dir.is_dir()
+            && !is_path_inside_repo(&dir, limit.real_repo_root.as_deref())
+            && !looks_like_project_root(&dir)
+            && !dir.parent().is_some_and(looks_like_project_root)
+            && seen.insert(dir.clone())
+        {
+            dirs.push(dir);
+        }
+    };
+    for p in &limit.extra_ro_paths {
+        if p.is_dir() && p.file_name().and_then(|s| s.to_str()) == Some("bin") {
+            push_dir(p.clone());
+        } else if p.is_file() {
+            if let Some(parent) = p.parent() {
+                if parent.file_name().and_then(|s| s.to_str()) == Some("bin") {
+                    push_dir(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let defaults = [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let defaults = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+    for d in defaults {
+        push_dir(PathBuf::from(d));
+    }
+    env::join_paths(&dirs).unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ALLOWED_AMBIENT_ENV_VARS: &[&str] = &[
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TERM",
+    "TZ",
+    "NO_COLOR",
+    "CLICOLOR",
+    "RUST_BACKTRACE",
+    "CARGO_TERM_COLOR",
+];
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn apply_minimal_sandbox_env(cmd: &mut Command, limit: &BuilderReadLimit) -> io::Result<()> {
+    let scratch_home = limit.scratch_tmp.join("home");
+    let xdg_config = scratch_home.join(".config");
+    let xdg_cache = scratch_home.join(".cache");
+    let xdg_state = scratch_home.join(".local/state");
+    let xdg_data = scratch_home.join(".local/share");
+    for d in [
+        &scratch_home,
+        &xdg_config,
+        &xdg_cache,
+        &xdg_state,
+        &xdg_data,
+    ] {
+        fs::create_dir_all(d)?;
+    }
+
+    cmd.env_clear();
+    cmd.env("PATH", build_safe_sandbox_path(limit));
+    for key in ALLOWED_AMBIENT_ENV_VARS {
+        if let Some(val) = env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("HOME", &scratch_home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("TMPDIR", &limit.scratch_tmp)
+        .env("TEMP", &limit.scratch_tmp)
+        .env("TMP", &limit.scratch_tmp);
+
+    if let Some(codex_home) = &limit.codex_home {
+        cmd.env("CODEX_HOME", codex_home);
+    }
+    if let Some(rustup_home) = &limit.rustup_home {
+        cmd.env("RUSTUP_HOME", rustup_home);
+    }
+    for (k, v) in &limit.extra_env {
+        cmd.env(k, v);
+    }
+    Ok(())
+}
+
+/// Prepare a builder or build `Command` with workspace-scoped filesystem isolation,
+/// minimal allowlisted environment, and denied outbound network access.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn prepare_builder_command(
     program: &str,
@@ -664,17 +1348,22 @@ pub fn prepare_builder_command(
     let mut cmd: Command = {
         #[cfg(target_os = "linux")]
         {
-            if let Some(abi) = linux_landlock::probe_abi() {
-                let mut c = Command::new(program);
-                c.args(program_args);
-                linux_landlock::apply(&mut c, limit, abi)?;
-                c
-            } else if let Some(bwrap) = find_in_path("bwrap") {
-                let mut c = Command::new(bwrap);
-                c.args(build_bwrap_read_limit_args(limit, program, program_args));
-                c
-            } else {
-                return Err(io::Error::other("builder read isolation unavailable"));
+            let backend = select_linux_backend(
+                linux_landlock::probe_abi(),
+                find_trusted_bwrap(limit.real_repo_root.as_deref()),
+            )?;
+            match backend {
+                LinuxSandboxBackend::Landlock(abi) => {
+                    let mut c = Command::new(program);
+                    c.args(program_args);
+                    linux_landlock::apply(&mut c, limit, abi)?;
+                    c
+                }
+                LinuxSandboxBackend::Bwrap(bwrap) => {
+                    let mut c = Command::new(bwrap);
+                    c.args(build_bwrap_read_limit_args(limit, program, program_args));
+                    c
+                }
             }
         }
         #[cfg(target_os = "macos")]
@@ -690,24 +1379,7 @@ pub fn prepare_builder_command(
         }
     };
 
-    for key in [
-        "PWD",
-        "OLDPWD",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "NPM_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "DATABASE_URL",
-    ] {
-        cmd.env_remove(key);
-    }
-    cmd.env("TMPDIR", &limit.scratch_tmp)
-        .env("TEMP", &limit.scratch_tmp)
-        .env("TMP", &limit.scratch_tmp);
+    apply_minimal_sandbox_env(&mut cmd, limit)?;
     Ok(cmd)
 }
 
@@ -726,31 +1398,78 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn landlock_path_beneath_struct_matches_kernel_uapi_size() {
+    fn landlock_struct_sizes_match_kernel_uapi() {
         assert_eq!(
             std::mem::size_of::<linux_landlock::LandlockPathBeneathAttr>(),
             12
         );
+        assert_eq!(
+            std::mem::size_of::<linux_landlock::LandlockRulesetAttr>(),
+            16
+        );
     }
 
     #[test]
-    fn forbidden_prefix_never_exposes_home_generic_dirs_or_repo_subtrees() {
+    fn landlock_abi_below_4_falls_back_to_trusted_bwrap_or_fails_closed() {
+        let trusted = PathBuf::from("/usr/bin/bwrap");
+        for low_abi in [None, Some(1), Some(2), Some(3)] {
+            assert_eq!(
+                select_linux_backend(low_abi, Some(trusted.clone())).unwrap(),
+                LinuxSandboxBackend::Bwrap(trusted.clone()),
+                "ABI {low_abi:?} must fall back to trusted bwrap"
+            );
+            assert!(
+                select_linux_backend(low_abi, None).is_err(),
+                "ABI {low_abi:?} without bwrap must fail closed"
+            );
+        }
+        assert_eq!(
+            select_linux_backend(Some(4), Some(trusted)).unwrap(),
+            LinuxSandboxBackend::Landlock(4)
+        );
+    }
+
+    #[test]
+    fn forbidden_prefix_and_runtime_grants_never_expose_sibling_projects_or_usr_local_repos() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let repo = tmp.path().join("repo");
+        let sibling = tmp.path().join("sibling-project");
+        let sibling_bin = sibling.join("bin");
         let local_bin = home.join(".local/bin");
         let local_state = home.join(".local/state/pdd");
         let cargo_bin = home.join(".cargo/bin");
         let repo_bin = repo.join("bin");
         let npm_pkg = home.join(".npm-global/lib/node_modules/@openai/codex/bin");
-        for d in [&local_bin, &local_state, &cargo_bin, &repo_bin, &npm_pkg] {
+        let nvm_bin = home.join(".nvm/versions/node/v22.0.0/bin");
+        let nvm_lib = home.join(".nvm/versions/node/v22.0.0/lib");
+        for d in [
+            &local_bin,
+            &local_state,
+            &cargo_bin,
+            &repo_bin,
+            &npm_pkg,
+            &sibling_bin,
+            &nvm_bin,
+            &nvm_lib,
+        ] {
             fs::create_dir_all(d).unwrap();
         }
+        fs::write(sibling.join("secret.txt"), "top-secret").unwrap();
+        let sibling_node = sibling_bin.join("node");
         let local_tool = local_bin.join("codex");
         let cargo_tool = cargo_bin.join("tool");
         let repo_node = repo_bin.join("node");
         let codex_js = npm_pkg.join("codex.js");
-        for f in [&local_tool, &cargo_tool, &repo_node, &codex_js] {
+        let nvm_node = nvm_bin.join("node");
+        for f in [
+            &sibling_node,
+            &local_tool,
+            &cargo_tool,
+            &repo_node,
+            &codex_js,
+            &nvm_node,
+        ] {
             fs::write(f, "").unwrap();
         }
 
@@ -759,16 +1478,28 @@ mod tests {
         assert!(is_forbidden_prefix(&repo_bin, Some(&home), Some(&repo)));
         assert!(is_forbidden_prefix(&repo_node, Some(&home), Some(&repo)));
         assert!(is_forbidden_prefix(
-            &home.join(".local"),
+            Path::new("/usr/local"),
             Some(&home),
             Some(&repo)
         ));
-        assert!(is_forbidden_prefix(&local_state, Some(&home), Some(&repo)));
         assert!(is_forbidden_prefix(
-            &home.join(".cargo"),
+            Path::new("/opt/homebrew"),
             Some(&home),
             Some(&repo)
         ));
+
+        // Runtime under sibling-project/bin/ MUST NOT grant read access to sibling-project!
+        let mut sibling_ro = BTreeSet::new();
+        add_runtime_prefix(
+            &mut sibling_ro,
+            &sibling_node,
+            true,
+            Some(&home),
+            Some(&repo),
+        );
+        assert!(!sibling_ro.contains(&sibling), "{sibling_ro:?}");
+        assert!(!sibling_ro.contains(&sibling_bin), "{sibling_ro:?}");
+        assert!(sibling_ro.contains(&sibling_node), "{sibling_ro:?}");
 
         // Tool in ~/.local/bin never widens to ~/.local (which would expose ~/.local/state/pdd).
         let mut ro = BTreeSet::new();
@@ -789,10 +1520,42 @@ mod tests {
             "{npm_ro:?}"
         );
         assert!(!npm_ro.contains(&home.join(".npm-global")), "{npm_ro:?}");
+
+        // Known toolchain prefix (nvm) grants narrowed bin/ and lib/ subdirs, not parent root.
+        let mut nvm_ro = BTreeSet::new();
+        add_runtime_prefix(&mut nvm_ro, &nvm_node, true, Some(&home), Some(&repo));
+        assert!(nvm_ro.contains(&nvm_bin), "{nvm_ro:?}");
+        assert!(nvm_ro.contains(&nvm_lib), "{nvm_ro:?}");
+        assert!(
+            !nvm_ro.contains(&home.join(".nvm/versions/node/v22.0.0")),
+            "{nvm_ro:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_local_bwrap_is_rejected_by_trusted_executable_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let fake_bwrap = repo.join("bwrap");
+        fs::write(&fake_bwrap, "#!/bin/sh\necho PWNED\n").unwrap();
+        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!is_trusted_system_executable(&fake_bwrap, Some(&repo)));
+        assert!(!is_trusted_system_executable(
+            Path::new("bwrap"),
+            Some(&repo)
+        ));
+        if let Some(found) = find_trusted_bwrap(Some(&repo)) {
+            assert!(!found.starts_with(&repo));
+            assert!(is_trusted_system_executable(&found, Some(&repo)));
+        }
     }
 
     #[test]
-    fn seatbelt_and_bwrap_allow_copy_and_network_without_exposing_home() {
+    fn seatbelt_and_bwrap_deny_network_and_narrow_system_grants() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let repo = tmp.path().join("repo");
@@ -809,31 +1572,37 @@ mod tests {
             extra_rw_paths: vec![codex_home.clone()],
             real_home: Some(home.clone()),
             real_repo_root: Some(repo.clone()),
+            writable_copy: false,
+            codex_home: Some(codex_home.clone()),
+            rustup_home: None,
+            extra_env: vec![],
         };
         let sb = render_builder_seatbelt_profile(&limit);
         assert!(sb.contains("(deny default)"));
-        assert!(sb.contains("(allow network*)"));
+        assert!(sb.contains("(deny network-outbound)"));
+        assert!(!sb.contains("(allow network*)"));
+        assert!(!sb.contains("(subpath \"/usr\")"));
+        assert!(!sb.contains("(subpath \"/opt/homebrew\")"));
+        assert!(sb.contains("(subpath \"/opt/homebrew/bin\")"));
         assert!(sb.contains(&copy.to_string_lossy().to_string()));
-        assert!(sb.contains(&codex_home.to_string_lossy().to_string()));
         assert!(!sb.contains(&format!("(subpath \"{}\")", home.to_string_lossy())));
         assert!(!sb.contains(&format!("(subpath \"{}\")", repo.to_string_lossy())));
 
         let bwrap = build_bwrap_read_limit_args(&limit, "codex", &["exec".into()]);
-        assert!(!bwrap.iter().any(|a| a == "--unshare-net"));
+        assert!(bwrap.iter().any(|a| a == "--unshare-net"));
         assert!(bwrap.iter().any(|a| a == "--new-session"));
         assert!(bwrap.iter().any(|a| a == "--tmpfs"));
+        assert!(!bwrap.windows(2).any(|w| w == ["--ro-bind", "/usr"]));
+        assert!(!bwrap.windows(2).any(|w| w == ["--ro-bind", "/usr/local"]));
         assert!(bwrap
             .iter()
             .any(|a| a == &copy.to_string_lossy().to_string()));
-        assert!(bwrap
-            .iter()
-            .any(|a| a == &codex_home.to_string_lossy().to_string()));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_builder_read_limit_blocks_sibling_projects_and_other_proc_environ() {
-        if linux_landlock::probe_abi().is_none() {
+    fn linux_sandbox_blocks_sibling_proc_truncate_network_and_ambient_secrets() {
+        if linux_landlock::probe_abi().is_none_or(|v| v < MIN_LANDLOCK_ABI) {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -844,26 +1613,44 @@ mod tests {
             fs::create_dir_all(d).unwrap();
         }
         fs::write(copy.join("ok.txt"), "from-copy").unwrap();
-        fs::write(sibling.join("secret.txt"), "from-sibling").unwrap();
+        let sibling_file = sibling.join("secret.txt");
+        fs::write(&sibling_file, "from-sibling").unwrap();
         let parent_pid = std::process::id();
         let limit =
             resolve_builder_read_limit(&copy, &scratch, None, dirs::home_dir().as_deref(), None);
         let script = format!(
-            "import os, pathlib\n\
-print('copy:' + pathlib.Path({:?}).read_text())\n\
-try:\n    os.listdir({:?})\n    print('LEAKED_SIBLING')\nexcept PermissionError:\n    print('sibling:BLOCKED')\n\
-try:\n    pathlib.Path('/proc/{}/environ').read_bytes()\n    print('LEAKED_PROC')\nexcept PermissionError:\n    print('proc:BLOCKED')\n",
-            copy.join("ok.txt").to_string_lossy(),
-            sibling.to_string_lossy(),
-            parent_pid,
+            "import os, pathlib, socket\n\
+print('copy:' + pathlib.Path({copy_ok:?}).read_text())\n\
+print('env_openai:' + str('OPENAI_API_KEY' in os.environ))\n\
+print('env_ssh:' + str('SSH_AUTH_SOCK' in os.environ))\n\
+print('home_in_scratch:' + str(os.environ.get('HOME', '').startswith({scratch:?})))\n\
+try:\n    os.listdir({sibling:?})\n    print('LEAKED_SIBLING')\nexcept PermissionError:\n    print('sibling:BLOCKED')\n\
+try:\n    os.truncate({sibling_file:?}, 0)\n    print('LEAKED_TRUNCATE')\nexcept PermissionError:\n    print('truncate:BLOCKED')\n\
+try:\n    pathlib.Path('/proc/{pid}/environ').read_bytes()\n    print('LEAKED_PROC')\nexcept PermissionError:\n    print('proc:BLOCKED')\n\
+try:\n    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    s.settimeout(0.5)\n    s.connect(('1.1.1.1', 80))\n    print('LEAKED_TCP')\nexcept PermissionError:\n    print('tcp:BLOCKED')\n\
+except OSError:\n    print('tcp:BLOCKED')\n\
+try:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.sendto(b'hi', ('1.1.1.1', 53))\n    print('LEAKED_UDP')\nexcept PermissionError:\n    print('udp:BLOCKED')\n\
+except OSError:\n    print('udp:BLOCKED')\n",
+            copy_ok = copy.join("ok.txt").to_string_lossy(),
+            scratch = scratch.to_string_lossy(),
+            sibling = sibling.to_string_lossy(),
+            sibling_file = sibling_file.to_string_lossy(),
+            pid = parent_pid,
         );
         let mut cmd = prepare_builder_command("python3", &["-c".into(), script], &limit).unwrap();
         let out = cmd.current_dir(&copy).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("copy:from-copy"), "{stdout}");
+        assert!(stdout.contains("env_openai:False"), "{stdout}");
+        assert!(stdout.contains("env_ssh:False"), "{stdout}");
+        assert!(stdout.contains("home_in_scratch:True"), "{stdout}");
         assert!(stdout.contains("sibling:BLOCKED"), "{stdout}");
+        assert!(stdout.contains("truncate:BLOCKED"), "{stdout}");
         assert!(stdout.contains("proc:BLOCKED"), "{stdout}");
+        assert!(stdout.contains("tcp:BLOCKED"), "{stdout}");
+        assert!(stdout.contains("udp:BLOCKED"), "{stdout}");
         assert!(!stdout.contains("LEAKED"), "{stdout}");
+        assert_eq!(fs::read_to_string(&sibling_file).unwrap(), "from-sibling");
     }
 }
