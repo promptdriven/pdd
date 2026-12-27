@@ -4299,6 +4299,9 @@ console.log(JSON.stringify({ exit_code: 0, rows: [] }));
         stderr(&rb)
     );
 
+    let _ = fs::remove_file(repo.join("tests/rollback_check.json"));
+    let _ = fs::remove_file(repo.join("user_stories/rollback_check.md"));
+
     // 4. R4 P1 #7: Removing callee binding while caller declares `invokes` blocks BEFORE starting caller!
     write_cfg(false, false, None);
     let missing_callee = run(&["test", "--approve-workspace", "caller"]);
@@ -4939,9 +4942,9 @@ if (process.argv[2] === 'call') {
         stderr(&removed_ci)
     );
 
-    // 8. R5 P1 #3: Restore item prompt + binding, re-warm, then delete tracked `helper.py` AND
+    // 8. R5 P1 #3: Update item prompt + restore binding, re-warm, then delete tracked `helper.py` AND
     //    remove it from `inputs` in `pdd.json` -> unapproved command change MUST NOT hide `unknown`!
-    fs::write(repo.join(unit_p), "# Item v1\n").unwrap();
+    fs::write(repo.join(unit_p), "# Item v3\n").unwrap();
     write_cfg(true, true, None);
     passed(&run("ok", None, &["test", "--approve-workspace", "item"]));
     fs::remove_file(repo.join("helper.py")).unwrap();
@@ -4952,5 +4955,327 @@ if (process.argv[2] === 'call') {
         stderr(&vanished).contains("unknown"),
         "vanished tracked input must block unknown even before approval: {}",
         stderr(&vanished)
+    );
+}
+
+#[test]
+fn round7_removed_callee_ci_guard_failed_contract_env_change_cold_callee_stories_non_door_callee_leading_zero_secret_uncertain_precedence_and_mcp_entry(
+) {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+
+    let caller = "prompts/caller.prompt.md";
+    let callee = "prompts/callee.prompt.md";
+    let cli_p = "prompts/cli_entry.prompt.md";
+    let mcp_p = "prompts/mcp_only.prompt.md";
+    let hosted = "prompts/hosted.prompt.md";
+    fs::write(repo.join(caller), "# Caller v1\n").unwrap();
+    fs::write(repo.join(callee), "# Callee v1\n").unwrap();
+    fs::write(repo.join(cli_p), "# CLI Entry\n").unwrap();
+    fs::write(repo.join(mcp_p), "# MCP Only\n").unwrap();
+    fs::write(repo.join(hosted), "# Hosted\n").unwrap();
+
+    fs::write(
+        repo.join("caller.py"),
+        format!(
+            r#"# Prompt: prompts/caller.prompt.md
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "pin":
+        pin = int(os.environ.get("SECRET_PIN", "0"))
+        print(json.dumps({{"id": i, "result": {{"pin": pin}}}}), flush=True)
+        continue
+    if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "break_caller")):
+        print(json.dumps({{"id": i, "result": {{"total": -1}}}}), flush=True)
+        continue
+    print(json.dumps({{"id": i, "invoke": {{"prompt": {callee}, "op": "double", "input": {{"n": req["call"]["input"]["n"]}}}}}}), flush=True)
+    nested = json.loads(next(sys.stdin))
+    print(json.dumps({{"id": i, "result": {{"total": nested["invoke_result"]["val"]}}}}), flush=True)
+"#,
+            callee = serde_json::to_string(callee).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("callee.py"),
+        r#"# Prompt: prompts/callee.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": req["id"], "result": {"val": req["call"]["input"]["n"] * 2}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("cli_entry.py"), "print('cli')\n").unwrap();
+    fs::write(
+        repo.join("mcp_reply_crash.py"),
+        r#"import json, sys
+req = json.loads(next(sys.stdin))
+print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}), flush=True)
+sys.exit(7)
+"#,
+    )
+    .unwrap();
+
+    let write_cfg = |callee_mode: &str, extra_env: Option<&str>| {
+        let mut envs = vec!["SECRET_PIN"];
+        if let Some(e) = extra_env {
+            envs.push(e);
+        }
+        let mut targets = serde_json::Map::new();
+        targets.insert(
+            caller.into(),
+            json!({
+                "kind": "door",
+                "start": ["python3", "-u", "caller.py"],
+                "env": envs,
+                "invokes": [[callee, "double"]]
+            }),
+        );
+        if callee_mode == "door" {
+            targets.insert(
+                callee.into(),
+                json!({"kind": "door", "start": ["python3", "-u", "callee.py"]}),
+            );
+        } else if callee_mode == "cli" {
+            targets.insert(
+                callee.into(),
+                json!({"kind": "cli", "start": ["python3", "-u", "cli_entry.py"]}),
+            );
+        }
+        targets.insert(
+            cli_p.into(),
+            json!({"kind": "cli", "unowned": true, "sources": ["cli_entry.py"], "start": ["python3", "cli_entry.py"]}),
+        );
+        targets.insert(
+            mcp_p.into(),
+            json!({"kind": "mcp", "unowned": true, "sources": ["mcp_reply_crash.py"], "start": ["python3", "-u", "mcp_reply_crash.py"]}),
+        );
+        fs::write(
+            repo.join("pdd.json"),
+            json!({"entry": cli_p, "code": {"targets": targets}}).to_string(),
+        )
+        .unwrap();
+    };
+    write_cfg("door", None);
+
+    fs::write(
+        repo.join("user_stories/caller.md"),
+        "# Caller\n\n## Acceptance criteria\n\n1. **c1** Doubles.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/caller.json"),
+        json!({"entry_path": caller, "steps": [{"id": "s1", "op": "run", "input": {"n": 4}, "checks": {"c1": [["result", "/total", "=", 8]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/callee.md"),
+        "# Callee\n\n## Acceptance criteria\n\n1. **c1** Doubles.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/callee.json"),
+        json!({"entry_path": callee, "steps": [{"id": "s1", "op": "double", "input": {"n": 4}, "checks": {"c1": [["result", "/val", "=", 99]]}}]}).to_string(),
+    )
+    .unwrap();
+
+    let runner = home.path().join("r7_runner.mjs");
+    fs::write(
+        &runner,
+        r#"
+import fs from 'node:fs';
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+const mode = process.env.R7_MODE || 'ok';
+if (process.argv[2] === 'call') {
+  if (mode === 'uncertain_contradict') {
+    console.log(JSON.stringify({
+      ok: false,
+      error: { code: 'uncertain-effect', message: 'lost write' },
+      side_effect_started: true,
+      base_world_revision: payload.expected_world_revision,
+      expected_world_revision: 99
+    }));
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ ok: true, result: { ok: true }, base_world_revision: payload.expected_world_revision, usage: { calls: 1 } }));
+} else {
+  console.log(JSON.stringify({ exit_code: 0, rows: [{ test: 'tests/caller.json', state: 'passed' }] }));
+}
+"#,
+    )
+    .unwrap();
+
+    let run = |mode: &str, pin: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("R7_MODE", mode)
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .args(args);
+        if let Some(p) = pin {
+            cmd.env("SECRET_PIN", p);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. R6 P1 #3: Cold Door callee with failing Story MUST block caller warming!
+    let cold_bad_callee = run("ok", None, &["test", "--approve-workspace", "caller"]);
+    assert_eq!(
+        cold_bad_callee.status.code(),
+        Some(1),
+        "cold Door callee's failing Story MUST block caller warming: {}",
+        stderr(&cold_bad_callee)
+    );
+
+    fs::write(
+        repo.join("tests/callee.json"),
+        json!({"entry_path": callee, "steps": [{"id": "s1", "op": "double", "input": {"n": 4}, "checks": {"c1": [["result", "/val", "=", 8]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/pin_mix.md"),
+        "# Pin\n\n## Acceptance criteria\n\n1. **c1** Pin.\n2. **c2** Hosted.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pin_mix.json"),
+        json!({
+            "entry_path": caller,
+            "steps": [
+                {"id": "s1", "entry_path": caller, "op": "pin", "input": {}, "checks": {"c1": [["result", "/pin", ">=", 0]]}},
+                {"id": "s2", "entry_path": hosted, "op": "echo", "input": {"p": {"$step_result": {"step_id": "s1", "path": "/pin"}}}, "checks": {"c2": [["result", "/ok", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    passed(&run("ok", None, &["test", "--approve-workspace", "caller"]));
+
+    // 2. R6 P1 #9 + R6 P2 #4: Ready MCP target runs offline even when `entry` is CLI,
+    //    AND propagates exit 7 when server crashes right after replying on stdin EOF!
+    let mut mcp_child = Command::new(BIN)
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", test_path())
+        .args(["mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = mcp_child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}})
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert_eq!(
+        mcp_out.status.code(),
+        Some(7),
+        "MCP server crash after replying must return exit 7 (not 0), stderr: {}",
+        stderr(&mcp_out)
+    );
+    assert!(
+        stderr(&mcp_out).contains("local code"),
+        "{}",
+        stderr(&mcp_out)
+    );
+
+    // 3. R6 P1 #8: Leading-zero numeric secret (`012345` -> JSON `12345`) blocked & redacted!
+    let lz_leak = run("ok", Some("012345"), &["test", "pin_mix"]);
+    assert_eq!(lz_leak.status.code(), Some(1));
+    assert!(
+        stderr(&lz_leak).contains("local-secret-leak-blocked"),
+        "{}",
+        stderr(&lz_leak)
+    );
+    let lz_door = run(
+        "ok",
+        Some("012345"),
+        &["door", "check", caller, "--call", "pin", "--json"],
+    );
+    passed(&lz_door);
+    let lz_json: serde_json::Value = serde_json::from_slice(&lz_door.stdout).unwrap();
+    assert_eq!(lz_json["result"]["pin"], "[REDACTED]");
+
+    // 4. R6 P1 #7: Contradictory revisions with `side_effect_started: true` reports `uncertain-effect`!
+    let unc = run("uncertain_contradict", None, &["test", "pin_mix"]);
+    assert_eq!(unc.status.code(), Some(1));
+    assert!(
+        stderr(&unc).contains("uncertain-effect"),
+        "uncertain-effect must win over contradictory revisions: {}",
+        stderr(&unc)
+    );
+
+    // 5. R6 P1 #4: Non-Door callee (`kind: "cli"`) blocks BEFORE starting caller!
+    write_cfg("cli", None);
+    let non_door = run("ok", None, &["test", "--approve-workspace", "caller"]);
+    assert_eq!(non_door.status.code(), Some(1));
+    assert!(
+        stderr(&non_door).contains("missing-binding"),
+        "{}",
+        stderr(&non_door)
+    );
+
+    // 6. R6 P1 #1: Removing stale callee binding still enforces `ci-stale`!
+    write_cfg("door", None);
+    passed(&run("ok", None, &["test", "--approve-workspace", "caller"]));
+    fs::write(repo.join(callee), "# Callee v2 stale\n").unwrap();
+    write_cfg("none", None);
+    let removed_callee_ci = run("ok", None, &["test", "--ci", "--no-jit", "caller"]);
+    assert_eq!(
+        removed_callee_ci.status.code(),
+        Some(1),
+        "{}",
+        stderr(&removed_callee_ci)
+    );
+    assert!(
+        stderr(&removed_callee_ci).contains("ci-stale"),
+        "removing stale callee binding must not bypass ci-stale: {}",
+        stderr(&removed_callee_ci)
+    );
+
+    // 7. R6 P1 #2: Tweaking ONLY `env` after a failed local check still blocks `failed-contract`!
+    fs::write(repo.join(callee), "# Callee v1\n").unwrap();
+    write_cfg("door", None);
+    passed(&run("ok", None, &["test", "--approve-workspace", "caller"]));
+    fs::write(repo.join("break_caller"), "1").unwrap();
+    assert_eq!(run("ok", None, &["test", "caller"]).status.code(), Some(1));
+    write_cfg("door", Some("LANG"));
+    let env_bypass = run("ok", None, &["test", "--no-jit", "caller"]);
+    assert_eq!(env_bypass.status.code(), Some(1), "{}", stderr(&env_bypass));
+    assert!(
+        stderr(&env_bypass).contains("failed-contract"),
+        "env tweak must not clear failed-contract before reapproval: {}",
+        stderr(&env_bypass)
     );
 }

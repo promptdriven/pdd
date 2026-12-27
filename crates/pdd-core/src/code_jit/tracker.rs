@@ -197,6 +197,26 @@ impl Snapshot {
     pub fn current(&self, root: &Path) -> bool {
         self.unit.capture(root).as_ref() == Ok(self)
     }
+    /// True when the prompt, owned code, and all non-`pdd.json` proof inputs (Story cases,
+    /// helpers, contracts) match verbatim, so tweaking only `pdd.json` commands/env cannot
+    /// clear a known failed contract while fixing tests, code, or prompts clears it.
+    pub fn same_contract_inputs(&self, other: &Snapshot) -> bool {
+        if self.prompt_hash != other.prompt_hash
+            || self.code_revision() != other.code_revision()
+            || self.unit.owned() != other.unit.owned()
+        {
+            return false;
+        }
+        fn non_cfg(snap: &Snapshot) -> BTreeMap<&str, Option<&str>> {
+            snap.unit
+                .inputs()
+                .iter()
+                .filter(|p| p.as_str() != "pdd.json")
+                .map(|p| (p.as_str(), snap.files.get(p).map(String::as_str)))
+                .collect()
+        }
+        non_cfg(self) == non_cfg(other)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1572,9 +1572,14 @@ impl Mcp {
                         Err(mpsc::TryRecvError::Disconnected) => {
                             stdin_eof = true;
                             if pending_ids.is_empty() {
-                                if self.wire.process.has_exited().unwrap_or(false) {
-                                    let status = self.wire.process.reap_exited()?;
-                                    return Ok(status.code().unwrap_or(1));
+                                self.wire.write_tx.take();
+                                let wait_dl = Instant::now() + Duration::from_millis(200);
+                                while Instant::now() < wait_dl {
+                                    if self.wire.process.has_exited().unwrap_or(false) {
+                                        let status = self.wire.process.reap_exited()?;
+                                        return Ok(status.code().unwrap_or(1));
+                                    }
+                                    thread::sleep(Duration::from_millis(5));
                                 }
                                 return Ok(0);
                             }
@@ -1606,6 +1611,15 @@ impl Mcp {
                         println!("{frame}");
                         io::stdout().flush()?;
                         if stdin_eof && pending_ids.is_empty() {
+                            self.wire.write_tx.take();
+                            let wait_dl = Instant::now() + Duration::from_millis(200);
+                            while Instant::now() < wait_dl {
+                                if self.wire.process.has_exited().unwrap_or(false) {
+                                    let status = self.wire.process.reap_exited()?;
+                                    return Ok(status.code().unwrap_or(1));
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
                             return Ok(0);
                         }
                     }

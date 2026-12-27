@@ -102,6 +102,7 @@ pub struct Trust {
     pub receipt: Option<Receipt>,
     pub prior_baseline: Option<Snapshot>,
     pub lost_baseline: bool,
+    pub failed_contract: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Workspace {
@@ -325,6 +326,11 @@ impl Workspace {
         let stored_record =
             load::<Record>(&self.path(stem))?.filter(|r| r.workspace == self.id && r.stem == stem);
         let has_any_record = stored_record.is_some();
+        // A known failed contract on the exact same prompt + owned implementation bytes
+        // must remain blocked even if `pdd.json` commands/env changed before re-approval.
+        let failed_contract = stored_record
+            .as_ref()
+            .is_some_and(|r| !r.passed && r.baseline.same_contract_inputs(now));
         let prior_baseline = stored_record.as_ref().and_then(|r| {
             if r.passed {
                 Some(r.baseline.clone())
@@ -342,15 +348,21 @@ impl Workspace {
                 receipt: None,
                 prior_baseline,
                 lost_baseline: true,
+                failed_contract: false,
             });
         }
         if !grant.approved {
             return Ok(Trust {
                 ask,
-                route: Route::Interpreter,
+                route: if failed_contract {
+                    Route::Blocked
+                } else {
+                    Route::Interpreter
+                },
                 receipt: None,
                 prior_baseline,
                 lost_baseline: false,
+                failed_contract,
             });
         }
         if let Some(h) = &history {
@@ -366,6 +378,7 @@ impl Workspace {
                     receipt: None,
                     prior_baseline,
                     lost_baseline: false,
+                    failed_contract,
                 });
             }
         }
@@ -376,10 +389,13 @@ impl Workspace {
                     && r.generation == grant.generation
             })
             .map(Receipt);
-        let ready = receipt.as_ref().is_some_and(|r| r.matches(now)) && now.current(&self.root);
+        let is_failed = failed_contract || receipt.as_ref().is_some_and(|r| r.failed(now));
+        let ready = !is_failed
+            && receipt.as_ref().is_some_and(|r| r.matches(now))
+            && now.current(&self.root);
         Ok(Trust {
             ask: false,
-            route: if receipt.as_ref().is_some_and(|r| r.failed(now)) {
+            route: if is_failed {
                 Route::Blocked
             } else if ready {
                 Route::Local
@@ -389,6 +405,7 @@ impl Workspace {
             receipt,
             prior_baseline,
             lost_baseline: false,
+            failed_contract: is_failed,
         })
     }
     /// Host callback after a passing build or local Stories, never a development turn.

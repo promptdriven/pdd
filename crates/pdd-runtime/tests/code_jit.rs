@@ -1064,3 +1064,70 @@ for line in sys.stdin:
         2
     );
 }
+
+#[test]
+fn hosted_sync_reconciles_collections_alias_and_rejects_null_table_value() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "seed":
+        print(json.dumps({"id": i, "port": {"op": "collection.put", "args": {"collection": "bag", "key": "alpha", "value": {"v": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "del":
+        print(json.dumps({"id": i, "port": {"op": "collection.delete", "args": {"collection": "bag", "key": "alpha"}}}), flush=True)
+        existed = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"existed": existed}}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements
+        .insert("ins".into(), "INSERT INTO items (id) VALUES (:id)".into());
+    for op in ["seed", "del"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from([
+                    "collection.put".into(),
+                    "collection.delete".into(),
+                    "sql.execute".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(cfg, "CREATE TABLE items (id INTEGER PRIMARY KEY);").unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+    pool.run_step_at(call("seed", Value::Null), false, 0)
+        .unwrap();
+    let snap = pool.current_world().unwrap();
+
+    let bad = json!({"items": null});
+    assert!(pool.sync_hosted_state(Some(&bad), 2).is_err());
+    assert_eq!(pool.revision(), 1);
+
+    let mut emptied = snap.clone();
+    emptied["collections"]["bag"] = json!([]);
+    pool.sync_hosted_state(Some(&emptied), 2).unwrap();
+    let res = pool
+        .run_step_at(call("del", Value::Null), false, 2)
+        .unwrap();
+    assert_eq!(res.result.as_ref().unwrap()["existed"], false);
+}

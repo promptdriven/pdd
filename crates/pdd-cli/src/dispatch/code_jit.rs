@@ -308,6 +308,35 @@ fn redact_str_secrets(s: &str, secrets: &[String]) -> String {
     out
 }
 
+fn number_matches_secret(n: &serde_json::Number, sec: &str) -> bool {
+    if sec.is_empty() {
+        return false;
+    }
+    let rendered = n.to_string();
+    if rendered == sec || (sec.len() >= 4 && rendered.contains(sec)) {
+        return true;
+    }
+    let trimmed = sec.trim();
+    if let Ok(sec_i) = trimmed.parse::<i128>() {
+        if n.as_i64().map(i128::from) == Some(sec_i) {
+            return true;
+        }
+    }
+    if let Ok(sec_u) = trimmed.parse::<u128>() {
+        if n.as_u64().map(u128::from) == Some(sec_u) {
+            return true;
+        }
+    }
+    if trimmed.contains('.') {
+        if let (Ok(sec_f), Some(nf)) = (trimmed.parse::<f64>(), n.as_f64()) {
+            if sec_f.is_finite() && nf == sec_f {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn redact_json_secrets(val: &mut Value, secrets: &[String]) {
     if secrets.is_empty() {
         return;
@@ -326,10 +355,7 @@ fn redact_json_secrets(val: &mut Value, secrets: &[String]) {
             }
         }
         Value::Number(n) => {
-            let rendered = n.to_string();
-            if secrets.iter().any(|sec| {
-                !sec.is_empty() && (rendered == *sec || (sec.len() >= 4 && rendered.contains(sec)))
-            }) {
+            if secrets.iter().any(|sec| number_matches_secret(n, sec)) {
                 *val = Value::String("[REDACTED]".into());
             }
         }
@@ -364,12 +390,7 @@ fn json_contains_secret(val: &Value, secrets: &[String]) -> bool {
                 .iter()
                 .any(|sec| !sec.is_empty() && sec.eq_ignore_ascii_case(rendered))
         }
-        Value::Number(n) => {
-            let rendered = n.to_string();
-            secrets.iter().any(|sec| {
-                !sec.is_empty() && (rendered == *sec || (sec.len() >= 4 && rendered.contains(sec)))
-            })
-        }
+        Value::Number(n) => secrets.iter().any(|sec| number_matches_secret(n, sec)),
         Value::Array(arr) => arr.iter().any(|item| json_contains_secret(item, secrets)),
         Value::Object(map) => map.iter().any(|(k, v)| {
             secrets.iter().any(|sec| !sec.is_empty() && k.contains(sec))
@@ -454,11 +475,10 @@ fn parse_hosted_call_outcome(
         .get("expected_world_revision")
         .and_then(Value::as_u64);
     // If both revision fields are present and contradict each other, force a mismatch.
-    if let (Some(a), Some(b)) = (raw_base_rev, raw_expected_rev) {
-        if a != b {
-            return Err(io::Error::other("revision-mismatch"));
-        }
-    }
+    // Defer contradictory revision detection into `advance_session_turn` so
+    // `uncertain-effect` still takes precedence over `revision-mismatch` per contract.
+    let revision_contradiction =
+        matches!((raw_base_rev, raw_expected_rev), (Some(a), Some(b)) if a != b);
     let base_world_revision = raw_base_rev.or(raw_expected_rev);
     let world_revision = parsed.get("world_revision").and_then(Value::as_u64);
     let side_effect_started = parsed
@@ -492,6 +512,7 @@ fn parse_hosted_call_outcome(
             ai_calls,
             base_world_revision,
             world_revision,
+            revision_contradiction,
             side_effect_started,
             outcome: Outcome::Returned,
         });
@@ -532,6 +553,7 @@ fn parse_hosted_call_outcome(
                 ai_calls,
                 base_world_revision,
                 world_revision,
+                revision_contradiction,
                 side_effect_started: side_effect_started || err_code == Some("uncertain-effect"),
                 outcome: Outcome::Unknown,
             });
@@ -548,6 +570,7 @@ fn parse_hosted_call_outcome(
                 ai_calls,
                 base_world_revision,
                 world_revision,
+                revision_contradiction,
                 side_effect_started,
                 outcome: Outcome::DomainError,
             });
@@ -565,6 +588,7 @@ fn parse_hosted_call_outcome(
             ai_calls,
             base_world_revision,
             world_revision,
+            revision_contradiction,
             side_effect_started,
             outcome: Outcome::Unknown,
         });
@@ -883,8 +907,17 @@ fn route(
             if !entry.valid && entry.present {
                 return Err(io::Error::other("invalid entry"));
             }
-            word = entry.entry.unwrap_or_default();
-            if word.is_empty() {
+            let entry_word = entry.entry.unwrap_or_default();
+            // For `pdd mcp`, ignore a non-MCP project `entry` (e.g. a CLI prompt) so a
+            // ready local MCP target still runs offline.
+            let use_entry = !entry_word.is_empty()
+                && (surface != "mcp"
+                    || targets
+                        .get(entry_word.strip_prefix("./").unwrap_or(&entry_word))
+                        .is_some_and(|t| t["kind"] == "mcp"));
+            if use_entry {
+                word = entry_word;
+            } else {
                 let candidates: Vec<_> = targets
                     .iter()
                     .filter(|(_, v)| surface != "mcp" || v["kind"] == "mcp")
@@ -1038,7 +1071,7 @@ fn route(
             State::PromptOnly
         };
         let snapshot = effective_snapshot;
-        if receipt.is_some_and(|r| r.failed(&snapshot)) {
+        if trust.failed_contract || receipt.is_some_and(|r| r.failed(&snapshot)) {
             turn.failed = true;
         } else if trust.lost_baseline {
             state = State::MissingOrUnknown;
@@ -1053,7 +1086,7 @@ fn route(
             }
         }
         let d = route_session_turn(state, &turn);
-        if d.route == "blocked" {
+        if d.route == "blocked" && d.reason != "unsupported" {
             return Err(io::Error::other(d.reason));
         }
     }
@@ -1111,7 +1144,7 @@ fn route(
             } else {
                 State::PromptOnly
             };
-            if receipt.is_some_and(|r| r.failed(&snapshot)) {
+            if trust.failed_contract || receipt.is_some_and(|r| r.failed(&snapshot)) {
                 turn.failed = true;
             } else if trust.lost_baseline {
                 state = State::MissingOrUnknown;
@@ -1136,14 +1169,20 @@ fn route(
             continue;
         }
         // Enqueue declared nested Door callees so they undergo the same trust and
-        // freshness checks and are bound into the shared DoorPool when ready.
+        // freshness checks, pass their own Stories when cold, and are bound into the
+        // shared DoorPool when ready. If a callee's binding was removed from `pdd.json`,
+        // check its stored baseline too so removing a callee cannot bypass CI guards.
         if target["kind"].as_str() == Some("door") {
             for (callee, _) in target_invokes(target) {
-                if targets.contains_key(&callee) && seen_owners.insert(callee.clone()) {
-                    if !test {
+                if targets.contains_key(&callee) {
+                    if !test || directly_requested.contains(&owner) {
                         directly_requested.insert(callee.clone());
                     }
-                    queue.push_back(callee);
+                    if seen_owners.insert(callee.clone()) {
+                        queue.push_back(callee);
+                    }
+                } else if has_stored_trust {
+                    unbound_selected_owners.insert(callee);
                 }
             }
         }
@@ -1186,7 +1225,7 @@ fn route(
         let decision = classify_code_unit_freshness(baseline, Ok(now), receipt, policy);
         let mut state = decision.state;
         let mut development = None;
-        if receipt.is_some_and(|r| r.failed(now)) {
+        if trust.failed_contract || receipt.is_some_and(|r| r.failed(now)) {
             turn.failed = true;
         } else if trust.route == Route::Interpreter {
             turn.trust = Some("new".into());
@@ -1356,10 +1395,88 @@ fn route(
         }
     }
 
+    // Check stored freshness/conflict/lost-baseline guards for any unbound Door callee
+    // discovered while walking `invokes` (e.g., when a callee binding was removed from `pdd.json`).
+    for owner in &unbound_selected_owners {
+        if targets.contains_key(owner) {
+            continue;
+        }
+        let unit = Unit::discover(
+            &found,
+            owner,
+            Vec::new(),
+            format!("pdd-{}", env!("CARGO_PKG_VERSION")),
+        );
+        let Ok(initial_snapshot) = unit.capture(&root) else {
+            continue;
+        };
+        let trust = workspace.inspect_stored_trust(owner, &initial_snapshot)?;
+        let history = workspace.history(owner)?;
+        let receipt = trust.receipt.as_ref();
+        let baseline = receipt
+            .map(Receipt::baseline)
+            .or(trust.prior_baseline.as_ref());
+        if baseline.is_none() && !trust.lost_baseline && history.is_none() && !trust.failed_contract
+        {
+            continue;
+        }
+        let (snapshot_res, effective_snapshot) = if let Some(base) = baseline {
+            let full_unit = Unit::discover(
+                &found,
+                owner,
+                base.unit().inputs().to_vec(),
+                format!("pdd-{}", env!("CARGO_PKG_VERSION")),
+            );
+            match full_unit.capture(&root) {
+                Ok(snap) => (Ok(snap.clone()), snap),
+                Err(d) => (Err(d), initial_snapshot),
+            }
+        } else {
+            (Ok(initial_snapshot.clone()), initial_snapshot)
+        };
+        let mut turn = Turn {
+            surface: surface.into(),
+            ci,
+            dev,
+            no_jit: forced || hosted_selector,
+            ..Default::default()
+        };
+        let mut state = if baseline.is_some() {
+            classify_code_unit_freshness(
+                baseline,
+                snapshot_res.as_ref().map_err(|d| d.clone()),
+                receipt,
+                Policy::default(),
+            )
+            .state
+        } else {
+            State::PromptOnly
+        };
+        if trust.failed_contract || receipt.is_some_and(|r| r.failed(&effective_snapshot)) {
+            turn.failed = true;
+        } else if trust.lost_baseline {
+            state = State::MissingOrUnknown;
+        } else if let Some(h) = history.as_ref() {
+            if h.phase == Phase::Blocked || h.failure.is_some() {
+                turn.failed = true;
+                state = h.state;
+            } else if h.phase == Phase::Conflict {
+                state = State::Conflict;
+            } else if h.phase == Phase::Held {
+                state = State::MissingOrUnknown;
+            }
+        }
+        let d = route_session_turn(state, &turn);
+        if d.route == "blocked" && d.reason != "unsupported" {
+            return Err(io::Error::other(d.reason));
+        }
+    }
+
     // Resolve Door callee dependencies before starting any local Door caller:
-    // 1. A declared `invokes` callee with no target binding at all must block before
-    //    starting the caller (otherwise it fails at runtime and poisons the caller's receipt).
-    // 2. If a declared callee is routed to the Interpreter (e.g. stale outside CI),
+    // 1. A declared `invokes` callee that is missing OR bound to a non-Door kind (e.g. `cli`)
+    //    must block before starting the caller (otherwise it fails at runtime and poisons
+    //    the caller's receipt).
+    // 2. If a declared Door callee is routed to the Interpreter (e.g. stale outside CI),
     //    demote the caller rather than failing at runtime with `door-invoke-denied`.
     if !hosted_selector {
         for owner in local.keys() {
@@ -1367,10 +1484,11 @@ fn route(
                 .get(owner)
                 .filter(|t| t["kind"].as_str() == Some("door"))
             {
-                if target_invokes(t)
-                    .iter()
-                    .any(|(callee, _)| !targets.contains_key(callee))
-                {
+                if target_invokes(t).iter().any(|(callee, _)| {
+                    targets
+                        .get(callee)
+                        .is_none_or(|c| c["kind"].as_str() != Some("door"))
+                }) {
                     return Err(io::Error::other("missing-binding"));
                 }
             }
@@ -1877,15 +1995,15 @@ fn route(
     }
     if !hosted_only_tests.is_empty() {
         if single_request && hosted_requests_sent >= 1 {
-            eprintln!("blocked: single-request-exceeded");
-            return Ok(Some(1));
+            return Err(io::Error::other("single-request-exceeded"));
         }
         let mut base = super::build_test_check_options(plan);
         base.affected = false;
         if let Some(total_cap) = max_total_calls {
             if spent_hosted_calls >= total_cap {
-                eprintln!("blocked: max-total-calls-exceeded ({spent_hosted_calls}/{total_cap})");
-                return Ok(Some(1));
+                return Err(io::Error::other(format!(
+                    "max-total-calls-exceeded ({spent_hosted_calls}/{total_cap})"
+                )));
             }
             base.max_total_calls = Some(total_cap - spent_hosted_calls);
         }
@@ -1912,6 +2030,7 @@ fn route(
                     .filter(|&n| n > 0)
                     .unwrap_or(1)
             };
+            let mut executed_hosted_paths: Vec<String> = Vec::new();
             let completed_hosted_turns = match &hosted_json {
                 Some(v) => v
                     .get("rows")
@@ -1925,14 +2044,24 @@ fn route(
                                 )
                             })
                             .map(|row| {
+                                if let Some(tp) = row.get("test").and_then(Value::as_str) {
+                                    executed_hosted_paths.push(tp.to_owned());
+                                }
+                                let is_passed =
+                                    row.get("state").and_then(Value::as_str) == Some("passed");
                                 row.get("steps")
                                     .and_then(Value::as_array)
                                     .map(|s| s.len() as u64)
                                     .or_else(|| row.get("turns").and_then(Value::as_u64))
                                     .or_else(|| {
-                                        row.get("test")
-                                            .and_then(Value::as_str)
-                                            .map(story_step_count)
+                                        if is_passed {
+                                            row.get("test")
+                                                .and_then(Value::as_str)
+                                                .map(story_step_count)
+                                        } else {
+                                            // Do not assume unexecuted trailing steps ran on a failed row.
+                                            Some(1)
+                                        }
                                     })
                                     .filter(|&n| n > 0)
                                     .unwrap_or(1)
@@ -1941,6 +2070,7 @@ fn route(
                     })
                     .unwrap_or_else(|| {
                         if code == 0 {
+                            executed_hosted_paths.extend(hosted_only_tests.iter().cloned());
                             hosted_only_tests.iter().map(|p| story_step_count(p)).sum()
                         } else {
                             0
@@ -1954,7 +2084,7 @@ fn route(
                         eprintln!("{owner}: Interpreter ({reason})");
                     }
                 }
-                for path in &hosted_only_tests {
+                for path in &executed_hosted_paths {
                     eprintln!("{path}: Interpreter");
                 }
                 summary.hosted_turns += completed_hosted_turns;

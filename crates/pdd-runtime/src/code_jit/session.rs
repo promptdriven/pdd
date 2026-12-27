@@ -246,6 +246,7 @@ pub struct HostedStepOutcome {
     pub ai_calls: Option<u64>,
     pub base_world_revision: Option<u64>,
     pub world_revision: Option<u64>,
+    pub revision_contradiction: bool,
     pub side_effect_started: bool,
     pub outcome: Outcome,
 }
@@ -852,27 +853,31 @@ pub fn run_stories_with_hosted(
                 } else {
                     world_revision
                 };
-                let reply_expected_revision = match (out.base_world_revision, out.world_revision) {
-                    (Some(base_rev), Some(post_rev)) => {
-                        if base_rev == world_revision && post_rev == expected_post {
-                            world_revision
-                        } else {
+                let reply_expected_revision = if out.revision_contradiction {
+                    world_revision.wrapping_add(1)
+                } else {
+                    match (out.base_world_revision, out.world_revision) {
+                        (Some(base_rev), Some(post_rev)) => {
+                            if base_rev == world_revision && post_rev == expected_post {
+                                world_revision
+                            } else {
+                                world_revision.wrapping_add(1)
+                            }
+                        }
+                        (Some(base_rev), None) => base_rev,
+                        (None, Some(post_rev)) => {
+                            if post_rev == expected_post {
+                                world_revision
+                            } else {
+                                world_revision.wrapping_add(1)
+                            }
+                        }
+                        (None, None) => {
+                            // Every hosted reply in a mixed session must carry explicit
+                            // revision evidence (`base_world_revision`, `expected_world_revision`,
+                            // or `world_revision`) so delayed replies cannot advance later turns.
                             world_revision.wrapping_add(1)
                         }
-                    }
-                    (Some(base_rev), None) => base_rev,
-                    (None, Some(post_rev)) => {
-                        if post_rev == expected_post {
-                            world_revision
-                        } else {
-                            world_revision.wrapping_add(1)
-                        }
-                    }
-                    (None, None) => {
-                        // Every hosted reply in a mixed session must carry explicit
-                        // revision evidence (`base_world_revision`, `expected_world_revision`,
-                        // or `world_revision`) so delayed replies cannot advance later turns.
-                        world_revision.wrapping_add(1)
                     }
                 };
                 (

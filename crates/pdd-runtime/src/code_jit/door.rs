@@ -473,72 +473,146 @@ impl DoorPool {
         }
         let mut staged_state: Option<State> = None;
         let mut staged_extra: Option<BTreeMap<String, Value>> = None;
-        if let Some(Value::Object(map)) = world {
+        if let Some(world_val) = world {
+            let Some(map) = world_val.as_object() else {
+                return Err(error("door-db-operation-failed"));
+            };
             let mut next = State {
                 next: self.state.next,
                 ..Default::default()
             };
-            if let Some(Value::Object(vals)) = map.get("values") {
-                for (k, v) in vals {
-                    next.set_kv(k, v.clone())?;
-                }
-            } else {
-                for (k, v) in &self.state.values {
-                    next.set_kv(k, v.clone())?;
-                }
-            }
-            if let Some(Value::Object(colls)) = map
-                .get("collection_entries")
-                .or_else(|| map.get("collections"))
-            {
-                for (cname, cval) in colls {
-                    match cval {
-                        Value::Object(entries) => {
-                            for (k, v) in entries {
-                                next.put_collection(cname, k.clone(), v.clone())?;
-                            }
-                        }
-                        Value::Array(items) => {
-                            for (idx, v) in items.iter().enumerate() {
-                                next.put_collection(cname, format!("{idx:020}"), v.clone())?;
-                            }
-                        }
-                        _ => {}
+            match map.get("values") {
+                Some(Value::Object(vals)) => {
+                    for (k, v) in vals {
+                        next.set_kv(k, v.clone())?;
                     }
                 }
-            } else {
+                Some(_) => return Err(error("door-db-operation-failed")),
+                None => {
+                    for (k, v) in &self.state.values {
+                        next.set_kv(k, v.clone())?;
+                    }
+                }
+            }
+            let raw_entries = match map.get("collection_entries") {
+                Some(Value::Object(obj)) => Some(obj),
+                Some(_) => return Err(error("door-db-operation-failed")),
+                None => None,
+            };
+            let raw_colls = match map.get("collections") {
+                Some(Value::Object(obj)) => Some(obj),
+                Some(_) => return Err(error("door-db-operation-failed")),
+                None => None,
+            };
+            if raw_entries.is_none() && raw_colls.is_none() {
                 for (cname, entries) in &self.state.collections {
                     for (k, v) in entries {
                         next.put_collection(cname, k.clone(), v.clone())?;
                     }
                 }
+            } else {
+                // Reconcile `collection_entries` (keyed map) and `collections` (array/map)
+                // diff-aware against `self.state.collections` so a hosted handler that
+                // mutates only one alias (e.g. emptying `collections.bag`) is honored.
+                let mut all_cnames = BTreeSet::new();
+                if let Some(obj) = raw_entries {
+                    all_cnames.extend(obj.keys().cloned());
+                }
+                if let Some(obj) = raw_colls {
+                    all_cnames.extend(obj.keys().cloned());
+                }
+                for cname in all_cnames {
+                    let cur_map = self.state.collections.get(&cname);
+                    let cur_values: Vec<Value> = cur_map
+                        .map(|m| m.values().cloned().collect())
+                        .unwrap_or_default();
+
+                    let entries_parsed: Option<BTreeMap<String, Value>> =
+                        match raw_entries.and_then(|o| o.get(&cname)) {
+                            None => None,
+                            Some(Value::Object(obj)) => {
+                                Some(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                            }
+                            Some(_) => return Err(error("door-db-operation-failed")),
+                        };
+                    let colls_parsed: Option<BTreeMap<String, Value>> =
+                        match raw_colls.and_then(|o| o.get(&cname)) {
+                            None => None,
+                            Some(Value::Object(obj)) => {
+                                Some(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                            }
+                            Some(Value::Array(items)) => Some(
+                                items
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, v)| (format!("{idx:020}"), v.clone()))
+                                    .collect(),
+                            ),
+                            Some(_) => return Err(error("door-db-operation-failed")),
+                        };
+
+                    let chosen = match (entries_parsed, colls_parsed) {
+                        (Some(e_map), Some(c_map)) => {
+                            let e_changed =
+                                cur_map.map_or(!e_map.is_empty(), |existing| existing != &e_map);
+                            let c_vals: Vec<Value> = c_map.values().cloned().collect();
+                            let c_changed = c_vals != cur_values;
+                            match (e_changed, c_changed) {
+                                (true, false) => e_map,
+                                (false, true) => c_map,
+                                (false, false) => e_map,
+                                (true, true) => {
+                                    let e_vals: Vec<Value> = e_map.values().cloned().collect();
+                                    if e_vals != c_vals {
+                                        return Err(error("door-db-operation-failed"));
+                                    }
+                                    e_map
+                                }
+                            }
+                        }
+                        (Some(e_map), None) => e_map,
+                        (None, Some(c_map)) => c_map,
+                        (None, None) => BTreeMap::new(),
+                    };
+                    for (k, v) in chosen {
+                        next.put_collection(&cname, k, v)?;
+                    }
+                }
             }
+
             let current_tables = self.ensure_dbs()?.snapshot_tables()?;
             let mut snapshots: TableSnapshots = BTreeMap::new();
-            // Collect non-default named databases directly from `world.databases`.
-            if let Some(Value::Object(dbs)) = map.get("databases") {
-                for (res, res_val) in dbs {
-                    if res == "default" {
-                        continue;
-                    }
-                    if let Some(tbl_obj) = res_val.as_object() {
+            // Validate & collect non-default named databases directly from `world.databases`.
+            match map.get("databases") {
+                Some(Value::Object(dbs)) => {
+                    for (res, res_val) in dbs {
+                        let Some(tbl_obj) = res_val.as_object() else {
+                            return Err(error("door-db-operation-failed"));
+                        };
+                        if res == "default" {
+                            continue;
+                        }
                         let mut tbl_map = BTreeMap::new();
                         for (tname, rows_val) in tbl_obj {
-                            if let Some(rows) = rows_val.as_array() {
-                                tbl_map.insert(tname.clone(), rows.clone());
-                            }
+                            let Some(rows) = rows_val.as_array() else {
+                                return Err(error("door-db-operation-failed"));
+                            };
+                            tbl_map.insert(tname.clone(), rows.clone());
                         }
                         if !tbl_map.is_empty() {
                             snapshots.insert(res.clone(), tbl_map);
                         }
                     }
                 }
+                Some(_) => return Err(error("door-db-operation-failed")),
+                None => {}
             }
-            // For the `"default"` database, the outgoing world snapshot exposes three
-            // aliases (`databases.default.<table>`, `tables.<table>`, and top-level `<table>`).
-            // A hosted handler may mutate only one alias while leaving echoed aliases untouched.
-            // Reconcile across all present aliases by preferring any alias that actually changed
-            // relative to `current_tables["default"]`, and failing closed on conflicting mutations.
+            if let Some(tbls_val) = map.get("tables") {
+                if !tbls_val.is_object() {
+                    return Err(error("door-db-operation-failed"));
+                }
+            }
+
             let mut default_candidates: BTreeMap<String, Vec<Vec<Value>>> = BTreeMap::new();
             if let Some(tbl_obj) = map
                 .get("databases")
@@ -547,22 +621,24 @@ impl DoorPool {
                 .and_then(Value::as_object)
             {
                 for (tname, rows_val) in tbl_obj {
-                    if let Some(rows) = rows_val.as_array() {
-                        default_candidates
-                            .entry(tname.clone())
-                            .or_default()
-                            .push(rows.clone());
-                    }
+                    let Some(rows) = rows_val.as_array() else {
+                        return Err(error("door-db-operation-failed"));
+                    };
+                    default_candidates
+                        .entry(tname.clone())
+                        .or_default()
+                        .push(rows.clone());
                 }
             }
             if let Some(tbl_obj) = map.get("tables").and_then(Value::as_object) {
                 for (tname, rows_val) in tbl_obj {
-                    if let Some(rows) = rows_val.as_array() {
-                        default_candidates
-                            .entry(tname.clone())
-                            .or_default()
-                            .push(rows.clone());
-                    }
+                    let Some(rows) = rows_val.as_array() else {
+                        return Err(error("door-db-operation-failed"));
+                    };
+                    default_candidates
+                        .entry(tname.clone())
+                        .or_default()
+                        .push(rows.clone());
                 }
             }
             let current_default = current_tables.get("default");
@@ -573,10 +649,19 @@ impl DoorPool {
                 ) {
                     continue;
                 }
-                if let Some(rows) = v.as_array() {
-                    if current_default.is_some_and(|m| m.contains_key(k))
-                        || (!map.contains_key("databases") && !map.contains_key("tables"))
-                    {
+                let is_mounted_table = current_default.is_some_and(|m| m.contains_key(k));
+                if is_mounted_table {
+                    let Some(rows) = v.as_array() else {
+                        // A mounted SQLite table key with a non-array value (e.g. `null`)
+                        // is a malformed hosted snapshot and must fail closed.
+                        return Err(error("door-db-operation-failed"));
+                    };
+                    default_candidates
+                        .entry(k.clone())
+                        .or_default()
+                        .push(rows.clone());
+                } else if let Some(rows) = v.as_array() {
+                    if !map.contains_key("databases") && !map.contains_key("tables") {
                         default_candidates
                             .entry(k.clone())
                             .or_default()
@@ -604,10 +689,7 @@ impl DoorPool {
             if !default_tbl_map.is_empty() {
                 snapshots.insert("default".into(), default_tbl_map);
             }
-            let mounted_default_tables: BTreeSet<String> = self
-                .ensure_dbs()?
-                .snapshot_tables()?
-                .get("default")
+            let mounted_default_tables: BTreeSet<String> = current_default
                 .map(|m| m.keys().cloned().collect())
                 .unwrap_or_default();
             let mut next_extra = BTreeMap::new();
