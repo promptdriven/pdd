@@ -2132,5 +2132,29 @@ mod tests {
             "https://ex.invalid/v1?token=[redacted]&authorization=[redacted]&ok=1 failed"
         );
         assert_eq!(redact_secrets(&quoted_then_auth, &[]), quoted_then_auth);
+
+        // Quoted query value followed by percent-encoded secret param (`%74oken=s1`) or `sig=s2`,
+        // URL `?authorization=...` followed by a real `Authorization: Token s1` header on the same
+        // line, and empty URL params (`?token= connection refused`) must all redact cleanly and
+        // remain strictly idempotent across repeated passes.
+        for (input, expected) in [
+            (
+                r#"https://ex.invalid/v1?token="demo"&%74oken=s1&sig=s2&ok=1 failed"#,
+                "https://ex.invalid/v1?token=[redacted]&%74oken=[redacted]&sig=[redacted]&ok=1 failed",
+            ),
+            (
+                "?authorization=demo Authorization: Token s1",
+                "?authorization=[redacted] Authorization=[redacted]",
+            ),
+            (
+                "https://ex.invalid/v1?token= connection refused",
+                "https://ex.invalid/v1?token= connection refused",
+            ),
+        ] {
+            let pass1 = redact_secrets(input, &[]);
+            assert_eq!(pass1, expected, "pass1 mismatch for {input}");
+            let pass2 = redact_secrets(&pass1, &[]);
+            assert_eq!(pass2, expected, "pass2 must be idempotent for {input}");
+        }
     }
 }

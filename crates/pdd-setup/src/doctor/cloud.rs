@@ -1500,7 +1500,7 @@ mod tests {
         assert!(
             findings
                 .iter()
-                .all(|f| f.code != "cloud_accounts_hosts_override"),
+                .all(|f| f.code != "cloud-accounts-hosts-override"),
             "unexpected hosts override finding: {findings:?}"
         );
     }
