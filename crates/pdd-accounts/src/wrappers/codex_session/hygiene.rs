@@ -301,75 +301,125 @@ fn hooks_already_contain_herdr(settings: &Value) -> bool {
                     .and_then(Value::as_array)
                     .is_some_and(|items| {
                         items.iter().any(|item| {
-                            item.get("command")
-                                .and_then(Value::as_str)
-                                .is_some_and(|cmd| cmd.contains("--pdd-herdr-session-start"))
+                            item.get("command").and_then(Value::as_str).is_some_and(
+                                crate::wrappers::herdr_socket::is_standalone_pdd_herdr_hook,
+                            )
                         })
                     })
             })
         })
 }
 
-pub(in crate::wrappers) fn activate_stable_herdr_hooks(session: &CodexRuntimeSession) -> bool {
+pub(in crate::wrappers) fn record_codex_herdr_pane(session: &CodexRuntimeSession, pane_id: &str) {
+    let pane = pane_id.trim();
+    if pane.is_empty() {
+        return;
+    }
+    let runtime = session.runtime_dir();
+    let _ = with_codex_runtime_lock(runtime, || {
+        let pids_dir = runtime.join("pids");
+        write_codex_pid_record_with_herdr(
+            &pids_dir,
+            session.pid(),
+            now_epoch_ms(),
+            session.lease_id(),
+            false,
+            Some(pane),
+        )
+    });
+}
+
+pub(in crate::wrappers) fn activate_stable_herdr_hooks(
+    session: &CodexRuntimeSession,
+    pane_id: Option<&str>,
+) -> bool {
     let uid = current_uid();
     let runtime = session.runtime_dir();
     let user_hooks = session.user_codex_home().join("hooks.json");
     let runtime_hooks = runtime.join("hooks.json");
     with_codex_runtime_lock(runtime, || {
-        let mut settings = match fs::read(&user_hooks) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(v) => v,
-                Err(_) => return Ok(false),
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
-            Err(_) => return Ok(false),
-        };
-        let injected_index = if hooks_already_contain_herdr(&settings) {
-            None
-        } else {
-            let index = settings
-                .pointer("/hooks/SessionStart")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            if crate::wrappers::herdr_socket::append_hook(&mut settings, "codex").is_none() {
-                return Ok(false);
+        let pids_dir = runtime.join("pids");
+        let installed = (|| -> bool {
+            let mut settings = match fs::read(&user_hooks) {
+                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
+                Err(_) => return false,
+            };
+            let injected_index = if hooks_already_contain_herdr(&settings) {
+                // Upgrade any existing PDD Herdr hook in-memory inside the private runtime
+                // overlay (never mutating personal hooks.json) so wrapper-PID ancestry
+                // enforcement is always active.
+                let Some(idx) = crate::wrappers::herdr_socket::upgrade_existing_herdr_hooks(
+                    &mut settings,
+                    "codex",
+                ) else {
+                    return false;
+                };
+                Some(idx)
+            } else {
+                let index = settings
+                    .pointer("/hooks/SessionStart")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                if crate::wrappers::herdr_socket::append_hook(&mut settings, "codex").is_none() {
+                    return false;
+                }
+                Some(index)
+            };
+            // Replace the mirror symlink itself atomically. Never write through it to personal hooks.
+            if write_atomic_private(
+                &runtime_hooks,
+                settings.to_string().as_bytes(),
+                0o700,
+                0o600,
+            )
+            .is_err()
+            {
+                return false;
             }
-            Some(index)
-        };
-        // Replace the mirror symlink itself atomically. Never write through it to personal hooks.
-        if write_atomic_private(
-            &runtime_hooks,
-            settings.to_string().as_bytes(),
-            0o700,
-            0o600,
-        )
-        .is_err()
-        {
-            return Ok(false);
-        }
-        // Record the injected hook group so writeback strips only its approval.
-        let marker = runtime.join(STABLE_HERDR_HOOK_MARKER_FILE);
-        match injected_index {
-            Some(index) => {
+            // Record the injected/upgraded hook group so writeback strips only its approval.
+            let marker = runtime.join(STABLE_HERDR_HOOK_MARKER_FILE);
+            if let Some(index) = injected_index {
                 if write_atomic_private(&marker, format!("{index}\n").as_bytes(), 0o700, 0o600)
                     .is_err()
                 {
-                    restore_hooks_symlink_unlocked(session.user_codex_home(), runtime);
-                    return Ok(false);
+                    let live_pids = sweep_live_pids(&pids_dir, false, &default_is_pid_alive);
+                    if !has_live_herdr_holder(&pids_dir, &live_pids, Some(session.pid()), Some(uid))
+                    {
+                        restore_hooks_symlink_unlocked(session.user_codex_home(), runtime);
+                    }
+                    return false;
                 }
             }
-            None => unlink_quiet(&marker),
+            true
+        })();
+        // Always record `herdr_pane_id` for `pdd accounts whoami` even if hook injection
+        // failed (e.g., malformed personal `hooks.json`), keeping `herdr` accurate. If recording
+        // `herdr: true` after installing the overlay fails, roll back the overlay only when no
+        // other live Herdr holder exists in this shared runtime.
+        let mut active = installed;
+        if (installed || pane_id.is_some())
+            && write_codex_pid_record_with_herdr(
+                &pids_dir,
+                session.pid(),
+                now_epoch_ms(),
+                session.lease_id(),
+                installed,
+                pane_id,
+            )
+            .is_err()
+            && installed
+        {
+            let live_pids = sweep_live_pids(&pids_dir, false, &default_is_pid_alive);
+            if !has_live_herdr_holder(&pids_dir, &live_pids, Some(session.pid()), Some(uid)) {
+                restore_hooks_symlink_unlocked(session.user_codex_home(), runtime);
+            }
+            active = false;
         }
-        let pids_dir = runtime.join("pids");
-        let _ = write_codex_pid_record_with_herdr(
-            &pids_dir,
-            session.pid(),
-            now_epoch_ms(),
-            session.lease_id(),
-            true,
-        );
-        let _ = uid;
-        Ok(true)
+        Ok(active)
     })
     .unwrap_or(false)
 }
@@ -411,6 +461,7 @@ pub(in crate::wrappers) fn deactivate_stable_herdr_hooks(session: &CodexRuntimeS
     let my_pid = session.pid();
     let _ = with_codex_runtime_lock(runtime, || {
         let pids_dir = runtime.join("pids");
+        unlink_quiet(&pids_dir.join(format!("{my_pid}.herdr-owner")));
         let live_pids = sweep_live_pids(&pids_dir, false, &default_is_pid_alive);
         if !has_live_herdr_holder(&pids_dir, &live_pids, Some(my_pid), uid) {
             restore_hooks_symlink_unlocked(user_home, runtime);
