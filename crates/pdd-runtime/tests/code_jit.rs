@@ -1256,16 +1256,33 @@ for line in sys.stdin:
     kv_conflict["values"]["disk"] = json!("E");
     assert!(pool.sync_hosted_state(Some(&kv_conflict), 8).is_err());
 
-    // 3. R7 P1 #4: Updating `collections.bag` via array preserves existing key `"alpha"`.
+    // 3. R7 P1 #4 + R11 #2: Updating `collections.bag` via array preserves existing key `"alpha"`
+    // AND preserves list order [{"v": 1}, {"v": 2}].
     let mut coll_mut = pool.current_world().unwrap();
     coll_mut["collections"]["bag"] = json!([{"v": 1}, {"v": 2}]);
     pool.sync_hosted_state(Some(&coll_mut), 8).unwrap();
+    assert_eq!(
+        pool.current_world().unwrap()["collections"]["bag"],
+        json!([{"v": 1}, {"v": 2}])
+    );
     let del_res = pool
         .run_step_at(call("del_alpha", Value::Null), false, 8)
         .unwrap();
     assert_eq!(del_res.result.as_ref().unwrap()["existed"], json!(true));
     let final_world = pool.current_world().unwrap();
     assert_eq!(final_world["collections"]["bag"], json!([{"v": 2}]));
+    // R11 #3: u64::MAX collection key must fail cleanly on overflow instead of looping forever.
+    pool.sync_hosted_state(
+        Some(&json!({"collection_entries": {"bag": {"18446744073709551615": {"v": 1}}}})),
+        10,
+    )
+    .unwrap();
+    assert!(pool
+        .sync_hosted_state(
+            Some(&json!({"collections": {"bag": [{"v": 1}, {"v": 2}]}})),
+            11
+        )
+        .is_err());
 }
 
 #[test]

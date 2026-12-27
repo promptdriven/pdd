@@ -201,6 +201,7 @@ pub struct DoorPool {
 struct State {
     values: BTreeMap<String, Value>,
     collections: BTreeMap<String, BTreeMap<String, Value>>,
+    pruned_extra: BTreeSet<String>,
     next: u64,
     approx_bytes: usize,
 }
@@ -571,7 +572,7 @@ impl DoorPool {
             let map_array_preserving_keys = |items: &[Value],
                                              cur_map: Option<&BTreeMap<String, Value>>,
                                              seq: &mut u64|
-             -> BTreeMap<String, Value> {
+             -> io::Result<BTreeMap<String, Value>> {
                 let cur_entries: Vec<(&String, &Value)> =
                     cur_map.map(|m| m.iter().collect()).unwrap_or_default();
                 let mut consumed = vec![false; cur_entries.len()];
@@ -594,9 +595,8 @@ impl DoorPool {
                         assigned[idx] = Some(existing_key);
                     }
                 }
-                // If the hosted array explicitly reordered existing items (matched keys are not
-                // strictly ascending), re-key sequentially so `BTreeMap` iteration preserves the
-                // hosted array order.
+                // If the hosted array explicitly reordered existing items or inserted before an
+                // existing item, re-key sequentially so `BTreeMap` iteration preserves order.
                 let matched_keys: Vec<&str> =
                     assigned.iter().filter_map(|k| k.as_deref()).collect();
                 let inserted_before_existing = assigned.iter().enumerate().any(|(i, k)| {
@@ -604,10 +604,15 @@ impl DoorPool {
                 });
                 let reordered =
                     inserted_before_existing || matched_keys.windows(2).any(|w| w[0] > w[1]);
+                let has_named_matched = matched_keys
+                    .iter()
+                    .any(|k| k.len() != 20 || !k.bytes().all(|b| b.is_ascii_digit()));
                 let mut out = BTreeMap::new();
                 if reordered {
                     for item in items {
-                        *seq = seq.saturating_add(1);
+                        *seq = seq
+                            .checked_add(1)
+                            .ok_or_else(|| error("door-db-operation-failed"))?;
                         out.insert(format!("{:020}", *seq), item.clone());
                     }
                 } else {
@@ -615,8 +620,14 @@ impl DoorPool {
                         let key = match assigned[idx].take() {
                             Some(existing) => existing,
                             None => loop {
-                                *seq = seq.saturating_add(1);
-                                let cand = format!("{:020}", *seq);
+                                *seq = seq
+                                    .checked_add(1)
+                                    .ok_or_else(|| error("door-db-operation-failed"))?;
+                                let cand = if has_named_matched {
+                                    format!("~{:020}", *seq)
+                                } else {
+                                    format!("{:020}", *seq)
+                                };
                                 if used_keys.insert(cand.clone()) {
                                     break cand;
                                 }
@@ -625,7 +636,7 @@ impl DoorPool {
                         out.insert(key, item.clone());
                     }
                 }
-                out
+                Ok(out)
             };
 
             let mut deleted_collection_keys: BTreeSet<String> = BTreeSet::new();
@@ -640,7 +651,7 @@ impl DoorPool {
                     let chosen = if top_eligible {
                         match map.get(&cname) {
                             Some(Value::Array(items)) => {
-                                map_array_preserving_keys(items, cur_map, &mut next.next)
+                                map_array_preserving_keys(items, cur_map, &mut next.next)?
                             }
                             Some(Value::Object(obj)) => {
                                 obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -695,7 +706,7 @@ impl DoorPool {
                                     Ok(Some((m, vals)))
                                 }
                                 Some(Value::Array(items)) => Ok(Some((
-                                    map_array_preserving_keys(items, cur_map, seq),
+                                    map_array_preserving_keys(items, cur_map, seq)?,
                                     items.clone(),
                                 ))),
                                 Some(_) => Err(error("door-db-operation-failed")),
@@ -1106,6 +1117,10 @@ impl DoorPool {
                 }
                 return Err(err);
             }
+            for k in &staged.pruned_extra {
+                self.extra_world.remove(k);
+            }
+            staged.pruned_extra.clear();
             self.state = staged;
             self.revision = advance.world_revision;
             report.transaction = "retain";
@@ -1316,6 +1331,10 @@ impl DoorPool {
                         }
                         return Err(err);
                     }
+                    for k in &staged.pruned_extra {
+                        self.extra_world.remove(k);
+                    }
+                    staged.pruned_extra.clear();
                     self.state = staged;
                     self.revision = advance.world_revision;
                     "retain"
@@ -1778,11 +1797,13 @@ impl Turn<'_> {
             "key-value.get" => self.state.values.get(key).cloned().unwrap_or_default(),
             "key-value.set" => {
                 self.state.set_kv(key, value.clone())?;
+                self.state.pruned_extra.insert(key.to_owned());
                 self.side_effect_started = true;
                 Value::Null
             }
             "key-value.delete" => {
                 let deleted = self.state.delete_kv(key);
+                self.state.pruned_extra.insert(key.to_owned());
                 self.side_effect_started = true;
                 json!(deleted)
             }
@@ -1796,17 +1817,23 @@ impl Turn<'_> {
             "collection.put" => {
                 self.state
                     .put_collection(collection, key.into(), value.clone())?;
+                self.state.pruned_extra.insert(collection.to_owned());
                 self.side_effect_started = true;
                 Value::Null
             }
             "collection.delete" => {
                 let deleted = self.state.delete_collection(collection, key);
+                self.state.pruned_extra.insert(collection.to_owned());
                 self.side_effect_started = true;
                 json!(deleted)
             }
             "collection.append" => {
                 let id = loop {
-                    self.state.next += 1;
+                    self.state.next = self
+                        .state
+                        .next
+                        .checked_add(1)
+                        .ok_or_else(|| error("door-db-operation-failed"))?;
                     let candidate = format!("{:020}", self.state.next);
                     let exists = self
                         .state
@@ -1819,6 +1846,7 @@ impl Turn<'_> {
                 };
                 self.state
                     .put_collection(collection, id.clone(), value.clone())?;
+                self.state.pruned_extra.insert(collection.to_owned());
                 self.side_effect_started = true;
                 json!(id)
             }
