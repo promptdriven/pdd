@@ -1571,6 +1571,12 @@ fn route(
     for case in all_cases.values().copied() {
         let (has_local, has_hosted) = story_step_split(case, &local);
         if has_local && has_hosted {
+            if !test {
+                if let Some(primary) = primary_owner.as_deref() {
+                    eprintln!("{primary}: Interpreter (cold)");
+                }
+                return Ok(None);
+            }
             if requested.is_some() || has("--offline") {
                 return Err(io::Error::other("mixed-session-unavailable"));
             }

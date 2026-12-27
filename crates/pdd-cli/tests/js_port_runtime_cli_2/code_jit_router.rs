@@ -6120,4 +6120,136 @@ for line in sys.stdin:
         "removing target after first-ever failure must still block with failed-contract: {}",
         stderr(&removed_ff)
     );
+
+    // 8. R10 P1 #3: Direct run of a cold prompt whose Story shares a stale co-owner must NOT
+    // spend AI calls running the mixed Story during cold verification; it delegates directly.
+    let stale_direct = home.path().join("stale_direct");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(stale_direct.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&stale_direct)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    fs::write(stale_direct.join("prompts/alpha.prompt.md"), "# Alpha v1\n").unwrap();
+    fs::write(stale_direct.join("prompts/zeta.prompt.md"), "# Zeta v1\n").unwrap();
+    fs::write(
+        stale_direct.join("door.py"),
+        r#"# Prompt: prompts/alpha.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": req["id"], "result": {"ok": True}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        stale_direct.join("zeta.py"),
+        r#"# Prompt: prompts/zeta.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": req["id"], "result": {"ok": True}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        stale_direct.join("user_stories/zeta_only.md"),
+        "# Zeta\n\n## Acceptance criteria\n\n1. **z1** ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        stale_direct.join("tests/zeta_only.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": "prompts/zeta.prompt.md",
+            "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"z1": [["result", "/ok", "=", true]]}}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        stale_direct.join("pdd.json"),
+        serde_json::to_string_pretty(&json!({
+            "code": {
+                "targets": {
+                    "prompts/alpha.prompt.md": {"kind": "door", "start": ["python3", "-u", "door.py"]},
+                    "prompts/zeta.prompt.md": {"kind": "door", "start": ["python3", "-u", "zeta.py"]}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let sd_state = home.path().join("sd-state");
+    // Warm zeta via zeta_only while alpha is still cold, then add shared Story and make zeta stale.
+    passed(
+        &Command::new(BIN)
+            .current_dir(&stale_direct)
+            .args(["test", "--approve-workspace", "zeta_only"])
+            .env("HOME", home.path())
+            .env("PDD_STATE_DIR", &sd_state)
+            .output()
+            .unwrap(),
+    );
+    fs::write(
+        stale_direct.join("user_stories/shared.md"),
+        "# Shared\n\n## Acceptance criteria\n\n1. **sh1** ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        stale_direct.join("tests/shared.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": "prompts/alpha.prompt.md",
+            "steps": [
+                {"id": "a1", "entry_path": "prompts/alpha.prompt.md", "op": "run", "input": {}, "checks": {"sh1": [["result", "/ok", "=", true]]}},
+                {"id": "z1", "entry_path": "prompts/zeta.prompt.md", "op": "run", "input": {}, "checks": {"sh1": [["result", "/ok", "=", true]]}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        stale_direct.join("prompts/zeta.prompt.md"),
+        "# Zeta v2 stale\n",
+    )
+    .unwrap();
+    let call_log = stale_direct.join("hosted_calls.log");
+    let spy_runner = home.path().join("spy_runner.mjs");
+    fs::write(
+        &spy_runner,
+        format!(
+            "import fs from 'node:fs';\nfs.appendFileSync({}, process.argv[2] + '\\n');\nconsole.log(JSON.stringify({{ok: true}}));\n",
+            serde_json::to_string(&call_log.to_string_lossy().into_owned()).unwrap()
+        ),
+    )
+    .unwrap();
+    let direct_alpha = Command::new(BIN)
+        .current_dir(&stale_direct)
+        .args(["prompts/alpha.prompt.md"])
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", &sd_state)
+        .env("PDD_RUNTIME_RUNNER_PATH", &spy_runner)
+        .env("PDD_RUNTIME_TOKEN", "test-token")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        stderr(&direct_alpha).contains("prompts/alpha.prompt.md: Interpreter (cold)"),
+        "direct run with stale co-owner must delegate directly without mixed cold verify: {}",
+        stderr(&direct_alpha)
+    );
+    let logged = fs::read_to_string(&call_log).unwrap_or_default();
+    assert!(
+        !logged.lines().any(|l| l == "call"),
+        "direct run must not invoke hosted `call` during cold verification: {logged:?}"
+    );
 }

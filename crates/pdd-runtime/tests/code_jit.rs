@@ -1204,9 +1204,15 @@ for line in sys.stdin:
     )
     .unwrap();
     pool.bind("cart".into(), project.exec()).unwrap();
+    // R10 P1 #2: Initial extra_world key overwritten by local `key-value.set` publishes new value at top level too.
+    pool.sync_hosted_state(Some(&json!({"disk": "OLD"})), 0)
+        .unwrap();
+    assert_eq!(pool.current_world().unwrap()["disk"], json!("OLD"));
     pool.run_step_at(call("seed", Value::Null), false, 0)
         .unwrap();
     let snap = pool.current_world().unwrap();
+    assert_eq!(snap["disk"], json!("A"));
+    assert_eq!(snap["values"]["disk"], json!("A"));
 
     // 1. R7 P1 #5: SQLite snapshots with STORED & VIRTUAL generated columns round-trip cleanly.
     let mut gen_mut = snap.clone();
@@ -1349,16 +1355,24 @@ for line in sys.stdin:
         pool.current_world().unwrap()["collections"]["bag"],
         json!(["C", "A", "B"])
     );
+    // R10 P1 #1: Hosted array prepend ["X","C","A","B"] preserves insertion order.
+    let mut snap_pre = pool.current_world().unwrap();
+    snap_pre["collections"]["bag"] = json!(["X", "C", "A", "B"]);
+    pool.sync_hosted_state(Some(&snap_pre), 5).unwrap();
+    assert_eq!(
+        pool.current_world().unwrap()["collections"]["bag"],
+        json!(["X", "C", "A", "B"])
+    );
 
     // 2. R8 P1 #3 + R9 P1 #1 verification: Hosted SQLite sync targets `main.sqlitefoo` even when `temp.sqlitefoo` exists,
     // and honors `world.tables` updates too.
-    pool.run_step_at(call("seed_sql", Value::Null), false, 4)
+    pool.run_step_at(call("seed_sql", Value::Null), false, 5)
         .unwrap();
     let mut snap2 = pool.current_world().unwrap();
     snap2["tables"]["sqlitefoo"] = json!([{"id": 2}]);
-    pool.sync_hosted_state(Some(&snap2), 6).unwrap();
+    pool.sync_hosted_state(Some(&snap2), 7).unwrap();
     let rows = pool
-        .run_step_at(call("read_main", Value::Null), false, 6)
+        .run_step_at(call("read_main", Value::Null), false, 7)
         .unwrap();
     assert_eq!(rows.result.as_ref().unwrap()["rows"], json!([{"id": 2}]));
 }

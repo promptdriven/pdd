@@ -599,7 +599,11 @@ impl DoorPool {
                 // hosted array order.
                 let matched_keys: Vec<&str> =
                     assigned.iter().filter_map(|k| k.as_deref()).collect();
-                let reordered = matched_keys.windows(2).any(|w| w[0] > w[1]);
+                let inserted_before_existing = assigned.iter().enumerate().any(|(i, k)| {
+                    k.is_none() && assigned[i + 1..].iter().any(|later| later.is_some())
+                });
+                let reordered =
+                    inserted_before_existing || matched_keys.windows(2).any(|w| w[0] > w[1]);
                 let mut out = BTreeMap::new();
                 if reordered {
                     for item in items {
@@ -1131,10 +1135,14 @@ impl DoorPool {
                 name.clone(),
                 serde_json::to_value(entries).unwrap_or_else(|_| json!({})),
             );
-            root.entry(name.clone()).or_insert(Value::Array(items));
+            if !default_tables.contains_key(name) {
+                root.insert(name.clone(), Value::Array(items));
+            }
         }
         for (k, v) in &self.state.values {
-            root.entry(k.clone()).or_insert_with(|| v.clone());
+            if !default_tables.contains_key(k) && !self.state.collections.contains_key(k) {
+                root.insert(k.clone(), v.clone());
+            }
         }
         root.insert(
             "values".into(),
