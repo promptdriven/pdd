@@ -1,0 +1,131 @@
+{
+  "entry_path": "prompts/cli/agy-proxy-session-end.prompt.md",
+  "steps": [
+    {
+      "id": "extract-pdd-cloud-envelope-at-exact-cap",
+      "op": "extract_gateway_error_code",
+      "input": {
+        "body_text": "{\"detail\":{\"error\":\"gateway_grant_revoked\",\"message\":\"Gateway grant was revoked\"},\"error\":{\"code\":\"gateway_grant_revoked\",\"message\":\"Gateway grant was revoked\"},\"code\":\"gateway_grant_revoked\",\"message\":\"Gateway grant was revoked\"}",
+        "body_bytes": 16384
+      },
+      "checks": {
+        "extract-structured-403-error-codes": [
+          [
+            "result",
+            "/error_code",
+            "=",
+            "gateway_grant_revoked"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "extract-nested-detail-lease-expired",
+      "op": "extract_gateway_error_code",
+      "input": {
+        "body_text": "{\"detail\":{\"error\":\"lease_expired\",\"message\":\"Lease expired\"}}",
+        "body_bytes": 62
+      },
+      "checks": {
+        "extract-structured-403-error-codes": [
+          [
+            "result",
+            "/error_code",
+            "=",
+            "lease_expired"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "extract-skips-numeric-code-for-nested-error-code",
+      "op": "extract_gateway_error_code",
+      "input": {
+        "body_text": "{\"code\":403,\"error\":{\"code\":\" LEASE_REVOKED \"}}",
+        "body_bytes": 47
+      },
+      "checks": {
+        "extract-structured-403-error-codes": [
+          [
+            "result",
+            "/error_code",
+            "=",
+            "lease_revoked"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "extract-ignores-integer-code-prose-and-sentinel",
+      "op": "extract_gateway_error_code",
+      "input": {
+        "body_text": "{\"error\":{\"code\":403,\"message\":\"tok_secret_999 gateway_grant_revoked\"}}",
+        "body_bytes": 70
+      },
+      "checks": {
+        "extract-structured-403-error-codes": [
+          [
+            "result",
+            "/error_code",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "extract-ignores-string-detail",
+      "op": "extract_gateway_error_code",
+      "input": {
+        "body_text": "{\"detail\":\"gateway_grant_revoked\"}",
+        "body_bytes": 34
+      },
+      "checks": {
+        "extract-structured-403-error-codes": [
+          [
+            "result",
+            "/error_code",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "extract-ignores-oversized-body-16385",
+      "op": "extract_gateway_error_code",
+      "input": {
+        "body_text": "{\"code\":\"gateway_grant_revoked\"}",
+        "body_bytes": 16385
+      },
+      "checks": {
+        "extract-structured-403-error-codes": [
+          [
+            "result",
+            "/error_code",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "extract-ignores-non-json-html",
+      "op": "extract_gateway_error_code",
+      "input": {
+        "body_text": "<html><body>403 gateway_grant_revoked</body></html>",
+        "body_bytes": 51
+      },
+      "checks": {
+        "extract-structured-403-error-codes": [
+          [
+            "result",
+            "/error_code",
+            "=",
+            null
+          ]
+        ]
+      }
+    }
+  ]
+}

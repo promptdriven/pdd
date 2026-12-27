@@ -42,7 +42,6 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
         lines: &[
             "  pdd status [--files|--changed] See prompts, Stories, tests & changed files.",
             "  pdd owner <file...>            Show which prompt owns each file.",
-            "  pdd migrate                    Move owner headers and name Story criteria.",
             "  pdd lint [TARGET...] [--diff]  Check prompts, Stories, SVG & diff offline.",
             "  pdd lint --ai [--diff]         AI prompt & Story review (recommended).",
             "  pdd draw [PATH...] [--check]   Render <stem>.prompt.svg visual cards.",
@@ -323,13 +322,6 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "Examples:\n",
             "  pdd owner src/app.rs                 Find the prompt owning src/app.rs\n",
             "  pdd owner src/a.rs src/b.rs --json   Inspect multiple files as JSON",
-        )),
-        "migrate" => Some(concat!(
-            "Usage: pdd migrate\n",
-            "\n",
-            "Move prompt owners from pdd-bindings.json into file comments. List files\n",
-            "that stay unowned and remove the list after saving the owner lines.\n",
-            "Convert older Story tests to grouped Short JSON with named criteria.",
         )),
         "lint" => Some(concat!(
             "Usage: pdd lint [TARGET...] [--fix] [--diff [BASE]] [--base REF] [options]\n",

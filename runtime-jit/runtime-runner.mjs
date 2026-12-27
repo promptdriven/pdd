@@ -36,6 +36,7 @@ import {
   allowsUploadPath,
   assertCaptureAllowed,
   checkRegularNoSymlink,
+  installIgnoredBindingsOverlay,
   installRuntimeScopeOverlay,
   loadPhysicalWorkspaceAllowedPaths,
   loadRuntimeUploadPolicy,
@@ -1442,28 +1443,31 @@ export function createAuthoredLineCountPort({ forwardedCounts = null, preOverlay
   };
 }
 
-export function installCompiledScenarioOverlay(compiledMap) {
-  if (!compiledMap || typeof compiledMap !== 'object') return () => {};
-  const entries = Object.entries(compiledMap);
-  if (!entries.length) return () => {};
+export function installCompiledScenarioOverlay(compiledMap, { keepInstalled = false } = {}) {
   const stripVerbatim = path => path.startsWith('\\\\?\\UNC\\')
     ? '\\\\' + path.slice(8)
     : path.startsWith('\\\\?\\') ? path.slice(4) : path;
-  const documents = new Map();
-  for (const [originalPath, content] of entries) {
-    if (typeof content !== 'string') continue;
-    const bytes = Buffer.from(content, 'utf8');
-    for (const path of new Set([originalPath, stripVerbatim(originalPath)])) {
-      documents.set(path, bytes);
-      documents.set(resolve(path), bytes);
-      try { documents.set(realpathSync(path), bytes); } catch { /* Alias is unavailable. */ }
+  const buildDocuments = map => {
+    const next = new Map();
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return next;
+    for (const [originalPath, content] of Object.entries(map)) {
+      if (typeof content !== 'string') continue;
+      const bytes = Buffer.from(content, 'utf8');
+      for (const path of new Set([originalPath, stripVerbatim(originalPath)])) {
+        next.set(path, bytes);
+        next.set(resolve(path), bytes);
+        try { next.set(realpathSync(path), bytes); } catch { /* Alias is unavailable. */ }
+      }
     }
-  }
+    return next;
+  };
+  let documents = buildDocuments(compiledMap);
+  if (!keepInstalled && !documents.size) return () => {};
   const open = new Map();
   const names = ['lstatSync', 'statSync', 'fstatSync', 'openSync', 'closeSync', 'readSync', 'readFileSync'];
   const original = Object.fromEntries(names.map(name => [name, fs[name]]));
   const contentAt = path => {
-    if (typeof path !== 'string') return undefined;
+    if (!documents.size || typeof path !== 'string') return undefined;
     const stripped = stripVerbatim(path);
     const content = documents.get(path) ?? documents.get(resolve(path))
       ?? documents.get(stripped) ?? documents.get(resolve(stripped));
@@ -1532,8 +1536,50 @@ export function installCompiledScenarioOverlay(compiledMap) {
     Object.assign(fs, original);
     syncBuiltinESMExports();
   };
+  cleanup.replace = nextMap => {
+    if (restored) return;
+    documents = buildDocuments(nextMap);
+  };
   process.once('exit', cleanup);
   return cleanup;
+}
+
+export function createMcpSnapshotReloader({
+  runSnapshot,
+  restoreOverlay,
+  scopeOverlay = null,
+  origReadFileSync = fs.readFileSync,
+  authoredLinePort = null,
+  ports = null,
+  onPreOverlayCounts = null,
+}) {
+  return () => {
+    // Parse/validate the new snapshot and refresh upload scope in place while active guards remain intact.
+    // A failed parse or scope refresh must never tear down upload scoping or bindings guards.
+    const snapshot = runSnapshot();
+    if (!snapshot || snapshot.error || snapshot.status !== 0) {
+      const detail = snapshot?.error?.message ?? `exit status ${String(snapshot?.status)}`;
+      throw new Error(`MCP snapshot reload failed: ${detail}`);
+    }
+    const parsed = JSON.parse(snapshot.stdout);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid MCP snapshot payload: expected JSON object.');
+    }
+    const documents = parsed;
+    const nextPreOverlayAuthoredCounts = measurePreOverlayAuthoredLineCounts(documents, origReadFileSync);
+    if (typeof scopeOverlay?.refresh === 'function') {
+      scopeOverlay.refresh();
+    }
+    if (typeof restoreOverlay?.replace === 'function') {
+      restoreOverlay.replace(documents);
+    }
+    if (typeof onPreOverlayCounts === 'function') {
+      onPreOverlayCounts(nextPreOverlayAuthoredCounts);
+    }
+    authoredLinePort?.resetForwardedCounts?.(null);
+    if (ports) delete ports.authoredLineCounts;
+    return documents;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2579,15 +2625,19 @@ async function main() {
     forwardedCounts: payload.authored_line_counts,
     preOverlayCounts: () => preOverlayAuthoredCounts,
   });
-  let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
   const scopeEnabledCommand = ['check', 'try', 'call', 'mcp', 'capture-source'].includes(command);
   const scopeBaseCwd = payload.root ?? payload.cwd ?? process.cwd();
   const scopeRoot = scopeEnabledCommand ? (findGitRoot(scopeBaseCwd) ?? scopeBaseCwd) : null;
-  const scopeOverlay = scopeRoot
-    ? installRuntimeScopeOverlay(scopeRoot)
-    : { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, cleanup: () => {} };
+  let restoreOverlay = () => {};
+  let scopeOverlay = { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, refresh: () => {}, cleanup: () => {} };
+  let bindingsOverlay = { cleanup: () => {} };
 
   try {
+    restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios, { keepInstalled: command === 'mcp' });
+    if (scopeRoot) {
+      scopeOverlay = installRuntimeScopeOverlay(scopeRoot);
+      bindingsOverlay = installIgnoredBindingsOverlay(scopeRoot);
+    }
   const opts = payload?.options ?? {};
   const stateNeedsWrite = (command === 'check' && !(opts['--files'] || opts['--explain-bindings'] || opts['--read']))
     || command === 'try'
@@ -2884,18 +2934,17 @@ async function main() {
 
   if (command === 'mcp') {
     if (payload.root && payload.compiled_scenarios && typeof mod.parseScenarioJson === 'function') {
-      const reload = payload.snapshot_executable && (() => {
-        const snapshot = spawnSync(payload.snapshot_executable, ['mcp'], {
+      const reload = payload.snapshot_executable && createMcpSnapshotReloader({
+        runSnapshot: () => spawnSync(payload.snapshot_executable, ['mcp'], {
           cwd: payload.root, env: { ...runEnv, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
           encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30000,
-        });
-        restoreOverlay();
-        const documents = snapshot.status === 0 ? JSON.parse(snapshot.stdout) : {};
-        preOverlayAuthoredCounts = measurePreOverlayAuthoredLineCounts(documents, origReadFileSync);
-        authoredLinePort.resetForwardedCounts(null);
-        delete ports.authoredLineCounts;
-        restoreOverlay = installCompiledScenarioOverlay(documents);
-        return documents;
+        }),
+        restoreOverlay,
+        scopeOverlay: scopeRoot ? scopeOverlay : null,
+        origReadFileSync,
+        authoredLinePort,
+        ports,
+        onPreOverlayCounts: counts => { preOverlayAuthoredCounts = counts; },
       });
       ports.stdin = namedCaseInput(mod, payload.compiled_scenarios, process.stdin, reload);
       if (reload && typeof mod.readTryOwner === 'function') {
@@ -2959,7 +3008,9 @@ async function main() {
   process.stderr.write(`Unknown runtime-runner command: ${String(command)}\n`);
   return 2;
   } finally {
+    bindingsOverlay.cleanup();
     scopeOverlay.cleanup();
+    restoreOverlay();
   }
 }
 

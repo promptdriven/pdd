@@ -342,10 +342,9 @@ fn pool() -> DoorPool {
 }
 fn js(module: &Path) -> Project {
     let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
-    let p = Project::new(binding(
-        "door",
-        &["node", runner.to_str().unwrap(), module.to_str().unwrap()],
-    ));
+    let name = module.file_name().unwrap().to_str().unwrap().to_owned();
+    let p = Project::new(binding("door", &["node", runner.to_str().unwrap(), &name]));
+    fs::copy(module, p.root.path().join(&name)).unwrap();
     p.pass();
     p
 }

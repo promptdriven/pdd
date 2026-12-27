@@ -81,7 +81,6 @@ Autopilot reclaims its idle clean pushed worktrees immediately after push and ch
 - `prompts/cli/referenced-contract-cap.prompt.md` — 64 KiB referenced contract closure cap
 - `prompts/cli/prose-operations.prompt.md` — prose operation discovery
 - `prompts/cli/file-owner.prompt.md` — `pdd owner` lookup from top-of-file owner lines
-- `prompts/cli/owner-migrate.prompt.md` — `pdd migrate` moves prompt owners into file comments
 - `prompts/cli/changed-map.prompt.md` — changed-file ownership and symbol map
 - `prompts/cli/scenario-compile.prompt.md` — Short JSON (`pdd.scenario.short.v1`) to `program-scenario.v1` compiler
 - `prompts/cli/lint-exit-status.prompt.md` — offline lint warning limits and exit status

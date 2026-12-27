@@ -1,0 +1,59 @@
+{
+  "entry_path": "prompts/cli/status.prompt.md",
+  "initial_world": {
+    "files": {
+      "/repo/pdd-bindings.json": {
+        "kind": "file",
+        "content": "{\"schema_version\":\"pdd.bindings.v1\",\"modules\":[{\"module\":\"src/unowned.rs\",\"prompt\":\"prompts/queue.prompt.md\"}]}"
+      },
+      "/repo/prompts/queue.prompt.md": {
+        "kind": "file",
+        "content": "# Queue\n\nTracks jobs.\n"
+      }
+    }
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "git.root": {
+      "action": "fixture.lookup",
+      "cases": [
+        {"args": {"cwd": "/repo"}, "result": {"root": "/repo"}}
+      ]
+    },
+    "git_files.list": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"root": "/repo"},
+          "result": {
+            "files": ["pdd-bindings.json", "prompts/queue.prompt.md"],
+            "sparse_exclusions": []
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "status-succeeds-with-leftover-bindings",
+      "op": "run_status",
+      "input": {
+        "cwd": "/repo",
+        "files": false,
+        "changed": false,
+        "branch": false,
+        "all": false,
+        "check": false,
+        "json": true
+      },
+      "checks": {
+        "status-ignores-bindings": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/schema_version", "=", "pdd.status.v1"],
+          ["result", "/stdout#json:/counts/prompts", "=", 1]
+        ]
+      }
+    }
+  ]
+}

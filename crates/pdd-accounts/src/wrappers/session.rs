@@ -714,6 +714,10 @@ impl HeartbeatHandle {
                     break;
                 }
 
+                if stopped_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+
                 match heartbeat_cloud_lease(
                     &target_lease_id,
                     &cfg.cwd,
@@ -776,13 +780,19 @@ impl HeartbeatHandle {
         }
     }
 
-    pub fn stop(&mut self) {
+    /// Non-blocking stop signal: immediately prevents future heartbeat ticks and wakes
+    /// the background thread without waiting for an in-flight network request to join.
+    pub fn signal_stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         let (lock, cvar) = &*self.wake;
         if let Ok(mut guard) = lock.lock() {
             *guard = true;
             cvar.notify_all();
         }
+    }
+
+    pub fn stop(&mut self) {
+        self.signal_stop();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }

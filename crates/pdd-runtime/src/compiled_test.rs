@@ -22,7 +22,7 @@ use checks::{
 use exact_json::{stringify_exact_json, stringify_exact_json_pretty, BigInt, ExactValue};
 use pdd_core::discovery::story_plan::{
     plan as plan_story_tests, summarize, PlanOptions, RunResults, StoryPlan, Verdict,
-    MIGRATION_WARNING,
+    NAMED_CRITERIA_WARNING,
 };
 use pdd_core::discovery::{
     discover_project, read_prompt, select_tests, AffectedCiMode, DiscoveredProject, MatchedTest,
@@ -1447,7 +1447,7 @@ fn execute_code_test(
     } else {
         1
     };
-    let legacy_criteria = story_plan.migration_warning();
+    let legacy_criteria = story_plan.named_criteria_warning();
     CodeTestExecution {
         executed,
         legacy_criteria,
@@ -1553,7 +1553,7 @@ pub fn run_compiled_test_with_options(
         write_stderr_safe("local code\n");
     }
     if exec.legacy_criteria {
-        write_stderr_safe(&format!("Warning: {MIGRATION_WARNING}\n"));
+        write_stderr_safe(&format!("Warning: {NAMED_CRITERIA_WARNING}\n"));
     }
     let (Some(report), Some(repo_root)) = (exec.report, exec.root) else {
         write_stderr_safe("The code run did not produce a report.\n");

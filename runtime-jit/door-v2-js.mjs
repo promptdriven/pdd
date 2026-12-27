@@ -1,13 +1,56 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
-import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve, isAbsolute, relative, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import * as nodeModule from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, resolve, isAbsolute, relative, sep, parse } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { types as utilTypes } from 'node:util';
+import vm from 'node:vm';
 import { once } from 'node:events';
 
 const version = 'pdd.door.v2';
 const limit = 256 * 1024;
+const MAX_ERROR_MESSAGE_BYTES = 1024;
+const MAX_ERROR_DETAILS_BYTES = 32 * 1024;
+const MAX_HASHED_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_HASHED_FILES = 256;
+const MAX_TOTAL_HASHED_BYTES = 32 * 1024 * 1024;
+const MAX_PACKAGE_JSON_BYTES = 256 * 1024;
+const MAX_JSON_DEPTH = 64;
+const MAX_DECLARED_ERRORS = 256;
+const MAX_SUBSTITUTIONS = 256;
+
+const RFC3339_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|[+-]00:00)$/;
+const IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+const RESERVED_IDENTIFIERS = new Set(['constructor', 'prototype', '__proto__']);
+const SUPPORTED_MODULE_FORMATS = new Set([
+  'module',
+  'commonjs',
+  'json',
+  'module-typescript',
+  'commonjs-typescript',
+]);
+
+const POSIX_ERRNO_CODES = new Set([
+  'E2BIG', 'EACCES', 'EADDRINUSE', 'EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EAGAIN',
+  'EALREADY', 'EBADF', 'EBADMSG', 'EBUSY', 'ECANCELED', 'ECHILD', 'ECONNABORTED',
+  'ECONNREFUSED', 'ECONNRESET', 'EDEADLK', 'EDESTADDRREQ', 'EDOM', 'EDQUOT',
+  'EEXIST', 'EFAULT', 'EFBIG', 'EHOSTDOWN', 'EHOSTUNREACH', 'EIDRM', 'EILSEQ',
+  'EINPROGRESS', 'EINTR', 'EINVAL', 'EIO', 'EISCONN', 'EISDIR', 'ELOOP', 'EMFILE',
+  'EMLINK', 'EMSGSIZE', 'EMULTIHOP', 'ENAMETOOLONG', 'ENETDOWN', 'ENETRESET',
+  'ENETUNREACH', 'ENFILE', 'ENOBUFS', 'ENODATA', 'ENODEV', 'ENOENT', 'ENOEXEC',
+  'ENOLCK', 'ENOLINK', 'ENOMEM', 'ENOMSG', 'ENOPROTOOPT', 'ENOSPC', 'ENOSR',
+  'ENOSTR', 'ENOSYS', 'ENOTBLK', 'ENOTCONN', 'ENOTDIR', 'ENOTEMPTY', 'ENOTRECOVERABLE',
+  'ENOTSOCK', 'ENOTSUP', 'ENOTTY', 'ENXIO', 'EOPNOTSUPP', 'EOVERFLOW', 'EOWNERDEAD',
+  'EPERM', 'EPFNOSUPPORT', 'EPIPE', 'EPROTO', 'EPROTONOSUPPORT', 'EPROTOTYPE',
+  'ERANGE', 'EREMOTE', 'EROFS', 'ESHUTDOWN', 'ESOCKTNOSUPPORT', 'ESPIPE', 'ESRCH',
+  'ESTALE', 'ETIME', 'ETIMEDOUT', 'ETOOMANYREFS', 'ETXTBSY', 'EUSERS', 'EWOULDBLOCK',
+  'EXDEV', 'MODULE_NOT_FOUND',
+]);
+
 class ProtocolError extends Error {}
 function requireFrame(condition) {
   if (!condition) throw new ProtocolError('door-invalid-frame');
@@ -17,223 +60,1183 @@ function shape(value, ...keys) {
     && Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k));
 }
 
+function isValidErrorCode(code) {
+  return typeof code === 'string' && /^[\w.-]{1,128}$/.test(code);
+}
+
+function isValidIdentifier(name) {
+  return typeof name === 'string' && IDENTIFIER_RE.test(name) && !RESERVED_IDENTIFIERS.has(name);
+}
+
 function isSafeErrorObject(err) {
   if (!err || typeof err !== 'object' || Array.isArray(err)) return false;
   const allowed = new Set(['code', 'declared', 'message', 'details']);
   for (const key of Object.keys(err)) {
     if (!allowed.has(key)) return false;
   }
-  if (typeof err.code !== 'string' || !/^[\w.-]{1,128}$/.test(err.code)) return false;
+  if (!isValidErrorCode(err.code)) return false;
   if (err.declared !== undefined && typeof err.declared !== 'boolean') return false;
   if (err.message !== undefined && typeof err.message !== 'string') return false;
   return true;
 }
 
-function installFixedClock(isoString) {
-  const fixedMs = Date.parse(isoString);
-  requireFrame(Number.isFinite(fixedMs));
-  const RealDate = globalThis.Date;
-  function FixedDate(...args) {
-    if (!new.target) return new RealDate(fixedMs).toString();
-    return args.length === 0 ? new RealDate(fixedMs) : new RealDate(...args);
-  }
-  FixedDate.prototype = RealDate.prototype;
-  Object.setPrototypeOf(FixedDate, RealDate);
-  FixedDate.now = () => fixedMs;
-  FixedDate.parse = RealDate.parse.bind(RealDate);
-  FixedDate.UTC = RealDate.UTC.bind(RealDate);
-  globalThis.Date = FixedDate;
-}
-
-function verifyFileHashes(fileHashes, baseDir) {
-  if (!fileHashes || typeof fileHashes !== 'object' || Array.isArray(fileHashes)) {
-    requireFrame(fileHashes === undefined);
+function isSystemOrRuntimeError(error) {
+  if (!error || typeof error !== 'object') return true;
+  if (error.declared === false) return true;
+  if (!isValidErrorCode(error.code)) return true;
+  if (error.code.startsWith('door-')) return true;
+  if (typeof error.errno === 'number' || typeof error.syscall === 'string') return true;
+  if (
+    typeof error.path === 'string'
+    || typeof error.dest === 'string'
+    || typeof error.address === 'string'
+    || typeof error.port === 'number'
+  ) {
     return true;
   }
-  const root = resolve(baseDir);
-  for (const [relPath, expected] of Object.entries(fileHashes)) {
-    requireFrame(typeof relPath === 'string' && relPath.length > 0 && !relPath.includes('\0'));
-    requireFrame(typeof expected === 'string' && /^[0-9a-fA-F]{64}$/.test(expected));
-    const target = isAbsolute(relPath) ? resolve(relPath) : resolve(root, relPath);
-    if (!isAbsolute(relPath)) {
-      const rel = relative(root, target);
-      if (rel.startsWith('..') || isAbsolute(rel)) return false;
-    }
-    let bytes;
-    try {
-      bytes = readFileSync(target);
-    } catch {
-      return false;
-    }
-    const actual = createHash('sha256').update(bytes).digest('hex');
-    if (actual.toLowerCase() !== expected.toLowerCase()) return false;
+  if (
+    error.code.startsWith('ERR_')
+    || error.code.startsWith('UV_')
+    || error.code.startsWith('EAI_')
+    || error.code.startsWith('SQLITE_')
+    || POSIX_ERRNO_CODES.has(error.code)
+  ) {
+    return true;
   }
-  return true;
+  if (
+    error instanceof TypeError
+    || error instanceof SyntaxError
+    || error instanceof ReferenceError
+    || error instanceof RangeError
+    || error instanceof URIError
+    || error instanceof EvalError
+    || error instanceof AggregateError
+  ) {
+    return true;
+  }
+  return false;
 }
 
-async function* frames(input) {
-  let pending = Buffer.alloc(0);
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  for await (const chunk of input) {
-    pending = Buffer.concat([pending, chunk]);
-    let end;
-    while ((end = pending.indexOf(10)) !== -1) {
-      requireFrame(end < limit);
-      const line = decoder.decode(pending.subarray(0, end));
-      pending = pending.subarray(end + 1);
-      yield JSON.parse(line, (key, value, context) => {
-        requireFrame(!['__proto__', 'prototype', 'constructor'].includes(key));
-        if (key === 'id' && typeof value === 'number') requireFrame(context.source === String(value));
-        return value;
+function truncateUtf8Bytes(text, maxBytes) {
+  let out = '';
+  let used = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (used + chBytes > maxBytes) break;
+    out += ch;
+    used += chBytes;
+  }
+  return out;
+}
+
+function boundedJsonStringify(root, maxBytes, { allowUndefinedObjectProp = false, coerceNonFinite = false } = {}) {
+  const parts = [];
+  let bytes = 0;
+  const active = new Set();
+
+  function append(chunk) {
+    const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+    if (bytes + chunkBytes > maxBytes) return false;
+    bytes += chunkBytes;
+    parts.push(chunk);
+    return true;
+  }
+
+  function encodeString(str) {
+    // Reject obviously oversized strings before escaping.
+    if (str.length > maxBytes) return false;
+    return append(JSON.stringify(str));
+  }
+
+  function walk(val, depth) {
+    if (depth > MAX_JSON_DEPTH) return false;
+    if (val === null) return append('null');
+    const t = typeof val;
+    if (t === 'boolean') return append(val ? 'true' : 'false');
+    if (t === 'number') {
+      if (!Number.isFinite(val)) return coerceNonFinite ? append('null') : false;
+      return append(String(val));
+    }
+    if (t === 'string') return encodeString(val);
+    if (t !== 'object') return false;
+
+    if (active.has(val)) return false;
+    // Preflight binary views BEFORE any serialization so Buffer.toJSON() cannot allocate
+    // huge intermediate arrays exceeding maxBytes.
+    if (Buffer.isBuffer(val)) {
+      const minBytes = val.length === 0 ? 27 : val.length * 2 + 26;
+      if (minBytes > maxBytes - bytes) return false;
+      if (!append('{"type":"Buffer","data":[')) return false;
+      for (let i = 0; i < val.length; i += 1) {
+        if (i > 0 && !append(',')) return false;
+        if (!append(String(val[i]))) return false;
+      }
+      return append(']}');
+    }
+    if (ArrayBuffer.isView(val)) {
+      const minViewBytes = typeof val.length === 'number' ? val.length * 5 : val.byteLength * 2;
+      if (minViewBytes > maxBytes - bytes) return false;
+    }
+    // Only invoke native Date formatting via prototype (never user-overridden toJSON hooks
+    // that could allocate unbounded intermediates before limits apply).
+    if (utilTypes.isDate(val)) {
+      let ts;
+      try {
+        ts = Date.prototype.getTime.call(val);
+      } catch {
+        return false;
+      }
+      if (!Number.isFinite(ts)) return append('null');
+      return encodeString(Date.prototype.toISOString.call(val));
+    }
+
+    active.add(val);
+    try {
+      if (Array.isArray(val)) {
+        if (!append('[')) return false;
+        for (let i = 0; i < val.length; i += 1) {
+          if (i > 0 && !append(',')) return false;
+          const el = val[i];
+          if (el === undefined || typeof el === 'function' || typeof el === 'symbol') {
+            if (!coerceNonFinite || !append('null')) return false;
+          } else if (!walk(el, depth + 1)) {
+            return false;
+          }
+        }
+        return append(']');
+      }
+      if (!append('{')) return false;
+      let first = true;
+      for (const key in val) {
+        if (!Object.hasOwn(val, key)) continue;
+        const propVal = val[key];
+        if (propVal === undefined || typeof propVal === 'function' || typeof propVal === 'symbol') {
+          if (allowUndefinedObjectProp) continue;
+          return false;
+        }
+        if (!first && !append(',')) return false;
+        first = false;
+        if (!encodeString(key) || !append(':') || !walk(propVal, depth + 1)) return false;
+      }
+      return append('}');
+    } finally {
+      active.delete(val);
+    }
+  }
+
+  if (!walk(root, 0)) return null;
+  return parts.join('');
+}
+
+function sanitizeErrorDetails(details) {
+  if (details === undefined) return undefined;
+  const serialized = boundedJsonStringify(details, MAX_ERROR_DETAILS_BYTES, {
+    allowUndefinedObjectProp: true,
+  });
+  if (serialized === null) return undefined;
+  try {
+    return JSON.parse(serialized);
+  } catch {
+    return undefined;
+  }
+}
+
+// Positive disclosure contract: only serialize code/message/details for explicitly declared
+// application errors (either error.declared === true or error.code listed in setup.declared_errors).
+// All other exceptions fail closed to { code: "door-application-error" } with no diagnostics.
+function sanitizeApplicationError(error, declaredErrors) {
+  if (!error || typeof error !== 'object') {
+    return { code: 'door-application-error' };
+  }
+  const explicitlyDeclared = error.declared === true
+    || (typeof error.code === 'string' && declaredErrors.has(error.code));
+  if (!explicitlyDeclared || isSystemOrRuntimeError(error)) {
+    return { code: 'door-application-error' };
+  }
+  const errPayload = { code: error.code };
+  if (typeof error.message === 'string' && error.message.length > 0 && error.message !== error.code) {
+    const cleanMsg = truncateUtf8Bytes(error.message.replace(/\0/g, ''), MAX_ERROR_MESSAGE_BYTES);
+    if (cleanMsg.length > 0 && cleanMsg !== error.code) {
+      errPayload.message = cleanMsg;
+    }
+  }
+  const details = sanitizeErrorDetails(error.details);
+  if (details !== undefined) {
+    errPayload.details = details;
+  }
+  return errPayload;
+}
+
+function parseStrictUtcRfc3339(isoString, RealDate) {
+  if (typeof isoString !== 'string') return NaN;
+  const match = RFC3339_UTC_RE.exec(isoString);
+  if (!match) return NaN;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  // Reject out-of-range fields and leap seconds (:60), matching Rust parse_fixed_time.
+  // Use setUTCFullYear (not Date.UTC) so years 0000-0099 never shift to 1900-1999.
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return NaN;
+  const millis = match[7] ? Number(match[7].slice(0, 3).padEnd(3, '0')) : 0;
+  const d = new RealDate(0);
+  d.setUTCFullYear(year, month - 1, day);
+  d.setUTCHours(hour, minute, second, millis);
+  if (
+    d.getUTCFullYear() !== year
+    || d.getUTCMonth() !== month - 1
+    || d.getUTCDate() !== day
+    || d.getUTCHours() !== hour
+    || d.getUTCMinutes() !== minute
+    || d.getUTCSeconds() !== second
+  ) {
+    return NaN;
+  }
+  const ms = d.getTime();
+  return Number.isFinite(ms) ? ms : NaN;
+}
+
+function installFixedClock(isoString) {
+  const RealDate = globalThis.Date;
+  const fixedMs = parseStrictUtcRfc3339(isoString, RealDate);
+  requireFrame(Number.isFinite(fixedMs));
+  const fixedNow = () => fixedMs;
+  const origDateDesc = Object.getOwnPropertyDescriptor(globalThis, 'Date');
+  const origCtorDesc = Object.getOwnPropertyDescriptor(RealDate.prototype, 'constructor');
+  const origNowDesc = Object.getOwnPropertyDescriptor(RealDate, 'now');
+  // Define `now` consistently on the target constructor so reflective descriptor access
+  // and Object.freeze(Date) preserve proxy invariants and observe the same fixed clock.
+  if (origNowDesc?.configurable) {
+    Object.defineProperty(RealDate, 'now', {
+      value: fixedNow,
+      writable: Boolean(origNowDesc.writable),
+      enumerable: Boolean(origNowDesc.enumerable),
+      configurable: true,
+    });
+  }
+  const FixedDate = new Proxy(RealDate, {
+    apply() {
+      return new RealDate(fixedMs).toString();
+    },
+    construct(target, args, newTarget) {
+      const effectiveTarget = newTarget === FixedDate ? target : newTarget;
+      return args.length === 0
+        ? Reflect.construct(target, [fixedMs], effectiveTarget)
+        : Reflect.construct(target, args, effectiveTarget);
+    },
+    get(target, prop, receiver) {
+      if (prop === 'now') return fixedNow;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  Object.defineProperty(RealDate.prototype, 'constructor', {
+    value: FixedDate,
+    writable: true,
+    configurable: true,
+  });
+  globalThis.Date = FixedDate;
+  const intlProto = globalThis.Intl?.DateTimeFormat?.prototype;
+  const origFormatDesc = intlProto ? Object.getOwnPropertyDescriptor(intlProto, 'format') : undefined;
+  const origPartsDesc = intlProto ? Object.getOwnPropertyDescriptor(intlProto, 'formatToParts') : undefined;
+  if (intlProto) {
+    if (typeof origFormatDesc?.get === 'function') {
+      const origFormatGet = origFormatDesc.get;
+      Object.defineProperty(intlProto, 'format', {
+        configurable: true,
+        enumerable: Boolean(origFormatDesc.enumerable),
+        get() {
+          const bound = origFormatGet.call(this);
+          return function format(date) {
+            return arguments.length === 0 || date === undefined ? bound(fixedMs) : bound(date);
+          };
+        },
+      });
+    } else if (typeof origFormatDesc?.value === 'function') {
+      const origFormat = origFormatDesc.value;
+      Object.defineProperty(intlProto, 'format', {
+        configurable: true,
+        enumerable: Boolean(origFormatDesc.enumerable),
+        writable: true,
+        value: function format(date) {
+          return origFormat.call(this, arguments.length === 0 || date === undefined ? fixedMs : date);
+        },
       });
     }
-    requireFrame(pending.length < limit);
+    if (typeof origPartsDesc?.value === 'function') {
+      const origFormatToParts = origPartsDesc.value;
+      Object.defineProperty(intlProto, 'formatToParts', {
+        configurable: true,
+        enumerable: Boolean(origPartsDesc.enumerable),
+        writable: true,
+        value: function formatToParts(date) {
+          return origFormatToParts.call(
+            this,
+            arguments.length === 0 || date === undefined ? fixedMs : date,
+          );
+        },
+      });
+    }
   }
-  requireFrame(!pending.length);
+  return () => {
+    try {
+      if (origDateDesc) Object.defineProperty(globalThis, 'Date', origDateDesc);
+      else globalThis.Date = RealDate;
+    } catch {}
+    try {
+      if (origCtorDesc) Object.defineProperty(RealDate.prototype, 'constructor', origCtorDesc);
+    } catch {}
+    try {
+      if (origNowDesc) Object.defineProperty(RealDate, 'now', origNowDesc);
+    } catch {}
+    if (intlProto) {
+      try {
+        if (origFormatDesc) Object.defineProperty(intlProto, 'format', origFormatDesc);
+      } catch {}
+      try {
+        if (origPartsDesc) Object.defineProperty(intlProto, 'formatToParts', origPartsDesc);
+      } catch {}
+    }
+  };
 }
 
-function deriveBaseDir(setup, defaultBaseDir, modulePath) {
-  if (modulePath && typeof setup.file === 'string' && setup.file.length > 0 && !isAbsolute(setup.file)) {
-    const normModule = resolve(modulePath).split(sep).join('/');
-    const normRel = setup.file.replace(/\\/g, '/').replace(/^\.\//, '');
-    if (normModule.endsWith('/' + normRel)) {
+function isSafeRelativePath(relPath) {
+  if (typeof relPath !== 'string' || relPath.length === 0 || relPath.includes('\0')) {
+    return false;
+  }
+  if (
+    isAbsolute(relPath)
+    || relPath.startsWith('/')
+    || relPath.startsWith('\\')
+    || /^[a-zA-Z]:/.test(relPath)
+  ) {
+    return false;
+  }
+  const segments = relPath.split(/[\\/]/);
+  return !segments.includes('..');
+}
+
+function isContainedIn(realRoot, targetPath) {
+  const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+  if (!targetPath.startsWith(rootPrefix)) return false;
+  const rel = relative(realRoot, targetPath);
+  return rel.length > 0
+    && rel !== '.'
+    && rel !== '..'
+    && !rel.startsWith('..' + sep)
+    && !isAbsolute(rel);
+}
+
+function isFilesystemOrTempRoot(dirPath) {
+  if (parse(dirPath).root === dirPath) return true;
+  try {
+    const realTmp = realpathSync(tmpdir());
+    if (dirPath === realTmp || isContainedIn(dirPath, realTmp)) return true;
+  } catch {
+    // ignore if tmpdir cannot be resolved
+  }
+  return false;
+}
+
+function deriveRawBaseDir(setup, defaultBaseDir, rawModulePath, explicitBaseDir) {
+  if (explicitBaseDir) return explicitBaseDir;
+  if (rawModulePath && typeof setup.file === 'string' && isSafeRelativePath(setup.file)) {
+    const normModule = resolve(rawModulePath).split(sep).join('/');
+    const normRel = setup.file.replace(/\\/g, '/').replace(/^(\.\/)+/, '');
+    if (normRel.length > 0 && normModule.endsWith('/' + normRel)) {
       return normModule.slice(0, normModule.length - normRel.length - 1) || '/';
     }
   }
   return defaultBaseDir;
 }
 
-/** Named operations take (input, ports). A dispatch export receives (prompt, op, input, ports). */
+function validateDeclaredErrors(setup) {
+  const declared = new Set();
+  if (setup.declared_errors === undefined) return declared;
+  requireFrame(Array.isArray(setup.declared_errors) && setup.declared_errors.length <= MAX_DECLARED_ERRORS);
+  for (const code of setup.declared_errors) {
+    requireFrame(isValidErrorCode(code) && !code.startsWith('door-'));
+    declared.add(code);
+  }
+  return declared;
+}
+
+function validateSubstitutions(setup) {
+  const subs = new Map();
+  if (setup.substitutions === undefined) return subs;
+  requireFrame(setup.substitutions && typeof setup.substitutions === 'object' && !Array.isArray(setup.substitutions));
+  const entries = Object.entries(setup.substitutions);
+  requireFrame(entries.length <= MAX_SUBSTITUTIONS);
+  for (const [specifier, sub] of entries) {
+    requireFrame(typeof specifier === 'string' && specifier.length > 0 && specifier.length <= 512 && !specifier.includes('\0'));
+    requireFrame(sub && typeof sub === 'object' && !Array.isArray(sub));
+    const allowedKeys = new Set(['kind', 'prompt', 'resource']);
+    for (const k of Object.keys(sub)) {
+      requireFrame(allowedKeys.has(k));
+    }
+    if (sub.kind === 'prompt') {
+      requireFrame(typeof sub.prompt === 'string' && sub.prompt.length > 0 && sub.prompt.length <= 512 && !sub.prompt.includes('\0'));
+      requireFrame(sub.resource === undefined || sub.resource === null);
+      subs.set(specifier, { kind: 'prompt', prompt: sub.prompt });
+    } else if (sub.kind === 'database') {
+      requireFrame(isValidIdentifier(sub.resource));
+      requireFrame(sub.prompt === undefined || sub.prompt === null);
+      subs.set(specifier, { kind: 'database', resource: sub.resource });
+    } else {
+      throw new ProtocolError('door-invalid-frame');
+    }
+  }
+  return subs;
+}
+
+function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonicalModulePath, explicitBaseDir) {
+  if (setup.file !== undefined) {
+    requireFrame(typeof setup.file === 'string' && setup.file.length > 0 && !setup.file.includes('\0'));
+  }
+  let hashEntries = null;
+  if (setup.file_hashes !== undefined) {
+    requireFrame(setup.file_hashes && typeof setup.file_hashes === 'object' && !Array.isArray(setup.file_hashes));
+    hashEntries = Object.entries(setup.file_hashes);
+    for (const [relPath, expected] of hashEntries) {
+      requireFrame(typeof relPath === 'string' && relPath.length > 0 && !relPath.includes('\0'));
+      requireFrame(typeof expected === 'string' && /^[0-9a-fA-F]{64}$/.test(expected));
+    }
+  }
+
+  if (setup.file !== undefined && !isSafeRelativePath(setup.file)) {
+    return { ok: false, pinnedSources: null };
+  }
+
+  const rawRoot = deriveRawBaseDir(setup, defaultBaseDir, rawModulePath, explicitBaseDir);
+  let realRoot;
+  try {
+    realRoot = realpathSync(resolve(rawRoot));
+  } catch {
+    return { ok: false, pinnedSources: null };
+  }
+
+  // Never allow setup.file to widen the containment root to filesystem root, system tmpdir (or its ancestors),
+  // or above process.cwd() when the target module resides inside process.cwd().
+  if (!explicitBaseDir) {
+    if (isFilesystemOrTempRoot(realRoot)) return { ok: false, pinnedSources: null };
+    try {
+      const realCwd = realpathSync(process.cwd());
+      if (canonicalModulePath && isContainedIn(realCwd, canonicalModulePath)) {
+        if (realRoot !== realCwd && !isContainedIn(realCwd, realRoot)) {
+          return { ok: false, pinnedSources: null };
+        }
+      }
+    } catch {
+      // ignore if cwd cannot be resolved
+    }
+  }
+
+  if (canonicalModulePath) {
+    if (!isContainedIn(realRoot, canonicalModulePath)) {
+      return { ok: false, pinnedSources: null };
+    }
+    try {
+      const st = statSync(canonicalModulePath);
+      if (!st.isFile() || st.size > MAX_HASHED_FILE_BYTES) {
+        return { ok: false, pinnedSources: null };
+      }
+    } catch {
+      return { ok: false, pinnedSources: null };
+    }
+    if (setup.file !== undefined) {
+      const lexicalFile = resolve(realRoot, setup.file);
+      if (!isContainedIn(realRoot, lexicalFile)) return { ok: false, pinnedSources: null };
+      let realSetupFile;
+      try {
+        realSetupFile = realpathSync(lexicalFile);
+      } catch {
+        return { ok: false, pinnedSources: null };
+      }
+      if (!isContainedIn(realRoot, realSetupFile) || realSetupFile !== canonicalModulePath) {
+        return { ok: false, pinnedSources: null };
+      }
+    }
+  }
+
+  const pinnedSources = new Map();
+  const pinnedHashes = new Map();
+  const pinnedLexicalUrls = new Map();
+  if (hashEntries !== null) {
+    if (hashEntries.length > MAX_HASHED_FILES) return { ok: false, pinnedSources: null };
+    const verifiedCanonical = new Set();
+    let totalPinnedBytes = 0;
+    for (const [relPath, expected] of hashEntries) {
+      if (!isSafeRelativePath(relPath)) return { ok: false, pinnedSources: null };
+      const expectedLower = expected.toLowerCase();
+      const lexical = resolve(realRoot, relPath);
+      if (!isContainedIn(realRoot, lexical)) return { ok: false, pinnedSources: null };
+      let realTarget;
+      try {
+        realTarget = realpathSync(lexical);
+      } catch {
+        return { ok: false, pinnedSources: null };
+      }
+      if (!isContainedIn(realRoot, realTarget)) return { ok: false, pinnedSources: null };
+      const canonUrl = pathToFileURL(realTarget).href;
+      if (pinnedHashes.has(canonUrl)) {
+        if (pinnedHashes.get(canonUrl) !== expectedLower) return { ok: false, pinnedSources: null };
+        pinnedLexicalUrls.set(pathToFileURL(lexical).href, canonUrl);
+        continue;
+      }
+      let bytes;
+      try {
+        const st = statSync(realTarget);
+        if (
+          !st.isFile()
+          || st.size > MAX_HASHED_FILE_BYTES
+          || totalPinnedBytes + st.size > MAX_TOTAL_HASHED_BYTES
+        ) {
+          return { ok: false, pinnedSources: null };
+        }
+        bytes = readFileSync(realTarget);
+        if (
+          bytes.length > MAX_HASHED_FILE_BYTES
+          || totalPinnedBytes + bytes.length > MAX_TOTAL_HASHED_BYTES
+        ) {
+          return { ok: false, pinnedSources: null };
+        }
+      } catch {
+        return { ok: false, pinnedSources: null };
+      }
+      const actual = createHash('sha256').update(bytes).digest('hex');
+      if (actual !== expectedLower) return { ok: false, pinnedSources: null };
+      totalPinnedBytes += bytes.length;
+      verifiedCanonical.add(realTarget);
+      pinnedSources.set(canonUrl, bytes);
+      pinnedHashes.set(canonUrl, actual);
+      pinnedLexicalUrls.set(pathToFileURL(lexical).href, canonUrl);
+      pinnedLexicalUrls.set(canonUrl, canonUrl);
+    }
+    // Fail closed if file_hashes was supplied (even empty `{}`) without verifying the exact
+    // canonical entry module being imported.
+    if (canonicalModulePath && !verifiedCanonical.has(canonicalModulePath)) {
+      return { ok: false, pinnedSources: null };
+    }
+  }
+
+  return { ok: true, pinnedSources, pinnedLexicalUrls, realRoot };
+}
+
+function nearestPackageType(filePath, realRoot, pinnedSources = null) {
+  let cur = dirname(filePath);
+  for (let depth = 0; depth < 64; depth += 1) {
+    if (realRoot && cur !== realRoot && !isContainedIn(realRoot, cur)) break;
+    const pkgPath = resolve(cur, 'package.json');
+    try {
+      const pkgUrl = pathToFileURL(pkgPath).href;
+      let raw;
+      if (pinnedSources?.has(pkgUrl)) {
+        raw = pinnedSources.get(pkgUrl).toString('utf8');
+      } else {
+        const realPkg = realpathSync(pkgPath);
+        if (realRoot && !isContainedIn(realRoot, realPkg)) {
+          const parent = dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+          continue;
+        }
+        const st = statSync(realPkg);
+        if (!st.isFile() || st.size > MAX_PACKAGE_JSON_BYTES) break;
+        raw = readFileSync(realPkg, 'utf8');
+      }
+      const pkg = JSON.parse(raw);
+      if (pkg && typeof pkg === 'object') {
+        if (pkg.type === 'module') return 'module';
+        if (pkg.type === 'commonjs') return 'commonjs';
+      }
+      break;
+    } catch {
+      // Walk parent directory until root.
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function detectJsFormatFromSource(sourceBytes) {
+  if (!sourceBytes) return 'module';
+  let src = Buffer.isBuffer(sourceBytes) ? sourceBytes.toString('utf8') : String(sourceBytes);
+  if (src.startsWith('#!')) {
+    const nl = src.indexOf('\n');
+    src = nl === -1 ? '' : src.slice(nl + 1);
+  }
+  try {
+    // Parse with Node's CJS wrapper without executing: valid CJS parses cleanly,
+    // whereas static import/export declarations throw SyntaxError.
+    new vm.Script(`(function(exports, require, module, __filename, __dirname) {\n${src}\n})`);
+    return 'commonjs';
+  } catch {
+    return 'module';
+  }
+}
+
+function formatForPinnedUrl(
+  cleanUrl,
+  hintedFormat,
+  sourceBytes = null,
+  realRoot = null,
+  pinnedSources = null,
+) {
+  if (SUPPORTED_MODULE_FORMATS.has(hintedFormat)) {
+    return hintedFormat;
+  }
+  if (cleanUrl.endsWith('.mjs')) return 'module';
+  if (cleanUrl.endsWith('.cts')) return 'commonjs-typescript';
+  if (cleanUrl.endsWith('.ts') || cleanUrl.endsWith('.mts')) return 'module-typescript';
+  if (cleanUrl.endsWith('.cjs')) return 'commonjs';
+  if (cleanUrl.endsWith('.json')) return 'json';
+  if (cleanUrl.endsWith('.js')) {
+    try {
+      const pkgType = nearestPackageType(fileURLToPath(cleanUrl), realRoot, pinnedSources);
+      if (pkgType) return pkgType;
+    } catch {
+      // Fall through to syntax detection on verified bytes.
+    }
+    return detectJsFormatFromSource(sourceBytes);
+  }
+  return 'module';
+}
+
+function buildSubstitutionModuleSource(sub, bridgeKeyName) {
+  const keyExpr = JSON.stringify(bridgeKeyName);
+  if (sub.kind === 'prompt') {
+    const promptExpr = JSON.stringify(sub.prompt);
+    return [
+      `const getPorts = () => globalThis[Symbol.for(${keyExpr})]();`,
+      `const promptName = ${promptExpr};`,
+      `export function invoke(op, input) { return getPorts().invoke(promptName, op, input); }`,
+      `const target = new Proxy({}, {`,
+      `  get(_t, prop) {`,
+      `    if (prop === 'then' || typeof prop !== 'string') return undefined;`,
+      `    if (prop === 'invoke') return invoke;`,
+      `    return input => getPorts().invoke(promptName, prop, input);`,
+      `  },`,
+      `});`,
+      `export default target;`,
+    ].join('\n') + '\n';
+  }
+  const resourceExpr = JSON.stringify(sub.resource);
+  return [
+    `const getPorts = () => globalThis[Symbol.for(${keyExpr})]();`,
+    `export const resource = ${resourceExpr};`,
+    `export function execute(statement, params = []) {`,
+    `  return getPorts().call('sql.execute', { resource, statement, params });`,
+    `}`,
+    `export function localQuery(sql, params = []) {`,
+    `  return getPorts().call('sql.local_query', { resource, sql, params });`,
+    `}`,
+    `export const query = localQuery;`,
+    `export default { resource, execute, localQuery, query };`,
+  ].join('\n') + '\n';
+}
+
+function installModuleHooks(
+  pinnedSources,
+  pinnedLexicalUrls,
+  realRoot,
+  substitutions,
+  bridgeKeyName,
+  onHashMismatch,
+) {
+  const hasPins = Boolean(pinnedSources && pinnedSources.size > 0);
+  const needsHooks = hasPins || Boolean(realRoot) || Boolean(substitutions && substitutions.size > 0);
+  if (!needsHooks) return { ok: true, hook: null };
+  if (typeof nodeModule.registerHooks !== 'function') {
+    return { ok: false, hook: null };
+  }
+  const failHash = () => {
+    if (typeof onHashMismatch === 'function') onHashMismatch();
+    throw new ProtocolError('door-hash-mismatch');
+  };
+  const subPrefix = 'pdd-sub:///';
+  const hook = nodeModule.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (substitutions && substitutions.has(specifier)) {
+        return {
+          url: subPrefix + encodeURIComponent(specifier),
+          format: 'module',
+          shortCircuit: true,
+        };
+      }
+      // When hash pinning is active, intercept relative/file specifiers lexically BEFORE
+      // Node follows a symlink that may have been swapped on disk after setup verification.
+      if (hasPins && pinnedLexicalUrls) {
+        let candidateUrl = null;
+        if (specifier.startsWith('file://')) {
+          candidateUrl = specifier.split(/[?#]/)[0];
+        } else if (
+          (specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('/'))
+          && context.parentURL?.startsWith('file://')
+        ) {
+          try {
+            candidateUrl = new URL(specifier, context.parentURL).href.split(/[?#]/)[0];
+          } catch {
+            candidateUrl = null;
+          }
+        }
+        if (candidateUrl && pinnedLexicalUrls.has(candidateUrl)) {
+          const canonUrl = pinnedLexicalUrls.get(candidateUrl);
+          // Verify the path was not swapped to a different symlink target after setup.
+          let liveCanon = null;
+          try {
+            liveCanon = pathToFileURL(realpathSync(fileURLToPath(candidateUrl))).href;
+          } catch {
+            // Deleted file still falls back to setup-verified bytes only if not swapped.
+            liveCanon = canonUrl;
+          }
+          if (liveCanon !== canonUrl) {
+            failHash();
+          }
+          const suffixIdx = specifier.search(/[?#]/);
+          const suffix = suffixIdx === -1 ? '' : specifier.slice(suffixIdx);
+          return {
+            url: canonUrl + suffix,
+            format: formatForPinnedUrl(canonUrl, undefined, pinnedSources.get(canonUrl), realRoot, pinnedSources),
+            shortCircuit: true,
+          };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url.startsWith(subPrefix)) {
+        const specifier = decodeURIComponent(url.slice(subPrefix.length));
+        const sub = substitutions?.get(specifier);
+        if (sub) {
+          return {
+            format: 'module',
+            source: buildSubstitutionModuleSource(sub, bridgeKeyName),
+            shortCircuit: true,
+          };
+        }
+      }
+      if (hasPins && url.startsWith('file://')) {
+        let lookupUrl = url.split(/[?#]/)[0];
+        if (!pinnedSources.has(lookupUrl)) {
+          try {
+            const realTarget = realpathSync(fileURLToPath(lookupUrl));
+            if (realRoot && isContainedIn(realRoot, realTarget)) {
+              lookupUrl = pathToFileURL(realTarget).href;
+            }
+          } catch {
+            // fall through to fail-closed check below
+          }
+        }
+        if (pinnedSources.has(lookupUrl)) {
+          const bytes = pinnedSources.get(lookupUrl);
+          return {
+            format: formatForPinnedUrl(lookupUrl, context.format, bytes, realRoot, pinnedSources),
+            source: bytes,
+            shortCircuit: true,
+          };
+        }
+        // Fail closed: when file_hashes pinning is active, never load an unpinned file: module
+        // (prevents symlink-swap escapes or unverified transitive disk reads).
+        failHash();
+      }
+      // Enforce workspace containment for all loaded file: modules even when file_hashes is omitted.
+      if (realRoot && url.startsWith('file://')) {
+        const cleanUrl = url.split(/[?#]/)[0];
+        let realTarget = null;
+        try {
+          realTarget = realpathSync(fileURLToPath(cleanUrl));
+        } catch {
+          failHash();
+        }
+        if (!realTarget || !isContainedIn(realRoot, realTarget)) {
+          failHash();
+        }
+      }
+      return nextLoad(url, context);
+    },
+  });
+  return { ok: true, hook };
+}
+
+function validateEnvelopeJson(line) {
+  // Reject duplicate top-level envelope keys and non-canonical/fractional/unsafe `id` tokens
+  // before JSON.parse collapses duplicates or rounds large integers.
+  let i = 0;
+  const len = line.length;
+  const skipWs = () => {
+    while (i < len && (line[i] === ' ' || line[i] === '\t' || line[i] === '\r' || line[i] === '\n')) i += 1;
+  };
+  const readString = () => {
+    requireFrame(line[i] === '"');
+    const start = i;
+    i += 1;
+    while (i < len) {
+      const ch = line[i];
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '"') { i += 1; return JSON.parse(line.slice(start, i)); }
+      i += 1;
+    }
+    throw new ProtocolError('door-invalid-frame');
+  };
+  const skipValue = () => {
+    skipWs();
+    requireFrame(i < len);
+    const ch = line[i];
+    if (ch === '"') { readString(); return; }
+    if (ch === '{' || ch === '[') {
+      let depth = 0;
+      while (i < len) {
+        const c = line[i];
+        if (c === '"') { readString(); continue; }
+        if (c === '{' || c === '[') depth += 1;
+        else if (c === '}' || c === ']') {
+          depth -= 1;
+          i += 1;
+          if (depth === 0) return;
+          continue;
+        }
+        i += 1;
+      }
+      throw new ProtocolError('door-invalid-frame');
+    }
+    while (i < len && line[i] !== ',' && line[i] !== '}' && line[i] !== ']' && !/\s/.test(line[i])) {
+      i += 1;
+    }
+  };
+  skipWs();
+  if (i >= len || line[i] !== '{') return;
+  i += 1;
+  const seen = new Set();
+  skipWs();
+  if (i < len && line[i] === '}') return;
+  while (i < len) {
+    skipWs();
+    const key = readString();
+    requireFrame(!seen.has(key));
+    seen.add(key);
+    skipWs();
+    requireFrame(line[i] === ':');
+    i += 1;
+    skipWs();
+    if (key === 'id') {
+      const tokStart = i;
+      skipValue();
+      const rawTok = line.slice(tokStart, i).trim();
+      requireFrame(/^[1-9][0-9]{0,15}$/.test(rawTok) && Number.isSafeInteger(Number(rawTok)));
+    } else {
+      skipValue();
+    }
+    skipWs();
+    if (line[i] === ',') { i += 1; continue; }
+    if (line[i] === '}') return;
+    throw new ProtocolError('door-invalid-frame');
+  }
+}
+
+function parseFrameJson(line) {
+  validateEnvelopeJson(line);
+  const parsed = JSON.parse(line);
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    if (Object.hasOwn(parsed, 'id')) {
+      requireFrame(Number.isSafeInteger(parsed.id) && parsed.id > 0);
+    }
+  }
+  return parsed;
+}
+
+function decodeUtf8Strict(decoder, buf) {
+  try {
+    return decoder.decode(buf);
+  } catch {
+    throw new ProtocolError('door-invalid-frame');
+  }
+}
+
+// Byte-buffered NDJSON reader: scans raw 0x0A newlines before UTF-8 decoding so multibyte
+// sequences split across arbitrary pipe chunk boundaries never corrupt into U+FFFD.
+async function* frames(input) {
+  const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = [];
+  let pendingBytes = 0;
+
+  function takeLine(tailSlice) {
+    const total = pendingBytes + tailSlice.length;
+    let combined;
+    if (pending.length === 0) {
+      combined = tailSlice;
+    } else if (tailSlice.length === 0 && pending.length === 1) {
+      combined = pending[0];
+    } else {
+      pending.push(tailSlice);
+      combined = Buffer.concat(pending, total);
+    }
+    pending = [];
+    pendingBytes = 0;
+    if (combined.length > 0 && combined[combined.length - 1] === 0x0d) {
+      combined = combined.subarray(0, combined.length - 1);
+    }
+    requireFrame(combined.length <= limit);
+    return combined;
+  }
+
+  for await (const rawChunk of input) {
+    const chunk = Buffer.isBuffer(rawChunk)
+      ? rawChunk
+      : rawChunk instanceof Uint8Array
+        ? Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength)
+        : Buffer.from(String(rawChunk), 'utf8');
+    let offset = 0;
+    while (offset < chunk.length) {
+      const nl = chunk.indexOf(0x0a, offset);
+      if (nl === -1) {
+        const rest = chunk.subarray(offset);
+        // Allow 1 extra byte for a trailing CR that may sit right before the next chunk's LF.
+        requireFrame(pendingBytes + rest.length <= limit + 1);
+        pending.push(rest);
+        pendingBytes += rest.length;
+        break;
+      }
+      const lineSlice = chunk.subarray(offset, nl);
+      requireFrame(pendingBytes + lineSlice.length <= limit + 1);
+      const lineBuf = takeLine(lineSlice);
+      offset = nl + 1;
+      if (lineBuf.length > 0) {
+        yield parseFrameJson(decodeUtf8Strict(utf8Decoder, lineBuf));
+      }
+    }
+  }
+
+  if (pendingBytes > 0) {
+    const tailBuf = takeLine(Buffer.alloc(0));
+    if (tailBuf.length > 0) {
+      yield parseFrameJson(decodeUtf8Strict(utf8Decoder, tailBuf));
+    }
+  }
+}
+
 export async function serveDoor(moduleOrLoader, input, write, options = {}) {
-  const defaultBaseDir = options.baseDir ?? (options.modulePath ? dirname(resolve(options.modulePath)) : process.cwd());
   const stream = frames(input);
   let previous = 0;
-  let seenCall = false;
   let seenSetup = false;
+  let seenCall = false;
   let activeSetup = null;
+  let declaredErrors = new Set();
+  let moduleHook = null;
+  let restoreFixedClock = null;
+  let hashViolation = false;
   let loadedModule = typeof moduleOrLoader === 'function' ? null : moduleOrLoader;
+  const rawModulePath = options.rawModulePath ?? null;
+  const canonicalModulePath = options.canonicalModulePath ?? null;
+  const explicitBaseDir = options.baseDir ?? null;
+  const defaultBaseDir = explicitBaseDir
+    ?? (rawModulePath ? dirname(rawModulePath) : process.cwd());
+  const portsStore = new AsyncLocalStorage();
+  const bridgeKeyName = `pdd.door.v2.bridge.${randomBytes(16).toString('hex')}`;
+  const bridgeSym = Symbol.for(bridgeKeyName);
+  Object.defineProperty(globalThis, bridgeSym, {
+    value: () => {
+      const p = portsStore.getStore();
+      requireFrame(Boolean(p));
+      return p;
+    },
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  });
 
   async function ensureModule() {
     if (!loadedModule) {
-      loadedModule = await moduleOrLoader();
+      loadedModule = await moduleOrLoader(canonicalModulePath);
     }
     return loadedModule;
   }
 
   async function send(frame) {
-    const line = JSON.stringify(frame, (_, value) => {
-      requireFrame(value !== undefined && (typeof value !== 'number' || Number.isFinite(value)));
-      return value;
-    }) + '\n';
-    requireFrame(Buffer.byteLength(line) <= limit);
-    await write(line);
+    const serialized = boundedJsonStringify(frame, limit - 1, {
+      allowUndefinedObjectProp: true,
+      coerceNonFinite: true,
+    });
+    requireFrame(serialized !== null);
+    await write(serialized + '\n');
   }
 
-  for await (const frame of stream) {
-    if (shape(frame, 'v', 'setup')) {
-      requireFrame(frame.v === version && !seenSetup && !seenCall);
-      const setup = frame.setup;
-      requireFrame(setup && typeof setup === 'object' && !Array.isArray(setup));
-      seenSetup = true;
-      const hashBase = deriveBaseDir(setup, defaultBaseDir, options.modulePath);
-      if (setup.file_hashes !== undefined && !verifyFileHashes(setup.file_hashes, hashBase)) {
-        await send({ v: version, error: { code: 'door-hash-mismatch' } });
-        return;
-      }
-      if (setup.fixed_time !== undefined && setup.fixed_time !== null) {
-        requireFrame(typeof setup.fixed_time === 'string');
-        installFixedClock(setup.fixed_time);
-      }
-      activeSetup = setup;
-      await ensureModule();
-      await send({ v: version, setup_ok: true });
-      continue;
-    }
-
-    requireFrame(shape(frame, 'v', 'id', 'call') && frame.v === version);
-    seenCall = true;
-    const module = await ensureModule();
-    const { id, call } = frame;
-    requireFrame(Number.isSafeInteger(id) && id > previous);
-    previous = id;
-    requireFrame(shape(call, 'op', 'input') || (shape(call, 'prompt', 'op', 'input')
-      && typeof call.prompt === 'string' && call.prompt.length > 0 && call.prompt.length <= 512));
-    requireFrame(typeof call.op === 'string' && call.op.length > 0 && call.op.length <= 128);
-    let active = true;
-    let tail = Promise.resolve();
-    let broken = false;
-    function exchange(kind, payload) {
-      requireFrame(active);
-      const work = tail.then(async () => {
-        requireFrame(!broken);
-        await send({ id, [kind]: payload });
-        const { value } = await stream.next();
-        const key = kind === 'invoke' ? 'invoke_result' : 'reply';
-        requireFrame(value?.id === id);
-        if (shape(value, 'id', 'error') && isSafeErrorObject(value.error)) {
-          const err = new Error(value.error.message ?? value.error.code);
-          err.code = value.error.code;
-          err.declared = Boolean(value.error.declared);
-          if (value.error.details !== undefined) err.details = value.error.details;
+  try {
+    for await (const frame of stream) {
+      if (shape(frame, 'v', 'setup')) {
+        requireFrame(frame.v === version && !seenSetup && !seenCall);
+        const setup = frame.setup;
+        requireFrame(setup && typeof setup === 'object' && !Array.isArray(setup));
+        declaredErrors = validateDeclaredErrors(setup);
+        const substitutions = validateSubstitutions(setup);
+        seenSetup = true;
+        const verified = verifySetupPathsAndHashes(
+          setup,
+          defaultBaseDir,
+          rawModulePath,
+          canonicalModulePath,
+          explicitBaseDir,
+        );
+        if (!verified.ok) {
+          await send({ v: version, error: { code: 'door-hash-mismatch' } });
+          return;
+        }
+        if (setup.fixed_time !== undefined && setup.fixed_time !== null) {
+          requireFrame(typeof setup.fixed_time === 'string');
+          restoreFixedClock = installFixedClock(setup.fixed_time);
+        }
+        activeSetup = setup;
+        const hookRes = installModuleHooks(
+          verified.pinnedSources,
+          verified.pinnedLexicalUrls,
+          verified.realRoot,
+          substitutions,
+          bridgeKeyName,
+          () => { hashViolation = true; },
+        );
+        if (!hookRes.ok) {
+          await send({ v: version, error: { code: 'door-hash-mismatch' } });
+          return;
+        }
+        moduleHook = hookRes.hook;
+        try {
+          await ensureModule();
+        } catch (err) {
+          if (hashViolation || (err instanceof ProtocolError && err.code === 'door-hash-mismatch')) {
+            await send({ v: version, error: { code: 'door-hash-mismatch' } });
+            return;
+          }
           throw err;
         }
-        requireFrame(shape(value, 'id', key));
-        return value[key];
-      });
-      tail = work.catch(error => { broken ||= error instanceof ProtocolError || error instanceof SyntaxError; });
-      return work;
-    }
-    const ports = {
-      setup: activeSetup,
-      call: (op, args) => exchange('port', { op, args }),
-      invoke: (prompt, op, input) => exchange('invoke', { prompt, op, input }),
-    };
-    let reply;
-    try {
-      const handler = Object.hasOwn(module, call.op) ? module[call.op] : module.execute;
-      const result = typeof module.dispatch === 'function'
-        ? await module.dispatch(call.prompt, call.op, call.input, ports)
-        : await handler(call.input, ports);
-      reply = { result };
-    } catch (error) {
-      if (error instanceof ProtocolError) throw error;
-      if (typeof error?.code === 'string' && /^[\w.-]{1,128}$/.test(error.code)) {
-        const errPayload = { code: error.code };
-        if (typeof error.message === 'string' && error.message.length > 0 && error.message !== error.code) {
-          errPayload.message = error.message.slice(0, 1024);
+        if (hashViolation) {
+          await send({ v: version, error: { code: 'door-hash-mismatch' } });
+          return;
         }
-        if (error.details !== undefined) {
-          errPayload.details = error.details;
-        }
-        reply = { error: errPayload };
-      } else {
-        reply = { error: { code: 'door-application-error' } };
+        await send({ v: version, setup_ok: true });
+        continue;
       }
-    } finally {
-      active = false;
-      await tail;
+
+      requireFrame(seenSetup);
+      requireFrame(shape(frame, 'v', 'id', 'call') && frame.v === version);
+      seenCall = true;
+      const module = await ensureModule();
+      const { id, call } = frame;
+      requireFrame(Number.isSafeInteger(id) && id > previous);
+      previous = id;
+      requireFrame(shape(call, 'op', 'input') || (shape(call, 'prompt', 'op', 'input')
+        && typeof call.prompt === 'string' && call.prompt.length > 0 && call.prompt.length <= 512));
+      requireFrame(typeof call.op === 'string' && call.op.length > 0 && call.op.length <= 128);
+      let active = true;
+      let tail = Promise.resolve();
+      let broken = false;
+      function exchange(kind, payload) {
+        requireFrame(active);
+        const work = tail.then(async () => {
+          requireFrame(!broken);
+          await send({ id, [kind]: payload });
+          const { value } = await stream.next();
+          const key = kind === 'invoke' ? 'invoke_result' : 'reply';
+          requireFrame(value?.id === id);
+          if (shape(value, 'id', 'error') && isSafeErrorObject(value.error)) {
+            const err = new Error(value.error.message ?? value.error.code);
+            err.code = value.error.code;
+            err.declared = Boolean(value.error.declared);
+            if (value.error.details !== undefined) err.details = value.error.details;
+            throw err;
+          }
+          requireFrame(shape(value, 'id', key));
+          return value[key];
+        });
+        tail = work.catch(error => { broken ||= error instanceof ProtocolError || error instanceof SyntaxError; });
+        return work;
+      }
+      const ports = {
+        setup: activeSetup,
+        call: (op, args) => exchange('port', { op, args }),
+        invoke: (prompt, op, input) => exchange('invoke', { prompt, op, input }),
+      };
+      let reply;
+      try {
+        const handler = Object.hasOwn(module, call.op) ? module[call.op] : module.execute;
+        const result = await portsStore.run(ports, () => (
+          typeof module.dispatch === 'function'
+            ? module.dispatch(call.prompt, call.op, call.input, ports)
+            : handler(call.input, ports)
+        ));
+        reply = { result: result === undefined ? null : result };
+      } catch (error) {
+        if (hashViolation || (error instanceof ProtocolError && error.code === 'door-hash-mismatch')) {
+          hashViolation = true;
+        } else if (error instanceof ProtocolError) {
+          throw error;
+        } else {
+          reply = { error: sanitizeApplicationError(error, declaredErrors) };
+        }
+      } finally {
+        active = false;
+        await tail;
+      }
+      if (hashViolation) {
+        await send({ id, error: { code: 'door-hash-mismatch', declared: false } });
+        return;
+      }
+      requireFrame(!broken);
+      await send({ id, ...reply });
     }
-    requireFrame(!broken);
-    await send({ id, ...reply });
+  } finally {
+    delete globalThis[bridgeSym];
+    if (typeof restoreFixedClock === 'function') {
+      restoreFixedClock();
+    }
+    if (moduleHook && typeof moduleHook.deregister === 'function') {
+      moduleHook.deregister();
+    }
   }
+}
+
+function parseCliArgs(argv) {
+  let rootArg = null;
+  let moduleArg = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--root') {
+      requireFrame(rootArg === null && i + 1 < argv.length);
+      rootArg = argv[i + 1];
+      i += 1;
+    } else if (arg.startsWith('-')) {
+      throw new ProtocolError('door-invalid-frame');
+    } else {
+      requireFrame(moduleArg === null);
+      moduleArg = arg;
+    }
+  }
+  requireFrame(typeof moduleArg === 'string' && moduleArg.length > 0);
+  return { rootArg, moduleArg };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const wire = process.stdout.write.bind(process.stdout);
   process.stdout.write = process.stderr.write.bind(process.stderr);
   try {
-    const modulePath = resolve(process.argv[2]);
+    const { rootArg, moduleArg } = parseCliArgs(process.argv.slice(2));
+    const rawModulePath = resolve(moduleArg);
+    const canonicalModulePath = realpathSync(rawModulePath);
+    const baseDir = rootArg !== null ? realpathSync(resolve(rootArg)) : undefined;
+    if (baseDir !== undefined) {
+      requireFrame(isContainedIn(baseDir, canonicalModulePath));
+    }
     await serveDoor(
-      () => import(pathToFileURL(modulePath).href),
+      targetPath => import(pathToFileURL(targetPath).href),
       process.stdin,
       async line => {
         if (!wire(line)) await once(process.stdout, 'drain');
       },
-      { modulePath },
+      { rawModulePath, canonicalModulePath, baseDir },
     );
-  } catch {
-    process.stderr.write('door-invalid-frame\n');
-    process.exitCode = 1;
-    process.stdin.destroy();
+  } catch (error) {
+    process.stderr.write(`${error instanceof ProtocolError || error instanceof SyntaxError ? 'door-invalid-frame' : error.message}\n`);
+    process.exit(1);
   }
 }

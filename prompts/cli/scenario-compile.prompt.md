@@ -5,7 +5,7 @@ Turns authored Short JSON scenarios and omitted-`criteria` scenarios into canoni
 Hand-written scenarios use shorthands, macros, and large integers that must mean the same thing on every operating system and every run. Silent integer rounding, unexpanded macros, or drifted Story criteria would let broken tests look green.
 
 **In short**
-- Starts when `pdd lint`, `pdd test`, `pdd vector export`, or `pdd migrate` reads a scenario file or Story.
+- Starts when `pdd lint`, `pdd test`, or `pdd vector export` reads a scenario file or Story.
 - Limits: exact arbitrary-precision integers, `integer_relation` trees of 2 to 8 args, depth at most `8`, and at most `64` nodes; zero network or disk writes.
 - When it says no: it returns a coded refusal (`invalid-document`, `seed-cycle`, `invalid-step-ref`, `story-criterion-mismatch`, and peers) and leaves the input untouched.
 

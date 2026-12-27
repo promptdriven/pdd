@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub const MIGRATION_WARNING: &str = "Run pdd migrate to switch to named criteria";
+pub const NAMED_CRITERIA_WARNING: &str = "Switch Story criteria and tests to named criteria";
 
 #[derive(Clone, Copy, Default)]
 pub struct PlanOptions {
@@ -136,7 +136,7 @@ pub struct StoryPlan<'a> {
 }
 
 impl StoryPlan<'_> {
-    pub fn migration_warning(&self) -> bool {
+    pub fn named_criteria_warning(&self) -> bool {
         self.files
             .values()
             .any(|file| file.legacy() && file.inspection.refusals().is_empty())
@@ -161,14 +161,6 @@ impl StoryPlan<'_> {
             return None;
         }
         story_plan.coverage.as_ref()?.unchecked(story)
-    }
-
-    pub fn migration_coverage_problem(&self, story: &str) -> Option<PreflightProblem> {
-        self.stories
-            .get(story)?
-            .coverage
-            .as_ref()?
-            .missing_exact(story)
     }
 }
 

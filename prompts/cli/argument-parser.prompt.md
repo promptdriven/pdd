@@ -92,7 +92,7 @@ Every refusal returns one clean, actionable line on `stderr` with exit `2` (neve
 - Duplicate non-repeatable flag (such as `pdd lint --diff --diff`): names the duplicated option and `Run pdd <subcommand> --help.`
 - Unknown subcommand under a namespace or parent command (such as `pdd accounts bogus`, `pdd vector bogus`, or `pdd jit bogus`): names the unknown subcommand, lists valid subcommands, and `Run pdd <parent> --help.`
 - Unexpected extra operand or unknown option: names the offending token and `Run pdd <subcommand> --help.` (or `Run pdd --help.` for version flags).
-- `pdd test --bind-criteria` exits `2` before dispatch and explains `--bind-criteria was removed. Run pdd migrate instead.`
+- `pdd test --bind-criteria` exits `2` before dispatch and explains `--bind-criteria was removed. Use named Story criteria instead.`
 
 It says no when:
 

@@ -1169,7 +1169,7 @@ fn run_check_command(
     if let Some(root) = git_root(cwd) {
         use pdd_core::discovery::scenario_cmds::normalize_selection_words;
         use pdd_core::discovery::select_tests;
-        use pdd_core::discovery::story_plan::{plan, PlanOptions, MIGRATION_WARNING};
+        use pdd_core::discovery::story_plan::{plan, PlanOptions, NAMED_CRITERIA_WARNING};
         let root = fs::canonicalize(&root).unwrap_or(root);
         if let Ok(found) =
             discover_project_with_runtime_policy(&root, final_words.is_empty(), &runtime_policy)
@@ -1244,8 +1244,8 @@ fn run_check_command(
                 }
             }
             if ordinary || refused_binding {
-                if ordinary && plan.migration_warning() {
-                    write_err(&format!("Warning: {MIGRATION_WARNING}\n"));
+                if ordinary && plan.named_criteria_warning() {
+                    write_err(&format!("Warning: {NAMED_CRITERIA_WARNING}\n"));
                 }
                 let problems: Vec<_> = plan
                     .files

@@ -160,7 +160,7 @@ fn fail_unknown_option(route: &RouteSpec, word: &str) -> CommandInputError {
     let (opt_name, _) = split_option_token(word);
     if route.prefix == ["test"] && opt_name == "--bind-criteria" {
         return CommandInputError::new(
-            "--bind-criteria was removed. Run pdd migrate instead.".to_string(),
+            "--bind-criteria was removed. Use named Story criteria instead.".to_string(),
         );
     }
     let clean = sanitize_token(opt_name);
