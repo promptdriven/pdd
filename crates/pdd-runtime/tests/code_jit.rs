@@ -1341,15 +1341,24 @@ for line in sys.stdin:
         after_c.result.as_ref().unwrap()["items"],
         json!(["A", "B", "C"])
     );
+    // R9 P1 #3: Hosted array reordering ["C","A","B"] is preserved across sync and subsequent append.
+    let mut snap_reord = pool.current_world().unwrap();
+    snap_reord["collections"]["bag"] = json!(["C", "A", "B"]);
+    pool.sync_hosted_state(Some(&snap_reord), 4).unwrap();
+    assert_eq!(
+        pool.current_world().unwrap()["collections"]["bag"],
+        json!(["C", "A", "B"])
+    );
 
-    // 2. R8 P1 #3: Hosted SQLite sync targets `main.sqlitefoo` even when `temp.sqlitefoo` exists.
-    pool.run_step_at(call("seed_sql", Value::Null), false, 3)
+    // 2. R8 P1 #3 + R9 P1 #1 verification: Hosted SQLite sync targets `main.sqlitefoo` even when `temp.sqlitefoo` exists,
+    // and honors `world.tables` updates too.
+    pool.run_step_at(call("seed_sql", Value::Null), false, 4)
         .unwrap();
     let mut snap2 = pool.current_world().unwrap();
-    snap2["sqlitefoo"] = json!([{"id": 2}]);
-    pool.sync_hosted_state(Some(&snap2), 5).unwrap();
+    snap2["tables"]["sqlitefoo"] = json!([{"id": 2}]);
+    pool.sync_hosted_state(Some(&snap2), 6).unwrap();
     let rows = pool
-        .run_step_at(call("read_main", Value::Null), false, 5)
+        .run_step_at(call("read_main", Value::Null), false, 6)
         .unwrap();
     assert_eq!(rows.result.as_ref().unwrap()["rows"], json!([{"id": 2}]));
 }

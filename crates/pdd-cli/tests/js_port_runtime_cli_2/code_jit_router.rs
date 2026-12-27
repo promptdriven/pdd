@@ -6042,4 +6042,82 @@ process.exit(0);
     assert_eq!(aff_env["ok"], json!(false));
     assert_eq!(aff_env["engine"], json!("blocked"));
     assert_eq!(aff_env["error"]["message"], json!("forced"));
+
+    // 7. R9 P1 #2: Removing a target after its VERY FIRST verification fails must still block
+    // `--ci --no-jit` with `failed-contract` (never silently fall back to the Interpreter).
+    let first_fail = home.path().join("first_fail");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(first_fail.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&first_fail)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    fs::write(first_fail.join("prompts/ff.prompt.md"), "# FF\n").unwrap();
+    fs::write(
+        first_fail.join("ff.py"),
+        r#"# Prompt: prompts/ff.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": req["id"], "result": {"val": 999}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        first_fail.join("user_stories/ff.md"),
+        "# FF\n\n## Acceptance criteria\n\n1. **c1** Expect 1.\n",
+    )
+    .unwrap();
+    fs::write(
+        first_fail.join("tests/ff.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": "prompts/ff.prompt.md",
+            "steps": [
+                {"id": "s1", "op": "run", "input": {}, "checks": {"c1": [["result", "/val", "=", 1]]}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        first_fail.join("pdd.json"),
+        serde_json::to_string_pretty(&json!({
+            "code": {"targets": {"prompts/ff.prompt.md": {"kind": "door", "start": ["python3", "-u", "ff.py"]}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ff_state = home.path().join("ff-state");
+    let first_try = Command::new(BIN)
+        .current_dir(&first_fail)
+        .args(["test", "--approve-workspace", "ff"])
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", &ff_state)
+        .output()
+        .unwrap();
+    assert_eq!(first_try.status.code(), Some(1));
+    // Remove binding from `pdd.json` — `--ci --no-jit` must STILL block with `failed-contract`!
+    fs::write(first_fail.join("pdd.json"), r#"{"code":{"targets":{}}}"#).unwrap();
+    let removed_ff = Command::new(BIN)
+        .current_dir(&first_fail)
+        .args(["test", "--ci", "--no-jit", "ff"])
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", &ff_state)
+        .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+        .env("PDD_RUNTIME_TOKEN", "test-token")
+        .output()
+        .unwrap();
+    assert_eq!(removed_ff.status.code(), Some(1));
+    assert!(
+        stderr(&removed_ff).contains("failed-contract"),
+        "removing target after first-ever failure must still block with failed-contract: {}",
+        stderr(&removed_ff)
+    );
 }

@@ -1703,6 +1703,7 @@ impl Mcp {
                             thread::sleep(Duration::from_millis(5));
                         }
                         if self.wire.process.has_exited().unwrap_or(false) {
+                            self.wire.process.kill_process_group_before_reap();
                             let status = self.wire.process.reap_exited()?;
                             return Ok(status.code().unwrap_or(1));
                         }
@@ -1718,6 +1719,7 @@ impl Mcp {
                 if pending_ids.is_empty() && pending_writes.is_empty() && !write_in_flight {
                     if !progressed && drain_deadline.is_some_and(|dl| Instant::now() >= dl) {
                         if self.wire.process.has_exited().unwrap_or(false) {
+                            self.wire.process.kill_process_group_before_reap();
                             let status = self.wire.process.reap_exited()?;
                             return Ok(status.code().unwrap_or(1));
                         }

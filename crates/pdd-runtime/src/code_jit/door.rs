@@ -594,19 +594,32 @@ impl DoorPool {
                         assigned[idx] = Some(existing_key);
                     }
                 }
+                // If the hosted array explicitly reordered existing items (matched keys are not
+                // strictly ascending), re-key sequentially so `BTreeMap` iteration preserves the
+                // hosted array order.
+                let matched_keys: Vec<&str> =
+                    assigned.iter().filter_map(|k| k.as_deref()).collect();
+                let reordered = matched_keys.windows(2).any(|w| w[0] > w[1]);
                 let mut out = BTreeMap::new();
-                for (idx, item) in items.iter().enumerate() {
-                    let key = match assigned[idx].take() {
-                        Some(existing) => existing,
-                        None => loop {
-                            *seq = seq.saturating_add(1);
-                            let cand = format!("{:020}", *seq);
-                            if used_keys.insert(cand.clone()) {
-                                break cand;
-                            }
-                        },
-                    };
-                    out.insert(key, item.clone());
+                if reordered {
+                    for item in items {
+                        *seq = seq.saturating_add(1);
+                        out.insert(format!("{:020}", *seq), item.clone());
+                    }
+                } else {
+                    for (idx, item) in items.iter().enumerate() {
+                        let key = match assigned[idx].take() {
+                            Some(existing) => existing,
+                            None => loop {
+                                *seq = seq.saturating_add(1);
+                                let cand = format!("{:020}", *seq);
+                                if used_keys.insert(cand.clone()) {
+                                    break cand;
+                                }
+                            },
+                        };
+                        out.insert(key, item.clone());
+                    }
                 }
                 out
             };

@@ -1076,7 +1076,7 @@ impl DbPool {
                     let mut stmt = mounted
                         .conn
                         .prepare(
-                            "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL ORDER BY name",
+                            "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL ORDER BY rowid",
                         )
                         .map_err(|_| error("door-db-operation-failed"))?;
                     let mut rows = stmt

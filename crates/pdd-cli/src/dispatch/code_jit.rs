@@ -1048,7 +1048,8 @@ fn route(
         let baseline = receipt
             .map(Receipt::baseline)
             .or(trust.prior_baseline.as_ref());
-        if baseline.is_none() && !trust.lost_baseline && history.is_none() {
+        if baseline.is_none() && !trust.lost_baseline && !trust.failed_contract && history.is_none()
+        {
             continue;
         }
         // Re-evaluate against the baseline's tracked input paths so removing a binding
