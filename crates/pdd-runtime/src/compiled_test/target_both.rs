@@ -1433,7 +1433,7 @@ pub fn run_target_both(
             let sd = state_dir.as_deref()?;
             let cur_batch = read_last_batch_id(sd, &real_root)?;
             reused_batch = Some(&cur_batch) == prev_batch.as_ref();
-            if reused_batch && !matches!(interp_exit, 0 | 1) {
+            if reused_batch && interp_exit != 0 {
                 return None;
             }
             let summary_path = sd.join("batches").join(&cur_batch).join("summary.json");
@@ -1562,16 +1562,15 @@ pub fn run_target_both(
         let _ = write_stdout_epipe_safe(&render_text_report(&report));
     }
 
-    if (rows_opt.is_none_or(|r| r.is_empty()) || compared.compared == 0)
-        && !matches!(interp_exit, 0 | 1)
-    {
+    if (rows_opt.is_none_or(|r| r.is_empty()) || compared.compared == 0) && interp_exit != 0 {
         return interp_exit;
     }
     let has_commit = report
         .get("commit")
         .and_then(ExactValue::as_str)
         .is_some_and(|s| !s.is_empty());
-    let passed = has_commit
+    let passed = interp_exit == 0
+        && has_commit
         && compared.disagree == 0
         && compared.not_compared == 0
         && compared.compared > 0

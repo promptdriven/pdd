@@ -297,6 +297,51 @@ fn story_has_legacy_code_binding(case: &MatchedTest, legacy_config: &CodeConfig)
     })
 }
 
+fn redact_str_secrets(s: &str, secrets: &[String]) -> String {
+    let mut out = s.to_owned();
+    for sec in secrets {
+        if !sec.is_empty() && out.contains(sec.as_str()) {
+            out = out.replace(sec.as_str(), "[REDACTED]");
+        }
+    }
+    out
+}
+
+fn redact_json_secrets(val: &mut Value, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            *s = redact_str_secrets(s, secrets);
+        }
+        Value::Number(n) => {
+            let rendered = n.to_string();
+            if secrets.iter().any(|sec| {
+                !sec.is_empty() && (rendered == *sec || (sec.len() >= 4 && rendered.contains(sec)))
+            }) {
+                *val = Value::String("[REDACTED]".into());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_secrets(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for k in keys {
+                if let Some(mut v) = map.remove(&k) {
+                    redact_json_secrets(&mut v, secrets);
+                    let new_k = redact_str_secrets(&k, secrets);
+                    map.insert(new_k, v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn json_contains_secret(val: &Value, secrets: &[String]) -> bool {
     if secrets.is_empty() {
         return false;
@@ -887,10 +932,53 @@ fn route(
             ..Default::default()
         };
         if interpret_only {
+            // Still evaluate stored trust, history, and freshness before routing to
+            // `interpret-only` so toggling `"interpret_only": true` cannot bypass
+            // higher-priority guards (`failed-contract`, `conflict`, `unknown`, `ci-stale`).
+            let paths: Vec<String> =
+                serde_json::from_value(target.get("inputs").cloned().unwrap_or(json!([])))?;
+            let unit = Unit::discover(
+                &found,
+                &owner,
+                paths,
+                format!("pdd-{}", env!("CARGO_PKG_VERSION")),
+            );
+            let snapshot = unit
+                .capture(&root)
+                .map_err(|d| io::Error::other(format!("{} {:?}", d.reason, d.paths)))?;
+            let trust = workspace.inspect_stored_trust(&owner, &snapshot)?;
+            let history = workspace.history(&owner)?;
+            let receipt = trust.receipt.as_ref();
+            let baseline = receipt
+                .map(Receipt::baseline)
+                .or(trust.prior_baseline.as_ref());
+            let mut state = if baseline.is_some() {
+                classify_code_unit_freshness(baseline, Ok(&snapshot), receipt, Policy::default())
+                    .state
+            } else {
+                State::PromptOnly
+            };
+            if receipt.is_some_and(|r| r.failed(&snapshot)) {
+                turn.failed = true;
+            } else if trust.lost_baseline {
+                state = State::MissingOrUnknown;
+            } else if let Some(h) = history.as_ref() {
+                if h.phase == Phase::Blocked || h.failure.is_some() {
+                    turn.failed = true;
+                    state = h.state;
+                } else if h.phase == Phase::Conflict {
+                    state = State::Conflict;
+                } else if h.phase == Phase::Held {
+                    state = State::MissingOrUnknown;
+                }
+            }
+            let d = route_session_turn(state, &turn);
+            if d.route == "blocked" {
+                return Err(io::Error::other(d.reason));
+            }
             if !hosted_selector && (requested.is_some() || has("--offline")) {
                 return Err(io::Error::other("interpret-only"));
             }
-            let d = route_session_turn(State::PromptOnly, &turn);
             hosted_reasons.insert(owner, d.reason);
             continue;
         }
@@ -999,7 +1087,7 @@ fn route(
         } else if trust.route == Route::Blocked {
             return Err(io::Error::other("intent-required"));
         } else if (decision.reason == "unknown-baseline"
-            || (decision.reason == "proof-changed"
+            || (matches!(decision.reason, "proof-changed" | "receipt-required")
                 && receipt.is_none()
                 && trust.prior_baseline.is_some()))
             && !unit_missing(now)
@@ -1068,7 +1156,7 @@ fn route(
             local.insert(owner, required);
             continue;
         } else if (decision.reason == "unknown-baseline"
-            || (decision.reason == "proof-changed"
+            || (matches!(decision.reason, "proof-changed" | "receipt-required")
                 && receipt.is_none()
                 && trust.prior_baseline.is_some()))
             && forced
@@ -1112,9 +1200,25 @@ fn route(
     }
 
     // Resolve Door callee dependencies before starting any local Door caller:
-    // if a declared callee is routed to the Interpreter (e.g. stale outside CI),
-    // demote the caller rather than failing at runtime with `door-invoke-denied`
-    // and recording a spurious contract failure against the unchanged caller.
+    // 1. A declared `invokes` callee with no target binding at all must block before
+    //    starting the caller (otherwise it fails at runtime and poisons the caller's receipt).
+    // 2. If a declared callee is routed to the Interpreter (e.g. stale outside CI),
+    //    demote the caller rather than failing at runtime with `door-invoke-denied`.
+    if !hosted_selector {
+        for owner in local.keys() {
+            if let Some(t) = targets
+                .get(owner)
+                .filter(|t| t["kind"].as_str() == Some("door"))
+            {
+                if target_invokes(t)
+                    .iter()
+                    .any(|(callee, _)| !targets.contains_key(callee))
+                {
+                    return Err(io::Error::other("missing-binding"));
+                }
+            }
+        }
+    }
     loop {
         let demote: Vec<String> = local
             .keys()
@@ -1201,6 +1305,23 @@ fn route(
     if local.is_empty() {
         for (owner, reason) in &hosted_reasons {
             eprintln!("{owner}: Interpreter ({reason})");
+        }
+        // Under `pdd test --jit`, returning `Ok(None)` would fall through to the legacy
+        // Client JIT executor (`dispatch_jit` -> `run_jit`), which could compile or run
+        // local artifacts for a stale or unapproved unit. Run the Interpreter directly.
+        if test && has("--jit") && !hosted_only_tests.is_empty() {
+            let mut base = super::build_test_check_options(plan);
+            base.affected = false;
+            let ext = pdd_runtime::CheckOptionsExt {
+                base,
+                ..Default::default()
+            };
+            return Ok(Some(pdd_runtime::run_check_ext(
+                opts.cwd,
+                &hosted_only_tests,
+                &ext,
+                opts.env,
+            )));
         }
         return Ok(None);
     }
@@ -1496,6 +1617,7 @@ fn route(
                 let step = match pool.run_step(invocation, comparison_only) {
                     Ok(step) => step,
                     Err(err) => {
+                        let safe_msg = redact_str_secrets(&err.to_string(), &local_secret_values);
                         if req.json {
                             println!(
                                 "{}",
@@ -1503,36 +1625,43 @@ fn route(
                                     "ok": false,
                                     "error": {
                                         "code": "local_door_error",
-                                        "message": err.to_string(),
+                                        "message": safe_msg,
                                     },
                                     "engine": "local code",
                                     "prompt_proven": false,
                                 })
                             );
                         } else {
-                            eprintln!("error: {err}");
+                            eprintln!("error: {safe_msg}");
                         }
                         return Ok(Some(1));
                     }
                 };
                 if let Some(door_err) = step.error {
+                    let mut err_val = json!(door_err);
+                    redact_json_secrets(&mut err_val, &local_secret_values);
                     if req.json {
                         println!(
                             "{}",
                             json!({
                                 "ok": false,
-                                "error": door_err,
+                                "error": err_val,
                                 "engine": "local code",
                                 "prompt_proven": false,
                                 "transaction": step.transaction,
                             })
                         );
                     } else {
-                        eprintln!("error: {}", door_err.code);
+                        let code = err_val
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("door-error");
+                        eprintln!("error: {code}");
                     }
                     return Ok(Some(1));
                 }
-                let result_val = step.result.unwrap_or(Value::Null);
+                let mut result_val = step.result.unwrap_or(Value::Null);
+                redact_json_secrets(&mut result_val, &local_secret_values);
                 if req.json {
                     println!(
                         "{}",
@@ -1558,14 +1687,6 @@ fn route(
         return Ok(Some(code));
     }
     if !hosted_only_tests.is_empty() {
-        for (owner, reason) in &hosted_reasons {
-            if !executed_hosted.contains(owner) {
-                eprintln!("{owner}: Interpreter ({reason})");
-            }
-        }
-        for path in &hosted_only_tests {
-            eprintln!("{path}: Interpreter");
-        }
         if single_request && hosted_requests_sent >= 1 {
             eprintln!("blocked: single-request-exceeded");
             return Ok(Some(1));
@@ -1589,22 +1710,51 @@ fn route(
             let hosted_json: Option<Value> = captured
                 .as_deref()
                 .and_then(|raw| serde_json::from_str(raw.trim()).ok());
-            summary.hosted_turns += hosted_only_tests.len() as u64;
-            let batch_calls = hosted_json.as_ref().and_then(|v| {
-                v.get("ai_calls")
-                    .and_then(Value::as_u64)
-                    .or_else(|| v.pointer("/usage/calls").and_then(Value::as_u64))
-                    .or_else(|| v.pointer("/usage/ai_calls").and_then(Value::as_u64))
-            });
-            match (summary.hosted_ai_calls, batch_calls) {
-                (Some(prev), Some(n)) => summary.hosted_ai_calls = Some(prev + n),
-                (_, None) => summary.hosted_ai_calls = None,
-                (None, _) => {}
+            let completed_hosted_turns = match &hosted_json {
+                Some(v) => v
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .map(|rows| rows.len() as u64)
+                    .unwrap_or_else(|| {
+                        if code == 0 {
+                            hosted_only_tests.len() as u64
+                        } else {
+                            0
+                        }
+                    }),
+                None => 0,
+            };
+            if completed_hosted_turns > 0 {
+                for (owner, reason) in &hosted_reasons {
+                    if !executed_hosted.contains(owner) {
+                        eprintln!("{owner}: Interpreter ({reason})");
+                    }
+                }
+                for path in &hosted_only_tests {
+                    eprintln!("{path}: Interpreter");
+                }
+                summary.hosted_turns += completed_hosted_turns;
+                let batch_calls = hosted_json.as_ref().and_then(|v| {
+                    v.get("ai_calls")
+                        .and_then(Value::as_u64)
+                        .or_else(|| v.pointer("/usage/calls").and_then(Value::as_u64))
+                        .or_else(|| v.pointer("/usage/ai_calls").and_then(Value::as_u64))
+                });
+                match (summary.hosted_ai_calls, batch_calls) {
+                    (Some(prev), Some(n)) => summary.hosted_ai_calls = Some(prev + n),
+                    (_, None) => summary.hosted_ai_calls = None,
+                    (None, _) => {}
+                }
             }
+            let engine = if summary.hosted_turns > 0 {
+                "mixed"
+            } else {
+                "local code"
+            };
             println!(
                 "{}",
                 json!({
-                    "engine": "mixed",
+                    "engine": engine,
                     "accounting": summarize_session_accounting(
                         summary.local_turns,
                         summary.hosted_turns,
@@ -1617,6 +1767,14 @@ fn route(
                 })
             );
             return Ok(Some(code));
+        }
+        for (owner, reason) in &hosted_reasons {
+            if !executed_hosted.contains(owner) {
+                eprintln!("{owner}: Interpreter ({reason})");
+            }
+        }
+        for path in &hosted_only_tests {
+            eprintln!("{path}: Interpreter");
         }
         return Ok(Some(pdd_runtime::run_check_ext(
             opts.cwd,

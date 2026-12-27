@@ -13,7 +13,7 @@ use pdd_core::discovery::{
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    io::{self, BufRead, Write},
+    io::{self, Write},
     net::TcpListener,
     process::{Command, Stdio},
     thread,
@@ -109,57 +109,7 @@ fn launch_browser(url: &str, env: Option<&BTreeMap<String, String>>) -> io::Resu
 }
 
 pub fn relay_mcp(host: Executor) -> io::Result<i32> {
-    let mut client = host.mcp()?;
-    let stdin = io::stdin();
-    let mut lines = stdin.lock().lines();
-    while let Some(line) = lines.next() {
-        let frame: Value = serde_json::from_str(&line?)?;
-        if frame["jsonrpc"] != "2.0" {
-            return Err(error("invalid-json-rpc"));
-        }
-        if let Some(method) = frame["method"].as_str() {
-            if let Some(id) = frame.get("id") {
-                let mut reply = client.request_with_events(
-                    method,
-                    frame["params"].clone(),
-                    |event, send_back| {
-                        println!("{event}");
-                        io::stdout().flush()?;
-                        // If the server sent a JSON-RPC request expecting a client response,
-                        // read from stdin immediately and forward the response back so neither
-                        // side deadlocks waiting for the other.
-                        if let Some(req_id) = event.get("id") {
-                            for next_line in lines.by_ref() {
-                                let resp: Value = serde_json::from_str(&next_line?)?;
-                                if resp["jsonrpc"] != "2.0" {
-                                    return Err(error("invalid-json-rpc"));
-                                }
-                                let is_matching_reply = resp.get("id") == Some(req_id)
-                                    && (resp.get("result").is_some() ^ resp.get("error").is_some());
-                                send_back(resp)?;
-                                if is_matching_reply {
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(())
-                    },
-                )?;
-                reply["id"] = id.clone();
-                println!("{reply}");
-                io::stdout().flush()?;
-            } else {
-                client.notify(method, frame["params"].clone())?
-            }
-        } else if frame.get("id").is_some()
-            && (frame.get("result").is_some() ^ frame.get("error").is_some())
-        {
-            client.send_raw(frame)?;
-        } else {
-            return Err(error("invalid-json-rpc"));
-        }
-    }
-    Ok(0)
+    host.mcp()?.relay()
 }
 
 pub fn target_invokes(target: &Value) -> Vec<(String, String)> {
@@ -435,7 +385,7 @@ impl Session {
         input: Value,
         has_expected_error: bool,
         expected_world_revision: u64,
-        mut observed: impl FnMut(),
+        mut observed: impl FnMut(&str),
     ) -> io::Result<StepOutput> {
         match self {
             Self::Cli(host) => {
@@ -446,7 +396,7 @@ impl Session {
                     Some(v) => v.as_str().ok_or_else(|| error("invalid-stdin"))?,
                 };
                 let out = host.cli(&args, stdin.as_bytes())?;
-                observed();
+                observed(owner);
                 let val = json!({
                     "stdout": String::from_utf8_lossy(&out.stdout),
                     "stderr": String::from_utf8_lossy(&out.stderr),
@@ -472,7 +422,10 @@ impl Session {
                     false,
                     expected_world_revision,
                 )?;
-                observed();
+                observed(owner);
+                for (callee, _) in &step.invoked {
+                    observed(callee);
+                }
                 let error_exact = step
                     .error
                     .as_ref()
@@ -490,7 +443,7 @@ impl Session {
             }
             Self::Mcp(client) => {
                 let reply = client.request("tools/call", json!({"name":op,"arguments":input}))?;
-                observed();
+                observed(owner);
                 if reply.get("error").is_some() || reply["result"]["isError"] == true {
                     if has_expected_error {
                         return Ok(StepOutput {
@@ -521,7 +474,7 @@ impl Session {
             Self::Http(server) => {
                 if has_expected_error {
                     let (status, body) = server.request_raw(&format!("/{op}"), Some(&input))?;
-                    observed();
+                    observed(owner);
                     if status >= 400 {
                         return Ok(StepOutput {
                             result: None,
@@ -544,7 +497,7 @@ impl Session {
                     });
                 }
                 let val = server.request(&format!("/{op}"), Some(&input))?;
-                observed();
+                observed(owner);
                 Ok(StepOutput {
                     result: Some(ExactValue::from_serde(&val)),
                     error: None,
@@ -857,7 +810,7 @@ pub fn run_stories_with_hosted(
                     input.to_serde(),
                     has_expected_error,
                     world_revision,
-                    || observed_local(owner),
+                    |p| observed_local(p),
                 ) {
                     Ok(out) => out,
                     Err(err) => {
@@ -960,6 +913,14 @@ pub fn run_stories_with_hosted(
             if hosted_mutated_world {
                 door_needs_world_sync = true;
             }
+            // Always grade world checks against the post-transition authoritative
+            // `session_world` so a rolled-back `DomainError` cannot pass against
+            // rejected `next_world` mutations.
+            let authoritative_world = if step_out.world_available {
+                Some(ExactValue::from_serde(&session_world))
+            } else {
+                None
+            };
             let grade = grade_step_checks(
                 step,
                 &StepObservation {
@@ -967,7 +928,7 @@ pub fn run_stories_with_hosted(
                     error: step_out.error.as_ref(),
                     has_error: step_out.has_error,
                     input: &input,
-                    world: step_out.world.as_ref(),
+                    world: authoritative_world.as_ref(),
                     calls: step_out.calls.as_ref(),
                     world_available: step_out.world_available,
                     calls_available: step_out.calls_available,

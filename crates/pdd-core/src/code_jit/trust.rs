@@ -250,7 +250,9 @@ impl Workspace {
                 commands: self.commands.clone(),
                 approved: approve,
                 generation: old.map_or(1, |g| g.generation + 1),
-                verified_stems: BTreeSet::new(),
+                // Preserve prior verified stems across command changes so a deleted
+                // receipt cannot be disguised as a clean first run by editing pdd.json.
+                verified_stems: old.map_or_else(BTreeSet::new, |g| g.verified_stems.clone()),
             }
         } else {
             let mut g = old.unwrap().clone();
@@ -271,8 +273,36 @@ impl Workspace {
         self.binding(stem)?;
         let _lock = self.lock()?;
         let (grant, ask) = self.grant(false)?;
+        self.evaluate_trust(stem, now, &grant, ask)
+    }
+
+    /// Inspect stored receipt, prior baseline, lost-baseline evidence, and reverse-sync
+    /// history for a unit even when it has no executable local binding (e.g. `interpret_only`),
+    /// so higher-priority guards (`failed-contract`, `conflict`, `unknown`, `ci-stale`) cannot
+    /// be bypassed by toggling `"interpret_only": true`.
+    pub fn inspect_stored_trust(&self, stem: &str, now: &Snapshot) -> io::Result<Trust> {
+        let _lock = self.lock()?;
+        let path = self.dir.join("trust.json");
+        let grants: Grants = load(&path)?.unwrap_or_default();
+        let grant = grants.get(&self.id).cloned().unwrap_or(Grant {
+            commands: self.commands.clone(),
+            approved: false,
+            generation: 1,
+            verified_stems: BTreeSet::new(),
+        });
+        self.evaluate_trust(stem, now, &grant, false)
+    }
+
+    fn evaluate_trust(
+        &self,
+        stem: &str,
+        now: &Snapshot,
+        grant: &Grant,
+        ask: bool,
+    ) -> io::Result<Trust> {
         let stored_record =
             load::<Record>(&self.path(stem))?.filter(|r| r.workspace == self.id && r.stem == stem);
+        let has_any_record = stored_record.is_some();
         let prior_baseline = stored_record.as_ref().and_then(|r| {
             if r.passed {
                 Some(r.baseline.clone())
@@ -280,6 +310,18 @@ impl Workspace {
                 r.prior_passed_baseline.clone()
             }
         });
+        let history = self.history(stem)?;
+        let lost_baseline =
+            !has_any_record && history.is_none() && grant.verified_stems.contains(stem);
+        if lost_baseline {
+            return Ok(Trust {
+                ask: false,
+                route: Route::Blocked,
+                receipt: None,
+                prior_baseline,
+                lost_baseline: true,
+            });
+        }
         if !grant.approved {
             return Ok(Trust {
                 ask,
@@ -289,7 +331,6 @@ impl Workspace {
                 lost_baseline: false,
             });
         }
-        let history = self.history(stem)?;
         if let Some(h) = &history {
             if matches!(h.phase, Phase::Blocked | Phase::Conflict | Phase::Held)
                 || matches!(
@@ -313,12 +354,10 @@ impl Workspace {
                     && r.generation == grant.generation
             })
             .map(Receipt);
-        let lost_baseline =
-            receipt.is_none() && history.is_none() && grant.verified_stems.contains(stem);
         let ready = receipt.as_ref().is_some_and(|r| r.matches(now)) && now.current(&self.root);
         Ok(Trust {
             ask: false,
-            route: if lost_baseline || receipt.as_ref().is_some_and(|r| r.failed(now)) {
+            route: if receipt.as_ref().is_some_and(|r| r.failed(now)) {
                 Route::Blocked
             } else if ready {
                 Route::Local
@@ -327,7 +366,7 @@ impl Workspace {
             },
             receipt,
             prior_baseline,
-            lost_baseline,
+            lost_baseline: false,
         })
     }
     /// Host callback after a passing build or local Stories, never a development turn.

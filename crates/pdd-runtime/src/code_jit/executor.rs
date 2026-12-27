@@ -1519,4 +1519,115 @@ impl Mcp {
         }
         Err(error("invalid-json-rpc"))
     }
+    /// Full-duplex JSON-RPC 2.0 relay between parent stdio and the local MCP server.
+    /// Supports concurrent/out-of-order client requests, server->client requests, and
+    /// server notifications without deadlocking while supervising workspace freshness.
+    pub fn relay(mut self) -> io::Result<i32> {
+        use std::io::BufRead;
+        let is_valid_frame = |frame: &Value| -> bool {
+            if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                return false;
+            }
+            if frame.get("method").and_then(Value::as_str).is_some() {
+                true
+            } else {
+                frame.get("id").is_some()
+                    && (frame.get("result").is_some() ^ frame.get("error").is_some())
+            }
+        };
+        let (stdin_tx, stdin_rx) = mpsc::channel::<io::Result<String>>();
+        thread::spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                if stdin_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut pending_ids: Vec<Value> = Vec::new();
+        let mut stdin_eof = false;
+        let mut eof_deadline: Option<Instant> = None;
+        loop {
+            self.wire.host.check()?;
+            let mut progressed = false;
+
+            if !stdin_eof {
+                loop {
+                    match stdin_rx.try_recv() {
+                        Ok(Ok(line)) => {
+                            progressed = true;
+                            let frame: Value = serde_json::from_str(&line)?;
+                            if !is_valid_frame(&frame) {
+                                return Err(error("invalid-json-rpc"));
+                            }
+                            if frame.get("method").and_then(Value::as_str).is_some() {
+                                if let Some(id) = frame.get("id") {
+                                    pending_ids.push(id.clone());
+                                }
+                            }
+                            self.wire.send(frame)?;
+                        }
+                        Ok(Err(e)) => return Err(e),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            stdin_eof = true;
+                            if pending_ids.is_empty() {
+                                return Ok(0);
+                            }
+                            eof_deadline = Some(Instant::now() + self.wire.timeout());
+                            break;
+                        }
+                    }
+                }
+            }
+
+            loop {
+                let recv = match self.wire.lines.as_ref() {
+                    Some(rx) => rx.try_recv(),
+                    None => Err(mpsc::TryRecvError::Disconnected),
+                };
+                match recv {
+                    Ok(Ok(frame)) => {
+                        progressed = true;
+                        if !is_valid_frame(&frame) {
+                            return Err(error("invalid-json-rpc"));
+                        }
+                        if frame.get("method").is_none() {
+                            if let Some(id) = frame.get("id") {
+                                if let Some(pos) = pending_ids.iter().position(|p| p == id) {
+                                    pending_ids.remove(pos);
+                                }
+                            }
+                        }
+                        println!("{frame}");
+                        io::stdout().flush()?;
+                        if stdin_eof && pending_ids.is_empty() {
+                            return Ok(0);
+                        }
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if !pending_ids.is_empty() {
+                            return Err(error("door-invalid-frame"));
+                        }
+                        return Ok(0);
+                    }
+                }
+            }
+
+            if stdin_eof {
+                if pending_ids.is_empty() {
+                    return Ok(0);
+                }
+                if eof_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(self.wire.abort_on_timeout());
+                }
+            }
+
+            if !progressed {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 }

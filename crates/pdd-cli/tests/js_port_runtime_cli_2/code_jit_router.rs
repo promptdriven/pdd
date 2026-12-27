@@ -4094,3 +4094,537 @@ if (process.argv[2] === 'call') {{
         );
     }
 }
+
+#[test]
+fn round5_command_change_lost_baseline_interpret_only_guards_missing_callee_secret_redaction_rollback_grading_and_nested_labels(
+) {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+
+    let caller = "prompts/caller.prompt.md";
+    let callee = "prompts/callee.prompt.md";
+    let hosted = "prompts/hosted.prompt.md";
+    fs::write(repo.join(caller), "# Caller v1\n").unwrap();
+    fs::write(repo.join(callee), "# Callee v1\n").unwrap();
+    fs::write(repo.join(hosted), "# Hosted\n").unwrap();
+    fs::write(
+        repo.join("caller.py"),
+        format!(
+            r#"# Prompt: prompts/caller.prompt.md
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "leak_err":
+        sec = os.environ.get("SECRET_TEST_KEY", "")
+        print(json.dumps({{"id": i, "error": {{"code": "bad_req", "declared": True, "message": "oops " + sec, "details": {{"k": sec}}}}}}), flush=True)
+        continue
+    print(json.dumps({{"id": i, "invoke": {{"prompt": {callee}, "op": "double", "input": {{"n": req["call"]["input"]["n"]}}}}}}), flush=True)
+    nested = json.loads(next(sys.stdin))
+    print(json.dumps({{"id": i, "result": {{"total": nested["invoke_result"]["val"]}}}}), flush=True)
+"#,
+            callee = serde_json::to_string(callee).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("callee.py"),
+        r#"# Prompt: prompts/callee.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": req["id"], "result": {"val": req["call"]["input"]["n"] * 2}}), flush=True)
+"#,
+    )
+    .unwrap();
+    let write_cfg = |include_callee: bool, callee_interpret_only: bool, extra_env: Option<&str>| {
+        let mut envs = vec!["SECRET_TEST_KEY"];
+        if let Some(e) = extra_env {
+            envs.push(e);
+        }
+        let mut targets = serde_json::Map::new();
+        targets.insert(
+            caller.into(),
+            json!({
+                "kind": "door",
+                "start": ["python3", "-u", "caller.py"],
+                "env": envs,
+                "errors": ["bad_req"],
+                "invokes": [[callee, "double"]]
+            }),
+        );
+        if include_callee {
+            let mut c = json!({
+                "kind": "door",
+                "start": ["python3", "-u", "callee.py"]
+            });
+            if callee_interpret_only {
+                c["interpret_only"] = json!(true);
+            }
+            targets.insert(callee.into(), c);
+        }
+        fs::write(
+            repo.join("pdd.json"),
+            json!({"code": {"targets": targets}}).to_string(),
+        )
+        .unwrap();
+    };
+    write_cfg(true, false, None);
+
+    fs::write(
+        repo.join("user_stories/caller.md"),
+        "# Caller\n\n## Acceptance criteria\n\n1. **c1** Doubles.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/caller.json"),
+        json!({"entry_path": caller, "steps": [{"id": "s1", "op": "run", "input": {"n": 4}, "checks": {"c1": [["result", "/total", "=", 8]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/callee.md"),
+        "# Callee\n\n## Acceptance criteria\n\n1. **c1** Doubles.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/callee.json"),
+        json!({"entry_path": callee, "steps": [{"id": "s1", "op": "double", "input": {"n": 4}, "checks": {"c1": [["result", "/val", "=", 8]]}}]}).to_string(),
+    )
+    .unwrap();
+
+    let runner = home.path().join("r5_runner.mjs");
+    fs::write(
+        &runner,
+        r#"
+import fs from 'node:fs';
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+if (process.argv[2] === 'call' && payload.operation === 'fail_mut') {
+  console.log(JSON.stringify({
+    ok: false,
+    error: { code: 'rejected', message: 'nope' },
+    next_world: { mutated: true },
+    base_world_revision: payload.expected_world_revision,
+    world_revision: payload.expected_world_revision,
+    usage: { calls: 1 }
+  }));
+  process.exit(1);
+}
+console.log(JSON.stringify({ exit_code: 0, rows: [] }));
+"#,
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("SECRET_TEST_KEY", "top-secret-xyz")
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let warm = run(&["test", "--approve-workspace", "caller", "callee"]);
+    passed(&warm);
+
+    // 1. R4 P2 #2: Nested Door execution prints BOTH caller and callee labels!
+    let nested_labels = run(&["test", "caller"]);
+    passed(&nested_labels);
+    let nl_err = stderr(&nested_labels);
+    assert!(
+        nl_err.contains("prompts/caller.prompt.md: local code")
+            && nl_err.contains("prompts/callee.prompt.md: local code"),
+        "nested callee label missing: {nl_err}"
+    );
+
+    // 2. R4 P1 #8: Local Door JSON error redacts allowlisted `SECRET_TEST_KEY` value!
+    let leak = run(&["door", "check", caller, "--call", "leak_err", "--json"]);
+    assert_eq!(leak.status.code(), Some(1));
+    let leak_out = String::from_utf8_lossy(&leak.stdout);
+    assert!(
+        !leak_out.contains("top-secret-xyz") && leak_out.contains("[REDACTED]"),
+        "secret leaked in Door JSON: {leak_out}"
+    );
+
+    // 3. R4 P1 #6: Hosted DomainError with mutated `next_world` rolls back; checking `/mutated == true` MUST fail!
+    fs::write(
+        repo.join("user_stories/rollback_check.md"),
+        "# Rollback\n\n## Acceptance criteria\n\n1. **c1** Initial.\n2. **c2** Error does not commit world.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/rollback_check.json"),
+        json!({
+            "entry_path": callee,
+            "steps": [
+                {"id": "s1", "entry_path": callee, "op": "double", "input": {"n": 2}, "checks": {"c1": [["result", "/val", "=", 4]]}},
+                {"id": "s2", "entry_path": hosted, "op": "fail_mut", "input": {}, "expected_error": "rejected", "checks": {"c2": [["error", "/code", "=", "rejected"], ["world", "/mutated", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rb = run(&["test", "rollback_check"]);
+    assert_eq!(
+        rb.status.code(),
+        Some(1),
+        "rolled-back domain_error world mutation must NOT pass check: {}\n{}",
+        String::from_utf8_lossy(&rb.stdout),
+        stderr(&rb)
+    );
+
+    // 4. R4 P1 #7: Removing callee binding while caller declares `invokes` blocks BEFORE starting caller!
+    write_cfg(false, false, None);
+    let missing_callee = run(&["test", "--approve-workspace", "caller"]);
+    assert_eq!(
+        missing_callee.status.code(),
+        Some(1),
+        "{}",
+        stderr(&missing_callee)
+    );
+    assert!(
+        stderr(&missing_callee).contains("missing-binding"),
+        "{}",
+        stderr(&missing_callee)
+    );
+    write_cfg(true, false, None);
+    passed(&run(&["test", "--approve-workspace", "caller"]));
+
+    // 5. R4 P1 #2: Edit callee prompt + code AND toggle `"interpret_only": true` ->
+    //    `pdd test --ci --no-jit callee` MUST STILL block `conflict`!
+    fs::write(repo.join(callee), "# Callee v2\n").unwrap();
+    let callee_src = fs::read_to_string(repo.join("callee.py")).unwrap();
+    fs::write(repo.join("callee.py"), format!("{callee_src}\n# edit\n")).unwrap();
+    write_cfg(true, true, None);
+    let io_conflict = run(&["test", "--ci", "--no-jit", "callee"]);
+    assert_eq!(
+        io_conflict.status.code(),
+        Some(1),
+        "{}",
+        stderr(&io_conflict)
+    );
+    assert!(
+        stderr(&io_conflict).contains("conflict"),
+        "interpret_only must not bypass conflict: {}",
+        stderr(&io_conflict)
+    );
+
+    // 6. R4 P1 #1: Delete caller's receipt, edit caller prompt+code AND change `env` ->
+    //    `pdd test --approve-workspace caller` MUST STILL block `unknown` (lost baseline)!
+    write_cfg(true, false, None);
+    let state_receipts = home.path().join(".local/state/pdd/code-jit/receipts");
+    let mac_receipts = home
+        .path()
+        .join("Library/Application Support/pdd/code-jit/receipts");
+    for dir in [&state_receipts, &mac_receipts] {
+        if dir.exists() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let _ = fs::remove_file(entry.unwrap().path());
+            }
+        }
+    }
+    fs::write(repo.join(caller), "# Caller v2\n").unwrap();
+    let caller_src = fs::read_to_string(repo.join("caller.py")).unwrap();
+    fs::write(repo.join("caller.py"), format!("{caller_src}\n# edit\n")).unwrap();
+    write_cfg(true, false, Some("LANG"));
+    let lost = run(&["test", "--approve-workspace", "caller"]);
+    assert_eq!(lost.status.code(), Some(1), "{}", stderr(&lost));
+    assert!(
+        stderr(&lost).contains("unknown"),
+        "command change must not erase lost-baseline evidence: {}",
+        stderr(&lost)
+    );
+}
+
+#[test]
+fn round5_jit_flag_stale_uses_interpreter_mixed_json_unavailable_runner_and_concurrent_mcp_relay() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+
+    let local_p = "prompts/local_door.prompt.md";
+    let hosted_p = "prompts/hosted_only.prompt.md";
+    let mcp_p = "prompts/mcp_tool.prompt.md";
+    fs::write(repo.join(local_p), "# Local Door v1\n").unwrap();
+    fs::write(repo.join(hosted_p), "# Hosted Only\n").unwrap();
+    fs::write(repo.join(mcp_p), "# MCP Tool\n").unwrap();
+
+    fs::write(
+        repo.join("local_door.py"),
+        r#"# Prompt: prompts/local_door.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": req["id"], "result": {"ok": True}}), flush=True)
+"#,
+    )
+    .unwrap();
+    // MCP server that sends a server->client request while handling request 1,
+    // receives a concurrent request 2 before the client answers the server request,
+    // replies to request 2 FIRST, then finishes request 1 once the client answers!
+    fs::write(
+        repo.join("mcp_srv.py"),
+        r#"import json, sys
+req1 = json.loads(next(sys.stdin))
+# Ask the client something while req1 is in flight
+print(json.dumps({"jsonrpc": "2.0", "id": "srv-ask", "method": "sampling/ask", "params": {}}), flush=True)
+# Receive concurrent req2 before client replies to srv-ask, and answer req2 first!
+req2 = json.loads(next(sys.stdin))
+print(json.dumps({"jsonrpc": "2.0", "id": req2["id"], "result": {"second": True}}), flush=True)
+# Now receive client's reply to srv-ask and finish req1!
+srv_resp = json.loads(next(sys.stdin))
+assert srv_resp["id"] == "srv-ask" and srv_resp["result"]["ok"] is True
+print(json.dumps({"jsonrpc": "2.0", "id": req1["id"], "result": {"first": True}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (local_p): {
+                        "kind": "door",
+                        "start": ["python3", "-u", "local_door.py"]
+                    },
+                    (mcp_p): {
+                        "kind": "mcp",
+                        "start": ["python3", "-u", "mcp_srv.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/local_door.md"),
+        "# Local\n\n## Acceptance criteria\n\n1. **c1** Ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/local_door.json"),
+        json!({"entry_path": local_p, "steps": [{"id": "s1", "op": "ping", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/hosted_only.md"),
+        "# Hosted\n\n## Acceptance criteria\n\n1. **c1** Ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/hosted_only.json"),
+        json!({"entry_path": hosted_p, "steps": [{"id": "s1", "op": "ping", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/mcp_tool.md"),
+        "# MCP\n\n## Acceptance criteria\n\n1. **c1** Ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/mcp_tool.json"),
+        json!({"entry_path": mcp_p, "steps": [{"id": "s1", "op": "noop", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}}]}).to_string(),
+    )
+    .unwrap();
+
+    let runner_log = home.path().join("r5_jit_runner.log");
+    let runner = home.path().join("r5_jit_runner.mjs");
+    fs::write(
+        &runner,
+        format!(
+            r#"
+import fs from 'node:fs';
+fs.appendFileSync({log}, process.argv[2] + '\n');
+console.log(JSON.stringify({{ exit_code: 0, rows: [{{ state: 'passed' }}] }}));
+"#,
+            log = serde_json::to_string(&runner_log.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // Warm local_door (not mcp_tool yet).
+    passed(
+        &Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .args(["test", "--approve-workspace", "local_door"])
+            .output()
+            .unwrap(),
+    );
+
+    // 1. R4 P2 #1: Mixed `--json` with passing local Story + unavailable hosted runner
+    //    must NOT count unstarted hosted Stories in `total_turns` or report `engine: "mixed"`.
+    let bad_runner = home.path().join("does-not-exist-runner.mjs");
+    let unavail = Command::new(BIN)
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", test_path())
+        .envs(mock_lint::HOSTED_TEST_ENV)
+        .env("PDD_RUNTIME_RUNNER_PATH", &bad_runner)
+        .args(["test", "--json", "local_door", "hosted_only"])
+        .output()
+        .unwrap();
+    assert_ne!(unavail.status.code(), Some(0));
+    let unavail_json: serde_json::Value =
+        serde_json::from_slice(&unavail.stdout).expect("json envelope");
+    assert_eq!(unavail_json["engine"], "local code");
+    assert_eq!(unavail_json["accounting"]["total_turns"], 1);
+    assert!(unavail_json["hosted"].is_null());
+
+    // 2. R4 P1 #3: `pdd test --jit` on a stale target runs the hosted Interpreter runner
+    //    directly instead of falling through to Client JIT (`run_jit`)!
+    let _ = fs::remove_file(&runner_log);
+    fs::write(repo.join(local_p), "# Local Door v2 stale\n").unwrap();
+    let jit_stale = Command::new(BIN)
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", test_path())
+        .envs(mock_lint::HOSTED_TEST_ENV)
+        .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+        .args(["test", "--jit", "local_door"])
+        .output()
+        .unwrap();
+    passed(&jit_stale);
+    assert!(
+        stderr(&jit_stale).contains("Interpreter (stale)"),
+        "{}",
+        stderr(&jit_stale)
+    );
+    assert!(
+        runner_log.exists(),
+        "stale --jit target must execute hosted Interpreter runner, not Client JIT"
+    );
+
+    // 3. R4 P2 #3: Concurrent out-of-order MCP relay + server->client request without deadlock!
+    //    Use `pdd mcp` on `mcp_tool` after marking `mcp_tool` unowned/ready via direct dev/ready.
+    fs::write(repo.join(local_p), "# Local Door v1\n").unwrap();
+    // Run `pdd mcp prompts/mcp_tool.prompt.md --dev`? Better: make mcp_tool `unowned: true` so it's immediately local!
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (local_p): {
+                        "kind": "door",
+                        "start": ["python3", "-u", "local_door.py"]
+                    },
+                    (mcp_p): {
+                        "kind": "mcp",
+                        "unowned": true,
+                        "sources": ["mcp_srv.py"],
+                        "start": ["python3", "-u", "mcp_srv.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    passed(
+        &Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .args(["test", "--approve-workspace", "local_door"])
+            .output()
+            .unwrap(),
+    );
+    let mut mcp_child = Command::new(BIN)
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", test_path())
+        .args(["mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = mcp_child.stdin.take().unwrap();
+        // Send req 1, concurrent req 2, and answer to server's `srv-ask` request!
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a"}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"b"}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":"srv-ask","result":{"ok":true}})
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    passed(&mcp_out);
+    assert!(
+        stderr(&mcp_out).contains("local code"),
+        "expected local MCP relay, got stderr: {}",
+        stderr(&mcp_out)
+    );
+    let mcp_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        mcp_lines.len(),
+        3,
+        "expected srv-ask + id 2 + id 1: {mcp_lines:?}"
+    );
+    assert_eq!(mcp_lines[0]["id"], "srv-ask");
+    assert_eq!(mcp_lines[1]["id"], 2);
+    assert_eq!(mcp_lines[1]["result"]["second"], true);
+    assert_eq!(mcp_lines[2]["id"], 1);
+    assert_eq!(mcp_lines[2]["result"]["first"], true);
+}

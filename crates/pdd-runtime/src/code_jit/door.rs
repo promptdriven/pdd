@@ -193,6 +193,7 @@ pub struct DoorPool {
     revision: u64,
     uncertain: bool,
     state: State,
+    extra_world: BTreeMap<String, Value>,
 }
 
 #[derive(Default, Clone)]
@@ -345,6 +346,7 @@ impl DoorPool {
             revision: 0,
             uncertain: false,
             state: State::default(),
+            extra_world: BTreeMap::new(),
         })
     }
 
@@ -470,6 +472,7 @@ impl DoorPool {
             return Err(error("uncertain-effect"));
         }
         let mut staged_state: Option<State> = None;
+        let mut staged_extra: Option<BTreeMap<String, Value>> = None;
         if let Some(Value::Object(map)) = world {
             let mut next = State {
                 next: self.state.next,
@@ -552,13 +555,36 @@ impl DoorPool {
                     snapshots.insert("default".into(), tbl_map);
                 }
             }
+            let mounted_default_tables: BTreeSet<String> = self
+                .ensure_dbs()?
+                .snapshot_tables()?
+                .get("default")
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let mut next_extra = BTreeMap::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "values" | "collections" | "collection_entries" | "tables" | "databases"
+                ) || mounted_default_tables.contains(k)
+                    || next.values.contains_key(k)
+                    || next.collections.contains_key(k)
+                {
+                    continue;
+                }
+                next_extra.insert(k.clone(), v.clone());
+            }
             if !snapshots.is_empty() {
                 self.ensure_dbs()?.apply_table_snapshots(&snapshots)?;
             }
             staged_state = Some(next);
+            staged_extra = Some(next_extra);
         }
         if let Some(next) = staged_state {
             self.state = next;
+        }
+        if let Some(extra) = staged_extra {
+            self.extra_world = extra;
         }
         self.revision = revision;
         Ok(())
@@ -769,6 +795,9 @@ impl DoorPool {
 
     fn world_snapshot(&self, tables: &TableSnapshots) -> Value {
         let mut root = serde_json::Map::new();
+        for (k, v) in &self.extra_world {
+            root.insert(k.clone(), v.clone());
+        }
         let default_tables = tables.get("default").cloned().unwrap_or_default();
         for (table, rows) in &default_tables {
             root.insert(table.clone(), Value::Array(rows.clone()));

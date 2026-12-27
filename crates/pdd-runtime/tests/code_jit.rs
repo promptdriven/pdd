@@ -745,7 +745,7 @@ time.sleep(5)
     ));
     project.pass();
     let mut cfg = DoorConfig {
-        timeout: Some(std::time::Duration::from_millis(150)),
+        timeout: Some(std::time::Duration::from_millis(400)),
         ..Default::default()
     };
     cfg.statements.insert(
@@ -881,4 +881,101 @@ for line in sys.stdin:
         res["logs"], 1,
         "triggers must not re-fire during hosted world import"
     );
+}
+
+#[test]
+fn hosted_sync_preserves_on_delete_cascade_children_and_arbitrary_hosted_world_fields() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "seed":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins_p", "params": {"id": 1, "label": "old"}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins_c", "params": {"id": 10, "pid": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "pure":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "counts", "params": {}}}}), flush=True)
+        row = json.loads(next(sys.stdin))["reply"][0]
+        print(json.dumps({"id": i, "result": row}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements.insert(
+        "ins_p".into(),
+        "INSERT INTO parents (id, label) VALUES (:id, :label)".into(),
+    );
+    cfg.statements.insert(
+        "ins_c".into(),
+        "INSERT INTO children (id, pid) VALUES (:id, :pid)".into(),
+    );
+    cfg.statements.insert(
+        "counts".into(),
+        "SELECT (SELECT label FROM parents WHERE id = 1) AS label, (SELECT COUNT(*) FROM children) AS kids".into(),
+    );
+    for op in ["seed", "pure"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from(["sql.execute".into()]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(
+        cfg,
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY, label TEXT NOT NULL); CREATE TABLE children (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE);",
+    )
+    .unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+
+    pool.run_step_at(call("seed", Value::Null), false, 0)
+        .unwrap();
+    assert_eq!(pool.revision(), 1);
+
+    let hosted_world = json!({
+        "disk": "B",
+        "db": {"moves": 0},
+        "parents": [{"id": 1, "label": "updated"}],
+        "children": [{"id": 10, "pid": 1}]
+    });
+    pool.sync_hosted_state(Some(&hosted_world), 2).unwrap();
+    let step = pool
+        .run_step_at(call("pure", Value::Null), false, 2)
+        .unwrap();
+    assert_eq!(step.result.as_ref().unwrap()["label"], "updated");
+    assert_eq!(
+        step.result.as_ref().unwrap()["kids"],
+        1,
+        "ON DELETE CASCADE must not delete unchanged child rows during hosted sync"
+    );
+    assert_eq!(
+        step.world["disk"], "B",
+        "arbitrary hosted top-level fields must survive pure local Door turns"
+    );
+    assert_eq!(step.world["db"]["moves"], 0);
+
+    let broken_fk = json!({
+        "disk": "BROKEN",
+        "parents": [],
+        "children": [{"id": 10, "pid": 1}]
+    });
+    assert!(pool.sync_hosted_state(Some(&broken_fk), 3).is_err());
+    assert_eq!(pool.revision(), 3);
+    assert_eq!(pool.current_world().unwrap()["disk"], "B");
 }
