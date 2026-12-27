@@ -1038,7 +1038,7 @@ impl Process {
         self.reaped = true;
         Ok(status)
     }
-    fn terminate_until(&mut self, deadline: Instant) {
+    fn kill_process_group_before_reap(&mut self) {
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.terminate();
@@ -1046,8 +1046,7 @@ impl Process {
         if self.reaped {
             return;
         }
-        let Some(child) = self.child.as_mut() else {
-            self.reaped = true;
+        let Some(child) = self.child.as_ref() else {
             return;
         };
         let pid = child.id();
@@ -1060,6 +1059,18 @@ impl Process {
                 }
             }
         }
+    }
+    fn terminate_until(&mut self, deadline: Instant) {
+        self.kill_process_group_before_reap();
+        if self.reaped {
+            return;
+        }
+        let Some(child) = self.child.as_mut() else {
+            self.reaped = true;
+            return;
+        };
+        #[cfg(windows)]
+        let pid = child.id();
         #[cfg(windows)]
         {
             if let Ok(mut killer) = Command::new("taskkill")
@@ -1127,6 +1138,9 @@ impl Http {
             {
                 let mut proc = self.child.lock().map_err(|_| error("http-exited"))?;
                 if proc.has_exited()? {
+                    // Kill any surviving worker processes in the server's process group
+                    // BEFORE reaping the parent leader (while its pgid cannot be recycled).
+                    proc.kill_process_group_before_reap();
                     return Ok(proc.reap_exited()?.code().unwrap_or(1));
                 }
             }
@@ -1545,6 +1559,9 @@ impl Mcp {
             }
         });
         let mut pending_ids: Vec<Value> = Vec::new();
+        let mut pending_writes: std::collections::VecDeque<Vec<u8>> =
+            std::collections::VecDeque::new();
+        let mut write_in_flight = false;
         let mut stdin_eof = false;
         let mut eof_deadline: Option<Instant> = None;
         let mut drain_deadline: Option<Instant> = None;
@@ -1566,15 +1583,22 @@ impl Mcp {
                                     pending_ids.push(id.clone());
                                 }
                             }
-                            self.wire.send(frame)?;
+                            let mut writer = BoundedVecWriter::new(MAX_WIRE_FRAME_BYTES);
+                            serde_json::to_writer(&mut writer, &frame)
+                                .map_err(|_| error("door-invalid-frame"))?;
+                            writer.write_all(b"\n")?;
+                            pending_writes.push_back(writer.buf);
                         }
                         Ok(Err(e)) => return Err(e),
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => {
                             stdin_eof = true;
-                            if pending_ids.is_empty() {
+                            if pending_ids.is_empty()
+                                && pending_writes.is_empty()
+                                && !write_in_flight
+                            {
                                 self.wire.write_tx.take();
-                                drain_deadline = Some(Instant::now() + Duration::from_millis(200));
+                                drain_deadline = Some(Instant::now() + self.wire.timeout());
                             } else {
                                 eof_deadline = Some(Instant::now() + self.wire.timeout());
                             }
@@ -1582,6 +1606,56 @@ impl Mcp {
                         }
                     }
                 }
+            }
+
+            // Pump queued client writes asynchronously so a large outbound request can never
+            // deadlock against a large inbound server reply on bounded OS pipes.
+            if write_in_flight {
+                let ack_res = match self.wire.write_ack.as_ref() {
+                    Some(ack) => ack.try_recv(),
+                    None => Err(mpsc::TryRecvError::Disconnected),
+                };
+                match ack_res {
+                    Ok(Ok(())) => {
+                        write_in_flight = false;
+                        progressed = true;
+                    }
+                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                        self.wire.broken = true;
+                        return Err(error("door-invalid-frame"));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if !write_in_flight {
+                if let Some(bytes) = pending_writes.pop_front() {
+                    let Some(tx) = self.wire.write_tx.as_ref() else {
+                        self.wire.broken = true;
+                        return Err(error("door-invalid-frame"));
+                    };
+                    match tx.try_send(bytes) {
+                        Ok(()) => {
+                            write_in_flight = true;
+                            progressed = true;
+                        }
+                        Err(mpsc::TrySendError::Full(bytes)) => {
+                            pending_writes.push_front(bytes);
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            self.wire.broken = true;
+                            return Err(error("door-invalid-frame"));
+                        }
+                    }
+                }
+            }
+            if stdin_eof
+                && pending_ids.is_empty()
+                && pending_writes.is_empty()
+                && !write_in_flight
+                && drain_deadline.is_none()
+            {
+                self.wire.write_tx.take();
+                drain_deadline = Some(Instant::now() + self.wire.timeout());
             }
 
             loop {
@@ -1604,18 +1678,24 @@ impl Mcp {
                         }
                         println!("{frame}");
                         io::stdout().flush()?;
-                        if stdin_eof && pending_ids.is_empty() && drain_deadline.is_none() {
+                        if stdin_eof
+                            && pending_ids.is_empty()
+                            && pending_writes.is_empty()
+                            && !write_in_flight
+                            && drain_deadline.is_none()
+                        {
                             self.wire.write_tx.take();
-                            drain_deadline = Some(Instant::now() + Duration::from_millis(200));
+                            drain_deadline = Some(Instant::now() + self.wire.timeout());
                         }
                     }
                     Ok(Err(e)) => return Err(e),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        if !pending_ids.is_empty() {
+                        if !pending_ids.is_empty() || !pending_writes.is_empty() || write_in_flight
+                        {
                             return Err(error("door-invalid-frame"));
                         }
-                        let wait_deadline = Instant::now() + Duration::from_millis(200);
+                        let wait_deadline = Instant::now() + self.wire.timeout();
                         while Instant::now() < wait_deadline {
                             if self.wire.process.has_exited().unwrap_or(false) {
                                 break;
@@ -1635,7 +1715,7 @@ impl Mcp {
             }
 
             if stdin_eof {
-                if pending_ids.is_empty() {
+                if pending_ids.is_empty() && pending_writes.is_empty() && !write_in_flight {
                     if !progressed && drain_deadline.is_some_and(|dl| Instant::now() >= dl) {
                         if self.wire.process.has_exited().unwrap_or(false) {
                             let status = self.wire.process.reap_exited()?;

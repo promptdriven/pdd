@@ -1112,6 +1112,7 @@ fn run_check_command(
     receipt: Option<&PayloadTempFile>,
     check_output: Option<(CheckOutput, Option<CheckOutput>)>,
 ) -> i32 {
+    let refusal_slot = check_output.as_ref().map(|(s, _)| s.clone());
     if ext.retry_unresolved.is_some() {
         write_err(RETRY_UNRESOLVED_UNSUPPORTED);
         return 2;
@@ -1360,7 +1361,16 @@ fn run_check_command(
                             report["partial_story"] = json!(!partial_tests.is_empty());
                             report["summary_line"] = json!("Check did not complete.");
                         }
-                        let _ = write_stdout_epipe_safe(&format!("{report}\n"));
+                        let rendered = format!("{report}\n");
+                        if ext.suppress_stdout {
+                            if let Some(slot) = &refusal_slot {
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(rendered);
+                                }
+                            }
+                        } else {
+                            let _ = write_stdout_epipe_safe(&rendered);
+                        }
                     } else {
                         for problem in problems {
                             write_err(&format!(

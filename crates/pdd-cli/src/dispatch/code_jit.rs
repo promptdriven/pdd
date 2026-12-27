@@ -1300,7 +1300,7 @@ fn route(
             return Err(io::Error::other("intent-required"));
         } else if (decision.reason == "unknown-baseline"
             || (matches!(decision.reason, "proof-changed" | "receipt-required")
-                && receipt.is_none()
+                && receipt.is_none_or(|r| !r.passed())
                 && trust.prior_baseline.is_some()))
             && !unit_missing(now)
             && !forced

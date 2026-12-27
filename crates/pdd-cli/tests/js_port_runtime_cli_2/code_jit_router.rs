@@ -5650,3 +5650,396 @@ process.exit(0);
         assert_eq!(env["error"]["message"], json!("forced"));
     }
 }
+
+#[test]
+fn round9_nested_callee_invalidation_story_fix_reverify_single_json_mcp_large_and_affected_json() {
+    use serde_json::Value;
+    use std::process::Stdio;
+    let stdout = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.name", "Test User"])
+            .output()
+            .unwrap(),
+    );
+
+    let caller = "prompts/caller.prompt.md";
+    let callee = "prompts/callee.prompt.md";
+    let hosted = "prompts/hosted.prompt.md";
+    let mcp_p = "prompts/mcp_big.prompt.md";
+    fs::write(repo.join(caller), "# Caller\n").unwrap();
+    fs::write(repo.join(callee), "# Callee\n").unwrap();
+    fs::write(repo.join(hosted), "# Hosted\n").unwrap();
+    fs::write(repo.join(mcp_p), "# MCP Big\n").unwrap();
+
+    fs::write(
+        repo.join("caller.py"),
+        format!(
+            r#"# Prompt: prompts/caller.prompt.md
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "set_disk":
+        print(json.dumps({{"id": i, "port": {{"op": "key-value.set", "args": {{"key": "disk", "value": "A"}}}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({{"id": i, "result": {{"disk": "A"}}}}), flush=True)
+    elif op == "get_disk":
+        print(json.dumps({{"id": i, "port": {{"op": "key-value.get", "args": {{"key": "disk"}}}}}}), flush=True)
+        v = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({{"id": i, "result": {{"disk": v}}}}), flush=True)
+    else:
+        print(json.dumps({{"id": i, "invoke": {{"prompt": {callee}, "op": "double", "input": {{"n": req["call"]["input"]["n"]}}}}}}), flush=True)
+        nested = json.loads(next(sys.stdin))
+        print(json.dumps({{"id": i, "result": {{"total": nested["invoke_result"]["val"]}}}}), flush=True)
+"#,
+            callee = serde_json::to_string(callee).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("callee.py"),
+        r#"# Prompt: prompts/callee.prompt.md
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    n = req["call"]["input"]["n"]
+    if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "crash_callee")) and n == 4:
+        sys.exit(9)
+    print(json.dumps({"id": req["id"], "result": {"val": n * 2}}), flush=True)
+"#,
+    )
+    .unwrap();
+    // MCP server: for request id 1 replies with 256 KiB BEFORE reading request 2 (deadlock test);
+    // for notification-only waits 350ms on EOF then exits 7 (slow shutdown exit status test).
+    fs::write(
+        repo.join("mcp_big.py"),
+        r#"import json, sys, time
+had_id = False
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" in msg:
+        had_id = True
+        pad = "x" * (200 * 1024)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"len": len(pad), "pad": pad}}), flush=True)
+if not had_id:
+    time.sleep(0.35)
+    sys.exit(7)
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("user_stories/caller.md"),
+        "# Caller\n\n## Acceptance criteria\n\n1. **c1** Caller passes.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/caller.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": caller,
+            "steps": [
+                {"id": "s1", "op": "run", "input": {"n": 4}, "checks": {"c1": [["result", "/total", "=", 8]]}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/callee.md"),
+        "# Callee\n\n## Acceptance criteria\n\n1. **c1** Callee passes.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/callee.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": callee,
+            "steps": [
+                {"id": "k1", "op": "double", "input": {"n": 3}, "checks": {"c1": [["result", "/val", "=", 6]]}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Two consecutive hosted turns mutating top-level `disk` then `values.disk`, then local read.
+    fs::write(
+        repo.join("user_stories/seq_hosted.md"),
+        "# Seq Hosted\n\n## Acceptance criteria\n\n1. **s1** Sequential hosted updates reconcile.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/seq_hosted.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": caller,
+            "steps": [
+                {"id": "h0", "entry_path": caller, "op": "set_disk", "input": {}, "checks": {"s1": [["result", "/disk", "=", "A"]]}},
+                {"id": "h1", "entry_path": hosted, "op": "step1", "input": {}, "checks": {"s1": [["result", "/ok", "=", true]]}},
+                {"id": "h2", "entry_path": hosted, "op": "step2", "input": {}, "checks": {"s1": [["result", "/ok", "=", true]]}},
+                {"id": "h3", "entry_path": caller, "op": "get_disk", "input": {}, "checks": {"s1": [["result", "/disk", "=", "C"]]}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Hosted-only Story missing a required acceptance criterion in scenario JSON -> refusal exit 4.
+    fs::write(
+        repo.join("user_stories/hosted_bad.md"),
+        "# Hosted Bad\n\n## Acceptance criteria\n\n1. **req1** First criterion.\n2. **req2** Missing criterion.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/hosted_bad.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": hosted,
+            "steps": [
+                {"id": "b1", "op": "noop", "input": {}, "checks": {"req1": [["result", "/ok", "=", true]]}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("pdd.json"),
+        serde_json::to_string_pretty(&json!({
+            "code": {
+                "targets": {
+                    caller: {
+                        "kind": "door",
+                        "start": ["python3", "-u", "caller.py"],
+                        "actions": ["key-value.set", "key-value.get"],
+                        "invokes": [[callee, "double"]]
+                    },
+                    callee: {
+                        "kind": "door",
+                        "start": ["python3", "-u", "callee.py"]
+                    },
+                    mcp_p: {
+                        "kind": "mcp",
+                        "unowned": true,
+                        "sources": ["mcp_big.py"],
+                        "start": ["python3", "-u", "mcp_big.py"]
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let runner = home.path().join("runner.mjs");
+    fs::write(
+        &runner,
+        r#"
+import fs from 'node:fs';
+const payload = process.env.PDD_RUNTIME_PAYLOAD_FD
+  ? JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD), 'utf8'))
+  : {};
+if (process.argv[2] === 'call' && payload.operation === 'step1') {
+  const w = structuredClone(payload.world || {});
+  w.disk = 'B';
+  console.log(JSON.stringify({ ok: true, result: { ok: true }, next_world: w, base_world_revision: payload.expected_world_revision, world_revision: payload.expected_world_revision + 1 }));
+  process.exit(0);
+}
+if (process.argv[2] === 'call' && payload.operation === 'step2') {
+  const w = structuredClone(payload.world || {});
+  w.values = Object.assign({}, w.values || {}, { disk: 'C' });
+  console.log(JSON.stringify({ ok: true, result: { ok: true }, next_world: w, base_world_revision: payload.expected_world_revision, world_revision: payload.expected_world_revision + 1 }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true, summary: { passed: 1, failed: 0 }, passed: 1, failed: 0 }));
+process.exit(0);
+"#,
+    )
+    .unwrap();
+
+    let run = |stdin_data: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(&repo)
+            .args(args)
+            .env("HOME", home.path())
+            .env("PDD_STATE_DIR", home.path().join("state"))
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .env("PDD_RUNTIME_TOKEN", "test-token");
+        if let Some(data) = stdin_data {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(data.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        } else {
+            cmd.stdin(Stdio::null()).output().unwrap()
+        }
+    };
+
+    // 1. R8 P1 #1: Cold approve & verify runs `seq_hosted` (2 sequential hosted KV alias mutations -> local read "C").
+    passed(&run(None, &["test", "--approve-workspace", "caller"]));
+
+    // 2. R8 P1 #6: Mixed local (`caller`) + hosted refusal (`hosted_bad`) with `--json` prints EXACTLY ONE JSON document!
+    let mixed_refusal = run(None, &["test", "--json", "caller", "hosted_bad"]);
+    assert_eq!(mixed_refusal.status.code(), Some(4));
+    let out_str = stdout(&mixed_refusal);
+    let parsed_one: Value = serde_json::from_str(out_str.trim()).unwrap_or_else(|e| {
+        panic!("expected single valid JSON document on stdout, got:\n{out_str}\nerr: {e}")
+    });
+    assert_eq!(parsed_one["hosted"]["exit_code"], json!(4));
+
+    // 3. R8 P1 #4: Nested callee crash during `caller` run invalidates `callee`'s receipt too!
+    fs::write(repo.join("crash_callee"), "1").unwrap();
+    let crashed = run(None, &["test", "caller"]);
+    assert_eq!(crashed.status.code(), Some(1));
+    let direct_callee = run(None, &["--call", "double", "--input", r#"{"n":3}"#, callee]);
+    assert_eq!(
+        direct_callee.status.code(),
+        Some(1),
+        "crashing nested callee must invalidate callee receipt: {}",
+        stderr(&direct_callee)
+    );
+    assert!(
+        stderr(&direct_callee).contains("failed-contract"),
+        "expected failed-contract on direct callee call: {}",
+        stderr(&direct_callee)
+    );
+
+    // 4. R8 P1 #5: Removing failure marker AND fixing Story input/expected allows cold re-verification!
+    fs::remove_file(repo.join("crash_callee")).unwrap();
+    fs::write(
+        repo.join("tests/callee.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": callee,
+            "steps": [
+                {"id": "k1", "op": "double", "input": {"n": 5}, "checks": {"c1": [["result", "/val", "=", 10]]}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    passed(&run(None, &["test", "--approve-workspace", "callee"]));
+
+    // 5. R8 P1 #7 & #8: MCP relay handles two back-to-back 256 KiB requests without deadlock
+    // AND waits for slow-flush server exit code 7 on notification-only stdin EOF.
+    let big_pad = "y".repeat(200 * 1024);
+    let two_big = format!(
+        "{}\n{}\n",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "echo", "params": {"p": big_pad}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "echo", "params": {"p": big_pad}})
+    );
+    let mcp_big = run(Some(&two_big), &["mcp"]);
+    passed(&mcp_big);
+    let mcp_big_out = stdout(&mcp_big);
+    let big_lines: Vec<&str> = mcp_big_out.lines().collect();
+    assert_eq!(big_lines.len(), 2, "expected 2 large MCP replies");
+    let slow_exit = run(
+        Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"),
+        &["mcp"],
+    );
+    assert_eq!(
+        slow_exit.status.code(),
+        Some(7),
+        "expected slow-flushing MCP server exit code 7, stderr={}",
+        stderr(&slow_exit)
+    );
+
+    // 6. R8 P2 #1: Legacy-only repo with `--target code --affected --base HEAD --no-jit --json` emits JSON envelope.
+    let legacy = home.path().join("legacy_aff");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(legacy.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&legacy)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&legacy)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&legacy)
+            .args(["config", "user.name", "Test User"])
+            .output()
+            .unwrap(),
+    );
+    fs::write(legacy.join("prompts/app.prompt.md"), "# App\n").unwrap();
+    fs::write(
+        legacy.join("pdd.json"),
+        r#"{"code":{"commands":{"prompts/app.prompt.md":"true"}}}"#,
+    )
+    .unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&legacy)
+            .args(["add", "."])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&legacy)
+            .args(["commit", "-qm", "init"])
+            .output()
+            .unwrap(),
+    );
+    let aff_out = Command::new(BIN)
+        .current_dir(&legacy)
+        .args([
+            "test",
+            "--target",
+            "code",
+            "--affected",
+            "--base",
+            "HEAD",
+            "--no-jit",
+            "--json",
+        ])
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", home.path().join("legacy-aff-state"))
+        .output()
+        .unwrap();
+    assert_eq!(aff_out.status.code(), Some(1));
+    let aff_env: Value = serde_json::from_str(stdout(&aff_out).trim()).unwrap();
+    assert_eq!(aff_env["ok"], json!(false));
+    assert_eq!(aff_env["engine"], json!("blocked"));
+    assert_eq!(aff_env["error"]["message"], json!("forced"));
+}

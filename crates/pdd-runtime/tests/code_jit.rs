@@ -1261,3 +1261,95 @@ for line in sys.stdin:
     let final_world = pool.current_world().unwrap();
     assert_eq!(final_world["collections"]["bag"], json!([{"v": 2}]));
 }
+
+#[test]
+fn round9_collection_append_order_and_main_table_temp_shadow() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "append":
+        print(json.dumps({"id": i, "port": {"op": "collection.append", "args": {"collection": "bag", "value": req["call"]["input"]["v"]}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "collection.list", "args": {"collection": "bag"}}}), flush=True)
+        items = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"items": items}}), flush=True)
+    elif op == "seed_sql":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "read_main":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "sel", "params": {}}}}), flush=True)
+        rows = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"rows": rows}}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements.insert(
+        "ins".into(),
+        "INSERT INTO main.sqlitefoo (id) VALUES (:id)".into(),
+    );
+    cfg.statements.insert(
+        "sel".into(),
+        "SELECT id FROM main.sqlitefoo ORDER BY id".into(),
+    );
+    for op in ["append", "seed_sql", "read_main"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from([
+                    "collection.append".into(),
+                    "collection.list".into(),
+                    "sql.execute".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+    }
+    // Seed creates both `main.sqlitefoo` AND a shadowing `TEMP TABLE sqlitefoo`.
+    let mut pool = DoorPool::new(
+        cfg,
+        "CREATE TABLE sqlitefoo (id INTEGER PRIMARY KEY); CREATE TEMP TABLE sqlitefoo (id INTEGER PRIMARY KEY); INSERT INTO temp.sqlitefoo (id) VALUES (99);",
+    )
+    .unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+
+    // 1. R8 P1 #2: Local append "A", hosted array append "B", local append "C" -> ["A","B","C"].
+    pool.run_step_at(call("append", json!({"v": "A"})), false, 0)
+        .unwrap();
+    let mut snap = pool.current_world().unwrap();
+    snap["collections"]["bag"] = json!(["A", "B"]);
+    pool.sync_hosted_state(Some(&snap), 2).unwrap();
+    let after_c = pool
+        .run_step_at(call("append", json!({"v": "C"})), false, 2)
+        .unwrap();
+    assert_eq!(
+        after_c.result.as_ref().unwrap()["items"],
+        json!(["A", "B", "C"])
+    );
+
+    // 2. R8 P1 #3: Hosted SQLite sync targets `main.sqlitefoo` even when `temp.sqlitefoo` exists.
+    pool.run_step_at(call("seed_sql", Value::Null), false, 3)
+        .unwrap();
+    let mut snap2 = pool.current_world().unwrap();
+    snap2["sqlitefoo"] = json!([{"id": 2}]);
+    pool.sync_hosted_state(Some(&snap2), 5).unwrap();
+    let rows = pool
+        .run_step_at(call("read_main", Value::Null), false, 5)
+        .unwrap();
+    assert_eq!(rows.result.as_ref().unwrap()["rows"], json!([{"id": 2}]));
+}

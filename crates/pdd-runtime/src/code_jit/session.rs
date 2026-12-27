@@ -823,9 +823,18 @@ pub fn run_stories_with_hosted(
                     Ok(out) => out,
                     Err(err) => {
                         // A transport, MCP tool, or Door failure ran against this local
-                        // binding and must invalidate any warm passing receipt.
+                        // binding and must invalidate any warm passing receipt, including
+                        // any nested Door callees invoked before the failure.
                         observed_local(owner);
                         let _ = failed(owner);
+                        if let Session::Door(pool) = session {
+                            for callee in pool.take_last_failed_invoked() {
+                                if callee != owner {
+                                    observed_local(&callee);
+                                    let _ = failed(&callee);
+                                }
+                            }
+                        }
                         return Err(err);
                     }
                 };
@@ -917,7 +926,16 @@ pub fn run_stories_with_hosted(
             session_world = advance.world;
             world_revision = advance.world_revision;
             if hosted_mutated_world {
-                door_needs_world_sync = true;
+                if let Some(Session::Door(pool)) = door.as_mut() {
+                    pool.sync_hosted_state(
+                        (!session_world.is_null()).then_some(&session_world),
+                        world_revision,
+                    )?;
+                    session_world = pool.current_world()?;
+                    door_needs_world_sync = false;
+                } else {
+                    door_needs_world_sync = true;
+                }
             }
             // Always grade world checks against the post-transition authoritative
             // `session_world` so a rolled-back `DomainError` cannot pass against

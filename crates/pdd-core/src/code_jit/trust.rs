@@ -75,6 +75,9 @@ impl Receipt {
     pub fn origin(&self) -> Origin {
         self.0.origin
     }
+    pub fn passed(&self) -> bool {
+        self.0.passed
+    }
 }
 
 pub fn classify_code_unit_freshness(

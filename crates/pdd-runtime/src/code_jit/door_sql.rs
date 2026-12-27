@@ -1104,7 +1104,7 @@ impl DbPool {
                     let mut all_cols = BTreeSet::new();
                     let mut writable_cols = BTreeSet::new();
                     {
-                        let pragma = format!("PRAGMA table_xinfo(\"{escaped_table}\")");
+                        let pragma = format!("PRAGMA main.table_xinfo(\"{escaped_table}\")");
                         let mut stmt = mounted
                             .conn
                             .prepare(&pragma)
@@ -1127,7 +1127,7 @@ impl DbPool {
                     }
                     mounted
                         .conn
-                        .execute(&format!("DELETE FROM \"{escaped_table}\""), [])
+                        .execute(&format!("DELETE FROM main.\"{escaped_table}\""), [])
                         .map_err(|_| error("door-db-operation-failed"))?;
                     for row_val in row_values {
                         let Some(obj) = row_val.as_object() else {
@@ -1153,7 +1153,7 @@ impl DbPool {
                             .collect::<Vec<_>>()
                             .join(", ");
                         let insert_sql = format!(
-                            "INSERT INTO \"{escaped_table}\" ({col_list}) VALUES ({placeholders})"
+                            "INSERT INTO main.\"{escaped_table}\" ({col_list}) VALUES ({placeholders})"
                         );
                         let mut stmt = mounted
                             .conn

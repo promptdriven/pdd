@@ -194,6 +194,7 @@ pub struct DoorPool {
     uncertain: bool,
     state: State,
     extra_world: BTreeMap<String, Value>,
+    last_failed_invoked: Vec<String>,
 }
 
 #[derive(Default, Clone)]
@@ -347,6 +348,7 @@ impl DoorPool {
             uncertain: false,
             state: State::default(),
             extra_world: BTreeMap::new(),
+            last_failed_invoked: Vec::new(),
         })
     }
 
@@ -448,6 +450,10 @@ impl DoorPool {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn take_last_failed_invoked(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.last_failed_invoked)
     }
 
     pub fn current_world(&mut self) -> io::Result<Value> {
@@ -563,7 +569,8 @@ impl DoorPool {
             }
 
             let map_array_preserving_keys = |items: &[Value],
-                                             cur_map: Option<&BTreeMap<String, Value>>|
+                                             cur_map: Option<&BTreeMap<String, Value>>,
+                                             seq: &mut u64|
              -> BTreeMap<String, Value> {
                 let cur_entries: Vec<(&String, &Value)> =
                     cur_map.map(|m| m.iter().collect()).unwrap_or_default();
@@ -578,23 +585,22 @@ impl DoorPool {
                     {
                         consumed[pos] = true;
                         let existing_key = cur_entries[pos].0.clone();
+                        if let Ok(parsed) = existing_key.parse::<u64>() {
+                            if parsed > *seq {
+                                *seq = parsed;
+                            }
+                        }
                         used_keys.insert(existing_key.clone());
                         assigned[idx] = Some(existing_key);
                     }
                 }
                 let mut out = BTreeMap::new();
-                let mut next_seq: usize = 0;
-                let use_tilde = !cur_entries.is_empty();
                 for (idx, item) in items.iter().enumerate() {
                     let key = match assigned[idx].take() {
                         Some(existing) => existing,
                         None => loop {
-                            let cand = if use_tilde {
-                                format!("~{next_seq:020}")
-                            } else {
-                                format!("{next_seq:020}")
-                            };
-                            next_seq = next_seq.saturating_add(1);
+                            *seq = seq.saturating_add(1);
+                            let cand = format!("{:020}", *seq);
                             if used_keys.insert(cand.clone()) {
                                 break cand;
                             }
@@ -616,7 +622,9 @@ impl DoorPool {
                     ) && !mounted_default_tables.contains(&cname);
                     let chosen = if top_eligible {
                         match map.get(&cname) {
-                            Some(Value::Array(items)) => map_array_preserving_keys(items, cur_map),
+                            Some(Value::Array(items)) => {
+                                map_array_preserving_keys(items, cur_map, &mut next.next)
+                            }
                             Some(Value::Object(obj)) => {
                                 obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
                             }
@@ -655,8 +663,12 @@ impl DoorPool {
                             Some(_) => return Err(error("door-db-operation-failed")),
                         };
                     type ParsedCollection = (BTreeMap<String, Value>, Vec<Value>);
+                    let mut colls_seq = next.next;
+                    let mut top_seq = next.next;
                     let parse_coll_val =
-                        |val: Option<&Value>| -> io::Result<Option<ParsedCollection>> {
+                        |val: Option<&Value>,
+                         seq: &mut u64|
+                         -> io::Result<Option<ParsedCollection>> {
                             match val {
                                 None => Ok(None),
                                 Some(Value::Object(obj)) => {
@@ -666,19 +678,20 @@ impl DoorPool {
                                     Ok(Some((m, vals)))
                                 }
                                 Some(Value::Array(items)) => Ok(Some((
-                                    map_array_preserving_keys(items, cur_map),
+                                    map_array_preserving_keys(items, cur_map, seq),
                                     items.clone(),
                                 ))),
                                 Some(_) => Err(error("door-db-operation-failed")),
                             }
                         };
-                    let colls_parsed = parse_coll_val(raw_colls.and_then(|o| o.get(&cname)))?;
+                    let colls_parsed =
+                        parse_coll_val(raw_colls.and_then(|o| o.get(&cname)), &mut colls_seq)?;
                     let top_eligible = !matches!(
                         cname.as_str(),
                         "values" | "collections" | "collection_entries" | "tables" | "databases"
                     ) && !mounted_default_tables.contains(&cname);
                     let top_parsed = if top_eligible {
-                        parse_coll_val(map.get(&cname))?
+                        parse_coll_val(map.get(&cname), &mut top_seq)?
                     } else {
                         None
                     };
@@ -736,6 +749,11 @@ impl DoorPool {
                         deleted_collection_keys.insert(cname);
                     } else {
                         for (k, v) in chosen {
+                            if let Ok(parsed) = k.parse::<u64>() {
+                                if parsed > next.next {
+                                    next.next = parsed;
+                                }
+                            }
                             next.put_collection(&cname, k, v)?;
                         }
                     }
@@ -1201,6 +1219,11 @@ impl DoorPool {
         };
 
         let (result, failed, report, mut recording, recording_bytes, side_effect_started) = outcome;
+        if result.is_err() || failed.is_some() {
+            self.last_failed_invoked = report.invoked.iter().map(|(p, _)| p.clone()).collect();
+        } else {
+            self.last_failed_invoked.clear();
+        }
         let turn_outcome = match &result {
             Err(err) if Self::is_deterministic_host_error(err) => Outcome::DomainError,
             Err(_) => Outcome::Unknown,
