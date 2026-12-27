@@ -10,7 +10,7 @@ use super::{
 use crate::verification_records::read;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -37,6 +37,8 @@ struct Grant {
     commands: String,
     approved: bool,
     generation: u64,
+    #[serde(default)]
+    verified_stems: BTreeSet<String>,
 }
 type Grants = BTreeMap<String, Grant>;
 
@@ -83,6 +85,8 @@ struct Record {
     origin: Origin,
     passed: bool,
     baseline: Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_passed_baseline: Option<Snapshot>,
     #[serde(default)]
     prompt_text: Option<String>,
     #[serde(default)]
@@ -98,8 +102,14 @@ impl Receipt {
     pub fn matches(&self, s: &Snapshot) -> bool {
         self.0.passed && self.0.prompt_hash == s.prompt_hash && self.0.proof_hash == s.proof_hash
     }
+    pub fn failed(&self, snapshot: &Snapshot) -> bool {
+        !self.0.passed && self.0.baseline == *snapshot
+    }
     pub fn baseline(&self) -> &Snapshot {
-        &self.0.baseline
+        self.0
+            .prior_passed_baseline
+            .as_ref()
+            .unwrap_or(&self.0.baseline)
     }
     /// Exact local bytes used for incremental promotion, including line endings.
     pub fn prompt_text(&self) -> Option<&str> {
@@ -107,6 +117,9 @@ impl Receipt {
     }
     pub fn origin(&self) -> Origin {
         self.0.origin
+    }
+    pub fn passed(&self) -> bool {
+        self.0.passed
     }
     /// Digest of verified workspace inputs and Stories captured with this receipt.
     pub fn context_digest(&self) -> Option<&str> {
@@ -142,6 +155,9 @@ pub struct Trust {
     pub ask: bool,
     pub route: Route,
     pub receipt: Option<Receipt>,
+    pub prior_baseline: Option<Snapshot>,
+    pub lost_baseline: bool,
+    pub failed_contract: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Workspace {
@@ -179,6 +195,28 @@ fn load<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 }
 
 impl Workspace {
+    /// Read-only check whether this workspace already has stored trust state on disk
+    /// (without creating directories), so removing every binding from `pdd.json` still
+    /// triggers stored freshness/conflict/lost-baseline checks without touching fresh repos.
+    pub fn has_stored_state(root: &Path) -> bool {
+        let Ok(canon) = root.canonicalize() else {
+            return false;
+        };
+        let Some(home) = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| dirs::home_dir().map(|p| p.join(".local/state")))
+        else {
+            return false;
+        };
+        let path = home.join("pdd/code-jit/trust.json");
+        let Ok(Some(grants)) = load::<Grants>(&path) else {
+            return false;
+        };
+        let id = digest(canon.as_os_str().as_encoded_bytes());
+        grants.contains_key(&id)
+    }
+
     pub fn open(root: &Path, bindings: BTreeMap<String, Binding>) -> io::Result<Self> {
         let home = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
@@ -270,7 +308,6 @@ impl Workspace {
     pub fn history(&self, stem: &str) -> io::Result<Option<History>> {
         load(&self.checkpoint(stem))
     }
-    /// Extra input paths captured in the current local receipt baseline (such as edited shared files).
     /// Baseline snapshot stored in the current passing local receipt, if any.
     pub fn recorded_baseline(&self, stem: &str) -> io::Result<Option<Snapshot>> {
         Ok(load::<Record>(&self.path(stem))?
@@ -322,6 +359,9 @@ impl Workspace {
                 commands: self.commands.clone(),
                 approved: approve,
                 generation: old.map_or(1, |g| g.generation + 1),
+                // Preserve prior verified stems across command changes so a deleted
+                // receipt cannot be disguised as a clean first run by editing pdd.json.
+                verified_stems: old.map_or_else(BTreeSet::new, |g| g.verified_stems.clone()),
             }
         } else {
             let mut g = old.unwrap().clone();
@@ -353,16 +393,26 @@ impl Workspace {
     }
     /// Evaluate workspace trust and enforce workspace/Story/toolchain context validity
     /// directly at the core execution-authorization boundary (P1-8).
-    /// When `expected_context` is `None`, the live workspace/Story/toolchain context digest
-    /// is computed automatically. Legacy contextless receipts (`context_digest: None`) and
-    /// mismatched digests never receive `Route::Local`.
+    /// Legacy contextless receipts (`context_digest: None`) and mismatched digests never receive
+    /// `Route::Local`.
     pub fn workspace_trust_with_context(
         &self,
         stem: &str,
         now: &Snapshot,
         expected_context: Option<&str>,
     ) -> io::Result<Trust> {
-        self.workspace_trust_inner(stem, now, expected_context, expected_context.is_some())
+        let bound = self.binding(stem)?;
+        let _lock = self.lock()?;
+        let (grant, ask) = self.grant(false)?;
+        self.evaluate_trust(
+            stem,
+            now,
+            Some(bound),
+            &grant,
+            ask,
+            expected_context,
+            expected_context.is_some(),
+        )
     }
     /// Evaluate trust strictly requiring workspace-scoped context validity (P1-4).
     /// Even when `expected_context` is `None`, unit-scoped receipts (`ContextScope::Unit`)
@@ -374,26 +424,82 @@ impl Workspace {
         now: &Snapshot,
         expected_context: Option<&str>,
     ) -> io::Result<Trust> {
-        self.workspace_trust_inner(stem, now, expected_context, true)
-    }
-    fn workspace_trust_inner(
-        &self,
-        stem: &str,
-        now: &Snapshot,
-        expected_context: Option<&str>,
-        require_workspace_scope: bool,
-    ) -> io::Result<Trust> {
         let bound = self.binding(stem)?;
         let _lock = self.lock()?;
         let (grant, ask) = self.grant(false)?;
+        self.evaluate_trust(stem, now, Some(bound), &grant, ask, expected_context, true)
+    }
+    /// Inspect stored receipt, prior baseline, lost-baseline evidence, and reverse-sync
+    /// history for a unit even when it has no executable local binding (e.g. `interpret_only`),
+    /// so higher-priority guards (`failed-contract`, `conflict`, `unknown`, `ci-stale`) cannot
+    /// be bypassed by toggling `"interpret_only": true`.
+    pub fn inspect_stored_trust(&self, stem: &str, now: &Snapshot) -> io::Result<Trust> {
+        let _lock = self.lock()?;
+        let path = self.dir.join("trust.json");
+        let grants: Grants = load(&path)?.unwrap_or_default();
+        let grant = grants.get(&self.id).cloned().unwrap_or(Grant {
+            commands: self.commands.clone(),
+            approved: false,
+            generation: 1,
+            verified_stems: BTreeSet::new(),
+        });
+        let bound = self.binding(stem).ok();
+        self.evaluate_trust(stem, now, bound, &grant, false, None, false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_trust(
+        &self,
+        stem: &str,
+        now: &Snapshot,
+        bound: Option<&Binding>,
+        grant: &Grant,
+        ask: bool,
+        expected_context: Option<&str>,
+        require_workspace_scope: bool,
+    ) -> io::Result<Trust> {
+        let stored_record =
+            load::<Record>(&self.path(stem))?.filter(|r| r.workspace == self.id && r.stem == stem);
+        let has_any_record = stored_record.is_some();
+        // A known failed contract on the exact same prompt + owned implementation bytes
+        // must remain blocked even if `pdd.json` commands/env changed before re-approval.
+        let failed_contract = stored_record
+            .as_ref()
+            .is_some_and(|r| !r.passed && r.baseline.same_contract_inputs(now));
+        let prior_baseline = stored_record.as_ref().and_then(|r| {
+            if r.passed {
+                Some(r.baseline.clone())
+            } else {
+                r.prior_passed_baseline.clone()
+            }
+        });
+        let history = self.history(stem)?;
+        let lost_baseline =
+            !has_any_record && history.is_none() && grant.verified_stems.contains(stem);
+        if lost_baseline {
+            return Ok(Trust {
+                ask: false,
+                route: Route::Blocked,
+                receipt: None,
+                prior_baseline,
+                lost_baseline: true,
+                failed_contract: false,
+            });
+        }
         if !grant.approved {
             return Ok(Trust {
                 ask,
-                route: Route::Interpreter,
+                route: if failed_contract {
+                    Route::Blocked
+                } else {
+                    Route::Interpreter
+                },
                 receipt: None,
+                prior_baseline,
+                lost_baseline: false,
+                failed_contract,
             });
         }
-        if let Some(h) = self.history(stem)? {
+        if let Some(h) = &history {
             if matches!(h.phase, Phase::Blocked | Phase::Conflict | Phase::Held)
                 || matches!(
                     h.state,
@@ -404,48 +510,88 @@ impl Workspace {
                     ask: false,
                     route: Route::Blocked,
                     receipt: None,
+                    prior_baseline,
+                    lost_baseline: false,
+                    failed_contract,
                 });
             }
         }
-        let receipt = load::<Record>(&self.path(stem))?
+        let receipt = stored_record
             .filter(|r| {
-                r.passed
-                    && r.workspace == self.id
-                    && r.stem == stem
+                (r.passed || r.baseline == *now || r.prior_passed_baseline.is_some())
                     && r.commands == self.commands
                     && r.generation == grant.generation
             })
             .map(Receipt);
-        let matches_now = receipt.as_ref().is_some_and(|r| r.matches(now));
+        let is_failed = failed_contract || receipt.as_ref().is_some_and(|r| r.failed(now));
+        let matches_now = !is_failed && receipt.as_ref().is_some_and(|r| r.matches(now));
         let context_ok = if matches_now {
             if let Some(r) = receipt.as_ref() {
                 if let Some(stored_ctx) = r.context_digest() {
                     if require_workspace_scope && r.0.context_scope != ContextScope::Workspace {
                         false
                     } else if let Some(expected) = expected_context {
-                        stored_ctx == expected
+                        if stored_ctx != expected {
+                            false
+                        } else {
+                            // Verify live workspace state matches the supplied context (P1-2).
+                            let live_matches_fast = r.0.context_scope == ContextScope::Workspace
+                                && r.0.context_manifest.as_ref().is_some_and(|m| {
+                                    jit_fast_manifest_matches(&self.root, now.unit(), bound, m)
+                                });
+                            if live_matches_fast {
+                                true
+                            } else {
+                                match r.0.context_scope {
+                                    ContextScope::Workspace => {
+                                        jit_workspace_context_digest(&self.root, now.unit(), bound)?
+                                            == stored_ctx
+                                    }
+                                    ContextScope::Unit => {
+                                        jit_unit_context_digest(&self.root, now.unit(), bound)?
+                                            == stored_ctx
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         match r.0.context_scope {
                             ContextScope::Workspace => {
                                 if r.0.context_manifest.as_ref().is_some_and(|m| {
-                                    jit_fast_manifest_matches(
-                                        &self.root,
-                                        now.unit(),
-                                        Some(bound),
-                                        m,
-                                    )
+                                    jit_fast_manifest_matches(&self.root, now.unit(), bound, m)
                                 }) {
                                     true
                                 } else {
-                                    jit_workspace_context_digest(
-                                        &self.root,
-                                        now.unit(),
-                                        Some(bound),
-                                    )? == stored_ctx
+                                    let now_secs = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs();
+                                    let live_ok = if let Ok((live_digest, fresh_manifest)) =
+                                        jit_workspace_context_manifest(
+                                            &self.root,
+                                            now.unit(),
+                                            bound,
+                                            now_secs,
+                                        ) {
+                                        if live_digest == stored_ctx {
+                                            // Refresh validated stat manifest so timestamp-only
+                                            // churn does not force repeated full hashes on future hits.
+                                            let mut updated = r.0.clone();
+                                            updated.context_manifest = Some(fresh_manifest);
+                                            let _ = write(&self.path(stem), &updated);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        jit_workspace_context_digest(&self.root, now.unit(), bound)?
+                                            == stored_ctx
+                                    };
+                                    live_ok
                                 }
                             }
                             ContextScope::Unit => {
-                                jit_unit_context_digest(&self.root, now.unit(), Some(bound))?
+                                jit_unit_context_digest(&self.root, now.unit(), bound)?
                                     == stored_ctx
                             }
                         }
@@ -462,19 +608,24 @@ impl Workspace {
         let ready = matches_now && context_ok && now.current(&self.root);
         Ok(Trust {
             ask: false,
-            route: if ready {
+            route: if is_failed {
+                Route::Blocked
+            } else if ready {
                 Route::Local
             } else {
                 Route::LocalStories
             },
             receipt,
+            prior_baseline,
+            lost_baseline: false,
+            failed_contract: is_failed,
         })
     }
     /// Host callback after a passing build or local Stories, never a development turn.
     pub fn record_pass(&self, stem: &str, pinned: &Snapshot, origin: Origin) -> io::Result<()> {
         let bound = self.binding(stem)?;
         let ctx = jit_unit_context_digest(&self.root, pinned.unit(), Some(bound))?;
-        self.record_pass_scoped(stem, pinned, origin, ctx, ContextScope::Unit)
+        self.record_result_scoped(stem, pinned, origin, true, Some(ctx), ContextScope::Unit)
     }
     /// Host callback persisting a verified workspace/Story/toolchain context digest.
     pub fn record_pass_with_context(
@@ -484,53 +635,88 @@ impl Workspace {
         origin: Origin,
         context_digest: String,
     ) -> io::Result<()> {
-        self.record_pass_scoped(
+        if context_digest.is_empty() {
+            return Err(io::Error::other("missing context digest"));
+        }
+        self.record_result_scoped(
             stem,
             pinned,
             origin,
-            context_digest,
+            true,
+            Some(context_digest),
             ContextScope::Workspace,
         )
     }
-    fn record_pass_scoped(
+    /// Keep the failed contract pinned to these exact bytes and local grant.
+    pub fn record_failure(&self, stem: &str, pinned: &Snapshot) -> io::Result<()> {
+        self.record_result_scoped(
+            stem,
+            pinned,
+            Origin::LocalStoryRun,
+            false,
+            None,
+            ContextScope::Unit,
+        )
+    }
+    fn record_result_scoped(
         &self,
         stem: &str,
         pinned: &Snapshot,
         origin: Origin,
-        context_digest: String,
+        passed: bool,
+        context_digest: Option<String>,
         context_scope: ContextScope,
     ) -> io::Result<()> {
         let bound = self.binding(stem)?.clone();
-        if context_digest.is_empty() {
-            return Err(io::Error::other("missing context digest"));
-        }
         let _lock = self.lock()?;
-        let prompt_text = pinned
-            .unit()
-            .has_owner()
-            .then(|| pinned.unit().owner())
-            .and_then(|path| read(&self.root, path))
-            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let prompt_text = passed
+            .then(|| {
+                pinned
+                    .unit()
+                    .has_owner()
+                    .then(|| pinned.unit().owner())
+                    .and_then(|path| read(&self.root, path))
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+            })
+            .flatten();
         if !pinned.current(&self.root) {
             return Err(io::Error::other("obsolete"));
         }
         if self.history(stem)?.is_some_and(|h| h.phase != Phase::Idle) {
             return Err(io::Error::other("intent-required"));
         }
-        let (grant, _) = self.grant(origin == Origin::LocalPddBuild)?;
+        let (grant, _) = self.grant(passed && origin == Origin::LocalPddBuild)?;
         if !grant.approved {
             return Err(io::Error::other("permission"));
         }
+        let prior_passed_baseline = if passed {
+            None
+        } else {
+            // Preserve the last passing baseline even across command re-approvals
+            // (`commands` / `generation` changes) so a failed run after re-approval
+            // cannot erase freshness or conflict baselines.
+            load::<Record>(&self.path(stem))?
+                .filter(|old| old.workspace == self.id && old.stem == stem)
+                .and_then(|old| {
+                    if old.passed {
+                        Some(old.baseline)
+                    } else {
+                        old.prior_passed_baseline
+                    }
+                })
+        };
         let verified_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_secs();
-        let context_manifest = if context_scope == ContextScope::Workspace {
-            jit_workspace_context_manifest(&self.root, pinned.unit(), Some(&bound), verified_at)
-                .ok()
-                .and_then(|(live_digest, manifest)| {
-                    (live_digest == context_digest).then_some(manifest)
-                })
+        let context_manifest = if passed && context_scope == ContextScope::Workspace {
+            context_digest.as_deref().and_then(|expected| {
+                jit_workspace_context_manifest(&self.root, pinned.unit(), Some(&bound), verified_at)
+                    .ok()
+                    .and_then(|(live_digest, manifest)| {
+                        (live_digest == expected).then_some(manifest)
+                    })
+            })
         } else {
             None
         };
@@ -544,19 +730,43 @@ impl Workspace {
                 prompt_hash: pinned.prompt_hash.clone(),
                 proof_hash: pinned.proof_hash.clone(),
                 verified_at,
-                passed: true,
+                passed,
                 origin,
                 baseline: pinned.clone(),
+                prior_passed_baseline,
                 prompt_text,
-                context_digest: Some(context_digest),
+                context_digest,
                 context_scope,
                 context_manifest,
             },
-        )
+        )?;
+        if passed && !grant.verified_stems.contains(stem) {
+            let grant_path = self.dir.join("trust.json");
+            let mut grants: Grants = load(&grant_path)?.unwrap_or_default();
+            if let Some(entry) = grants.get_mut(&self.id) {
+                if entry.generation == grant.generation {
+                    entry.verified_stems.insert(stem.to_owned());
+                    write(&grant_path, &grants)?;
+                }
+            }
+        }
+        Ok(())
     }
     pub fn invalidate(&self, stems: &[String]) -> io::Result<()> {
         let _lock = self.lock()?;
-        self.remove_receipts(stems)
+        self.remove_receipts(stems)?;
+        let grant_path = self.dir.join("trust.json");
+        let mut grants: Grants = load(&grant_path)?.unwrap_or_default();
+        if let Some(entry) = grants.get_mut(&self.id) {
+            let mut changed = false;
+            for stem in stems {
+                changed |= entry.verified_stems.remove(stem);
+            }
+            if changed {
+                write(&grant_path, &grants)?;
+            }
+        }
+        Ok(())
     }
     fn remove_receipts(&self, stems: &[String]) -> io::Result<()> {
         for stem in stems {
@@ -1490,20 +1700,29 @@ pub fn jit_unit_context_digest(
     binding: Option<&Binding>,
 ) -> io::Result<String> {
     let mut stories = BTreeMap::new();
+    let owner = unit.has_owner().then(|| unit.owner());
     if let Ok(found) = crate::discovery::discover_project(root, true) {
-        for story in found.stories() {
-            let rel = story.path();
+        let mut story_paths = BTreeSet::new();
+        for case in found.tests() {
+            let relevant = owner
+                .is_none_or(|o| crate::verification_records::scenario_prompts(case).contains(o));
+            if !relevant {
+                continue;
+            }
+            let rel = case.path();
             if jit_safe_path(rel) && !jit_is_secret_path(rel) {
                 if let Some(d) = jit_file_hash(root, rel)? {
                     stories.insert(rel.to_owned(), d);
                 }
             }
+            for sp in case.story_paths() {
+                story_paths.insert(sp.clone());
+            }
         }
-        for case in found.tests() {
-            let rel = case.path();
-            if jit_safe_path(rel) && !jit_is_secret_path(rel) {
-                if let Some(d) = jit_file_hash(root, rel)? {
-                    stories.insert(rel.to_owned(), d);
+        for sp in story_paths {
+            if jit_safe_path(&sp) && !jit_is_secret_path(&sp) {
+                if let Some(d) = jit_file_hash(root, &sp)? {
+                    stories.insert(sp, d);
                 }
             }
         }

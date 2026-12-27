@@ -125,6 +125,35 @@ fn retired_formal_target_keys_are_rejected_after_bad_integration_exclude() {
 }
 
 #[test]
+fn leftover_root_pdd_bindings_json_is_excluded_from_production_surfaces() {
+    for path in ["pdd-bindings.json", "PDD-BINDINGS.JSON"] {
+        assert!(
+            !is_production_surface_file(path),
+            "leftover root {path} must not count as a production surface"
+        );
+    }
+    assert!(
+        is_production_surface_file("sub/pdd-bindings.json"),
+        "non-root pdd-bindings.json must remain a production surface"
+    );
+
+    let src_only_cfg = parse_verify_config(
+        Some(&json!({
+            "verify": {
+                "paths": [{"id": "src", "when": ["src/**"], "run": "true"}]
+            }
+        })),
+        "pdd.json",
+    );
+    assert!(src_only_cfg.errors().is_empty());
+
+    let bindings_only = match_verify_paths(&src_only_cfg, &["pdd-bindings.json".to_string()]);
+    assert!(bindings_only.matched().is_empty());
+    assert!(bindings_only.changed_surfaces().is_empty());
+    assert!(bindings_only.unmapped_surfaces().is_empty());
+}
+
+#[test]
 fn github_automation_files_are_excluded_from_default_surfaces_but_still_match_explicit_recipes() {
     for path in [
         ".github/workflows/ci.yml",

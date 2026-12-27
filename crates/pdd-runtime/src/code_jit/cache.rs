@@ -8,6 +8,10 @@ pub(super) struct FlightFailure {
     pub reason: String,
     #[serde(default)]
     pub requires_package_approval: bool,
+    /// When `Some(ws_id)`, this failure is workspace-local (e.g. a concurrent edit conflict in
+    /// one checkout) and MUST NOT be replayed to waiting callers in a different checkout (P1-11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 use sha2::{Digest, Sha256};
 use std::{
@@ -160,6 +164,7 @@ impl Flight {
             }
             return Ok(Some(FlightFailure {
                 requires_package_approval: payload == "package approval required",
+                workspace_id: None,
                 reason: payload,
             }));
         }
@@ -169,6 +174,7 @@ impl Flight {
     pub(super) fn put_failure(&self, reason: &str) -> io::Result<()> {
         self.put_failure_info(&FlightFailure {
             requires_package_approval: reason == "package approval required",
+            workspace_id: None,
             reason: reason.to_owned(),
         })
     }

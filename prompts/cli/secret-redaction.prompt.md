@@ -61,21 +61,20 @@ For example: `MY_API_KEY=secret-9` and `GITHUB_TOKEN=ghp_123` are returned, whil
 
 Scrubs one diagnostic string against all known secrets, credential patterns, and unsafe control bytes, returning `{ text }`.
 
-**Exact longest-match scrubbing runs left to right before pattern matching or truncation, and `[redacted]` is never rescanned.**
+**All sensitive spans are identified against the original untouched input before substitution, merged, and replaced in one idempotent pass so short known secrets never disrupt URL, Bearer, or Authorization recognition and `[redacted]` is never rescanned.**
 
-First, at every character position, the scanner picks the longest known secret that matches there, replaces it with `[redacted]`, and resumes right after the match so unmatched tails stay intact regardless of registration order.
+First, scan the original input for all sensitive byte spans without mutating it:
 
-Second, a best-effort pattern layer scrubs common credential shapes:
-
-- URL userinfo (`https://user:pass@host`) and secret query parameters.
+- Known secrets: at every character position, match the longest known secret (skipping existing `[redacted]` spans unless a strictly longer secret matches at that position) so unmatched tails stay intact regardless of registration order and repeated calls stay idempotent.
+- URL secrets (case-insensitive `http://` and `https://`, covering both valid and malformed URLs): URL userinfo (`https://user:pass@host`) and raw or percent-decoded secret query parameters.
 - PEM private keys, including unterminated blocks.
 - GitHub (`gh[pousr]_`, `github_pat_`), OpenAI (`sk-`), Google (`AIza`, `ya29.`), PDD Cloud (`pddg_`), OAuth refresh (`rt_`), and 3-segment `eyJ` JWT tokens.
 - `Authorization` header values, and quoted or unquoted `key`, `token`, `password`, `secret`, `api_key`, `authorization`, `cookie`, and `credential` assignments.
-- Standalone `Bearer` or `Basic` credentials (even across line breaks), while keeping plain-English auth prose words readable (`token`, `tokens`, `auth`, `authentication`, `authorization`, `header`, `credential`, `scheme`, `prefix`, `format`, `mode`, `access`, `flow`) so messages like `Invalid or expired bearer token.` stay clear.
+- Standalone `Bearer` or `Basic` credentials (even across line breaks), while keeping plain-English auth prose words readable (`token`, `tokens`, `auth`, `authentication`, `authorization`, `header`, `credential`, `scheme`, `prefix`, `format`, `mode`, `access`, `flow`) and skipping arguments that already contain `[redacted]` so messages like `Invalid or expired bearer token.` stay clear and repeated redaction with short secrets stays idempotent.
 
-Finally, it removes unsafe control bytes while keeping tab, CR, and LF.
+Second, sort and merge overlapping spans and emit each merged sensitive span once as `[redacted]` (or `=[redacted]` for header/key-value assignments, or stripped userinfo on valid URLs). Finally, remove unsafe control bytes while keeping tab, CR, and LF.
 
-For example: with known secrets `["abc", "abcdef"]`, input `"abcdef_tail"` becomes `"[redacted]_tail"`, not `"[redacted]def_tail"`; and `"Invalid or expired bearer token."` passes through unchanged.
+For example: with known secrets `["abc", "abcdef"]`, input `"abcdef_tail"` becomes `"[redacted]_tail"`, not `"[redacted]def_tail"`; with short secret `["er"]`, `"Bearer opaque_cred and er"` becomes `"[redacted] and [redacted]"`; with short secret `["to"]`, `"Bearer token"` becomes `"Bearer [redacted]ken"` on both the first and second redaction pass; and `"Invalid or expired bearer token."` passes through unchanged.
 
 ### `createStreamRedactor`
 

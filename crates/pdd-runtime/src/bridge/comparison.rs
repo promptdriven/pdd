@@ -64,7 +64,7 @@ pub(crate) fn run_check_for_comparison(
         ext,
         env,
         None,
-        Some((output.clone(), measured.clone())),
+        Some((output.clone(), Some(measured.clone()))),
     );
     let take = |slot: CheckOutput| {
         Arc::into_inner(slot)

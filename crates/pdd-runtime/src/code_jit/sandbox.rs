@@ -28,6 +28,9 @@ pub enum NetworkPolicy {
     /// Allow only HTTPS (TCP 443) and DNS (53) egress for built-in hosted inference running in
     /// an empty directory with zero repository or host filesystem access.
     HostedInferenceHttpsOnly,
+    /// Allow binding and connecting on a single local loopback TCP port (for sandboxed HTTP Story
+    /// verification targets) while denying all external network, UDP/raw/Unix sockets, and host paths.
+    LoopbackTcpPort(u16),
 }
 
 #[derive(Debug, Clone)]
@@ -999,6 +1002,31 @@ pub fn resolve_build_sandbox(
     }
 }
 
+/// Resolve sandbox grants for executing a generated/verified code target during Story
+/// verification (`PDD_JIT_VERIFY=1`) (P0-1):
+/// - `copy_dir` is strictly READ-ONLY (`writable_copy: false`) so generated code cannot mutate
+///   prompts, contracts, Stories, scenarios, `pdd.json`, or source files during Story execution.
+/// - Only `scratch_tmp` is writable; live host repo, `$HOME`, ambient secrets, and Interpreter
+///   tokens are completely unreachable.
+/// - Network is `DenyAll` for CLI/MCP targets and `LoopbackTcpPort(port)` for managed HTTP targets.
+pub fn resolve_verify_code_sandbox(
+    copy_dir: &Path,
+    scratch_tmp: &Path,
+    program: &str,
+    real_home: Option<&Path>,
+    real_repo_root: Option<&Path>,
+    network_policy: NetworkPolicy,
+    extra_env: Vec<(String, String)>,
+) -> BuilderReadLimit {
+    let mut limit =
+        resolve_build_sandbox(copy_dir, scratch_tmp, program, real_home, real_repo_root);
+    limit.writable_copy = false;
+    limit.extra_rw_paths.clear();
+    limit.network_policy = network_policy;
+    limit.extra_env.extend(extra_env);
+    limit
+}
+
 /// Resolve sandbox grants for an explicitly authorized dependency-preparation phase
 /// (`PDD_JIT_APPROVE_PACKAGES=1`) (P1-5):
 /// - Preserves strict READ-ONLY `copy_dir` (`writable_copy: false`) so prompts, contracts,
@@ -1364,6 +1392,18 @@ pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
             sb.push_str("(allow network-outbound (remote udp \"*:53\"))\n");
             sb.push_str("(allow network-outbound (remote tcp \"*:53\"))\n");
         }
+        NetworkPolicy::LoopbackTcpPort(port) => {
+            sb.push_str("(deny network-outbound)\n");
+            sb.push_str(&format!(
+                "(allow network-bind (local tcp \"127.0.0.1:{port}\") (local tcp \"localhost:{port}\"))\n"
+            ));
+            sb.push_str(&format!(
+                "(allow network-inbound (local tcp \"127.0.0.1:{port}\") (local tcp \"localhost:{port}\"))\n"
+            ));
+            sb.push_str(&format!(
+                "(allow network-outbound (remote tcp \"127.0.0.1:{port}\") (remote tcp \"localhost:{port}\"))\n"
+            ));
+        }
     }
     sb.push_str("(allow process-fork)\n");
     sb.push_str("(allow process-exec)\n");
@@ -1562,6 +1602,9 @@ fn select_linux_backend(
         }
         NetworkPolicy::HostedInferenceHttpsOnly => Err(io::Error::other(
             "hosted inference HTTPS-only isolation requires Landlock ABI >= 4 with seccomp-BPF on Linux",
+        )),
+        NetworkPolicy::LoopbackTcpPort(_) => Err(io::Error::other(
+            "loopback-only verification sandbox requires Landlock ABI >= 4 with seccomp-BPF on Linux",
         )),
     }
 }
@@ -2036,11 +2079,31 @@ mod linux_landlock {
                         return Err(err);
                     }
                 }
-                if net_policy == NetworkPolicy::HostedInferenceHttpsOnly {
-                    for port in [443u64, 53u64] {
+                match net_policy {
+                    NetworkPolicy::HostedInferenceHttpsOnly => {
+                        for port in [443u64, 53u64] {
+                            let net_rule = LandlockNetPortAttr {
+                                allowed_access: NET_CONNECT_TCP,
+                                port,
+                            };
+                            let rc = libc::syscall(
+                                SYS_LANDLOCK_ADD_RULE,
+                                rfd as libc::c_long,
+                                LANDLOCK_RULE_NET_PORT as libc::c_ulong,
+                                &net_rule as *const LandlockNetPortAttr,
+                                0 as libc::c_ulong,
+                            );
+                            if rc != 0 {
+                                let err = io::Error::last_os_error();
+                                libc::close(rfd);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    NetworkPolicy::LoopbackTcpPort(port) => {
                         let net_rule = LandlockNetPortAttr {
-                            allowed_access: NET_CONNECT_TCP,
-                            port,
+                            allowed_access: NET_BIND_TCP | NET_CONNECT_TCP,
+                            port: u64::from(port),
                         };
                         let rc = libc::syscall(
                             SYS_LANDLOCK_ADD_RULE,
@@ -2055,6 +2118,7 @@ mod linux_landlock {
                             return Err(err);
                         }
                     }
+                    NetworkPolicy::DenyAll => {}
                 }
                 let proc_self = c"/proc/self";
                 let self_fd = libc::open(proc_self.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
@@ -2089,7 +2153,7 @@ mod linux_landlock {
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 match net_policy {
                     NetworkPolicy::DenyAll => seccomp_net::install_deny_all_sockets()?,
-                    NetworkPolicy::HostedInferenceHttpsOnly => {
+                    NetworkPolicy::HostedInferenceHttpsOnly | NetworkPolicy::LoopbackTcpPort(_) => {
                         seccomp_net::install_hosted_inference_socket_filter()?
                     }
                 }

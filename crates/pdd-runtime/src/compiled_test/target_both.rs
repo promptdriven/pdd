@@ -1435,6 +1435,7 @@ pub fn run_target_both(
         Some((0, report))
     });
 
+    let mut reused_batch = false;
     let (interp_exit, summary, interp_report): (i32, Option<String>, Option<ExactValue>) =
         if let Some((exit, report)) = cached_interp {
             let raw_summary = stringify_exact_json(&report);
@@ -1465,7 +1466,8 @@ pub fn run_target_both(
                 .or_else(|| {
                     let sd = state_dir.as_deref()?;
                     let cur_batch = read_last_batch_id(sd, &real_root)?;
-                    if Some(&cur_batch) == prev_batch.as_ref() && !matches!(exit, 0 | 1) {
+                    reused_batch = Some(&cur_batch) == prev_batch.as_ref();
+                    if reused_batch && exit != 0 {
                         return None;
                     }
                     let summary_path = sd.join("batches").join(&cur_batch).join("summary.json");
@@ -1510,6 +1512,23 @@ pub fn run_target_both(
         .as_ref()
         .and_then(|r| r.get("rows"))
         .and_then(ExactValue::as_array);
+    // Saved batches can be reused for comparison. Only this invocation's
+    // completed rows identify an engine that actually ran.
+    let interpreter_ran = !reused_batch
+        && rows_opt.is_some_and(|rows| {
+            rows.iter().any(|row| {
+                matches!(
+                    row.get("state").and_then(ExactValue::as_str),
+                    Some("passed" | "failed")
+                ) && interpreter_jit_refusal(row).is_none()
+            })
+        });
+    match (code_res.executed, interpreter_ran) {
+        (true, true) => write_stderr_safe("local code + Interpreter\n"),
+        (true, false) => write_stderr_safe("local code\n"),
+        (false, true) => write_stderr_safe("Interpreter\n"),
+        (false, false) => {}
+    }
     let compared = compare_targets(
         &code_report,
         if rows_opt.is_some() {
@@ -1609,16 +1628,15 @@ pub fn run_target_both(
         let _ = write_stdout_epipe_safe(&render_text_report(&report));
     }
 
-    if (rows_opt.is_none_or(|r| r.is_empty()) || compared.compared == 0)
-        && !matches!(interp_exit, 0 | 1)
-    {
+    if (rows_opt.is_none_or(|r| r.is_empty()) || compared.compared == 0) && interp_exit != 0 {
         return interp_exit;
     }
     let has_commit = report
         .get("commit")
         .and_then(ExactValue::as_str)
         .is_some_and(|s| !s.is_empty());
-    let passed = has_commit
+    let passed = interp_exit == 0
+        && has_commit
         && compared.disagree == 0
         && compared.not_compared == 0
         && compared.compared > 0

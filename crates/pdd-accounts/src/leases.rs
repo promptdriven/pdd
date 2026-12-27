@@ -242,10 +242,11 @@ pub fn lease_cloud_account(
     loop {
         let remaining_ms = deadline_ms - now_epoch_ms();
         if remaining_ms <= 0 {
-            return Err(CloudAccountsError::new(
-                "Cloud Accounts request timed out.",
-                "timeout",
-            ));
+            let url = crate::cloud::client::resolve_cloud_accounts_raw_url(env);
+            let secrets = pdd_infra::redact::known_secret_values(env, &[]);
+            let diag =
+                crate::cloud::client::diagnose_cloud_transport_error(&url, &[], true, &secrets);
+            return Err(CloudAccountsError::from_transport_diagnosis(diag));
         }
         let req_current_id = active_sticky_id
             .as_deref()

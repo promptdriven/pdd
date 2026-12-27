@@ -72,6 +72,12 @@ impl Unit {
         }
     }
 
+    pub fn with_unowned_sources(mut self, sources: BTreeSet<String>) -> Self {
+        self.owner = None;
+        self.owned = sources.into_iter().collect();
+        self
+    }
+
     pub fn with_versions(mut self, toolchain: String, verifier: String) -> Self {
         self.toolchain = toolchain;
         self.verifier = verifier;
@@ -98,9 +104,11 @@ impl Unit {
     pub fn inputs(&self) -> &[String] {
         &self.inputs
     }
+
     pub fn toolchain(&self) -> &str {
         &self.toolchain
     }
+
     pub fn verifier(&self) -> &str {
         &self.verifier
     }
@@ -212,6 +220,26 @@ impl Snapshot {
     }
     pub fn current(&self, root: &Path) -> bool {
         self.unit.capture(root).as_ref() == Ok(self)
+    }
+    /// True when the prompt, owned code, and all non-`pdd.json` proof inputs (Story cases,
+    /// helpers, contracts) match verbatim, so tweaking only `pdd.json` commands/env cannot
+    /// clear a known failed contract while fixing tests, code, or prompts clears it.
+    pub fn same_contract_inputs(&self, other: &Snapshot) -> bool {
+        if self.prompt_hash != other.prompt_hash
+            || self.code_revision() != other.code_revision()
+            || self.unit.owned() != other.unit.owned()
+        {
+            return false;
+        }
+        fn non_cfg(snap: &Snapshot) -> BTreeMap<&str, Option<&str>> {
+            snap.unit
+                .inputs()
+                .iter()
+                .filter(|p| p.as_str() != "pdd.json")
+                .map(|p| (p.as_str(), snap.files.get(p).map(String::as_str)))
+                .collect()
+        }
+        non_cfg(self) == non_cfg(other)
     }
 }
 

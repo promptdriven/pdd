@@ -22,7 +22,7 @@ use checks::{
 use exact_json::{stringify_exact_json, stringify_exact_json_pretty, BigInt, ExactValue};
 use pdd_core::discovery::story_plan::{
     plan as plan_story_tests, summarize, PlanOptions, RunResults, StoryPlan, Verdict,
-    MIGRATION_WARNING,
+    NAMED_CRITERIA_WARNING,
 };
 use pdd_core::discovery::{
     discover_project, read_prompt, select_tests, AffectedCiMode, DiscoveredProject, MatchedTest,
@@ -122,6 +122,7 @@ pub struct RecordedRunEntry {
 }
 
 pub struct CodeTestExecution {
+    executed: bool,
     legacy_criteria: bool,
     pub exit: i32,
     pub report: Option<ExactValue>,
@@ -527,7 +528,7 @@ fn validate_resolved_input(plan: &StepPlan, resolved: &ExactValue) -> Option<Str
     }
 }
 
-fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue {
+pub(crate) fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue {
     let step_id = step
         .get("step_id")
         .and_then(ExactValue::as_str)
@@ -936,6 +937,7 @@ fn execute_code_test(
     record_verification: bool,
 ) -> CodeTestExecution {
     let fail = |msg: String| CodeTestExecution {
+        executed: false,
         legacy_criteria: false,
         exit: 2,
         report: None,
@@ -980,6 +982,7 @@ fn execute_code_test(
         let groups: BTreeMap<String, Vec<(Option<String>, ExactValue)>> = BTreeMap::new();
         let (report, _) = build_story_entries_report(commit, dirty, opts, &groups);
         return CodeTestExecution {
+            executed: false,
             legacy_criteria: false,
             exit: 0,
             report: Some(report),
@@ -1115,6 +1118,7 @@ fn execute_code_test(
     }
 
     let mut runs = Vec::new();
+    let mut executed = false;
     let mut selected_owned = Vec::new();
 
     for test in selection.selected() {
@@ -1353,6 +1357,7 @@ fn execute_code_test(
                 },
             };
 
+            executed |= !matches!(outcome, TransportOutcome::NotRun { .. });
             match outcome {
                 TransportOutcome::NotRun { reason } => {
                     prior_results.insert(step_id.to_string(), PriorStepOutcome::NotRun);
@@ -1442,8 +1447,9 @@ fn execute_code_test(
     } else {
         1
     };
-    let legacy_criteria = story_plan.migration_warning();
+    let legacy_criteria = story_plan.named_criteria_warning();
     CodeTestExecution {
+        executed,
         legacy_criteria,
         exit,
         report: Some(report),
@@ -1530,6 +1536,45 @@ pub fn run_compiled_test_with_verbose(
     )
 }
 
+/// Run compiled `--target code` tests and return `(exit_code, Option<json_report>)`
+/// without printing JSON stdout directly, allowing combined legacy+JIT `--json` output.
+pub fn run_compiled_test_captured(
+    cwd: &Path,
+    words: &[String],
+    ports: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    let opts = CodeTestOptions {
+        ports: ports.map(String::from),
+        ..CodeTestOptions::default()
+    };
+    let exec = execute_code_test(cwd, words, &opts, env, true);
+    if let Some(err) = exec.error {
+        write_stderr_safe(&format!("{err}\n"));
+        return (exec.exit, None);
+    }
+    if exec.executed {
+        write_stderr_safe("local code\n");
+    }
+    if exec.legacy_criteria {
+        write_stderr_safe(&format!("Warning: {NAMED_CRITERIA_WARNING}\n"));
+    }
+    let (Some(report), Some(repo_root)) = (exec.report, exec.root) else {
+        write_stderr_safe("The code run did not produce a report.\n");
+        return (1, None);
+    };
+    let pretty = format!("{}\n", stringify_exact_json_pretty(&report, 2));
+    if !write_local_report(&repo_root, &["code-test", "latest.json"], &pretty) {
+        return (1, None);
+    }
+    if exec.exit == 0 {
+        if let Some(verification) = exec.verification {
+            verification.save_passed(VerificationScope::Code, &checked_scenarios(&report));
+        }
+    }
+    (exec.exit, Some(stringify_exact_json(&report)))
+}
+
 pub fn run_compiled_test_with_options(
     cwd: &Path,
     words: &[String],
@@ -1543,8 +1588,11 @@ pub fn run_compiled_test_with_options(
         write_stderr_safe(&format!("{err}\n"));
         return exec.exit;
     }
+    if exec.executed {
+        write_stderr_safe("local code\n");
+    }
     if exec.legacy_criteria {
-        write_stderr_safe(&format!("Warning: {MIGRATION_WARNING}\n"));
+        write_stderr_safe(&format!("Warning: {NAMED_CRITERIA_WARNING}\n"));
     }
     let (Some(report), Some(repo_root)) = (exec.report, exec.root) else {
         write_stderr_safe("The code run did not produce a report.\n");

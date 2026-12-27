@@ -15,7 +15,7 @@ pdd-infra = { path = "../pdd-infra" }
 percent-encoding.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.32.1", features = ["bundled", "backup", "functions", "hooks", "limits"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -518,6 +518,8 @@ Setup incomplete: 4 steps left.
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(
         report.next_steps,
@@ -619,6 +621,8 @@ fn next_steps_offer_the_missing_agent_and_accounts_that_local_state_lacks_and_fi
             login_shells: Some(&[]),
             uid_override: None,
             spawn_override: None,
+            hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+            cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
         })
     };
     let commands = |steps: &[NextStep]| steps.iter().map(|s| s.command.clone()).collect::<Vec<_>>();

@@ -24,6 +24,7 @@
     "counter": 0,
     "probes": {"count": 0},
     "access_checks": [],
+    "cloud_probes": [],
     "git_checks": []
   },
   "simulation": {
@@ -40,6 +41,7 @@
       ]
     },
     "cloud_access.check": {"action": "port.write", "world_pointer": "/access_checks", "result_template": {"status": "offline", "stdout": "  • Couldn't check your access (no connection).\n"}},
+    "cloud_accounts.probe": {"action": "port.write", "world_pointer": "/cloud_probes", "result_template": {"reachable": true, "status": 200}},
     "fs.read": "kv.get(/files, key=/path)",
     "fs.write": "kv.put(/files, key=/path, value=/file)",
     "process.spawn": {

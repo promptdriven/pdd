@@ -149,7 +149,7 @@ export function buildHostedEmbedOpenUrl(rawUrl, {
 }
 
 /**
- * Wrap the runtime fetch for one `pdd run` so the terminal can say why the session closed.
+ * Wrap the runtime fetch for one `pdd .` so the terminal can say why the session closed.
  * The saved-test watch ends when `/v1/try/<id>/tests` answers 401, 403 or 410. Then
  * `closedFromWebsite()` reads `/v1/runs/<id>` once and reports whether the owner ended the
  * session from the website (`ended_by: "website"`).
@@ -209,7 +209,7 @@ function headerValue(headers, name) {
 }
 
 /**
- * The exit code for `pdd run`: 0 with the closed message when the owner ended the session
+ * The exit code for `pdd .`: 0 with the closed message when the owner ended the session
  * from the website, otherwise the runner's own code unchanged.
  */
 export function finishTryExit(code, closedFromWebsite) {

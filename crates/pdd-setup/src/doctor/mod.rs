@@ -1,12 +1,30 @@
 // Prompt: prompts/cli/doctor.prompt.md
 
 mod checks;
+mod cloud;
 mod instructions;
 
 pub use checks::{
     DoctorFinding, DoctorMcpAgent, DoctorMcpCheck, DoctorSkillRoot, DoctorSkillsCheck,
     DoctorStaleSkill,
 };
+pub use cloud::{
+    check_cloud_access_health, check_cloud_access_health_with_hooks, inspect_hosts_file_readonly,
+    parse_hosts_overrides, resolve_hosts_file_path, resolve_hosts_file_path_for_platform,
+    CloudProbeFn, DoctorCloudAccessCheck, DoctorCloudReachability, DoctorHostsOverride,
+    DoctorHostsOverrideEntry,
+};
+pub use pdd_infra::http::CloudProbeOutcome;
+
+#[doc(hidden)]
+pub fn offline_reachable_cloud_probe(_url: &str, _timeout_ms: u64) -> CloudProbeOutcome {
+    CloudProbeOutcome::Reachable { status: 200 }
+}
+
+#[doc(hidden)]
+pub fn offline_no_hosts_override() -> Option<(&'static Path, Option<&'static str>)> {
+    Some((Path::new(""), Some("/etc/hosts")))
+}
 pub use instructions::{DoctorInstructionFile, DoctorInstructionsCheck};
 
 use crate::guided::{
@@ -21,8 +39,8 @@ use crate::install::path_diag::{
 };
 use crate::skills::{executable_on_path, find_executable_on_path};
 use checks::{check_mcp_health, check_skills_health, parse_semver};
+use cloud::check_cloud_access_health_with_providers;
 use instructions::{check_instructions_health, format_instructions_section};
-use pdd_accounts::cloud::state::read_cloud_accounts_state;
 use pdd_core::live_local::{
     load_repo_live_local_declarations, probe_host_readiness_readonly, LiveLocalChecklist,
 };
@@ -37,10 +55,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use url::Url;
 
 const DEFAULT_TIMEOUT_MS: u64 = 1500;
-const DEFAULT_RUNTIME_URL: &str = "https://runtime.promptdriven.ai";
 const RUNTIME_CLIENT_PACKAGE_NAME: &str = "@promptdriven/runtime-client";
 pub const MIN_NODE_VERSION: [u64; 3] = [22, 16, 0];
 pub const MIN_NODE_VERSION_STR: &str = "22.16.0";
@@ -175,17 +191,6 @@ pub struct DoctorRuntimeClientCheck {
     pub source: Option<String>,
     pub version: Option<String>,
     pub path: Option<String>,
-    pub advisory: Option<String>,
-    pub remediation: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DoctorCloudAccessCheck {
-    pub status: String,
-    pub ready: bool,
-    pub gh_authenticated: bool,
-    pub runtime_url: String,
-    pub enrolled_accounts: usize,
     pub advisory: Option<String>,
     pub remediation: Option<String>,
 }
@@ -408,6 +413,8 @@ pub struct DoctorOptions<'a> {
     pub login_shells: Option<&'a [String]>,
     pub uid_override: Option<Option<u32>>,
     pub spawn_override: Option<ProbeSpawnFn<'a>>,
+    pub hosts_override_path: Option<(&'a Path, Option<&'a str>)>,
+    pub cloud_probe_override: Option<CloudProbeFn<'a>>,
 }
 
 fn probe_node_version(
@@ -694,139 +701,6 @@ fn check_runtime_client_health(
             check: "runtime_client".to_string(),
             severity: "advisory".to_string(),
             code: "runtime-client-not-staged".to_string(),
-            message: advisory.to_string(),
-            path: None,
-            remediation: Some(rem.to_string()),
-        }],
-    )
-}
-
-fn validate_runtime_url_origin(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed).map_err(|_| "invalid URL".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("embedded credentials are not allowed".to_string());
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("query strings and fragments are not allowed".to_string());
-    }
-    if !parsed.path().is_empty() && parsed.path() != "/" {
-        return Err("path segments are not allowed".to_string());
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "missing host".to_string())?;
-    let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
-    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
-        return Err("only https:// or loopback http:// is allowed".to_string());
-    }
-    let mut origin = format!("{}://{host}", parsed.scheme());
-    if let Some(port) = parsed.port() {
-        origin.push_str(&format!(":{port}"));
-    }
-    Ok(origin)
-}
-
-fn check_cloud_access_health(
-    env: &BTreeMap<String, String>,
-    home: &str,
-    gh_check: &DoctorGhCheck,
-) -> (DoctorCloudAccessCheck, Vec<DoctorFinding>) {
-    let raw_url = env
-        .get("PDD_RUNTIME_URL")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_RUNTIME_URL);
-
-    let enrolled_accounts = providers_with_local_account(env, Path::new(home)).len();
-
-    let runtime_url = match validate_runtime_url_origin(raw_url) {
-        Ok(origin) => origin,
-        Err(reason) => {
-            let msg = format!(
-                "Invalid PDD_RUNTIME_URL \"{}\" ({reason})",
-                clean_diag_text(raw_url)
-            );
-            let rem = "Unset PDD_RUNTIME_URL or set it to a valid https:// origin";
-            return (
-                DoctorCloudAccessCheck {
-                    status: "warn".to_string(),
-                    ready: false,
-                    gh_authenticated: gh_check.authenticated,
-                    runtime_url: raw_url.to_string(),
-                    enrolled_accounts,
-                    advisory: None,
-                    remediation: Some(rem.to_string()),
-                },
-                vec![DoctorFinding {
-                    check: "cloud_access".to_string(),
-                    severity: "warn".to_string(),
-                    code: "cloud-runtime-url-invalid".to_string(),
-                    message: msg,
-                    path: None,
-                    remediation: Some(rem.to_string()),
-                }],
-            );
-        }
-    };
-
-    if !gh_check.authenticated {
-        let advisory =
-            "GitHub CLI not signed in (needed for Prompt Interpreter access and live runs)";
-        let rem = "gh auth login && pdd request-access";
-        return (
-            DoctorCloudAccessCheck {
-                status: "advisory".to_string(),
-                ready: false,
-                gh_authenticated: false,
-                runtime_url,
-                enrolled_accounts,
-                advisory: Some(advisory.to_string()),
-                remediation: Some(rem.to_string()),
-            },
-            vec![DoctorFinding {
-                check: "cloud_access".to_string(),
-                severity: "advisory".to_string(),
-                code: "cloud-access-unauthenticated".to_string(),
-                message: advisory.to_string(),
-                path: None,
-                remediation: Some(rem.to_string()),
-            }],
-        );
-    }
-
-    if enrolled_accounts > 0 {
-        return (
-            DoctorCloudAccessCheck {
-                status: "ok".to_string(),
-                ready: true,
-                gh_authenticated: true,
-                runtime_url,
-                enrolled_accounts,
-                advisory: None,
-                remediation: None,
-            },
-            Vec::new(),
-        );
-    }
-
-    let advisory = "gh signed in — run `pdd request-access --status` to check PDD Cloud access";
-    let rem = "pdd request-access --status";
-    (
-        DoctorCloudAccessCheck {
-            status: "advisory".to_string(),
-            ready: false,
-            gh_authenticated: true,
-            runtime_url,
-            enrolled_accounts,
-            advisory: Some(advisory.to_string()),
-            remediation: Some(rem.to_string()),
-        },
-        vec![DoctorFinding {
-            check: "cloud_access".to_string(),
-            severity: "advisory".to_string(),
-            code: "cloud-access-unverified".to_string(),
             message: advisory.to_string(),
             path: None,
             remediation: Some(rem.to_string()),
@@ -1145,8 +1019,15 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     let (gh_check, gh_findings) = check_gh_health(opts.cwd, opts.env, &home, spawn_fn, timeout);
     findings.extend(gh_findings);
 
-    let (cloud_access_check, cloud_access_findings) =
-        check_cloud_access_health(opts.env, &home, &gh_check);
+    let (cloud_access_check, cloud_access_findings, local_providers) =
+        check_cloud_access_health_with_providers(
+            opts.env,
+            &home,
+            gh_check.authenticated,
+            timeout,
+            opts.hosts_override_path,
+            opts.cloud_probe_override,
+        );
     findings.extend(cloud_access_findings);
 
     let next_steps = doctor_next_steps(
@@ -1155,6 +1036,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         git_check.working,
         node_supported,
         &gh_check,
+        &local_providers,
     );
 
     let installs_check = DoctorInstallsCheck {
@@ -1252,6 +1134,7 @@ fn doctor_next_steps(
     git_working: bool,
     node_supported: bool,
     gh: &DoctorGhCheck,
+    with_account: &[String],
 ) -> Vec<NextStep> {
     let privilege = detect_privilege(env);
     let mut steps = Vec::new();
@@ -1270,21 +1153,10 @@ fn doctor_next_steps(
         steps.push(step_gh_login());
         steps.push(step_request_access());
     }
-    let with_account = providers_with_local_account(env, home);
     steps.extend(account_steps(&agents, |p| {
         with_account.iter().any(|q| q == p)
     }));
     steps
-}
-
-fn providers_with_local_account(env: &BTreeMap<String, String>, home: &Path) -> Vec<String> {
-    let mut env_copy = env.clone();
-    if !home.as_os_str().is_empty() {
-        env_copy
-            .entry("HOME".to_string())
-            .or_insert_with(|| home.to_string_lossy().into_owned());
-    }
-    read_cloud_accounts_state(&env_copy).providers().to_vec()
 }
 
 pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String {
@@ -1724,22 +1596,145 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
             ));
         }
         "warn" => {
-            lines.push(format!(
-                "⚠ PDD Cloud       invalid PDD_RUNTIME_URL ({})",
-                clean_diag_text(&cloud_access.runtime_url)
-            ));
-            if let Some(ref rem) = cloud_access.remediation {
-                lines.push(format!("    fix: {}", clean_diag_text(rem)));
+            let cloud_findings: Vec<&DoctorFinding> = report
+                .findings
+                .iter()
+                .filter(|f| f.check == "cloud_access")
+                .collect();
+            let issue_count = cloud_findings
+                .iter()
+                .filter(|f| f.severity != "advisory")
+                .count();
+            let advisory_count = cloud_findings
+                .iter()
+                .filter(|f| f.severity == "advisory")
+                .count();
+            if cloud_findings.is_empty() {
+                let fallback = clean_diag_text(
+                    cloud_access
+                        .advisory
+                        .as_deref()
+                        .unwrap_or("Cloud Accounts check reported an actionable issue"),
+                );
+                lines.push(format!("⚠ PDD Cloud       {fallback}"));
+                if let Some(ref rem) = cloud_access.remediation {
+                    lines.push(format!("    fix: {}", clean_diag_text(rem)));
+                }
+            } else {
+                if advisory_count == 0 {
+                    lines.push(format!(
+                        "⚠ PDD Cloud       {issue_count} issue{} found",
+                        if issue_count == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    lines.push(format!(
+                        "⚠ PDD Cloud       {issue_count} issue{}, {advisory_count} {}",
+                        if issue_count == 1 { "" } else { "s" },
+                        if advisory_count == 1 {
+                            "advisory"
+                        } else {
+                            "advisories"
+                        }
+                    ));
+                }
+                let mut fix_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                // List actionable warnings before advisories, labeling advisories clearly when mixed.
+                let ordered: Vec<&DoctorFinding> = cloud_findings
+                    .iter()
+                    .copied()
+                    .filter(|f| f.severity != "advisory")
+                    .chain(
+                        cloud_findings
+                            .iter()
+                            .copied()
+                            .filter(|f| f.severity == "advisory"),
+                    )
+                    .collect();
+                let items: Vec<(String, Option<String>)> = ordered
+                    .iter()
+                    .map(|f| {
+                        let fix = f
+                            .remediation
+                            .as_deref()
+                            .map(clean_diag_text)
+                            .filter(|s| !s.is_empty());
+                        if let Some(ref fx) = fix {
+                            *fix_counts.entry(fx.clone()).or_insert(0) += 1;
+                        }
+                        let text = clean_diag_text(&f.message);
+                        let bullet = if f.severity == "advisory" && issue_count > 0 {
+                            format!("(advisory) {text}")
+                        } else {
+                            text
+                        };
+                        (bullet, fix)
+                    })
+                    .collect();
+                let mut shared_fixes = Vec::new();
+                let mut seen_shared = std::collections::HashSet::new();
+                for (bullet, fix) in items {
+                    lines.push(format!("  • {bullet}"));
+                    if let Some(fx) = fix {
+                        if fix_counts.get(&fx).copied().unwrap_or(0) == 1 {
+                            lines.push(format!("    fix: {fx}"));
+                        } else if seen_shared.insert(fx.clone()) {
+                            shared_fixes.push(fx);
+                        }
+                    }
+                }
+                for fx in shared_fixes {
+                    lines.push(format!("    fix: {fx}"));
+                }
             }
         }
         _ => {
-            let adv = clean_diag_text(
-                cloud_access
-                    .advisory
-                    .as_deref()
-                    .unwrap_or("run `pdd request-access --status` to check PDD Cloud access"),
-            );
-            lines.push(format!("– PDD Cloud       {adv}"));
+            let cloud_advisories: Vec<&DoctorFinding> = report
+                .findings
+                .iter()
+                .filter(|f| f.check == "cloud_access" && f.severity == "advisory")
+                .collect();
+            if !matches!(cloud_access.reachability.status.as_str(), "ok" | "skipped") {
+                let mut printed_fixes = std::collections::HashSet::new();
+                if let Some(ref msg) = cloud_access.reachability.message {
+                    lines.push(format!("– PDD Cloud       {}", clean_diag_text(msg)));
+                    if let Some(ref next_step) = cloud_access.reachability.next_step {
+                        let clean_next = clean_diag_text(next_step);
+                        if !clean_next.is_empty() && printed_fixes.insert(clean_next.clone()) {
+                            lines.push(format!("    fix: {clean_next}"));
+                        }
+                    }
+                } else {
+                    let adv =
+                        clean_diag_text(cloud_access.advisory.as_deref().unwrap_or(
+                            "run `pdd request-access --status` to check PDD Cloud access",
+                        ));
+                    lines.push(format!("– PDD Cloud       {adv}"));
+                }
+                for extra in cloud_advisories
+                    .iter()
+                    .filter(|f| f.code != "cloud-accounts-unreachable")
+                {
+                    let msg = clean_diag_text(&extra.message);
+                    if !msg.is_empty() {
+                        lines.push(format!("  • {msg}"));
+                    }
+                    if let Some(ref rem) = extra.remediation {
+                        let clean_rem = clean_diag_text(rem);
+                        if !clean_rem.is_empty() && printed_fixes.insert(clean_rem.clone()) {
+                            lines.push(format!("    fix: {clean_rem}"));
+                        }
+                    }
+                }
+            } else {
+                let adv = clean_diag_text(
+                    cloud_access
+                        .advisory
+                        .as_deref()
+                        .unwrap_or("run `pdd request-access --status` to check PDD Cloud access"),
+                );
+                lines.push(format!("– PDD Cloud       {adv}"));
+            }
         }
     }
 

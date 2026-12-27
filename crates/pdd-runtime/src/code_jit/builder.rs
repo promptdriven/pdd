@@ -568,6 +568,9 @@ pub fn build_trust_with_context(
             ask: !approved && ask,
             route: Route::Interpreter,
             receipt: None,
+            prior_baseline: None,
+            lost_baseline: false,
+            failed_contract: false,
         });
     }
     // P1-4: Consistently require workspace-scoped proof across promotion, status, and local
@@ -779,8 +782,16 @@ pub fn promote(
     {
         return Ok(ResultInfo::new("skip"));
     }
-    if decision.state == State::Ready && receipt_ctx_ok {
+    // P1-5: `--fresh` must bypass Ready-code reuse and regenerate from the prompt.
+    if decision.state == State::Ready && receipt_ctx_ok && !opts.fresh {
         return Ok(ResultInfo::new("reuse"));
+    }
+    // P1-6: Enforce pinned background revision AFTER flight lock acquisition and BEFORE
+    // recording any frequency observation so mid-wait helper edits never credit the wrong revision.
+    if let Some(expected_rev) = opts.expected_revision.as_deref() {
+        if eff_rev != expected_rev {
+            return Ok(ResultInfo::new("skip"));
+        }
     }
     // P1-4: Migrate a matching unit-scoped receipt (written by 3-arg `record_pass`) cleanly
     // through local Story verification with ZERO AI calls instead of triggering a rebuild!
@@ -798,7 +809,7 @@ pub fn promote(
         drop(flight);
         return verify_local_with_options(ws, pin, adapter, opts.explicit, opts.packages_approved);
     }
-    let mut effective_state = if decision.state == State::Ready && !receipt_ctx_ok {
+    let mut effective_state = if decision.state == State::Ready && (!receipt_ctx_ok || opts.fresh) {
         State::Stale
     } else {
         decision.state
@@ -837,7 +848,14 @@ pub fn promote(
     if effective_state == State::MissingOrUnknown && !pin.unit().owned().is_empty() {
         return Ok(ResultInfo::new("skip"));
     }
-    if let Some(mut candidate) = flight.get::<Candidate>()? {
+    // P1-5: Explicit `--fresh` bypasses cached generated candidates too (while waiters
+    // joining an in-flight fresh build may still adopt that flight's just-built result).
+    let cached_candidate = if !opts.fresh || flight.waited() {
+        flight.get::<Candidate>()?
+    } else {
+        None
+    };
+    if let Some(mut candidate) = cached_candidate {
         candidate.narrow();
         if !candidate.pin.unit().has_owner() || candidate.pin.unit().owner() != owner {
             return Err(err("wrong artifact"));
@@ -938,18 +956,25 @@ pub fn promote(
         // failures with waiting callers so concurrent unapproved requests NEVER duplicate expensive
         // generation, while an explicitly package-approved caller proceeds cleanly.
         if let Some(failed) = flight.get_failure_info()? {
-            if failed.requires_package_approval {
-                if !opts.packages_approved {
+            // P1-11: Ignore failures scoped to a different checkout (e.g. leader-only edit conflict).
+            let applies_here = failed
+                .workspace_id
+                .as_deref()
+                .is_none_or(|id| id == ws.id());
+            if applies_here {
+                if failed.requires_package_approval {
+                    if !opts.packages_approved {
+                        if !opts.explicit {
+                            return Ok(ResultInfo::new("skip"));
+                        }
+                        return Err(err(&failed.reason));
+                    }
+                } else {
                     if !opts.explicit {
                         return Ok(ResultInfo::new("skip"));
                     }
                     return Err(err(&failed.reason));
                 }
-            } else {
-                if !opts.explicit {
-                    return Ok(ResultInfo::new("skip"));
-                }
-                return Err(err(&failed.reason));
             }
         }
     }
@@ -1009,7 +1034,13 @@ pub fn promote(
         Ok(c) => c,
         Err(e) => {
             if e.to_string() == "conflict" || !pin.current(ws.root()) {
-                let _ = flight.put_failure("conflict");
+                // P1-11: Scope workspace-local edit conflicts to this workspace so sibling
+                // checkouts joining the same flight are not aborted by this checkout's edit.
+                let _ = flight.put_failure_info(&FlightFailure {
+                    reason: "conflict".into(),
+                    requires_package_approval: false,
+                    workspace_id: Some(ws.id().to_owned()),
+                });
                 return Err(err("conflict"));
             }
             let reason = e.to_string();
@@ -1019,6 +1050,7 @@ pub fn promote(
                 let _ = flight.put_failure_info(&FlightFailure {
                     reason: reason.clone(),
                     requires_package_approval: true,
+                    workspace_id: None,
                 });
             } else if reason != "workspace approval required" {
                 let _ = flight.put_failure(&reason);
@@ -1237,7 +1269,7 @@ fn build(
     // and active Interpreter service endpoint (independent of `model`, `effort`, `fresh`, and
     // generated code) so retrying with different generation settings reuses measured answers with
     // ZERO repeat Interpreter billing while service endpoint changes isolate cleanly.
-    let mut prompt_space: std::collections::BTreeMap<&str, &str> =
+    let mut prompt_space: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
     for (rel, digest) in &initial_ws {
         let lower = rel.to_ascii_lowercase();
@@ -1245,7 +1277,17 @@ fn build(
             || lower.starts_with("prompts/")
             || lower.starts_with("contracts/")
         {
-            prompt_space.insert(rel.as_str(), digest.as_str());
+            prompt_space.insert(rel.clone(), digest.clone());
+        }
+    }
+    // P1-3: Explicitly include EVERY declared contract path (even outside `contracts/`).
+    for contract in pin.unit().contracts() {
+        if let Some(d) = initial
+            .get(contract)
+            .or_else(|| initial_ws.get(contract))
+            .cloned()
+        {
+            prompt_space.insert(contract.clone(), d);
         }
     }
     let service_id = pdd_core::code_jit::jit_interpreter_service_identity();

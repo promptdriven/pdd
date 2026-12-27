@@ -915,12 +915,15 @@ fn multi_prompt_compile_aborts_on_config_drift_instead_of_expanding_approval() {
     )
     .unwrap();
 
-    let started_flag = tmp.path().join("a-started");
+    // P0-1: Generated code runs inside the verification sandbox and CANNOT write outside `copy/`
+    // (or read host secrets / `PDD_INTERPRETER_TOKEN`). Sleep briefly so the concurrent mutator
+    // reliably mutates `pdd.json` while `prompts/a.prompt.md` is being verified.
+    let escape_marker = tmp.path().join("must-never-be-created");
     fs::write(
         root.join("a.py"),
         format!(
-            "# Prompt: prompts/a.prompt.md\nimport pathlib, sys, time\npathlib.Path({flag:?}).write_text('1')\ntime.sleep(0.4)\nprint(int(sys.argv[1]) + 1)\n",
-            flag = started_flag.to_string_lossy()
+            "# Prompt: prompts/a.prompt.md\nimport os, pathlib, sys, time\ntry:\n    pathlib.Path({flag:?}).write_text('ESCAPED')\nexcept Exception:\n    pass\nassert not os.environ.get('PDD_INTERPRETER_TOKEN'), 'token leaked into target'\ntime.sleep(0.45)\nprint(int(sys.argv[1]) + 1)\n",
+            flag = escape_marker.to_string_lossy()
         ),
     )
     .unwrap();
@@ -965,10 +968,15 @@ raise SystemExit("PROMPT_B_BUILDER_MUST_NOT_RUN_AFTER_CONFIG_DRIFT")
     fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
 
     let root_clone = root.clone();
-    let flag_clone = started_flag.clone();
+    let work_dir = state.join("pdd/jit-work");
     let mutator = std::thread::spawn(move || {
+        // Wait until `prompts/a.prompt.md` creates its verification scratch dir under `jit-work`.
         for _ in 0..400 {
-            if flag_clone.exists() {
+            let active = fs::read_dir(&work_dir)
+                .ok()
+                .is_some_and(|mut it| it.next().is_some());
+            if active {
+                std::thread::sleep(std::time::Duration::from_millis(80));
                 let _ = fs::write(
                     root_clone.join("pdd.json"),
                     serde_json::json!({
@@ -1000,6 +1008,7 @@ raise SystemExit("PROMPT_B_BUILDER_MUST_NOT_RUN_AFTER_CONFIG_DRIFT")
         .current_dir(&root)
         .env("XDG_STATE_HOME", &state)
         .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_INTERPRETER_TOKEN", "secret-interp-token-must-not-leak")
         .env("PDD_JIT_BUILDER", &builder)
         .output()
         .unwrap();
@@ -1028,6 +1037,10 @@ raise SystemExit("PROMPT_B_BUILDER_MUST_NOT_RUN_AFTER_CONFIG_DRIFT")
         })
         .collect();
     let ws_after = Workspace::at(&root, &state, bindings).unwrap();
+    assert!(
+        !escape_marker.exists(),
+        "P0-1: generated code under Story verification MUST NOT write outside copy/"
+    );
     assert!(
         !ws_after.is_approved().unwrap(),
         "drifted pdd.json commands MUST NOT be silently approved!"

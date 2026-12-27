@@ -22,6 +22,10 @@ pub struct Options {
     pub consumer: bool,
     pub cap: Option<u64>,
     pub packages_approved: bool,
+    /// Optional effective revision pinned when a background run executed (P1-6); enforced
+    /// AFTER acquiring the flight lock and BEFORE recording the observation.
+    #[serde(default)]
+    pub expected_revision: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hint {

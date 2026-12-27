@@ -80,7 +80,31 @@ impl DoorProject {
 
 fn js_door(module: &Path) -> DoorProject {
     let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
-    DoorProject::new(&["node", runner.to_str().unwrap(), module.to_str().unwrap()])
+    let file_name = module.file_name().unwrap().to_str().unwrap().to_owned();
+    let proj = DoorProject::new(&["node", runner.to_str().unwrap(), &file_name]);
+    fs::copy(module, proj._root.path().join(&file_name)).unwrap();
+    proj
+}
+
+fn copy_tree(src: &Path, dst: &Path) {
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            fs::create_dir_all(&target).unwrap();
+            copy_tree(&path, &target);
+        } else {
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+fn js_door_tree(tree_root: &Path, rel_entry: &str) -> DoorProject {
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
+    let proj = DoorProject::new(&["node", runner.to_str().unwrap(), rel_entry]);
+    copy_tree(tree_root, proj._root.path());
+    proj
 }
 
 fn sha256_file(path: &Path) -> String {
@@ -151,15 +175,16 @@ export async function checkout(input, ports) {
                 },
             ),
         ]),
-        file_hashes: BTreeMap::from([
+        file_hashes: Some(BTreeMap::from([
             ("src/cart.mjs".into(), sha256_file(&cart_path)),
             ("src/tax.mjs".into(), sha256_file(&tax_path)),
-        ]),
+        ])),
         fixed_time: None, // inherits from DoorConfig
         record: false,
+        declared_errors: Vec::new(),
     };
 
-    let proj = js_door(&cart_path);
+    let proj = js_door_tree(tmp.path(), "src/cart.mjs");
     let mut pool = DoorPool::new(cfg, "").unwrap();
     pool.bind_with_setup("cart".into(), proj.exec(), setup.clone())
         .unwrap();
@@ -190,6 +215,8 @@ export async function checkout(input, ports) {
     let mut bad_setup = setup;
     bad_setup
         .file_hashes
+        .as_mut()
+        .unwrap()
         .insert("src/tax.mjs".into(), "0".repeat(64));
     let mut cfg2 = DoorConfig::default();
     cfg2.routes.insert(
@@ -866,9 +893,10 @@ export async function step(input, ports) {
     assert_eq!(step3_rec.before_tables["events"]["log"].len(), 2);
     assert_eq!(step3_rec.after_tables["events"]["log"].len(), 3);
 
-    // Distinct timeout error code: `door-timeout` (NOT `door-invalid-frame`!)
-    // Both during a call (after a DB write) and during setup!
-    let slow_call = DoorProject::new(&[
+    // Distinct timeout error code: `door-timeout` (NOT `door-invalid-frame`!) on read/pure
+    // call timeouts and setup timeouts; a timeout AFTER a write signals `uncertain-effect`
+    // and halts the pool for reconciliation (prompts/cli/code-space-jit-router.prompt.md:103).
+    let slow_read_call = DoorProject::new(&[
         "python3",
         "-u",
         "-c",
@@ -877,47 +905,80 @@ import sys, json, time
 next(sys.stdin)
 print(json.dumps({"setup_ok": True}), flush=True)
 call = json.loads(next(sys.stdin))
-# Perform a write then hang past timeout!
+print(json.dumps({"id": call["id"], "port": {"op": "sql.local_query", "args": {"resource": "events", "sql": "SELECT COUNT(*) AS n FROM log", "params": []}}}), flush=True)
+next(sys.stdin)
+time.sleep(5)
+"#,
+    ]);
+    let make_timeout_cfg = || {
+        let mut tcfg = DoorConfig {
+            local_test_mode: true,
+            timeout: Some(Duration::from_millis(400)),
+            ..Default::default()
+        };
+        tcfg.databases.insert(
+            "events".into(),
+            DatabaseResource {
+                seed:
+                    "CREATE TABLE log (seq INTEGER PRIMARY KEY, note TEXT NOT NULL, ts TEXT NOT NULL);"
+                        .into(),
+                source_path: None,
+                grants: DbGrants {
+                    read: true,
+                    write: true,
+                },
+            },
+        );
+        tcfg.routes.insert(
+            ("slow.prompt.md".into(), "hang".into()),
+            DoorRoute {
+                door: "slow".into(),
+                actions: BTreeSet::from(["sql.local_query".into()]),
+                db_grants: BTreeMap::from([(
+                    "events".into(),
+                    DbGrants {
+                        read: true,
+                        write: true,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        tcfg
+    };
+    let mut rpool = DoorPool::new(make_timeout_cfg(), "").unwrap();
+    rpool.bind("slow".into(), slow_read_call.exec()).unwrap();
+    let rerr = rpool
+        .run(
+            Call {
+                prompt: "slow.prompt.md".into(),
+                op: "hang".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(rerr, "door-timeout");
+    assert_ne!(rerr, "door-invalid-frame");
+
+    let slow_write_call = DoorProject::new(&[
+        "python3",
+        "-u",
+        "-c",
+        r#"
+import sys, json, time
+next(sys.stdin)
+print(json.dumps({"setup_ok": True}), flush=True)
+call = json.loads(next(sys.stdin))
+# Perform a write then hang past timeout -> uncertain-effect reconciliation signal!
 print(json.dumps({"id": call["id"], "port": {"op": "sql.local_query", "args": {"resource": "events", "sql": "INSERT INTO log (seq, note, ts) VALUES (?, ?, ?)", "params": [99, "hang", "t"]}}}), flush=True)
 next(sys.stdin)
 time.sleep(5)
 "#,
     ]);
-    let mut tcfg = DoorConfig {
-        local_test_mode: true,
-        timeout: Some(Duration::from_millis(150)),
-        ..Default::default()
-    };
-    tcfg.databases.insert(
-        "events".into(),
-        DatabaseResource {
-            seed:
-                "CREATE TABLE log (seq INTEGER PRIMARY KEY, note TEXT NOT NULL, ts TEXT NOT NULL);"
-                    .into(),
-            source_path: None,
-            grants: DbGrants {
-                read: true,
-                write: true,
-            },
-        },
-    );
-    tcfg.routes.insert(
-        ("slow.prompt.md".into(), "hang".into()),
-        DoorRoute {
-            door: "slow".into(),
-            actions: BTreeSet::from(["sql.local_query".into()]),
-            db_grants: BTreeMap::from([(
-                "events".into(),
-                DbGrants {
-                    read: true,
-                    write: true,
-                },
-            )]),
-            ..Default::default()
-        },
-    );
-    let mut tpool = DoorPool::new(tcfg, "").unwrap();
-    tpool.bind("slow".into(), slow_call.exec()).unwrap();
+    let mut tpool = DoorPool::new(make_timeout_cfg(), "").unwrap();
+    tpool.bind("slow".into(), slow_write_call.exec()).unwrap();
     let err = tpool
         .run(
             Call {
@@ -929,8 +990,22 @@ time.sleep(5)
         )
         .unwrap_err()
         .to_string();
-    assert_eq!(err, "door-timeout");
-    assert_ne!(err, "door-invalid-frame");
+    assert_eq!(err, "uncertain-effect");
+    // Pool remains halted until reconciliation.
+    assert_eq!(
+        tpool
+            .run(
+                Call {
+                    prompt: "slow.prompt.md".into(),
+                    op: "hang".into(),
+                    input: Value::Null,
+                },
+                false,
+            )
+            .unwrap_err()
+            .to_string(),
+        "uncertain-effect"
+    );
 
     // Timeout during setup ALSO returns door-timeout!
     let slow_setup = DoorProject::new(&[
@@ -994,5 +1069,3074 @@ time.sleep(5)
             .unwrap_err()
             .to_string(),
         "door-invalid-setup"
+    );
+}
+
+#[test]
+fn case_colliding_resource_names_mount_isolated_scratch_copies() {
+    // P1 #2: Orders and orders must map to distinct, case-insensitive-safe scratch filenames
+    // and remain completely isolated when backed by distinct source SQLite files.
+    let f1 = scratch_db_filename(0, "Orders");
+    let f2 = scratch_db_filename(1, "orders");
+    assert_ne!(f1.to_ascii_lowercase(), f2.to_ascii_lowercase());
+    assert_ne!(
+        scratch_db_filename(0, "Orders").to_ascii_lowercase(),
+        scratch_db_filename(0, "orders").to_ascii_lowercase(),
+        "hash suffix alone must distinguish case-differing resource names"
+    );
+
+    let tmp = tempdir().unwrap();
+    let upper_src = tmp.path().join("upper.sqlite");
+    let lower_src = tmp.path().join("lower.sqlite");
+    {
+        let c = Connection::open(&upper_src).unwrap();
+        c.execute_batch(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+             INSERT INTO items (id, label) VALUES (1, 'from-Orders');",
+        )
+        .unwrap();
+    }
+    {
+        let c = Connection::open(&lower_src).unwrap();
+        c.execute_batch(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+             INSERT INTO items (id, label) VALUES (1, 'from-orders');",
+        )
+        .unwrap();
+    }
+
+    let mod_path = tmp.path().join("case_db.mjs");
+    fs::write(
+        &mod_path,
+        r#"
+export async function check(_input, ports) {
+  await ports.call('sql.local_query', {
+    resource: 'Orders',
+    sql: "INSERT INTO items (id, label) VALUES (?, ?)",
+    params: [2, 'written-Orders'],
+  });
+  const upper = await ports.call('sql.local_query', {
+    resource: 'Orders',
+    sql: 'SELECT id, label FROM items ORDER BY id',
+    params: [],
+  });
+  const lower = await ports.call('sql.local_query', {
+    resource: 'orders',
+    sql: 'SELECT id, label FROM items ORDER BY id',
+    params: [],
+  });
+  return { upper: upper.rows, lower: lower.rows };
+}
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        ..Default::default()
+    };
+    let rw = DbGrants {
+        read: true,
+        write: true,
+    };
+    cfg.databases.insert(
+        "Orders".into(),
+        DatabaseResource {
+            seed: String::new(),
+            source_path: Some(upper_src.clone()),
+            grants: rw,
+        },
+    );
+    cfg.databases.insert(
+        "orders".into(),
+        DatabaseResource {
+            seed: String::new(),
+            source_path: Some(lower_src.clone()),
+            grants: rw,
+        },
+    );
+    cfg.routes.insert(
+        ("case.prompt.md".into(), "check".into()),
+        DoorRoute {
+            door: "app".into(),
+            actions: BTreeSet::from(["sql.local_query".into()]),
+            db_grants: BTreeMap::from([("Orders".into(), rw), ("orders".into(), rw)]),
+            ..Default::default()
+        },
+    );
+
+    let proj = js_door(&mod_path);
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind("app".into(), proj.exec()).unwrap();
+    let res = pool
+        .run(
+            Call {
+                prompt: "case.prompt.md".into(),
+                op: "check".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        res.result["upper"],
+        json!([
+            {"id": 1, "label": "from-Orders"},
+            {"id": 2, "label": "written-Orders"}
+        ])
+    );
+    assert_eq!(
+        res.result["lower"],
+        json!([{"id": 1, "label": "from-orders"}]),
+        "lower-case 'orders' DB must not be overwritten by 'Orders'"
+    );
+    // Neither source file was mutated.
+    for (path, expected_label) in [(&upper_src, "from-Orders"), (&lower_src, "from-orders")] {
+        let orig = Connection::open(path).unwrap();
+        let rows: Vec<String> = orig
+            .prepare("SELECT label FROM items ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![expected_label.to_owned()]);
+    }
+}
+
+#[test]
+fn write_only_grant_blocks_returning_clauses_and_named_sql_blocks_admin_statements() {
+    // P1 #3 + P2 #9:
+    // - Write-only grant rejects INSERT/UPDATE/DELETE ... RETURNING via both sql.local_query and sql.execute.
+    // - Named sql.execute enforces single-statement & blocks ATTACH/PRAGMA/SAVEPOINT/pragma_* via authorizer.
+    let tmp = tempdir().unwrap();
+    let mod_path = tmp.path().join("sql_sec.mjs");
+    fs::write(
+        &mod_path,
+        r#"
+export async function run(input, ports) {
+  return ports.call(input.action, input.args);
+}
+"#,
+    )
+    .unwrap();
+    let proj = js_door(&mod_path);
+
+    let make_pool = |write_only: bool| {
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            ..Default::default()
+        };
+        let grants = DbGrants {
+            read: !write_only,
+            write: true,
+        };
+        cfg.databases.insert(
+            "vault".into(),
+            DatabaseResource {
+                seed: "CREATE TABLE secrets (id INTEGER PRIMARY KEY, secret TEXT NOT NULL);
+                       INSERT INTO secrets (id, secret) VALUES (1, 'top-secret');"
+                    .into(),
+                source_path: None,
+                grants,
+            },
+        );
+        cfg.statements.insert(
+            "upd_ret".into(),
+            "UPDATE secrets SET secret = ? WHERE id = 1 RETURNING secret".into(),
+        );
+        cfg.statements.insert(
+            "ins_plain".into(),
+            "INSERT INTO secrets (id, secret) VALUES (?, ?)".into(),
+        );
+        cfg.statements.insert(
+            "ins_ret".into(),
+            "INSERT INTO secrets (id, secret) VALUES (?, ?) RETURNING id, secret".into(),
+        );
+        cfg.statements.insert(
+            "attach_stmt".into(),
+            "ATTACH DATABASE ':memory:' AS leak".into(),
+        );
+        cfg.statements
+            .insert("pragma_stmt".into(), "PRAGMA table_info(secrets)".into());
+        cfg.statements.insert(
+            "pragma_tvf".into(),
+            "SELECT name FROM pragma_database_list".into(),
+        );
+        cfg.statements.insert(
+            "multi_stmt".into(),
+            "SELECT id FROM secrets; DROP TABLE secrets;".into(),
+        );
+        cfg.statements
+            .insert("savepoint_stmt".into(), "SAVEPOINT evil".into());
+        cfg.routes.insert(
+            ("sec.prompt.md".into(), "run".into()),
+            DoorRoute {
+                door: "sec".into(),
+                actions: BTreeSet::from(["sql.execute".into(), "sql.local_query".into()]),
+                db_grants: BTreeMap::from([("vault".into(), grants)]),
+                ..Default::default()
+            },
+        );
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind("sec".into(), proj.exec()).unwrap();
+        pool
+    };
+
+    // Write-only MUST deny RETURNING across INSERT / UPDATE / DELETE (both local_query and execute)
+    for (action, args) in [
+        (
+            "sql.local_query",
+            json!({"resource": "vault", "sql": "UPDATE secrets SET secret = ? WHERE id = 1 RETURNING secret", "params": ["changed"]}),
+        ),
+        (
+            "sql.local_query",
+            json!({"resource": "vault", "sql": "INSERT INTO secrets (id, secret) VALUES (?, ?) RETURNING secret", "params": [2, "x"]}),
+        ),
+        (
+            "sql.local_query",
+            json!({"resource": "vault", "sql": "DELETE FROM secrets WHERE id = ? RETURNING secret", "params": [1]}),
+        ),
+        (
+            "sql.execute",
+            json!({"resource": "vault", "statement": "upd_ret", "params": ["changed"]}),
+        ),
+    ] {
+        let mut pool = make_pool(true);
+        assert_eq!(
+            pool.run(
+                Call {
+                    prompt: "sec.prompt.md".into(),
+                    op: "run".into(),
+                    input: json!({"action": action, "args": args}),
+                },
+                false,
+            )
+            .unwrap_err()
+            .to_string(),
+            "door-sql-grant-denied",
+            "write-only must deny RETURNING for {action} {args}"
+        );
+    }
+
+    // Write-only still allows plain INSERT without RETURNING
+    {
+        let mut pool = make_pool(true);
+        let ok = pool
+            .run(
+                Call {
+                    prompt: "sec.prompt.md".into(),
+                    op: "run".into(),
+                    input: json!({
+                        "action": "sql.execute",
+                        "args": {"resource": "vault", "statement": "ins_plain", "params": [2, "ok"]}
+                    }),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(ok.result, json!({"affectedRows": 1}));
+    }
+
+    // Read+Write grant DOES allow INSERT ... RETURNING
+    {
+        let mut pool = make_pool(false);
+        let ok = pool
+            .run(
+                Call {
+                    prompt: "sec.prompt.md".into(),
+                    op: "run".into(),
+                    input: json!({
+                        "action": "sql.execute",
+                        "args": {"resource": "vault", "statement": "ins_ret", "params": [2, "visible"]}
+                    }),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(ok.result, json!([{"id": 2, "secret": "visible"}]));
+    }
+
+    // P2 #9: Named sql.execute & authorizer MUST block ATTACH, PRAGMA, pragma_* TVF, multi-stmt, SAVEPOINT
+    for stmt_name in [
+        "attach_stmt",
+        "pragma_stmt",
+        "pragma_tvf",
+        "multi_stmt",
+        "savepoint_stmt",
+    ] {
+        let mut pool = make_pool(false);
+        assert_eq!(
+            pool.run(
+                Call {
+                    prompt: "sec.prompt.md".into(),
+                    op: "run".into(),
+                    input: json!({
+                        "action": "sql.execute",
+                        "args": {"resource": "vault", "statement": stmt_name, "params": []}
+                    }),
+                },
+                false,
+            )
+            .unwrap_err()
+            .to_string(),
+            "door-invalid-action",
+            "named sql.execute must reject {stmt_name}"
+        );
+    }
+
+    // Also verify local_query rejects SELECT FROM pragma_database_list via SQLite authorizer
+    {
+        let mut pool = make_pool(false);
+        assert_eq!(
+            pool.run(
+                Call {
+                    prompt: "sec.prompt.md".into(),
+                    op: "run".into(),
+                    input: json!({
+                        "action": "sql.local_query",
+                        "args": {"resource": "vault", "sql": "SELECT name FROM pragma_database_list", "params": []}
+                    }),
+                },
+                false,
+            )
+            .unwrap_err()
+            .to_string(),
+            "door-invalid-action"
+        );
+    }
+}
+
+#[test]
+fn huge_blob_text_and_oversized_table_snapshot_fail_closed_without_oom() {
+    // P1 #4: Huge zeroblob, large JSON-expanding blob, huge text, and oversized table snapshots
+    // all fail closed quickly with `door-result-limit`.
+    let tmp = tempdir().unwrap();
+    let mod_path = tmp.path().join("limits.mjs");
+    fs::write(
+        &mod_path,
+        r#"
+export async function query(input, ports) {
+  return ports.call('sql.local_query', {
+    resource: 'db',
+    sql: input.sql,
+    params: [],
+  });
+}
+export async function noop() {
+  return 'ok';
+}
+"#,
+    )
+    .unwrap();
+    let proj = js_door(&mod_path);
+
+    let rw = DbGrants {
+        read: true,
+        write: true,
+    };
+    for sql in [
+        "SELECT zeroblob(100000000) AS b",
+        "SELECT zeroblob(150000) AS b",
+        "SELECT hex(zeroblob(130000)) AS s",
+    ] {
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "db".into(),
+            DatabaseResource {
+                seed: String::new(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        cfg.routes.insert(
+            ("lim.prompt.md".into(), "query".into()),
+            DoorRoute {
+                door: "lim".into(),
+                actions: BTreeSet::from(["sql.local_query".into()]),
+                db_grants: BTreeMap::from([("db".into(), rw)]),
+                ..Default::default()
+            },
+        );
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind("lim".into(), proj.exec()).unwrap();
+        let started = std::time::Instant::now();
+        let err = pool
+            .run(
+                Call {
+                    prompt: "lim.prompt.md".into(),
+                    op: "query".into(),
+                    input: json!({"sql": sql}),
+                },
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "door-result-limit", "sql={sql}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded reject must be fast for {sql}"
+        );
+    }
+
+    // Table snapshot exceeding row cap (>10,000 rows) fails closed with door-result-limit
+    {
+        let mut cfg = DoorConfig {
+            record: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "db".into(),
+            DatabaseResource {
+                seed: "CREATE TABLE big (id INTEGER PRIMARY KEY);
+                       WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10050)
+                       INSERT INTO big(id) SELECT x FROM c;"
+                    .into(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        cfg.routes.insert(
+            ("lim.prompt.md".into(), "noop".into()),
+            DoorRoute {
+                door: "lim".into(),
+                ..Default::default()
+            },
+        );
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind("lim".into(), proj.exec()).unwrap();
+        assert_eq!(
+            pool.run(
+                Call {
+                    prompt: "lim.prompt.md".into(),
+                    op: "noop".into(),
+                    input: Value::Null,
+                },
+                false,
+            )
+            .unwrap_err()
+            .to_string(),
+            "door-result-limit"
+        );
+    }
+
+    // Table snapshot exceeding byte cap (>1 MiB total) fails closed with door-result-limit
+    {
+        let mut cfg = DoorConfig {
+            record: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "db".into(),
+            DatabaseResource {
+                seed: "CREATE TABLE bigtext (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+                       WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10)
+                       INSERT INTO bigtext(id, payload) SELECT x, hex(zeroblob(100000)) FROM c;"
+                    .into(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        cfg.routes.insert(
+            ("lim.prompt.md".into(), "noop".into()),
+            DoorRoute {
+                door: "lim".into(),
+                ..Default::default()
+            },
+        );
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind("lim".into(), proj.exec()).unwrap();
+        assert_eq!(
+            pool.run(
+                Call {
+                    prompt: "lim.prompt.md".into(),
+                    op: "noop".into(),
+                    input: Value::Null,
+                },
+                false,
+            )
+            .unwrap_err()
+            .to_string(),
+            "door-result-limit"
+        );
+    }
+}
+
+#[test]
+fn wedged_stdin_writer_and_grandchild_holding_stdout_timeout_and_teardown_cleanly() {
+    // P1 #5: Child never reads stdin while host sends >128 KiB frame (larger than OS pipe buffer).
+    // Must time out with `door-timeout` instead of blocking forever in write_all.
+    let never_reads = DoorProject::new(&["python3", "-u", "-c", "import time; time.sleep(30)"]);
+    let mut cfg = DoorConfig {
+        timeout: Some(Duration::from_millis(150)),
+        ..Default::default()
+    };
+    cfg.routes.insert(
+        ("wedge.prompt.md".into(), "go".into()),
+        DoorRoute {
+            door: "wedge".into(),
+            ..Default::default()
+        },
+    );
+    // Pack >160 KiB into setup.imports so the very first write exceeds Linux/macOS pipe capacity.
+    let mut big_imports = BTreeMap::new();
+    for i in 0..400 {
+        big_imports.insert(format!("./mod_{i:04}"), "x".repeat(400));
+    }
+    let big_setup = DoorSetup {
+        imports: big_imports,
+        ..Default::default()
+    };
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind_with_setup("wedge".into(), never_reads.exec(), big_setup)
+        .unwrap();
+    let started = std::time::Instant::now();
+    let err = pool
+        .run(
+            Call {
+                prompt: "wedge.prompt.md".into(),
+                op: "go".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, "door-timeout");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "wedged stdin write must time out quickly, took {:?}",
+        started.elapsed()
+    );
+
+    // P1 #6: Child spawns a sleeping grandchild that inherits stdout and then hangs.
+    // Teardown MUST kill the entire process group so the grandchild does not survive or hang reader join.
+    let tmp = tempdir().unwrap();
+    let gc_pid_file = tmp.path().join("grandchild.pid");
+    let script = format!(
+        r#"
+import subprocess, sys, json, time
+p = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"])
+with open({:?}, "w") as f:
+    f.write(str(p.pid))
+    f.flush()
+next(sys.stdin)
+print(json.dumps({{"setup_ok": True}}), flush=True)
+next(sys.stdin)
+time.sleep(30)
+"#,
+        gc_pid_file.to_str().unwrap()
+    );
+    let grandchild_door = DoorProject::new(&["python3", "-u", "-c", &script]);
+    let mut gcfg = DoorConfig {
+        timeout: Some(Duration::from_millis(200)),
+        ..Default::default()
+    };
+    gcfg.routes.insert(
+        ("gc.prompt.md".into(), "hang".into()),
+        DoorRoute {
+            door: "gc".into(),
+            ..Default::default()
+        },
+    );
+    let mut gpool = DoorPool::new(gcfg, "").unwrap();
+    gpool.bind("gc".into(), grandchild_door.exec()).unwrap();
+    let gstart = std::time::Instant::now();
+    let gerr = gpool
+        .run_case(
+            vec![Call {
+                prompt: "gc.prompt.md".into(),
+                op: "hang".into(),
+                input: Value::Null,
+            }],
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(gerr, "door-timeout");
+    assert!(
+        gstart.elapsed() < Duration::from_secs(2),
+        "grandchild holding stdout must not block teardown, took {:?}",
+        gstart.elapsed()
+    );
+    assert!(gpool.door_pid("gc").is_none());
+
+    #[cfg(unix)]
+    {
+        let raw = fs::read_to_string(&gc_pid_file).expect("grandchild pid recorded");
+        let gc_pid: libc::pid_t = raw.trim().parse().expect("valid pid");
+        // Give the OS kernel a brief moment to finish tearing down the SIGKILLed grandchild.
+        let mut alive = true;
+        for _ in 0..40 {
+            let rc = unsafe { libc::kill(gc_pid, 0) };
+            if rc != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !alive,
+            "grandchild pid {gc_pid} must be killed by process-group teardown"
+        );
+    }
+}
+
+#[test]
+fn deferred_fk_failure_on_db2_rolls_back_db1_atomically_and_run_case_shuts_down_children() {
+    // P1 #7: Deferred FK violation on DB #2 must NOT leave DB #1 partially committed,
+    // must NOT leave dangling savepoints, AND run_case must still shut down all child processes.
+    let tmp = tempdir().unwrap();
+    let mod_path = tmp.path().join("multi_tx.mjs");
+    fs::write(
+        &mod_path,
+        r#"
+export async function write_both(input, ports) {
+  await ports.call('sql.local_query', {
+    resource: 'db1',
+    sql: 'INSERT INTO ledger (id, note) VALUES (?, ?)',
+    params: [input.id, input.note],
+  });
+  await ports.call('sql.local_query', {
+    resource: 'db2',
+    sql: 'INSERT INTO children (id, parent_id) VALUES (?, ?)',
+    params: [input.id, input.parent_id],
+  });
+  return 'wrote';
+}
+export async function read_db1(_input, ports) {
+  return ports.call('sql.local_query', {
+    resource: 'db1',
+    sql: 'SELECT id, note FROM ledger ORDER BY id',
+    params: [],
+  });
+}
+"#,
+    )
+    .unwrap();
+    let proj = js_door(&mod_path);
+    let rw = DbGrants {
+        read: true,
+        write: true,
+    };
+
+    let make_pool = || {
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "db1".into(),
+            DatabaseResource {
+                seed: "CREATE TABLE ledger (id INTEGER PRIMARY KEY, note TEXT NOT NULL);".into(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        cfg.databases.insert(
+            "db2".into(),
+            DatabaseResource {
+                seed: "PRAGMA foreign_keys = ON;
+                       CREATE TABLE parents (id INTEGER PRIMARY KEY);
+                       INSERT INTO parents (id) VALUES (1);
+                       CREATE TABLE children (
+                         id INTEGER PRIMARY KEY,
+                         parent_id INTEGER NOT NULL REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+                       );"
+                    .into(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        let route = DoorRoute {
+            door: "app".into(),
+            actions: BTreeSet::from(["sql.local_query".into()]),
+            db_grants: BTreeMap::from([("db1".into(), rw), ("db2".into(), rw)]),
+            ..Default::default()
+        };
+        cfg.routes
+            .insert(("tx.prompt.md".into(), "write_both".into()), route.clone());
+        cfg.routes
+            .insert(("tx.prompt.md".into(), "read_db1".into()), route);
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind("app".into(), proj.exec()).unwrap();
+        pool
+    };
+
+    // 1. Standalone run(): deferred FK failure on db2 rolls back db1 cleanly
+    let mut pool = make_pool();
+    let err = pool
+        .run(
+            Call {
+                prompt: "tx.prompt.md".into(),
+                op: "write_both".into(),
+                input: json!({"id": 1, "note": "should-rollback", "parent_id": 999}),
+            },
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, "door-db-operation-failed");
+
+    let after = pool
+        .run(
+            Call {
+                prompt: "tx.prompt.md".into(),
+                op: "read_db1".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        after.result["rows"],
+        json!([]),
+        "db1 must have ZERO partial writes after db2 deferred FK failure"
+    );
+
+    // Subsequent valid write still works (no dangling savepoints on db1 or db2!)
+    pool.run(
+        Call {
+            prompt: "tx.prompt.md".into(),
+            op: "write_both".into(),
+            input: json!({"id": 2, "note": "valid", "parent_id": 1}),
+        },
+        false,
+    )
+    .unwrap();
+    let committed = pool
+        .run(
+            Call {
+                prompt: "tx.prompt.md".into(),
+                op: "read_db1".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        committed.result["rows"],
+        json!([{"id": 2, "note": "valid"}])
+    );
+
+    // 2. run_case(): deferred FK failure on commit rolls back db1 AND shuts down child processes!
+    let mut case_pool = make_pool();
+    assert!(case_pool.door_pid("app").is_some());
+    let case_err = case_pool
+        .run_case(
+            vec![Call {
+                prompt: "tx.prompt.md".into(),
+                op: "write_both".into(),
+                input: json!({"id": 10, "note": "case-rollback", "parent_id": 999}),
+            }],
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(case_err, "door-db-operation-failed");
+    assert!(
+        case_pool.door_pid("app").is_none(),
+        "run_case MUST shut down child processes even when commit fails"
+    );
+    // Re-bind to inspect db1 and verify ZERO rows leaked
+    case_pool.bind("app".into(), proj.exec()).unwrap();
+    let case_after = case_pool
+        .run(
+            Call {
+                prompt: "tx.prompt.md".into(),
+                op: "read_db1".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(case_after.result["rows"], json!([]));
+}
+
+#[test]
+fn setup_only_record_and_fixed_time_plus_sqlite_bound_datetime_julianday_and_sql_timeout() {
+    // P1 #8 + P2 #10 + P2 #11 + P1 #1 Rust validate_setup checks
+    let tmp = tempdir().unwrap();
+    let app_path = tmp.path().join("setup_only.mjs");
+    fs::write(
+        &app_path,
+        r#"
+export async function probe(_input, ports) {
+  const hostNow = await ports.call('clock.now', {});
+  const dbClocks = await ports.call('sql.local_query', {
+    resource: 'events',
+    sql: `SELECT
+            clock_now() AS cnow,
+            datetime('now') AS dt_lit,
+            datetime() AS dt_zero,
+            datetime(?) AS dt_bound_lower,
+            datetime(?) AS dt_bound_upper,
+            datetime('now', '+1 day') AS dt_plus_day,
+            datetime(?) AS dt_other,
+            julianday() AS jd_zero,
+            julianday('now') AS jd_lit,
+            julianday(?) AS jd_bound,
+            date() AS d_zero,
+            date(?) AS d_bound,
+            time() AS t_zero,
+            time(?) AS t_bound,
+            unixepoch() AS u_zero,
+            unixepoch(?) AS u_bound,
+            strftime('%Y-%m-%d') AS sf_one,
+            strftime('%s', ?) AS sf_bound,
+            CURRENT_TIMESTAMP AS ct,
+            CURRENT_DATE AS cd,
+            CURRENT_TIME AS ctime`,
+    params: ['now', 'NOW', '2025-05-01 00:00:00', 'now', 'now', 'now', 'now', 'now'],
+  });
+  await ports.call('sql.local_query', {
+    resource: 'events',
+    sql: 'INSERT INTO log (id, ts) VALUES (?, clock_now())',
+    params: [1],
+  });
+  return {
+    jsIso: new Date().toISOString(),
+    hostNow,
+    dbClocks: dbClocks.rows[0],
+    setupRecord: ports.setup?.record,
+    setupFixedTime: ports.setup?.fixed_time,
+  };
+}
+export async function slow_sql(_input, ports) {
+  return ports.call('sql.local_query', {
+    resource: 'events',
+    sql: 'WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 50000000) SELECT COUNT(*) AS c FROM t',
+    params: [],
+  });
+}
+export async function fast_sql(_input, ports) {
+  return ports.call('sql.local_query', {
+    resource: 'events',
+    sql: 'SELECT 1 AS n',
+    params: [],
+  });
+}
+"#,
+    )
+    .unwrap();
+    let proj = js_door(&app_path);
+    let fixed = "2026-01-15T12:00:00Z";
+    let rw = DbGrants {
+        read: true,
+        write: true,
+    };
+
+    // Test BOTH setup-only via bind_with_setup AND setup-only via DoorConfig.setups
+    for via_config_setups in [false, true] {
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            fixed_time: None, // setup-only!
+            record: false,    // setup-only!
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "events".into(),
+            DatabaseResource {
+                seed: "CREATE TABLE log (id INTEGER PRIMARY KEY, ts TEXT NOT NULL);".into(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        cfg.routes.insert(
+            ("setup.prompt.md".into(), "probe".into()),
+            DoorRoute {
+                door: "app".into(),
+                actions: BTreeSet::from(["clock.now".into(), "sql.local_query".into()]),
+                db_grants: BTreeMap::from([("events".into(), rw)]),
+                ..Default::default()
+            },
+        );
+        let setup = DoorSetup {
+            file: Some("setup_only.mjs".into()),
+            fixed_time: Some(fixed.into()),
+            record: true,
+            ..Default::default()
+        };
+        if via_config_setups {
+            cfg.setups.insert("app".into(), setup.clone());
+        }
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        if via_config_setups {
+            pool.bind("app".into(), proj.exec()).unwrap();
+        } else {
+            pool.bind_with_setup("app".into(), proj.exec(), setup)
+                .unwrap();
+        }
+        let check = pool
+            .run(
+                Call {
+                    prompt: "setup.prompt.md".into(),
+                    op: "probe".into(),
+                    input: Value::Null,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(check.result["jsIso"], "2026-01-15T12:00:00.000Z");
+        assert_eq!(check.result["hostNow"], fixed);
+        assert_eq!(check.result["setupRecord"], true);
+        assert_eq!(check.result["setupFixedTime"], fixed);
+
+        let c = &check.result["dbClocks"];
+        assert_eq!(c["cnow"], fixed);
+        assert_eq!(c["dt_lit"], "2026-01-15 12:00:00");
+        assert_eq!(c["dt_zero"], "2026-01-15 12:00:00");
+        assert_eq!(c["dt_bound_lower"], "2026-01-15 12:00:00");
+        assert_eq!(c["dt_bound_upper"], "2026-01-15 12:00:00");
+        assert_eq!(c["dt_plus_day"], "2026-01-16 12:00:00");
+        assert_eq!(c["dt_other"], "2025-05-01 00:00:00");
+        assert_eq!(c["jd_zero"], c["jd_lit"]);
+        assert_eq!(c["jd_bound"], c["jd_lit"]);
+        assert_eq!(c["jd_zero"].as_f64().unwrap(), 2461056.0);
+        assert_eq!(c["d_zero"], "2026-01-15");
+        assert_eq!(c["d_bound"], "2026-01-15");
+        assert_eq!(c["t_zero"], "12:00:00");
+        assert_eq!(c["t_bound"], "12:00:00");
+        assert_eq!(c["u_zero"], 1768478400);
+        assert_eq!(c["u_bound"], 1768478400);
+        assert_eq!(c["sf_one"], "2026-01-15");
+        assert_eq!(c["sf_bound"], "1768478400");
+        assert_eq!(c["ct"], "2026-01-15 12:00:00");
+        assert_eq!(c["cd"], "2026-01-15");
+        assert_eq!(c["ctime"], "12:00:00");
+
+        let rec = check
+            .recording
+            .expect("setup-only record:true MUST produce full ExecutionRecording");
+        assert_eq!(rec.db_calls.len(), 2);
+        assert_eq!(rec.before_tables["events"]["log"], Vec::<Value>::new());
+        assert_eq!(
+            rec.after_tables["events"]["log"],
+            vec![json!({"id": 1, "ts": fixed})]
+        );
+    }
+
+    // P1 #1 Rust validate_setup rejects absolute and .. paths in setup.file and setup.file_hashes
+    for bad_setup in [
+        DoorSetup {
+            file: Some("/etc/passwd".into()),
+            ..Default::default()
+        },
+        DoorSetup {
+            file: Some("../escape.mjs".into()),
+            ..Default::default()
+        },
+        DoorSetup {
+            file_hashes: Some(BTreeMap::from([("/etc/passwd".into(), "a".repeat(64))])),
+            ..Default::default()
+        },
+        DoorSetup {
+            file_hashes: Some(BTreeMap::from([("../secret.mjs".into(), "a".repeat(64))])),
+            ..Default::default()
+        },
+    ] {
+        let mut p = DoorPool::new(DoorConfig::default(), "").unwrap();
+        assert_eq!(
+            p.bind_with_setup("app".into(), proj.exec(), bad_setup)
+                .unwrap_err()
+                .to_string(),
+            "door-invalid-setup"
+        );
+    }
+
+    // P2 #10: Warm up setup + fast SQL first (proving Node startup succeeded!), then
+    // verify the SQL watchdog interrupts a slow recursive CTE with `door-timeout`.
+    {
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            timeout: Some(Duration::from_millis(800)),
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "events".into(),
+            DatabaseResource {
+                seed: String::new(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        let sql_route = DoorRoute {
+            door: "app".into(),
+            actions: BTreeSet::from(["sql.local_query".into()]),
+            db_grants: BTreeMap::from([("events".into(), rw)]),
+            ..Default::default()
+        };
+        cfg.routes.insert(
+            ("setup.prompt.md".into(), "fast_sql".into()),
+            sql_route.clone(),
+        );
+        cfg.routes
+            .insert(("setup.prompt.md".into(), "slow_sql".into()), sql_route);
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind("app".into(), proj.exec()).unwrap();
+        // Step 1 proves setup and normal SQL execution succeed on this process.
+        let warm = pool
+            .run(
+                Call {
+                    prompt: "setup.prompt.md".into(),
+                    op: "fast_sql".into(),
+                    input: Value::Null,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(warm.result["rows"], json!([{"n": 1}]));
+        // Step 2 runs on the already-set-up process and must be interrupted by the SQL watchdog.
+        let started = std::time::Instant::now();
+        assert_eq!(
+            pool.run(
+                Call {
+                    prompt: "setup.prompt.md".into(),
+                    op: "slow_sql".into(),
+                    input: Value::Null,
+                },
+                false,
+            )
+            .unwrap_err()
+            .to_string(),
+            "door-timeout"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn fixed_clock_covers_schema_defaults_triggers_subsec_modifiers_wal_backup_and_db_page_caps() {
+    let tmp = tempdir().unwrap();
+
+    // 1. WAL-mode source DB with an ACTIVE uncheckpointed writer AND schema DEFAULT CURRENT_TIMESTAMP + trigger!
+    let wal_src_path = tmp.path().join("wal_schema.sqlite");
+    let live_writer = Connection::open(&wal_src_path).unwrap();
+    live_writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE events (
+               id INTEGER PRIMARY KEY,
+               label TEXT NOT NULL,
+               created_ts TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+               created_d TEXT NOT NULL DEFAULT CURRENT_DATE,
+               created_t TEXT NOT NULL DEFAULT CURRENT_TIME
+             );
+             CREATE TABLE audit (
+               event_id INTEGER NOT NULL,
+               logged_at TEXT NOT NULL
+             );
+             CREATE TRIGGER trg_audit AFTER INSERT ON events BEGIN
+               INSERT INTO audit (event_id, logged_at) VALUES (NEW.id, CURRENT_TIMESTAMP);
+             END;
+             INSERT INTO events (id, label, created_ts, created_d, created_t)
+               VALUES (1, 'uncheckpointed-wal-row', '2020-01-01 00:00:00', '2020-01-01', '00:00:00');",
+        )
+        .unwrap();
+
+    let app_path = tmp.path().join("round2.mjs");
+    fs::write(
+        &app_path,
+        r#"
+export async function test_schema_and_subsec(_input, ports) {
+  await ports.call('sql.local_query', {
+    resource: 'waldb',
+    sql: 'INSERT INTO events (id, label) VALUES (?, ?)',
+    params: [2, 'from-door'],
+  });
+  const events = await ports.call('sql.local_query', {
+    resource: 'waldb',
+    sql: 'SELECT id, label, created_ts, created_d, created_t FROM events ORDER BY id',
+    params: [],
+  });
+  const audits = await ports.call('sql.local_query', {
+    resource: 'waldb',
+    sql: 'SELECT event_id, logged_at FROM audit ORDER BY event_id',
+    params: [],
+  });
+  const subsec = await ports.call('sql.local_query', {
+    resource: 'waldb',
+    sql: `SELECT
+            datetime('subsec') AS dt_sub,
+            datetime('subsecond') AS dt_subsecond,
+            datetime(?) AS dt_bound_sub,
+            unixepoch('subsec') AS u_sub,
+            julianday('subsec') AS jd_sub,
+            strftime('%Y-%m-%d %H:%M:%f', 'subsec') AS sf_sub`,
+    params: ['subsec'],
+  });
+  const seeded = await ports.call('sql.local_query', {
+    resource: 'seeddb',
+    sql: 'SELECT id, ts FROM seeded ORDER BY id',
+    params: [],
+  });
+  return { events: events.rows, audits: audits.rows, subsec: subsec.rows[0], seeded: seeded.rows };
+}
+export async function fill_db(_input, ports) {
+  return ports.call('sql.local_query', {
+    resource: 'waldb',
+    sql: 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 500) INSERT INTO dump(id, blob) SELECT x, randomblob(100000) FROM c RETURNING id',
+    params: [],
+  });
+}
+"#,
+    )
+    .unwrap();
+    let proj = js_door(&app_path);
+    let rw = DbGrants {
+        read: true,
+        write: true,
+    };
+    let fixed = "2026-01-15T12:00:00.250Z";
+
+    // Mount WAL source DB + seeded DB, supplying fixed_time ONLY via bind_with_setup!
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        ..Default::default()
+    };
+    cfg.databases.insert(
+        "waldb".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE dump (id INTEGER PRIMARY KEY, blob BLOB);".into(),
+            source_path: Some(wal_src_path.clone()),
+            grants: rw,
+        },
+    );
+    cfg.databases.insert(
+        "seeddb".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE seeded (id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                   INSERT INTO seeded (id) VALUES (1);"
+                .into(),
+            source_path: None,
+            grants: rw,
+        },
+    );
+    let route = DoorRoute {
+        door: "app".into(),
+        actions: BTreeSet::from(["sql.local_query".into()]),
+        db_grants: BTreeMap::from([("waldb".into(), rw), ("seeddb".into(), rw)]),
+        ..Default::default()
+    };
+    cfg.routes.insert(
+        ("r2.prompt.md".into(), "test_schema_and_subsec".into()),
+        route.clone(),
+    );
+    cfg.routes
+        .insert(("r2.prompt.md".into(), "fill_db".into()), route);
+
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind_with_setup(
+        "app".into(),
+        proj.exec(),
+        DoorSetup {
+            file: Some("round2.mjs".into()),
+            fixed_time: Some(fixed.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let res = pool
+        .run(
+            Call {
+                prompt: "r2.prompt.md".into(),
+                op: "test_schema_and_subsec".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap();
+
+    // Uncheckpointed WAL row 1 is present, and new row 2 got fixed UTC defaults!
+    assert_eq!(
+        res.result["events"],
+        json!([
+            {"id": 1, "label": "uncheckpointed-wal-row", "created_ts": "2020-01-01 00:00:00", "created_d": "2020-01-01", "created_t": "00:00:00"},
+            {"id": 2, "label": "from-door", "created_ts": "2026-01-15 12:00:00", "created_d": "2026-01-15", "created_t": "12:00:00"}
+        ])
+    );
+    // Schema trigger firing on INSERT also used fixed UTC clock!
+    assert_eq!(
+        res.result["audits"][1],
+        json!({"event_id": 2, "logged_at": "2026-01-15 12:00:00"})
+    );
+    // Late-bound bind_with_setup fixed_time also governed seeddb's seeded DEFAULT CURRENT_TIMESTAMP!
+    assert_eq!(
+        res.result["seeded"],
+        json!([{"id": 1, "ts": "2026-01-15 12:00:00"}])
+    );
+    // Implicit-current-time 'subsec'/'subsecond' forms all return the fixed fractional instant!
+    let sub = &res.result["subsec"];
+    assert_eq!(sub["dt_sub"], "2026-01-15 12:00:00.250");
+    assert_eq!(sub["dt_subsecond"], "2026-01-15 12:00:00.250");
+    assert_eq!(sub["dt_bound_sub"], "2026-01-15 12:00:00.250");
+    assert_eq!(sub["sf_sub"], "2026-01-15 12:00:00.250");
+    assert!((sub["u_sub"].as_f64().unwrap() - 1768478400.25).abs() < 0.01);
+    assert!((sub["jd_sub"].as_f64().unwrap() - 2461056.0).abs() < 0.001);
+
+    // Runaway INSERT ... randomblob(...) RETURNING hits DB page/temp cap -> door-result-limit (no OOM!)
+    let fill_err = pool
+        .run(
+            Call {
+                prompt: "r2.prompt.md".into(),
+                op: "fill_db".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(fill_err, "door-result-limit");
+
+    // Original WAL source DB still has ONLY row 1!
+    let src_count: i64 = live_writer
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(src_count, 1);
+    drop(live_writer);
+
+    // Leap-second fixed_time is rejected cleanly.
+    let leap_cfg = DoorConfig {
+        fixed_time: Some("2026-01-15T23:59:60Z".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        DoorPool::new(leap_cfg, "").err().unwrap().to_string(),
+        "door-invalid-setup"
+    );
+
+    // Spoofed `door-timeout` or mixed `setup_ok`+`error` ack is rejected as `door-invalid-frame`.
+    for raw_ack in [
+        r#"{"v":"pdd.door.v2","error":{"code":"door-timeout"}}"#,
+        r#"{"v":"pdd.door.v2","setup_ok":true,"error":{"code":"bad"}}"#,
+    ] {
+        let bad_py = DoorProject::new(&[
+            "python3",
+            "-u",
+            "-c",
+            &format!("import sys; next(sys.stdin); print({raw_ack:?}, flush=True)"),
+        ]);
+        let mut scfg = DoorConfig::default();
+        scfg.routes.insert(
+            ("ack.prompt.md".into(), "go".into()),
+            DoorRoute {
+                door: "ack".into(),
+                ..Default::default()
+            },
+        );
+        let mut spool = DoorPool::new(scfg, "").unwrap();
+        spool.bind("ack".into(), bad_py.exec()).unwrap();
+        assert_eq!(
+            spool
+                .run(
+                    Call {
+                        prompt: "ack.prompt.md".into(),
+                        op: "go".into(),
+                        input: Value::Null,
+                    },
+                    false,
+                )
+                .unwrap_err()
+                .to_string(),
+            "door-invalid-frame",
+            "raw_ack={raw_ack}"
+        );
+    }
+}
+
+#[test]
+fn round3_late_clock_guard_relative_js_target_bounded_cli_and_nested_sql_timeout() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Relative JS module target binding resolves against workspace root (not scratch cwd!)
+    {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let src_dir = root.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let app_file = src_dir.join("rel_app.mjs");
+        fs::write(
+            &app_file,
+            r#"
+export async function ping(input, ports) {
+  const row = await ports.call('sql.local_query', {
+    resource: 'db',
+    sql: "SELECT CURRENT_TIMESTAMP, timediff('now', '2026-01-14 12:00:00') AS td, :CURRENT_TIMESTAMP AS param_val",
+    params: { CURRENT_TIMESTAMP: 'param-ok' },
+  });
+  return { input, row: row.rows[0] };
+}
+"#,
+        )
+        .unwrap();
+        fs::write(root.path().join("app.prompt.md"), "rel").unwrap();
+        let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
+        // Notice: `src/rel_app.mjs` is RELATIVE (not absolute)!
+        let b = binding(
+            "door",
+            &["node", runner.to_str().unwrap(), "src/rel_app.mjs"],
+        );
+        fs::write(
+            root.path().join("pdd.json"),
+            serde_json::to_vec(&b).unwrap(),
+        )
+        .unwrap();
+        let ws = Workspace::at(
+            root.path(),
+            state.path(),
+            BTreeMap::from([("unit".into(), b)]),
+        )
+        .unwrap();
+        let unit = Unit::new(
+            Some("app.prompt.md".into()),
+            Default::default(),
+            ["src/rel_app.mjs".into()].into(),
+            ["pdd.json".into()].into(),
+        );
+        let snapshot = unit.capture(root.path()).unwrap();
+        ws.record_pass("unit", &snapshot, Origin::LocalPddBuild)
+            .unwrap();
+        let exec = Executor::verified(
+            ws,
+            vec![Required {
+                stem: "unit".into(),
+                snapshot,
+                policy: Policy::default(),
+            }],
+        )
+        .unwrap();
+
+        let rw = DbGrants {
+            read: true,
+            write: true,
+        };
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            fixed_time: Some("2026-01-15T12:00:00Z".into()),
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "db".into(),
+            DatabaseResource {
+                seed: String::new(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        cfg.routes.insert(
+            ("rel.prompt.md".into(), "ping".into()),
+            DoorRoute {
+                door: "app".into(),
+                actions: BTreeSet::from(["sql.local_query".into()]),
+                db_grants: BTreeMap::from([("db".into(), rw)]),
+                ..Default::default()
+            },
+        );
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind_with_setup(
+            "app".into(),
+            exec,
+            DoorSetup {
+                file: Some("src/rel_app.mjs".into()),
+                file_hashes: Some(BTreeMap::from([(
+                    "src/rel_app.mjs".into(),
+                    sha256_file(&app_file),
+                )])),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out = pool
+            .run(
+                Call {
+                    prompt: "rel.prompt.md".into(),
+                    op: "ping".into(),
+                    input: json!("hi"),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(out.result["input"], "hi");
+        // Verify unaliased CURRENT_TIMESTAMP column name AND :CURRENT_TIMESTAMP named param AND timediff!
+        assert_eq!(
+            out.result["row"]["CURRENT_TIMESTAMP"],
+            "2026-01-15 12:00:00"
+        );
+        assert_eq!(out.result["row"]["param_val"], "param-ok");
+        assert_eq!(out.result["row"]["td"], "+0000-00-01 00:00:00.000");
+    }
+
+    // 2. Late bind_with_setup introducing fixed_time AFTER a retained run_case is rejected
+    //    and NEVER wipes previously retained database writes!
+    {
+        let mod_path = tmp.path().join("late_clock.mjs");
+        fs::write(
+            &mod_path,
+            r#"
+export async function save(_input, ports) {
+  await ports.call('sql.local_query', {
+    resource: 'db',
+    sql: 'INSERT INTO notes (id, text) VALUES (?, ?)',
+    params: [1, 'retained'],
+  });
+  return 'saved';
+}
+export async function list(_input, ports) {
+  return ports.call('sql.local_query', {
+    resource: 'db',
+    sql: 'SELECT id, text FROM notes ORDER BY id',
+    params: [],
+  });
+}
+"#,
+        )
+        .unwrap();
+        let proj = js_door(&mod_path);
+        let rw = DbGrants {
+            read: true,
+            write: true,
+        };
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "db".into(),
+            DatabaseResource {
+                seed: "CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL);".into(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        let route = DoorRoute {
+            door: "app".into(),
+            actions: BTreeSet::from(["sql.local_query".into()]),
+            db_grants: BTreeMap::from([("db".into(), rw)]),
+            ..Default::default()
+        };
+        cfg.routes
+            .insert(("n.prompt.md".into(), "save".into()), route.clone());
+        cfg.routes
+            .insert(("n.prompt.md".into(), "list".into()), route);
+
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind("app".into(), proj.exec()).unwrap();
+        pool.run_case(
+            vec![Call {
+                prompt: "n.prompt.md".into(),
+                op: "save".into(),
+                input: Value::Null,
+            }],
+            false,
+        )
+        .unwrap();
+
+        // Now all wires were shut down by run_case; trying to inject fixed_time MUST fail!
+        assert_eq!(
+            pool.bind_with_setup(
+                "app".into(),
+                proj.exec(),
+                DoorSetup {
+                    fixed_time: Some("2026-01-15T12:00:00Z".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string(),
+            "door-invalid-setup"
+        );
+        // Retained row is still intact!
+        pool.bind("app".into(), proj.exec()).unwrap();
+        let listed = pool
+            .run(
+                Call {
+                    prompt: "n.prompt.md".into(),
+                    op: "list".into(),
+                    input: Value::Null,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            listed.result["rows"],
+            json!([{"id": 1, "text": "retained"}])
+        );
+    }
+
+    // 3. Nested invoke SQL write timeout preserves `door-timeout` (never masked by rollback error).
+    {
+        let parent_path = tmp.path().join("parent_to.mjs");
+        let child_path = tmp.path().join("child_to.mjs");
+        fs::write(
+            &parent_path,
+            r#"
+export async function warm(_input, ports) {
+  return ports.invoke('child.prompt.md', 'fast', {});
+}
+export async function run(_input, ports) {
+  return ports.invoke('child.prompt.md', 'slow_write', {});
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &child_path,
+            r#"
+export async function fast(_input, ports) {
+  return ports.call('sql.local_query', { resource: 'db', sql: 'SELECT 1 AS ok', params: [] });
+}
+export async function slow_write(_input, ports) {
+  return ports.call('sql.local_query', {
+    resource: 'db',
+    sql: 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 50000000) INSERT INTO sink(id) SELECT x FROM c',
+    params: [],
+  });
+}
+"#,
+        )
+        .unwrap();
+        let p_proj = js_door(&parent_path);
+        let c_proj = js_door(&child_path);
+        let rw = DbGrants {
+            read: true,
+            write: true,
+        };
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            timeout: Some(Duration::from_millis(800)),
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "db".into(),
+            DatabaseResource {
+                seed: "CREATE TABLE sink (id INTEGER PRIMARY KEY);".into(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        cfg.routes.insert(
+            ("parent.prompt.md".into(), "warm".into()),
+            DoorRoute {
+                door: "parent".into(),
+                invokes: BTreeSet::from([("child.prompt.md".into(), "fast".into())]),
+                ..Default::default()
+            },
+        );
+        cfg.routes.insert(
+            ("parent.prompt.md".into(), "run".into()),
+            DoorRoute {
+                door: "parent".into(),
+                invokes: BTreeSet::from([("child.prompt.md".into(), "slow_write".into())]),
+                ..Default::default()
+            },
+        );
+        for op in ["fast", "slow_write"] {
+            cfg.routes.insert(
+                ("child.prompt.md".into(), op.into()),
+                DoorRoute {
+                    door: "child".into(),
+                    actions: BTreeSet::from(["sql.local_query".into()]),
+                    db_grants: BTreeMap::from([("db".into(), rw)]),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind("parent".into(), p_proj.exec()).unwrap();
+        pool.bind("child".into(), c_proj.exec()).unwrap();
+        // Warm up both doors so setup succeeds first.
+        pool.run(
+            Call {
+                prompt: "parent.prompt.md".into(),
+                op: "warm".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap();
+        // Now nested slow SQL write must return `door-timeout` (or `door-result-limit` if page cap hits first),
+        // never masked as `door-db-operation-failed`.
+        let nested_err = pool
+            .run(
+                Call {
+                    prompt: "parent.prompt.md".into(),
+                    op: "run".into(),
+                    input: Value::Null,
+                },
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            nested_err == "door-timeout" || nested_err == "door-result-limit",
+            "expected door-timeout or door-result-limit, got {nested_err}"
+        );
+    }
+
+    // 4. Executor::cli_with_timeout bounds infinite loops, background grandchildren holding stdout,
+    //    and runaway stdout output.
+    // Helper keeping TempDirs cleanly dropped at end of scope:
+    let run_cli_case =
+        |args: &[&str], timeout: Duration| -> std::io::Result<std::process::Output> {
+            let root = tempdir().unwrap();
+            let state = tempdir().unwrap();
+            fs::write(root.path().join("app.prompt.md"), "cli").unwrap();
+            fs::write(root.path().join("source"), "v1").unwrap();
+            let b = binding("cli", args);
+            fs::write(
+                root.path().join("pdd.json"),
+                serde_json::to_vec(&b).unwrap(),
+            )
+            .unwrap();
+            let ws = Workspace::at(
+                root.path(),
+                state.path(),
+                BTreeMap::from([("unit".into(), b)]),
+            )
+            .unwrap();
+            let unit = Unit::new(
+                Some("app.prompt.md".into()),
+                Default::default(),
+                ["source".into()].into(),
+                ["pdd.json".into()].into(),
+            );
+            let snapshot = unit.capture(root.path()).unwrap();
+            ws.record_pass("unit", &snapshot, Origin::LocalPddBuild)
+                .unwrap();
+            let exec = Executor::verified(
+                ws,
+                vec![Required {
+                    stem: "unit".into(),
+                    snapshot,
+                    policy: Policy::default(),
+                }],
+            )
+            .unwrap();
+            exec.cli_with_timeout(&[], b"", timeout)
+        };
+
+    // 4a. Infinite-loop CLI times out cleanly
+    let started = std::time::Instant::now();
+    assert_eq!(
+        run_cli_case(
+            &["python3", "-c", "import time; time.sleep(30)"],
+            Duration::from_millis(150)
+        )
+        .unwrap_err()
+        .to_string(),
+        "cli-timeout"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // 4b. CLI spawning a background grandchild holding stdout exits cleanly on timeout AND kills grandchild!
+    let gc_pid_file = tmp.path().join("cli_gc.pid");
+    let gc_pid_tmp = tmp.path().join("cli_gc.pid.tmp");
+    let gc_script = format!(
+        r#"import os, subprocess; p = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"]); f = open({:?}, "w"); f.write(str(p.pid)); f.flush(); f.close(); os.replace({:?}, {:?})"#,
+        gc_pid_tmp.to_str().unwrap(),
+        gc_pid_tmp.to_str().unwrap(),
+        gc_pid_file.to_str().unwrap()
+    );
+    let started2 = std::time::Instant::now();
+    assert_eq!(
+        run_cli_case(&["python3", "-c", &gc_script], Duration::from_millis(800))
+            .unwrap_err()
+            .to_string(),
+        "cli-timeout"
+    );
+    assert!(started2.elapsed() < Duration::from_secs(5));
+    #[cfg(unix)]
+    {
+        let raw = fs::read_to_string(&gc_pid_file).expect("cli grandchild pid recorded");
+        let gc_pid: libc::pid_t = raw.trim().parse().unwrap();
+        let mut alive = true;
+        for _ in 0..40 {
+            if unsafe { libc::kill(gc_pid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !alive,
+            "CLI grandchild pid {gc_pid} must be killed by process-group teardown"
+        );
+    }
+
+    // 4c. CLI flooding >4 MiB stdout aborts with `cli-output-limit`
+    assert_eq!(
+        run_cli_case(
+            &[
+                "python3",
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'x' * (5 * 1024 * 1024))"
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap_err()
+        .to_string(),
+        "cli-output-limit"
+    );
+}
+
+#[test]
+fn round4_blob_nul_fixed_clock_single_dirty_db_ordering_escaped_door_target_and_cli_bg_cleanup() {
+    let tmp = tempdir().unwrap();
+
+    // 1. SQLite BLOB (x'6e6f77') and NUL-terminated char(110,111,119,0) clock inputs use fixed_time!
+    let app_path = tmp.path().join("blob_clock.mjs");
+    fs::write(
+        &app_path,
+        r#"
+export async function check(_input, ports) {
+  const r = await ports.call('sql.local_query', {
+    resource: 'db',
+    sql: "SELECT datetime(x'6e6f77') AS hex_now, datetime(char(110,111,119,0)) AS nul_now, datetime(CAST(? AS BLOB)) AS cast_blob_now",
+    params: ['now'],
+  });
+  return r.rows[0];
+}
+"#,
+    )
+    .unwrap();
+    let proj = js_door(&app_path);
+    let rw = DbGrants {
+        read: true,
+        write: true,
+    };
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        fixed_time: Some("2026-01-15T12:00:00Z".into()),
+        ..Default::default()
+    };
+    cfg.databases.insert(
+        "db".into(),
+        DatabaseResource {
+            seed: String::new(),
+            source_path: None,
+            grants: rw,
+        },
+    );
+    cfg.routes.insert(
+        ("bc.prompt.md".into(), "check".into()),
+        DoorRoute {
+            door: "app".into(),
+            actions: BTreeSet::from(["sql.local_query".into()]),
+            db_grants: BTreeMap::from([("db".into(), rw)]),
+            ..Default::default()
+        },
+    );
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind("app".into(), proj.exec()).unwrap();
+    let out = pool
+        .run(
+            Call {
+                prompt: "bc.prompt.md".into(),
+                op: "check".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(out.result["hex_now"], "2026-01-15 12:00:00");
+    assert_eq!(out.result["nul_now"], "2026-01-15 12:00:00");
+    assert_eq!(out.result["cast_blob_now"], "2026-01-15 12:00:00");
+
+    // 2. Host-reserved door-* setup error codes (other than door-hash-mismatch) cannot be spoofed.
+    for spoof in [
+        r#"{"v":"pdd.door.v2","error":{"code":"door-resource-denied"}}"#,
+        r#"{"v":"pdd.door.v2","error":{"code":"door-cycle"}}"#,
+    ] {
+        let bad_py = DoorProject::new(&[
+            "python3",
+            "-u",
+            "-c",
+            &format!("import sys; next(sys.stdin); print({spoof:?}, flush=True)"),
+        ]);
+        let mut scfg = DoorConfig::default();
+        scfg.routes.insert(
+            ("ack.prompt.md".into(), "go".into()),
+            DoorRoute {
+                door: "ack".into(),
+                ..Default::default()
+            },
+        );
+        let mut spool = DoorPool::new(scfg, "").unwrap();
+        spool.bind("ack".into(), bad_py.exec()).unwrap();
+        assert_eq!(
+            spool
+                .run(
+                    Call {
+                        prompt: "ack.prompt.md".into(),
+                        op: "go".into(),
+                        input: Value::Null,
+                    },
+                    false,
+                )
+                .unwrap_err()
+                .to_string(),
+            "door-invalid-frame",
+            "spoof={spoof}"
+        );
+    }
+
+    // 3. Relative door target containing `..` escaping workspace root is refused with `permission`.
+    {
+        let outer = tempdir().unwrap();
+        let ws_root = outer.path().join("ws");
+        fs::create_dir_all(&ws_root).unwrap();
+        fs::write(
+            outer.path().join("outside.mjs"),
+            "export function x() { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(ws_root.join("app.prompt.md"), "esc").unwrap();
+        fs::write(ws_root.join("source"), "v1").unwrap();
+        let state = tempdir().unwrap();
+        let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
+        let b = binding(
+            "door",
+            &["node", runner.to_str().unwrap(), "../outside.mjs"],
+        );
+        fs::write(ws_root.join("pdd.json"), serde_json::to_vec(&b).unwrap()).unwrap();
+        let ws =
+            Workspace::at(&ws_root, state.path(), BTreeMap::from([("unit".into(), b)])).unwrap();
+        let unit = Unit::new(
+            Some("app.prompt.md".into()),
+            Default::default(),
+            ["source".into()].into(),
+            ["pdd.json".into()].into(),
+        );
+        let snapshot = unit.capture(&ws_root).unwrap();
+        ws.record_pass("unit", &snapshot, Origin::LocalPddBuild)
+            .unwrap();
+        let exec = Executor::verified(
+            ws,
+            vec![Required {
+                stem: "unit".into(),
+                snapshot,
+                policy: Policy::default(),
+            }],
+        )
+        .unwrap();
+        let mut ecfg = DoorConfig::default();
+        ecfg.routes.insert(
+            ("esc.prompt.md".into(), "x".into()),
+            DoorRoute {
+                door: "app".into(),
+                ..Default::default()
+            },
+        );
+        let mut epool = DoorPool::new(ecfg, "").unwrap();
+        assert_eq!(
+            epool.bind("app".into(), exec).unwrap_err().to_string(),
+            "permission"
+        );
+    }
+
+    // 4. Successful CLI run (exit 0) that spawns a detached-stdio background grandchild still kills it!
+    #[cfg(unix)]
+    {
+        let bg_pid_file = tmp.path().join("cli_bg_exit0.pid");
+        let script = format!(
+            r#"import subprocess; p = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); open({:?}, "w").write(str(p.pid)); print("done")"#,
+            bg_pid_file.to_str().unwrap()
+        );
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        fs::write(root.path().join("app.prompt.md"), "cli").unwrap();
+        fs::write(root.path().join("source"), "v1").unwrap();
+        let b = binding("cli", &["python3", "-c", &script]);
+        fs::write(
+            root.path().join("pdd.json"),
+            serde_json::to_vec(&b).unwrap(),
+        )
+        .unwrap();
+        let ws = Workspace::at(
+            root.path(),
+            state.path(),
+            BTreeMap::from([("unit".into(), b)]),
+        )
+        .unwrap();
+        let unit = Unit::new(
+            Some("app.prompt.md".into()),
+            Default::default(),
+            ["source".into()].into(),
+            ["pdd.json".into()].into(),
+        );
+        let snapshot = unit.capture(root.path()).unwrap();
+        ws.record_pass("unit", &snapshot, Origin::LocalPddBuild)
+            .unwrap();
+        let exec = Executor::verified(
+            ws,
+            vec![Required {
+                stem: "unit".into(),
+                snapshot,
+                policy: Policy::default(),
+            }],
+        )
+        .unwrap();
+        let out = exec
+            .cli_with_timeout(&[], b"", Duration::from_secs(5))
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"done\n");
+        let raw = fs::read_to_string(&bg_pid_file).expect("bg pid recorded");
+        let bg_pid: libc::pid_t = raw.trim().parse().unwrap();
+        let mut alive = true;
+        for _ in 0..40 {
+            if unsafe { libc::kill(bg_pid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !alive,
+            "background grandchild pid {bg_pid} must be killed on CLI exit"
+        );
+    }
+}
+
+#[test]
+fn round4_write_only_authorizer_default_fk_shutdown_setup_reset_and_root_flag_guard() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Write-only grant blocks SELECT subqueries and INSERT ... SELECT at SQLite authorizer
+    //    for BOTH sql.local_query and named sql.execute, while permitting ordinary DML.
+    let sql_mod = tmp.path().join("wo_auth.mjs");
+    fs::write(
+        &sql_mod,
+        r#"
+export async function execLocal(input, ports) {
+  return ports.call('sql.local_query', {
+    resource: 'app',
+    sql: input.sql,
+    params: input.params ?? [],
+  });
+}
+export async function execNamed(input, ports) {
+  return ports.call('sql.execute', {
+    resource: 'app',
+    statement: input.statement,
+    params: input.params ?? [],
+  });
+}
+"#,
+    )
+    .unwrap();
+    let proj = js_door(&sql_mod);
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        ..Default::default()
+    };
+    cfg.databases.insert(
+        "app".into(),
+        DatabaseResource {
+            // Deliberately attempt to disable foreign_keys in seed SQL; host must re-enable & verify!
+            seed: "PRAGMA foreign_keys = OFF;
+                   CREATE TABLE secrets (val TEXT);
+                   INSERT INTO secrets VALUES ('top-secret');
+                   CREATE TABLE logs (id INTEGER PRIMARY KEY, note TEXT);
+                   CREATE TABLE parents (id INTEGER PRIMARY KEY);
+                   INSERT INTO parents VALUES (1);
+                   CREATE TABLE items (
+                     id INTEGER PRIMARY KEY,
+                     parent_id INTEGER NOT NULL REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED,
+                     note TEXT
+                   );
+                   INSERT INTO items VALUES (1, 1, 'init');"
+                .into(),
+            source_path: None,
+            grants: DbGrants {
+                read: false,
+                write: true,
+            },
+        },
+    );
+    cfg.statements.insert(
+        "exfil_update".into(),
+        "UPDATE items SET note = (SELECT val FROM secrets LIMIT 1) WHERE id = ?".into(),
+    );
+    cfg.statements.insert(
+        "ordinary_update".into(),
+        "UPDATE items SET note = ? WHERE id = ?".into(),
+    );
+    cfg.statements.insert(
+        "bad_fk_insert".into(),
+        "INSERT INTO items (id, parent_id, note) VALUES (?, ?, ?)".into(),
+    );
+    for op in ["execLocal", "execNamed"] {
+        cfg.routes.insert(
+            ("wo.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "wo".into(),
+                actions: BTreeSet::from(["sql.local_query".into(), "sql.execute".into()]),
+                db_grants: BTreeMap::from([(
+                    "app".into(),
+                    DbGrants {
+                        read: false,
+                        write: true,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind("wo".into(), proj.exec()).unwrap();
+
+    // Ordinary UPDATE succeeds on write-only resource (both named and local).
+    let ok_named = pool
+        .run(
+            Call {
+                prompt: "wo.prompt.md".into(),
+                op: "execNamed".into(),
+                input: json!({"statement": "ordinary_update", "params": ["updated", 1]}),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(ok_named.result["affectedRows"], json!(1));
+
+    // Blind INSERT via sql.local_query succeeds on write-only resource.
+    let ok_local = pool
+        .run(
+            Call {
+                prompt: "wo.prompt.md".into(),
+                op: "execLocal".into(),
+                input: json!({"sql": "INSERT INTO logs (id, note) VALUES (?, ?)", "params": [2, "blind-insert"]}),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(ok_local.result["affectedRows"], json!(1));
+
+    // Conditional WHERE-predicate UPDATE via sql.local_query is denied on write-only resource
+    // (prevents 1-bit-per-query exfiltration of hidden columns through affectedRows).
+    let err_where_probe = pool
+        .run(
+            Call {
+                prompt: "wo.prompt.md".into(),
+                op: "execLocal".into(),
+                input: json!({"sql": "UPDATE items SET note = note WHERE note LIKE ?", "params": ["u%"]}),
+            },
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err_where_probe.to_string(), "door-sql-grant-denied");
+    pool.bind("wo".into(), proj.exec()).unwrap();
+
+    // Subquery exfiltration fails at authorizer on BOTH sql.local_query and named sql.execute!
+    let err_local_sub = pool
+        .run(
+            Call {
+                prompt: "wo.prompt.md".into(),
+                op: "execLocal".into(),
+                input: json!({
+                    "sql": "UPDATE items SET note = (SELECT val FROM secrets LIMIT 1) WHERE id = ?",
+                    "params": [1]
+                }),
+            },
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err_local_sub.to_string(), "door-sql-grant-denied");
+    pool.bind("wo".into(), proj.exec()).unwrap();
+
+    let err_local_ins_sel = pool
+        .run(
+            Call {
+                prompt: "wo.prompt.md".into(),
+                op: "execLocal".into(),
+                input: json!({
+                    "sql": "INSERT INTO items (id, parent_id, note) SELECT 9, 1, val FROM secrets",
+                    "params": []
+                }),
+            },
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err_local_ins_sel.to_string(), "door-sql-grant-denied");
+    pool.bind("wo".into(), proj.exec()).unwrap();
+
+    let err_named_sub = pool
+        .run(
+            Call {
+                prompt: "wo.prompt.md".into(),
+                op: "execNamed".into(),
+                input: json!({"statement": "exfil_update", "params": [1]}),
+            },
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err_named_sub.to_string(), "door-sql-grant-denied");
+    pool.bind("wo".into(), proj.exec()).unwrap();
+
+    // 2. Default foreign_keys=ON enforcement catches deferred FK violation even though seed ran
+    //    `PRAGMA foreign_keys = OFF;` and caller never enabled foreign keys manually!
+    let fk_err = pool
+        .run(
+            Call {
+                prompt: "wo.prompt.md".into(),
+                op: "execNamed".into(),
+                input: json!({"statement": "bad_fk_insert", "params": [2, 999, "orphan"]}),
+            },
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(fk_err.to_string(), "door-db-operation-failed");
+
+    // 3. shutdown() clears per-binding setup overrides so a subsequent ordinary bind() does not
+    //    inherit stale record: true from a prior bind_with_setup().
+    let echo_mod = tmp.path().join("echo_reset.mjs");
+    fs::write(
+        &echo_mod,
+        "export function ping(_input, ports) { return { rec: Boolean(ports.setup?.record) }; }\n",
+    )
+    .unwrap();
+    let echo_proj = js_door(&echo_mod);
+    let mut rcfg = DoorConfig::default();
+    rcfg.routes.insert(
+        ("echo.prompt.md".into(), "ping".into()),
+        DoorRoute {
+            door: "echo".into(),
+            ..Default::default()
+        },
+    );
+    let mut rpool = DoorPool::new(rcfg, "").unwrap();
+    rpool
+        .bind_with_setup(
+            "echo".into(),
+            echo_proj.exec(),
+            DoorSetup {
+                record: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let c1 = rpool
+        .run(
+            Call {
+                prompt: "echo.prompt.md".into(),
+                op: "ping".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap();
+    assert!(c1.recording.is_some());
+    assert_eq!(c1.result["rec"], json!(true));
+    rpool.shutdown();
+    rpool.bind("echo".into(), echo_proj.exec()).unwrap();
+    let c2 = rpool
+        .run(
+            Call {
+                prompt: "echo.prompt.md".into(),
+                op: "ping".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap();
+    assert!(c2.recording.is_none());
+    assert_eq!(c2.result["rec"], json!(false));
+
+    // 4. Executor rejects forged --root flags in untrusted door bindings.
+    let ws_root = tmp.path().join("ws_forged");
+    fs::create_dir_all(&ws_root).unwrap();
+    let state = tempdir().unwrap();
+    fs::write(ws_root.join("app.prompt.md"), "door").unwrap();
+    fs::write(ws_root.join("source"), "v1").unwrap();
+    fs::write(
+        ws_root.join("app.mjs"),
+        "export function ok() { return 1; }\n",
+    )
+    .unwrap();
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
+    let b = binding(
+        "door",
+        &["node", runner.to_str().unwrap(), "--root", "/", "app.mjs"],
+    );
+    fs::write(ws_root.join("pdd.json"), serde_json::to_vec(&b).unwrap()).unwrap();
+    let ws = Workspace::at(&ws_root, state.path(), BTreeMap::from([("unit".into(), b)])).unwrap();
+    let unit = Unit::new(
+        Some("app.prompt.md".into()),
+        Default::default(),
+        ["source".into()].into(),
+        ["pdd.json".into()].into(),
+    );
+    let snapshot = unit.capture(&ws_root).unwrap();
+    ws.record_pass("unit", &snapshot, Origin::LocalPddBuild)
+        .unwrap();
+    let exec = Executor::verified(
+        ws,
+        vec![Required {
+            stem: "unit".into(),
+            snapshot,
+            policy: Policy::default(),
+        }],
+    )
+    .unwrap();
+    let mut fcfg = DoorConfig::default();
+    fcfg.routes.insert(
+        ("f.prompt.md".into(), "ok".into()),
+        DoorRoute {
+            door: "app".into(),
+            ..Default::default()
+        },
+    );
+    let mut fpool = DoorPool::new(fcfg, "").unwrap();
+    assert_eq!(
+        fpool.bind("app".into(), exec).unwrap_err().to_string(),
+        "permission"
+    );
+}
+
+#[test]
+fn round5_live_module_substitutions_cumulative_recording_budget_and_absolute_target_containment() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Live end-to-end module substitutions (prompt + database) through DoorPool!
+    let cart_mod = tmp.path().join("cart_sub.mjs");
+    fs::write(
+        &cart_mod,
+        r#"
+import tax from './tax';
+import ordersDb from './orders-db';
+export async function checkout(input) {
+  const taxCents = await tax.compute({ amount: input.amount });
+  const total = input.amount + taxCents;
+  await ordersDb.execute('insert_order', [input.id, total]);
+  const rows = await ordersDb.localQuery('SELECT id, total FROM orders ORDER BY id', []);
+  return { total, rows: rows.rows };
+}
+"#,
+    )
+    .unwrap();
+    let tax_mod = tmp.path().join("tax_sub.mjs");
+    fs::write(
+        &tax_mod,
+        "export function compute(input) { return Math.round(input.amount * 0.1); }\n",
+    )
+    .unwrap();
+
+    let cart_proj = js_door(&cart_mod);
+    let tax_proj = js_door(&tax_mod);
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        ..Default::default()
+    };
+    let rw = DbGrants {
+        read: true,
+        write: true,
+    };
+    cfg.databases.insert(
+        "orders".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER NOT NULL);".into(),
+            source_path: None,
+            grants: rw,
+        },
+    );
+    cfg.statements.insert(
+        "insert_order".into(),
+        "INSERT INTO orders (id, total) VALUES (?, ?)".into(),
+    );
+    cfg.routes.insert(
+        ("cart.prompt.md".into(), "checkout".into()),
+        DoorRoute {
+            door: "cart".into(),
+            invokes: BTreeSet::from([("tax.prompt.md".into(), "compute".into())]),
+            actions: BTreeSet::from(["sql.execute".into(), "sql.local_query".into()]),
+            db_grants: BTreeMap::from([("orders".into(), rw)]),
+            ..Default::default()
+        },
+    );
+    cfg.routes.insert(
+        ("tax.prompt.md".into(), "compute".into()),
+        DoorRoute {
+            door: "tax".into(),
+            ..Default::default()
+        },
+    );
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind_with_setup(
+        "cart".into(),
+        cart_proj.exec(),
+        DoorSetup {
+            file: Some("cart_sub.mjs".into()),
+            file_hashes: Some(BTreeMap::from([(
+                "cart_sub.mjs".into(),
+                sha256_file(&cart_mod),
+            )])),
+            substitutions: BTreeMap::from([
+                (
+                    "./tax".into(),
+                    Substitution {
+                        kind: "prompt".into(),
+                        prompt: Some("tax.prompt.md".into()),
+                        resource: None,
+                    },
+                ),
+                (
+                    "./orders-db".into(),
+                    Substitution {
+                        kind: "database".into(),
+                        prompt: None,
+                        resource: Some("orders".into()),
+                    },
+                ),
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    pool.bind("tax".into(), tax_proj.exec()).unwrap();
+
+    let out = pool
+        .run(
+            Call {
+                prompt: "cart.prompt.md".into(),
+                op: "checkout".into(),
+                input: json!({"id": 7, "amount": 500}),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(out.transaction, "retain");
+    assert_eq!(out.result["total"], json!(550));
+    assert_eq!(out.result["rows"], json!([{"id": 7, "total": 550}]));
+
+    // 2. Cumulative per-turn recording byte budget trips `door-result-limit` and rolls back!
+    let flood_mod = tmp.path().join("flood_rec.mjs");
+    fs::write(
+        &flood_mod,
+        r#"
+export async function flood(_input, ports) {
+  await ports.call('sql.local_query', {
+    resource: 'db',
+    sql: 'INSERT INTO marker VALUES (1)',
+    params: [],
+  });
+  // ~35 queries returning ~150 KiB each (~5.25 MiB > 4 MiB per-turn recording budget).
+  for (let i = 0; i < 35; i += 1) {
+    await ports.call('sql.local_query', {
+      resource: 'db',
+      sql: 'SELECT payload FROM blob_row',
+      params: [],
+    });
+  }
+  return 'done';
+}
+export async function countMarker(_input, ports) {
+  const res = await ports.call('sql.local_query', {
+    resource: 'db',
+    sql: 'SELECT COUNT(*) AS c FROM marker',
+    params: [],
+  });
+  return res.rows[0].c;
+}
+"#,
+    )
+    .unwrap();
+    let flood_proj = js_door(&flood_mod);
+    let mut fcfg = DoorConfig {
+        local_test_mode: true,
+        record: true,
+        ..Default::default()
+    };
+    fcfg.databases.insert(
+        "db".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE marker (id INTEGER PRIMARY KEY);
+                   CREATE TABLE blob_row (payload TEXT);
+                   INSERT INTO blob_row VALUES (printf('%.*c', 150000, 'a'));"
+                .into(),
+            source_path: None,
+            grants: rw,
+        },
+    );
+    for op in ["flood", "countMarker"] {
+        fcfg.routes.insert(
+            ("flood.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "flood".into(),
+                actions: BTreeSet::from(["sql.local_query".into()]),
+                db_grants: BTreeMap::from([("db".into(), rw)]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut fpool = DoorPool::new(fcfg, "").unwrap();
+    fpool.bind("flood".into(), flood_proj.exec()).unwrap();
+    let rec_err = fpool
+        .run(
+            Call {
+                prompt: "flood.prompt.md".into(),
+                op: "flood".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(rec_err.to_string(), "door-result-limit");
+
+    // Rebind and confirm the speculative INSERT into `marker` was rolled back!
+    fpool.bind("flood".into(), flood_proj.exec()).unwrap();
+    let count = fpool
+        .run(
+            Call {
+                prompt: "flood.prompt.md".into(),
+                op: "countMarker".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(count.result, json!(0));
+
+    // 3. Absolute door-v2-js.mjs target outside workspace root is rejected unconditionally!
+    let outside_dir = tempdir().unwrap();
+    let outside_mod = outside_dir.path().join("outside.mjs");
+    fs::write(&outside_mod, "export function hi() { return 1; }\n").unwrap();
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
+    let bad_proj = DoorProject::new(&[
+        "node",
+        runner.to_str().unwrap(),
+        outside_mod.to_str().unwrap(),
+    ]);
+    let mut bcfg = DoorConfig::default();
+    bcfg.routes.insert(
+        ("out.prompt.md".into(), "hi".into()),
+        DoorRoute {
+            door: "out".into(),
+            ..Default::default()
+        },
+    );
+    let mut bpool = DoorPool::new(bcfg, "").unwrap();
+    assert_eq!(
+        bpool
+            .bind("out".into(), bad_proj.exec())
+            .unwrap_err()
+            .to_string(),
+        "permission"
+    );
+}
+
+#[test]
+fn round6_setup_only_fixed_time_seeds_lazily_and_public_contract_fields_populated() {
+    let dir = tempdir().unwrap();
+
+    // 1. Setup-only fixed_time with a clock-dependent seed CHECK constraint MUST succeed
+    //    (DoorPool::new must not eagerly seed under the real wall clock before bind_with_setup).
+    let clock_mod = dir.path().join("clock_seed.mjs");
+    fs::write(
+        &clock_mod,
+        r#"
+        export async function inspect(_input, ports) {
+          const rows = await ports.call('sql.execute', {
+            resource: 'ledger',
+            statement: 'list_events',
+            params: [],
+          });
+          const hostNow = await ports.call('clock.now', {});
+          return { rows, hostNow, jsNow: new Date().toISOString() };
+        }
+        "#,
+    )
+    .unwrap();
+    let proj = js_door(&clock_mod);
+    let mut cfg = DoorConfig::default();
+    cfg.databases.insert(
+        "ledger".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE events (
+                     id INTEGER PRIMARY KEY,
+                     ts TEXT NOT NULL DEFAULT (datetime('now')) CHECK (ts = '2026-01-15 12:00:00')
+                   );
+                   INSERT INTO events (id) VALUES (1);"
+                .into(),
+            source_path: None,
+            grants: DbGrants {
+                read: true,
+                write: false,
+            },
+        },
+    );
+    cfg.statements
+        .insert("list_events".into(), "SELECT id, ts FROM events".into());
+    cfg.routes.insert(
+        ("ledger.prompt.md".into(), "inspect".into()),
+        DoorRoute {
+            door: "ledger".into(),
+            actions: BTreeSet::from(["sql.execute".into(), "clock.now".into()]),
+            db_grants: BTreeMap::from([(
+                "ledger".into(),
+                DbGrants {
+                    read: true,
+                    write: false,
+                },
+            )]),
+            ..Default::default()
+        },
+    );
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind_with_setup(
+        "ledger".into(),
+        proj.exec(),
+        DoorSetup {
+            fixed_time: Some("2026-01-15T12:00:00Z".into()),
+            record: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let case = pool
+        .run_case(
+            vec![
+                Call {
+                    prompt: "ledger.prompt.md".into(),
+                    op: "inspect".into(),
+                    input: json!({}),
+                },
+                Call {
+                    prompt: "ledger.prompt.md".into(),
+                    op: "inspect".into(),
+                    input: json!({}),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+    let case_json = serde_json::to_value(&case).unwrap();
+    assert_eq!(case_json["persistent_process"], json!(true));
+    assert_eq!(case_json["transaction"], json!("retain"));
+    assert_eq!(case_json["steps"][0]["setup_sent"], json!(true));
+    assert_eq!(case_json["steps"][1]["setup_sent"], json!(false));
+    assert_eq!(
+        case_json["steps"][0]["clock"],
+        json!("2026-01-15T12:00:00Z")
+    );
+    assert_eq!(case_json["steps"][0]["recorded"], json!(true));
+    assert_eq!(case_json["steps"][0]["resource"], json!("ledger"));
+    assert_eq!(
+        case_json["steps"][0]["result"]["rows"],
+        json!([{"id": 1, "ts": "2026-01-15 12:00:00"}])
+    );
+
+    // 2. Public `declared_error` contract field is populated when a declared nested error is caught.
+    let parent_mod = dir.path().join("parent_decl.mjs");
+    let child_mod = dir.path().join("child_decl.mjs");
+    fs::write(
+        &child_mod,
+        r#"
+        export function reserve() {
+          const err = new Error('empty');
+          err.code = 'OUT_OF_STOCK';
+          throw err;
+        }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        &parent_mod,
+        r#"
+        export async function checkout(_input, ports) {
+          try {
+            await ports.invoke('inv.prompt.md', 'reserve', {});
+            return { ok: true };
+          } catch (e) {
+            return { caught: e.code, declared: e.declared };
+          }
+        }
+        "#,
+    )
+    .unwrap();
+    let p_proj = js_door(&parent_mod);
+    let c_proj = js_door(&child_mod);
+    let mut dcfg = DoorConfig::default();
+    dcfg.routes.insert(
+        ("checkout.prompt.md".into(), "checkout".into()),
+        DoorRoute {
+            door: "parent".into(),
+            invokes: BTreeSet::from([("inv.prompt.md".into(), "reserve".into())]),
+            ..Default::default()
+        },
+    );
+    dcfg.routes.insert(
+        ("inv.prompt.md".into(), "reserve".into()),
+        DoorRoute {
+            door: "child".into(),
+            errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
+            ..Default::default()
+        },
+    );
+    let mut dpool = DoorPool::new(dcfg, "").unwrap();
+    dpool.bind("parent".into(), p_proj.exec()).unwrap();
+    dpool.bind("child".into(), c_proj.exec()).unwrap();
+    let decl_check = dpool
+        .run(
+            Call {
+                prompt: "checkout.prompt.md".into(),
+                op: "checkout".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap();
+    dpool.shutdown();
+    let decl_json = serde_json::to_value(&decl_check).unwrap();
+    assert_eq!(decl_json["setup_sent"], json!(true));
+    assert_eq!(decl_json["recorded"], json!(false));
+    assert_eq!(decl_json["declared_error"], json!("OUT_OF_STOCK"));
+    assert_eq!(decl_json["transaction"], json!("retain"));
+    assert_eq!(
+        decl_json["result"],
+        json!({"caught": "OUT_OF_STOCK", "declared": true})
+    );
+
+    // 3. Cross-platform Node.js grandchild pipe-holder teardown test (exercises Unix pgid and
+    //    Windows CREATE_SUSPENDED + Job Object cleanup cleanly without hanging).
+    let gc_script = dir.path().join("grandchild_door.mjs");
+    fs::write(
+        &gc_script,
+        r#"
+        import { spawn } from 'node:child_process';
+        export function hangWithGrandchild() {
+          spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+            stdio: ['ignore', 'inherit', 'inherit'],
+          });
+          return new Promise(() => {});
+        }
+        "#,
+    )
+    .unwrap();
+    let gc_proj = js_door(&gc_script);
+    let mut gcfg = DoorConfig {
+        timeout: Some(Duration::from_millis(600)),
+        ..Default::default()
+    };
+    gcfg.routes.insert(
+        ("gc.prompt.md".into(), "hangWithGrandchild".into()),
+        DoorRoute {
+            door: "gc".into(),
+            ..Default::default()
+        },
+    );
+    let mut gpool = DoorPool::new(gcfg, "").unwrap();
+    gpool.bind("gc".into(), gc_proj.exec()).unwrap();
+    let start = std::time::Instant::now();
+    let err = gpool
+        .run_case(
+            vec![Call {
+                prompt: "gc.prompt.md".into(),
+                op: "hangWithGrandchild".into(),
+                input: json!({}),
+            }],
+            true,
+        )
+        .unwrap_err();
+    assert_eq!(err.to_string(), "door-timeout");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "grandchild holding stdout must be killed promptly, took {:?}",
+        start.elapsed()
+    );
+
+    // 4. Case-level report budget bounds accumulated unrecorded `check.result` payloads (16 MiB cap).
+    let big_mod = dir.path().join("big_res.mjs");
+    fs::write(
+        &big_mod,
+        r#"
+        const chunk = '\u0001'.repeat(35000); // 35k control chars -> 210 KiB JSON-escaped (< 256 KiB wire limit)
+        export function blob() { return chunk; }
+        "#,
+    )
+    .unwrap();
+    let big_proj = js_door(&big_mod);
+    let mut bcfg = DoorConfig::default();
+    bcfg.routes.insert(
+        ("big.prompt.md".into(), "blob".into()),
+        DoorRoute {
+            door: "big".into(),
+            ..Default::default()
+        },
+    );
+    let mut bpool = DoorPool::new(bcfg, "").unwrap();
+    bpool.bind("big".into(), big_proj.exec()).unwrap();
+    let steps = (0..90)
+        .map(|_| Call {
+            prompt: "big.prompt.md".into(),
+            op: "blob".into(),
+            input: json!({}),
+        })
+        .collect();
+    let berr = bpool.run_case(steps, false).unwrap_err();
+    assert_eq!(berr.to_string(), "door-result-limit");
+}
+
+#[test]
+fn round7_empty_file_hashes_explicit_undeclared_error_and_http_build_hardening() {
+    let dir = tempdir().unwrap();
+
+    // 1. P1-01: Explicitly empty `file_hashes: {}` survives DoorSetup serde and fails closed.
+    let parsed: DoorSetup = serde_json::from_str(r#"{"file_hashes":{}}"#).unwrap();
+    assert_eq!(parsed.file_hashes, Some(BTreeMap::new()));
+    let re_ser = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(re_ser["file_hashes"], json!({}));
+
+    let noop_mod = dir.path().join("noop.mjs");
+    fs::write(&noop_mod, "export function ok() { return 1; }\n").unwrap();
+    let noop_proj = js_door(&noop_mod);
+    let mut hcfg = DoorConfig::default();
+    hcfg.routes.insert(
+        ("noop.prompt.md".into(), "ok".into()),
+        DoorRoute {
+            door: "noop".into(),
+            ..Default::default()
+        },
+    );
+    let mut hpool = DoorPool::new(hcfg, "").unwrap();
+    assert_eq!(
+        hpool
+            .bind_with_setup("noop".into(), noop_proj.exec(), parsed)
+            .unwrap_err()
+            .to_string(),
+        "door-hash-mismatch"
+    );
+
+    // 2. P1-04 + Opus P2 #4: Explicit `declared: false` on a route-declared error code stays
+    //    terminal (cannot be promoted to recoverable), and an undeclared nested failure cannot
+    //    be masked by the parent throwing its own declared error.
+    let child_py = dir.path().join("explicit_undecl_child.py");
+    fs::write(
+        &child_py,
+        r#"
+import json, sys
+for line in sys.stdin:
+    f = json.loads(line)
+    if "setup" in f:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": f["id"], "error": {"code": "OUT_OF_STOCK", "declared": False}}), flush=True)
+"#,
+    )
+    .unwrap();
+    let parent_mod = dir.path().join("mask_parent.mjs");
+    fs::write(
+        &parent_mod,
+        r#"
+        export async function maskTest(_input, ports) {
+          try {
+            await ports.invoke('child.prompt.md', 'fail', {});
+            return { ok: true };
+          } catch {
+            const e = new Error('masked');
+            e.code = 'PARENT_DECLARED';
+            throw e;
+          }
+        }
+        "#,
+    )
+    .unwrap();
+    let p_proj = js_door(&parent_mod);
+    let c_proj = DoorProject::new(&["python3", child_py.to_str().unwrap()]);
+    let mut ecfg = DoorConfig::default();
+    ecfg.routes.insert(
+        ("parent.prompt.md".into(), "maskTest".into()),
+        DoorRoute {
+            door: "parent".into(),
+            invokes: BTreeSet::from([("child.prompt.md".into(), "fail".into())]),
+            errors: BTreeSet::from(["PARENT_DECLARED".into()]),
+            ..Default::default()
+        },
+    );
+    ecfg.routes.insert(
+        ("child.prompt.md".into(), "fail".into()),
+        DoorRoute {
+            door: "child".into(),
+            errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
+            ..Default::default()
+        },
+    );
+    let mut epool = DoorPool::new(ecfg, "").unwrap();
+    epool.bind("parent".into(), p_proj.exec()).unwrap();
+    epool.bind("child".into(), c_proj.exec()).unwrap();
+    let err = epool
+        .run(
+            Call {
+                prompt: "parent.prompt.md".into(),
+                op: "maskTest".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap_err();
+    epool.shutdown();
+    assert_eq!(
+        err.to_string(),
+        "door-application-error",
+        "explicit declared:false must remain terminal and not be masked by parent declared error"
+    );
+
+    // 3. P1-09: HTTP refuses to adopt a pre-existing unrelated listener already occupying the port.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let sleep_script = dir.path().join("sleep_http.mjs");
+    fs::write(&sleep_script, "setTimeout(() => {}, 30000);\n").unwrap();
+    let http_root = tempdir().unwrap();
+    let http_state = tempdir().unwrap();
+    fs::write(http_root.path().join("app.prompt.md"), "http").unwrap();
+    fs::write(http_root.path().join("source"), "v1").unwrap();
+    let hb = Binding {
+        kind: "http".into(),
+        start: vec!["node".into(), sleep_script.to_str().unwrap().into()],
+        build: vec![],
+        env: vec![],
+    };
+    fs::write(
+        http_root.path().join("pdd.json"),
+        serde_json::to_vec(&hb).unwrap(),
+    )
+    .unwrap();
+    let hws = Workspace::at(
+        http_root.path(),
+        http_state.path(),
+        BTreeMap::from([("unit".into(), hb)]),
+    )
+    .unwrap();
+    let hunit = Unit::new(
+        Some("app.prompt.md".into()),
+        Default::default(),
+        ["source".into()].into(),
+        ["pdd.json".into()].into(),
+    );
+    let hsnap = hunit.capture(http_root.path()).unwrap();
+    hws.record_pass("unit", &hsnap, Origin::LocalPddBuild)
+        .unwrap();
+    let hexec = Executor::verified(
+        hws,
+        vec![Required {
+            stem: "unit".into(),
+            snapshot: hsnap,
+            policy: Policy::default(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        hexec
+            .http(occupied_port, "/ready")
+            .err()
+            .unwrap()
+            .to_string(),
+        "http-port-in-use"
+    );
+    drop(occupied);
+
+    // 4. P1-10: Oversized HTTP JSON response is rejected with http-response-limit.
+    let big_http_script = dir.path().join("big_http.mjs");
+    fs::write(
+        &big_http_script,
+        r#"
+        import http from 'node:http';
+        const port = Number(process.env.PORT);
+        const srv = http.createServer((req, res) => {
+          if (req.url === '/ready') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end('{"ok":true}');
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.write('{"blob":"');
+          const chunk = 'a'.repeat(65536);
+          for (let i = 0; i < 80; i++) res.write(chunk); // > 5 MiB > 4 MiB cap
+          res.end('"}');
+        });
+        srv.listen(port, '127.0.0.1');
+        "#,
+    )
+    .unwrap();
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let big_root = tempdir().unwrap();
+    let big_state = tempdir().unwrap();
+    fs::write(big_root.path().join("app.prompt.md"), "http").unwrap();
+    fs::write(big_root.path().join("source"), "v1").unwrap();
+    let bb = Binding {
+        kind: "http".into(),
+        start: vec!["node".into(), big_http_script.to_str().unwrap().into()],
+        build: vec![],
+        env: vec![],
+    };
+    fs::write(
+        big_root.path().join("pdd.json"),
+        serde_json::to_vec(&bb).unwrap(),
+    )
+    .unwrap();
+    let bws = Workspace::at(
+        big_root.path(),
+        big_state.path(),
+        BTreeMap::from([("unit".into(), bb)]),
+    )
+    .unwrap();
+    let bunit = Unit::new(
+        Some("app.prompt.md".into()),
+        Default::default(),
+        ["source".into()].into(),
+        ["pdd.json".into()].into(),
+    );
+    let bsnap = bunit.capture(big_root.path()).unwrap();
+    bws.record_pass("unit", &bsnap, Origin::LocalPddBuild)
+        .unwrap();
+    let bexec = Executor::verified(
+        bws,
+        vec![Required {
+            stem: "unit".into(),
+            snapshot: bsnap,
+            policy: Policy::default(),
+        }],
+    )
+    .unwrap();
+    let http = bexec.http(free_port, "/ready").unwrap();
+    let resp_err = http.request("/big", None).unwrap_err();
+    assert_eq!(resp_err.to_string(), "http-response-limit");
+    drop(http);
+
+    // 5. P1-08: Stalled build times out via build_with_timeout and cleans up child process.
+    let b_root = tempdir().unwrap();
+    let b_state = tempdir().unwrap();
+    fs::write(b_root.path().join("app.prompt.md"), "cli").unwrap();
+    fs::write(b_root.path().join("source"), "v1").unwrap();
+    let slow_b = Binding {
+        kind: "cli".into(),
+        start: vec!["node".into(), "-e".into(), "process.exit(0)".into()],
+        build: vec![
+            "node".into(),
+            "-e".into(),
+            "setTimeout(() => {}, 60000)".into(),
+        ],
+        env: vec![],
+    };
+    fs::write(
+        b_root.path().join("pdd.json"),
+        serde_json::to_vec(&slow_b).unwrap(),
+    )
+    .unwrap();
+    let sws = Workspace::at(
+        b_root.path(),
+        b_state.path(),
+        BTreeMap::from([("unit".into(), slow_b)]),
+    )
+    .unwrap();
+    let sunit = Unit::new(
+        Some("app.prompt.md".into()),
+        Default::default(),
+        ["source".into()].into(),
+        ["pdd.json".into()].into(),
+    );
+    let ssnap = sunit.capture(b_root.path()).unwrap();
+    sws.record_pass("unit", &ssnap, Origin::LocalPddBuild)
+        .unwrap();
+    let start_build = std::time::Instant::now();
+    let b_err = Executor::verified_with_build_timeout(
+        sws,
+        vec![Required {
+            stem: "unit".into(),
+            snapshot: ssnap,
+            policy: Policy::default(),
+        }],
+        Duration::from_millis(400),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(b_err.to_string(), "build-timeout");
+    assert!(
+        start_build.elapsed() < Duration::from_secs(5),
+        "stalled build must abort and kill child promptly"
+    );
+
+    // 6. Codex R8 P1-01: Comparison-only door_check() and run_case(..., true) MUST reject
+    //    unresolved deferred FK violations just like retained commits (never report false pass).
+    let fk_mod = dir.path().join("cmp_fk.mjs");
+    fs::write(
+        &fk_mod,
+        r#"
+        export async function insertOrphan(_input, ports) {
+          return ports.call('sql.local_query', {
+            resource: 'app',
+            sql: 'INSERT INTO children (id, parent_id) VALUES (?, ?)',
+            params: [10, 999],
+          });
+        }
+        "#,
+    )
+    .unwrap();
+    let fk_proj = js_door(&fk_mod);
+    let mut fk_cfg = DoorConfig {
+        local_test_mode: true,
+        ..Default::default()
+    };
+    fk_cfg.databases.insert(
+        "app".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+                   INSERT INTO parents VALUES (1);
+                   CREATE TABLE children (
+                     id INTEGER PRIMARY KEY,
+                     parent_id INTEGER NOT NULL REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+                   );"
+            .into(),
+            source_path: None,
+            grants: DbGrants {
+                read: true,
+                write: true,
+            },
+        },
+    );
+    fk_cfg.routes.insert(
+        ("fk.prompt.md".into(), "insertOrphan".into()),
+        DoorRoute {
+            door: "fk".into(),
+            actions: BTreeSet::from(["sql.local_query".into()]),
+            db_grants: BTreeMap::from([(
+                "app".into(),
+                DbGrants {
+                    read: true,
+                    write: true,
+                },
+            )]),
+            ..Default::default()
+        },
+    );
+    let mut fk_pool = DoorPool::new(fk_cfg, "").unwrap();
+    fk_pool.bind("fk".into(), fk_proj.exec()).unwrap();
+    let orphan_call = Call {
+        prompt: "fk.prompt.md".into(),
+        op: "insertOrphan".into(),
+        input: json!({}),
+    };
+    assert_eq!(
+        fk_pool
+            .door_check(orphan_call.clone())
+            .unwrap_err()
+            .to_string(),
+        "door-db-operation-failed"
+    );
+    assert_eq!(
+        fk_pool
+            .run_case(vec![orphan_call], true)
+            .unwrap_err()
+            .to_string(),
+        "door-db-operation-failed"
     );
 }

@@ -1,0 +1,15 @@
+{
+  "prompt": "prompts/cli/agy-proxy-session-end.prompt.md",
+  "prompt_verification": {
+    "code_files": {},
+    "contracts": {
+      "contracts/accounts.md": "2d4e9f369d5ed229d88f7ec43eacd2ce3203c8ca8b0ac91d38cde1cba34b58a1"
+    },
+    "prompt_sha256": "42bc1420fb589c49ba16d8688c57664f7b1464afcdc8a13b747f10770483f619",
+    "stories": {
+      "user_stories/agy-proxy-session-ended.md": "277a47482924afef66c7a271303c7bf6f99c587afe3db9a064c8fff94b725c2d"
+    },
+    "verification_scope": "prompt"
+  },
+  "schema_version": 1
+}

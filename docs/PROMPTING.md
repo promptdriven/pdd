@@ -79,7 +79,7 @@ As a person keeping a to-do list in the terminal, I want to mark a task as done,
 3. `todo done 9` prints "todo: no task #9" to stderr, exits with code 1, and saves nothing.
 ```
 
-Run `pdd run finish-a-task` (or `pdd finish-a-task`) to run `todo done 4` in a real shell before writing code.
+Run `pdd finish-a-task` to run `todo done 4` in a real shell before writing code.
 
 </details>
 
@@ -403,7 +403,7 @@ When your agent pauses before coding, check five things:
 1. **Is every rule your decision?** Read `**In short**` and the bold takeaway sentences first; correct anything the agent guessed.
 2. **Are expected results exact?** Verify wording, numbers, units, and error codes in backticks.
 3. **Are failure cases covered?** Bad input must leave state clean and return the right code or message.
-4. **Run it yourself.** Run `pdd run .` (or `pdd prompts/<app>.prompt.md`) and interact with the live preview on the Prompt Interpreter.
+4. **Run it yourself.** Run `pdd .` (or `pdd prompts/<app>.prompt.md`) and interact with the live preview on the Prompt Interpreter.
 5. **Is the scope small?** One Story covers one clear user loop.
 
 ## How to reply
@@ -432,7 +432,7 @@ A question or change request is never treated as approval. Your agent updates th
 | **Prompt card** | A `<stem>.prompt.svg` card rendered offline by `pdd draw` from the `<details>` block. |
 | **Story** | A short file stating what a person does and sees (`1–6` numbered criteria). |
 | **Criterion** | One numbered observable check inside a Story. |
-| **Prompt Interpreter** | Runs prompts live (`pdd run`) and verifies Stories (`pdd test`) before code exists. |
+| **Prompt Interpreter** | Runs prompts live (`pdd .`) and verifies Stories (`pdd test`) before code exists. |
 | **`pdd prove`** | Automated check that the real code matches the prompts on real user paths. |
 
 ## Full agent specification

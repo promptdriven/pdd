@@ -7,6 +7,8 @@ mod affected_test;
 mod ai_lint;
 mod authoring;
 mod autopilot;
+mod check_options;
+mod code_jit;
 mod ecosystem;
 mod jit;
 mod promotion;
@@ -16,14 +18,15 @@ mod telemetry;
 
 use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;
-pub use crate::dispatch::authoring::{
-    build_lint_remote_check_options, build_test_check_options, build_try_options,
-};
+pub use crate::dispatch::authoring::build_try_options;
 use crate::dispatch::authoring::{
     dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test,
     dispatch_try, dispatch_vector_export, validate_scenario_only,
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
+pub use crate::dispatch::check_options::{
+    build_lint_remote_check_options, build_test_check_options,
+};
 use crate::dispatch::ecosystem::{
     current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_install,
     dispatch_jobs, dispatch_mcp, dispatch_setup, dispatch_uninstall, dispatch_update,
@@ -565,56 +568,6 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     }
 
-    if matches!(
-        plan.local.as_str(),
-        "migrate" | "file-owner" | "status" | "runtime-check"
-    ) {
-        use pdd_core::ownership::migrate::{
-            has_owner_list, migrate_with_stories, Migration, MigrationError, MIGRATION_REQUIRED,
-        };
-
-        let root = find_local_project_root(opts.cwd).unwrap_or_else(|| opts.cwd.to_path_buf());
-        if plan.local == "migrate" {
-            use pdd_core::discovery::story_migrate;
-            let result = (|| {
-                let stories = story_migrate::prepare(&root)?;
-                migrate_with_stories(&root, || stories.apply(&root))
-            })();
-            return match result {
-                Ok((owners, changed)) => {
-                    match owners {
-                        Migration::NoList => {
-                            let _ = write_stdout_epipe_safe("No pdd-bindings.json found.\n");
-                        }
-                        Migration::Migrated { unowned } => {
-                            for path in unowned {
-                                let _ = write_stdout_epipe_safe(&format!("Unowned: {path}\n"));
-                            }
-                        }
-                    }
-                    if changed > 0 {
-                        let _ = write_stdout_epipe_safe(&format!(
-                            "Named Story criteria in {changed} files.\n"
-                        ));
-                    }
-                    0
-                }
-                Err(MigrationError::Invalid(message)) => {
-                    write_stderr_safe(&format!("{message}\n"));
-                    2
-                }
-                Err(MigrationError::Write(message)) => {
-                    write_stderr_safe(&format!("{message}\n"));
-                    1
-                }
-            };
-        }
-        if has_owner_list(&root) {
-            write_stderr_safe(&format!("{MIGRATION_REQUIRED}\n"));
-            return 2;
-        }
-    }
-
     let is_json = plan.options.get("--json").is_some_and(OptionValue::is_flag)
         || argv.iter().any(|a| a == "--json");
     let quiet_cleanup_notice = is_json
@@ -798,24 +751,14 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             } else if plan.options.get("--jit").is_some_and(OptionValue::is_flag) {
                 dispatch_jit(&plan, opts)
             } else {
-                refuse_offline_without_jit(&plan).unwrap_or_else(|| {
-                    let mut plain = plan.clone();
-                    plain.options.remove("--no-jit");
-                    plain.options.remove("--interpreter-only");
-                    dispatch_test(&plain, opts)
-                })
+                refuse_offline_without_jit(&plan).unwrap_or_else(|| dispatch_test(&plan, opts))
             }
         }
         "jit" if promotion::handles(&plan, opts) => promotion::dispatch(&plan, opts),
         "jit" => dispatch_jit(&plan, opts),
-        "runtime-try" => {
-            let mut plain = plan.clone();
-            plain.options.remove("--no-jit");
-            plain.options.remove("--interpreter-only");
-            dispatch_try(&plain, opts)
-        }
+        "runtime-try" => dispatch_try(&plan, opts),
         "runtime-jobs" => dispatch_jobs(opts),
-        "mcp" => dispatch_mcp(opts),
+        "mcp" => code_jit::dispatch(&plan, opts, None).unwrap_or_else(|| dispatch_mcp(opts)),
         "setup" => dispatch_setup(&plan, opts),
         "uninstall" => dispatch_uninstall(&plan, opts),
         "request-access" => request_access::run(&plan.options, opts),
