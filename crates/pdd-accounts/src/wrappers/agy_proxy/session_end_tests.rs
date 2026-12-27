@@ -970,6 +970,7 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
         SessionProxyHooks {
             invalidate_lease: Some(Arc::new(move |lid: &str| {
                 inv_cb.lock().unwrap().push(lid.to_string());
+                true
             })),
             invalidate_ended_lease: None,
             reacquire_lease: None,
@@ -1745,6 +1746,7 @@ fn live_proxy_late_rotatable_403_cannot_resurrect_already_ended_session() {
         SessionProxyHooks {
             invalidate_lease: Some(Arc::new(move |_| {
                 i_cb.fetch_add(1, Ordering::SeqCst);
+                true
             })),
             invalidate_ended_lease: None,
             reacquire_lease: Some(Arc::new(move || {
@@ -1935,6 +1937,7 @@ fn live_proxy_rotation_in_progress_evicts_cache_immediately_and_serializes_termi
         SessionProxyHooks {
             invalidate_lease: Some(Arc::new(move |lid: &str| {
                 inv_cb.lock().unwrap().push(lid.to_string());
+                true
             })),
             invalidate_ended_lease: None,
             reacquire_lease: Some(Arc::new(move || {
@@ -2312,6 +2315,7 @@ fn live_proxy_slow_body_only_403_revocation_completing_after_peek_timeout_latche
             SessionProxyHooks {
                 invalidate_ended_lease: Some(Arc::new(move |lid| {
                     inv_cb.lock().unwrap().push(lid.to_string());
+                    true
                 })),
                 stop_heartbeat: Some(Arc::new(move |lid| {
                     hb_cb.lock().unwrap().push(lid.to_string());
@@ -3728,6 +3732,7 @@ fn live_proxy_pinned_slow_rotatable_header_403_invalidates_private_lease_at_eof(
             invalidate_lease: None,
             invalidate_ended_lease: Some(Arc::new(move |lid| {
                 inv_cb.lock().unwrap().push(lid.to_string());
+                true
             })),
             reacquire_lease: None,
             stop_heartbeat: Some(Arc::new(move |lid| {
@@ -3867,6 +3872,7 @@ fn live_proxy_cancelled_rotatable_403_with_definitive_code_latches_when_reacquir
         SessionProxyHooks {
             invalidate_lease: Some(Arc::new(move |lid| {
                 inv_cb.lock().unwrap().push(lid.to_string());
+                true
             })),
             invalidate_ended_lease: None,
             reacquire_lease: Some(Arc::new(move || {
@@ -4541,6 +4547,7 @@ fn live_proxy_truncated_403_body_preserves_header_invalidation_rotation_and_term
             SessionProxyHooks {
                 invalidate_lease: Some(Arc::new(move |lid| {
                     inv_cb.lock().unwrap().push(lid.to_string());
+                    true
                 })),
                 reacquire_lease: Some(Arc::new(move || {
                     Some(LeaseRoute {
@@ -4631,6 +4638,7 @@ fn live_proxy_truncated_403_body_preserves_header_invalidation_rotation_and_term
             SessionProxyHooks {
                 invalidate_ended_lease: Some(Arc::new(move |lid| {
                     inv_cb.lock().unwrap().push(lid.to_string());
+                    true
                 })),
                 stop_heartbeat: Some(Arc::new(move |lid| {
                     hb_cb.lock().unwrap().push(lid.to_string());
@@ -4720,6 +4728,7 @@ fn live_proxy_truncated_403_body_preserves_header_invalidation_rotation_and_term
             SessionProxyHooks {
                 invalidate_lease: Some(Arc::new(move |lid| {
                     inv_cb.lock().unwrap().push(lid.to_string());
+                    true
                 })),
                 notice_sink: Some(Arc::new(move |m| n_cb.lock().unwrap().push(m.to_string()))),
                 ..Default::default()
@@ -5018,6 +5027,7 @@ fn live_proxy_cancelled_during_403_body_peek_commits_terminal_latch_and_rotatabl
             SessionProxyHooks {
                 invalidate_ended_lease: Some(Arc::new(move |lid| {
                     inv_cb.lock().unwrap().push(lid.to_string());
+                    true
                 })),
                 stop_heartbeat: Some(Arc::new(move |lid| {
                     hb_cb.lock().unwrap().push(lid.to_string());
@@ -5615,6 +5625,7 @@ fn live_proxy_cancelled_body_only_and_failed_rotatable_403_preserve_bounded_insp
             SessionProxyHooks {
                 invalidate_ended_lease: Some(Arc::new(move |lid| {
                     inv_cb.lock().unwrap().push(lid.to_string());
+                    true
                 })),
                 stop_heartbeat: Some(Arc::new(move |lid| {
                     hb_cb.lock().unwrap().push(lid.to_string());
@@ -6342,7 +6353,10 @@ fn router_snapshot_gate_and_lookup_dedupe_retains_session_end_lock_through_looku
             false,
         )
         .unwrap();
-    assert_eq!(gen_after, 1);
+    assert_eq!(
+        gen_after, 0,
+        "ended requests must bypass dedupe cache completely without reading generation"
+    );
     assert!(local_after.is_some());
     assert!(lookup_after.is_none());
     assert_eq!(dedupe.in_flight_count(), 0);
@@ -6806,6 +6820,7 @@ fn live_proxy_detached_completed_revocation_body_survives_failed_reacquire_excee
         SessionProxyHooks {
             invalidate_ended_lease: Some(Arc::new(move |lid| {
                 inv_cb.lock().unwrap().push(lid.to_string());
+                true
             })),
             reacquire_lease: Some(Arc::new(move || {
                 rs_cb.notify_one();
@@ -7104,6 +7119,7 @@ fn live_proxy_blocked_notice_writer_does_not_stall_invalidation_response_or_shut
         SessionProxyHooks {
             invalidate_ended_lease: Some(Arc::new(move |lid| {
                 inv_cb.lock().unwrap().push(lid.to_string());
+                true
             })),
             stop_heartbeat: Some(Arc::new(move |lid| {
                 hb_cb.lock().unwrap().push(lid.to_string());
@@ -7331,6 +7347,7 @@ fn live_proxy_completed_body_commits_before_unlock_blocking_queued_rotation() {
         SessionProxyHooks {
             invalidate_ended_lease: Some(Arc::new(move |lid| {
                 inv_cb.lock().unwrap().push(lid.to_string());
+                true
             })),
             reacquire_lease: Some(Arc::new(move || {
                 let n = rc_cb.fetch_add(1, Ordering::SeqCst);
@@ -7968,13 +7985,16 @@ fn commit_403_transition_linearizes_late_body_publication_before_releasing_waite
         dedupe: Arc::clone(&dedupe),
         invalidate_lease: Some(Arc::new(move |lid| {
             inv_cb.lock().unwrap().push(format!("inv:{lid}"));
+            true
+        })),
+        invalidate_ended_lease: None,
+        reacquire_lease: Some(Arc::new(move || {
             ie_cb.notify_one();
             if let Some(rx) = release_inv_rx.lock().unwrap().take() {
                 let _ = rx.recv_timeout(Duration::from_secs(5));
             }
+            None
         })),
-        invalidate_ended_lease: None,
-        reacquire_lease: None,
         stop_heartbeat: Some(Arc::new(move |lid| {
             hb_cb.lock().unwrap().push(lid.to_string());
         })),
@@ -8005,25 +8025,28 @@ fn commit_403_transition_linearizes_late_body_publication_before_releasing_waite
             (awaited.is_some(), gate.local_response)
         });
 
-        let decision = super::stream::GatewayResponseDecision {
-            invalidate_lease: true,
-            reacquire_lease: false,
-            stream_scan_mode: super::stream::StreamScanMode::Plain,
-        };
-        let commit_task = tokio::spawn(ctx.commit_403_transition(
+        let mut resp_headers = hyper::HeaderMap::new();
+        resp_headers.insert(
+            HeaderName::from_static(LEASE_INVALID_HEADER),
+            HeaderValue::from_static("1"),
+        );
+        let decision =
+            super::stream::classify_gateway_response(StatusCode::FORBIDDEN, &resp_headers);
+        assert!(decision.invalidate_lease && decision.reacquire_lease);
+        let commit_task = tokio::spawn(ctx.commit_403_initial(
             current,
             decision,
             true,
             false,
             Arc::clone(&shared_body_state),
             recovery_purge_guard,
+            None,
         ));
 
         // 1. Wait until initial snapshot saw `None` and entered `invalidate_lease`.
         tokio::time::timeout(Duration::from_secs(2), inv_entered.notified())
             .await
             .expect("commit_403_transition must snapshot None and enter invalidate_lease");
-        tokio::task::yield_now().await;
         assert!(
             !session_end.lock().unwrap().ended,
             "initial snapshot was None so session must still be unlatched"
@@ -8033,15 +8056,24 @@ fn commit_403_transition_linearizes_late_body_publication_before_releasing_waite
             "armed RecoveryPurgeGuard must NOT wake singleflight waiters before final late-body check"
         );
 
-        // 2. Park a queued task waiting on `reacquire_lock`.
+        // 2. Park a queued task waiting on `reacquire_lock` with explicit entry notification.
         let lock_waiter = Arc::clone(&reacquire_lock);
         let end_waiter = Arc::clone(&session_end);
+        let queued_entering = Arc::new(Notify::new());
+        let qe = Arc::clone(&queued_entering);
         let queued_task = tokio::spawn(async move {
+            qe.notify_one();
             let _g = lock_waiter.lock().await;
             let state = end_waiter.lock().unwrap();
             (state.ended, state.reason_code.clone())
         });
-        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(2), queued_entering.notified())
+            .await
+            .expect("queued task must start waiting on reacquire_lock");
+        assert!(
+            reacquire_lock.try_lock().is_err(),
+            "commit_403_transition must still hold reacquire_lock while queued task waits"
+        );
 
         // 3. Publish `lease_revoked` AFTER the initial snapshot and BEFORE unlock!
         let after_unlock = sbs_cb
@@ -8083,6 +8115,313 @@ fn commit_403_transition_linearizes_late_body_publication_before_releasing_waite
         assert_eq!(
             notices.lock().unwrap().as_slice(),
             &[SESSION_ENDED_STDERR_NOTICE.to_string()]
+        );
+    });
+}
+
+#[test]
+fn live_proxy_cancelled_leader_body_only_403_keeps_singleflight_waiter_parked_until_latch_commits()
+{
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let lca_hits = Arc::new(AtomicUsize::new(0));
+    let chunk1_sent = Arc::new(Notify::new());
+    let release_chunk2 = Arc::new(Notify::new());
+    let gw_addr = rt.block_on({
+        let lca_hits = Arc::clone(&lca_hits);
+        let chunk1_sent = Arc::clone(&chunk1_sent);
+        let release_chunk2 = Arc::clone(&release_chunk2);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let lca_hits = Arc::clone(&lca_hits);
+                    let chunk1_sent = Arc::clone(&chunk1_sent);
+                    let release_chunk2 = Arc::clone(&release_chunk2);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                            let lca_hits = Arc::clone(&lca_hits);
+                            let chunk1_sent = Arc::clone(&chunk1_sent);
+                            let release_chunk2 = Arc::clone(&release_chunk2);
+                            async move {
+                                let hit = lca_hits.fetch_add(1, Ordering::SeqCst);
+                                if hit > 0 {
+                                    // Never hang if a regression lets a waiter escape upstream;
+                                    // return 200 so assertions fail loudly and immediately.
+                                    let body =
+                                        Full::new(Bytes::from_static(br#"{"escaped":true}"#))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync();
+                                    let mut resp = Response::new(body);
+                                    *resp.status_mut() = StatusCode::OK;
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                // Body-only 403 revocation on allowlisted `loadCodeAssist` (NO
+                                // X-PDD-Lease-Invalid header -> NO RecoveryPurgeGuard armed!).
+                                // Chunk 1 arrives immediately; chunk 2 completes within the 500ms
+                                // peek AFTER the leader client disconnects!
+                                let body_stream = futures_util::stream::unfold(
+                                    (0u8, chunk1_sent, release_chunk2),
+                                    |(step, c1, r2)| async move {
+                                        match step {
+                                            0 => {
+                                                c1.notify_one();
+                                                Some((
+                                                    Ok::<_, Infallible>(Frame::data(
+                                                        Bytes::from_static(
+                                                            br#"{"error":{"code":"lease_"#,
+                                                        ),
+                                                    )),
+                                                    (1, c1, r2),
+                                                ))
+                                            }
+                                            1 => {
+                                                r2.notified().await;
+                                                Some((
+                                                    Ok::<_, Infallible>(Frame::data(
+                                                        Bytes::from_static(br#"revoked"}}"#),
+                                                    )),
+                                                    (2, c1, r2),
+                                                ))
+                                            }
+                                            _ => None,
+                                        }
+                                    },
+                                );
+                                let mut resp =
+                                    Response::new(StreamBody::new(body_stream).boxed_unsync());
+                                *resp.status_mut() = StatusCode::FORBIDDEN;
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dedupe = Arc::new(DedupeCache::new());
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hb_stops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let invalidated = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let n_cb = Arc::clone(&notices);
+    let hb_cb = Arc::clone(&hb_stops);
+    let inv_cb = Arc::clone(&invalidated);
+
+    let proxy = SessionProxy::start_with_hooks(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-cancel-leader".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-cancel-leader"))
+                .unwrap(),
+            grant: "pddg_cancel_leader".into(),
+        },
+        SessionProxyHooks {
+            invalidate_ended_lease: Some(Arc::new(move |lid| {
+                inv_cb.lock().unwrap().push(lid.to_string());
+                true
+            })),
+            stop_heartbeat: Some(Arc::new(move |lid| {
+                hb_cb.lock().unwrap().push(lid.to_string());
+            })),
+            notice_sink: Some(Arc::new(move |m| n_cb.lock().unwrap().push(m.to_string()))),
+            ..Default::default()
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::clone(&dedupe),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let leader_client = reqwest::Client::builder()
+        .no_gzip()
+        .pool_max_idle_per_host(0)
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca.clone())
+        .build()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // 1. Start allowlisted `loadCodeAssist` leader + coalesced singleflight waiter.
+        let f_leader = tokio::spawn(async move {
+            let _ = leader_client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(3), chunk1_sent.notified())
+            .await
+            .expect("leader must receive 403 headers and chunk 1");
+
+        let c_waiter = client.clone();
+        let f_waiter = tokio::spawn(async move {
+            c_waiter
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+        });
+        let sf_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while dedupe.singleflight_waiter_count() < 1 {
+            assert!(std::time::Instant::now() < sf_deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // 2. CANCEL/DISCONNECT the leader client while its body-only 403 revocation is mid-peek
+        //    (NO RecoveryPurgeGuard armed!). Because `leader_guard` was transferred into the
+        //    detached pump/commit task, the coalesced singleflight waiter MUST STAY PARKED!
+        f_leader.abort();
+        let _ = f_leader.await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            lca_hits.load(Ordering::SeqCst),
+            1,
+            "cancelling leader mid-peek on body-only 403 must NOT wake singleflight waiter early to dial upstream"
+        );
+        assert!(
+            !f_waiter.is_finished(),
+            "singleflight waiter must remain parked until the detached body-only latch commits"
+        );
+
+        // 3. Complete chunk 2 + EOF within the 500ms peek -> detached commit latches `lease_revoked`
+        //    and purges -> waiter wakes up and receives local `403 lease_revoked` with `lca_hits == 1`!
+        release_chunk2.notify_one();
+        let waiter_resp = tokio::time::timeout(Duration::from_secs(3), f_waiter)
+            .await
+            .expect("singleflight waiter must complete once detached latch commits")
+            .unwrap();
+        assert_eq!(waiter_resp.status(), StatusCode::FORBIDDEN);
+        let waiter_json: Value = waiter_resp.json().await.unwrap();
+        assert_eq!(waiter_json["code"], "lease_revoked");
+        assert_eq!(
+            lca_hits.load(Ordering::SeqCst),
+            1,
+            "singleflight waiter must be answered locally with zero extra upstream dials"
+        );
+        let notice_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while notices.lock().unwrap().is_empty() && tokio::time::Instant::now() < notice_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            notices.lock().unwrap().as_slice(),
+            &[SESSION_ENDED_STDERR_NOTICE.to_string()]
+        );
+        assert_eq!(
+            hb_stops.lock().unwrap().as_slice(),
+            &["ls-cancel-leader".to_string()]
+        );
+        assert_eq!(
+            invalidated.lock().unwrap().as_slice(),
+            &["ls-cancel-leader".to_string()]
+        );
+    });
+}
+#[test]
+fn commit_403_transition_propagates_false_on_failed_invalidation_allowing_ended_retry() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let lease_route = Arc::new(std::sync::RwLock::new(LeaseRoute {
+        lease_id: "ls-inv-fail".into(),
+        route: Url::parse("http://127.0.0.1:9999/v1/agy-gateway/ls-inv-fail").unwrap(),
+        grant: "pddg_inv_fail".into(),
+    }));
+    let session_end = Arc::new(Mutex::new(SessionEndState::default()));
+    let reacquire_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let dedupe = Arc::new(DedupeCache::new());
+    let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let a1 = Arc::clone(&attempts);
+    let a2 = Arc::clone(&attempts);
+    let ctx = super::TransitionCommitContext {
+        lease_route: Arc::clone(&lease_route),
+        session_end: Arc::clone(&session_end),
+        reacquire_lock: Arc::clone(&reacquire_lock),
+        dedupe: Arc::clone(&dedupe),
+        invalidate_lease: Some(Arc::new(move |lid| {
+            a1.lock().unwrap().push(format!("primary_fail:{lid}"));
+            false
+        })),
+        invalidate_ended_lease: Some(Arc::new(move |lid| {
+            a2.lock().unwrap().push(format!("ended_retry_ok:{lid}"));
+            true
+        })),
+        reacquire_lease: Some(Arc::new(|| None)),
+        stop_heartbeat: None,
+        notice_sink: Some(Arc::new(|_| {})),
+        reacquire_waiters: Arc::new(AtomicUsize::new(0)),
+    };
+
+    let current = lease_route.read().unwrap().clone();
+    let shared_body_state = Arc::new(Mutex::new(super::Shared403BodyState::new(Some(
+        "lease_revoked".into(),
+    ))));
+    let recovery_purge_guard = super::RecoveryPurgeGuard::new(
+        Arc::clone(&lease_route),
+        Arc::clone(&dedupe),
+        current.lease_id.clone(),
+    );
+
+    rt.block_on(async {
+        let mut resp_headers = hyper::HeaderMap::new();
+        resp_headers.insert(
+            HeaderName::from_static(LEASE_INVALID_HEADER),
+            HeaderValue::from_static("1"),
+        );
+        let decision =
+            super::stream::classify_gateway_response(StatusCode::FORBIDDEN, &resp_headers);
+        let (outcome, ran_inv, _scan_inv, reacq_ok) = ctx
+            .commit_403_initial(
+                current,
+                decision,
+                true,
+                false,
+                shared_body_state,
+                recovery_purge_guard,
+                None,
+            )
+            .await;
+        assert!(!reacq_ok);
+        assert!(outcome.session_ended);
+        assert!(
+            ran_inv,
+            "ended-lease retry must succeed and set ran_invalidation_cb == true"
+        );
+        assert_eq!(
+            attempts.lock().unwrap().as_slice(),
+            &[
+                "primary_fail:ls-inv-fail".to_string(),
+                "ended_retry_ok:ls-inv-fail".to_string(),
+            ],
+            "failed primary invalidation must propagate false so ended-lease invalidation retries"
         );
     });
 }

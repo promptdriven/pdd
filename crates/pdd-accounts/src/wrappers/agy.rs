@@ -792,32 +792,99 @@ fn fetch_agy_accounts_fail_open(cwd: &Path, env: &BTreeMap<String, String>) -> O
         .and_then(|listed| listed["accounts"].as_array().cloned())
 }
 
+fn clear_shared_group_checked(root: &Path, group: Uuid) -> bool {
+    let shared_path = root.join("shared.json");
+    if !read_json::<SharedGroup>(&shared_path).is_some_and(|current| current.group == group) {
+        return true;
+    }
+    match fs::remove_file(&shared_path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => {
+            !read_json::<SharedGroup>(&shared_path).is_some_and(|current| current.group == group)
+        }
+    }
+}
+
+fn invalidate_lease_file_checked(lease_path: &Path) -> bool {
+    if Lease::invalidate_file(lease_path).is_ok() {
+        return true;
+    }
+    match fs::remove_file(lease_path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => read_json::<Lease>(lease_path).is_none_or(|lease| lease.invalidated),
+    }
+}
+
+fn invalidate_lease_on_disk_once(
+    root: &Path,
+    session: &Path,
+    initial_group: Uuid,
+    failed_id: &str,
+    clear_shared: bool,
+) -> bool {
+    let membership = read_json::<Membership>(&session.join("membership.json"));
+    if !failed_id.is_empty()
+        && membership
+            .as_ref()
+            .is_some_and(|m| m.lease_id.trim() != failed_id)
+    {
+        // Membership already rotated to a newer lease; never invalidate it.
+        return true;
+    }
+    let group = membership.map(|m| m.group).unwrap_or(initial_group);
+    let lease_path = group_dir(root, group).join("lease.json");
+    if !failed_id.is_empty()
+        && read_json::<Lease>(&lease_path).is_some_and(|lease| lease.id.trim() != failed_id)
+    {
+        return true;
+    }
+    let shared_ok = if clear_shared {
+        clear_shared_group_checked(root, group)
+    } else {
+        true
+    };
+    let lease_ok = invalidate_lease_file_checked(&lease_path);
+    shared_ok && lease_ok
+}
+
+fn run_disk_invalidation_with_retry(
+    root: &Path,
+    session: &Path,
+    initial_group: Uuid,
+    failed_lease_id: &str,
+    clear_shared: bool,
+) -> bool {
+    const MAX_ATTEMPTS: usize = 3;
+    const RETRY_BACKOFF: Duration = Duration::from_millis(15);
+
+    let failed_id = failed_lease_id.trim();
+    for attempt in 0..MAX_ATTEMPTS {
+        let res = locked(root, || {
+            Ok(invalidate_lease_on_disk_once(
+                root,
+                session,
+                initial_group,
+                failed_id,
+                clear_shared,
+            ))
+        });
+        if matches!(res, Ok(true)) {
+            return true;
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            std::thread::sleep(RETRY_BACKOFF);
+        }
+    }
+    // Bounded fail-closed fallback if the runtime lock itself remained unavailable: still enforce
+    // the exact membership/lease_id fence before touching any files, and report false if failed.
+    invalidate_lease_on_disk_once(root, session, initial_group, failed_id, clear_shared)
+}
+
 fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> LeaseInvalidator {
     Arc::new(move |failed_lease_id: &str| {
-        let failed_id = failed_lease_id.trim();
-        let _ = locked(&root, || {
-            let membership = read_json::<Membership>(&session.join("membership.json"));
-            if !failed_id.is_empty()
-                && membership
-                    .as_ref()
-                    .is_some_and(|m| m.lease_id.trim() != failed_id)
-            {
-                // Membership already rotated to a newer lease; never invalidate it.
-                return Ok(());
-            }
-            let group = membership.map(|m| m.group).unwrap_or(initial_group);
-            let lease_path = group_dir(&root, group).join("lease.json");
-            if !failed_id.is_empty()
-                && read_json::<Lease>(&lease_path).is_some_and(|lease| lease.id.trim() != failed_id)
-            {
-                return Ok(());
-            }
-            clear_shared_group(&root, group);
-            if Lease::invalidate_file(&lease_path).is_err() {
-                unlink_quiet(&lease_path);
-            }
-            Ok(())
-        });
+        run_disk_invalidation_with_retry(&root, &session, initial_group, failed_lease_id, true)
     })
 }
 
@@ -827,29 +894,8 @@ fn pinned_ended_lease_invalidator(
     initial_group: Uuid,
 ) -> LeaseInvalidator {
     Arc::new(move |failed_lease_id: &str| {
-        let failed_id = failed_lease_id.trim();
-        let _ = locked(&root, || {
-            let membership = read_json::<Membership>(&session.join("membership.json"));
-            if !failed_id.is_empty()
-                && membership
-                    .as_ref()
-                    .is_some_and(|m| m.lease_id.trim() != failed_id)
-            {
-                return Ok(());
-            }
-            let group = membership.map(|m| m.group).unwrap_or(initial_group);
-            let lease_path = group_dir(&root, group).join("lease.json");
-            if !failed_id.is_empty()
-                && read_json::<Lease>(&lease_path).is_some_and(|lease| lease.id.trim() != failed_id)
-            {
-                return Ok(());
-            }
-            // Pinned sessions never own shared.json; invalidate only their private lease record.
-            if Lease::invalidate_file(&lease_path).is_err() {
-                unlink_quiet(&lease_path);
-            }
-            Ok(())
-        });
+        // Pinned sessions never own shared.json; invalidate only their private lease record.
+        run_disk_invalidation_with_retry(&root, &session, initial_group, failed_lease_id, false)
     })
 }
 
@@ -2087,7 +2133,7 @@ mod session_end_callback_tests {
         write_json(&root.join("shared.json"), &SharedGroup { group }).unwrap();
 
         let inv = lease_invalidator(root.clone(), session.clone(), group);
-        inv("lse_pad_1");
+        assert!(inv("lse_pad_1"));
         assert!(
             !root.join("shared.json").exists(),
             "shared.json must be cleared when trimmed ID matches padded stored ID"
@@ -2122,7 +2168,7 @@ mod session_end_callback_tests {
         .unwrap();
 
         let pin_inv = pinned_ended_lease_invalidator(root.clone(), pinned_session, pinned_group);
-        pin_inv("lse_pad_2");
+        assert!(pin_inv("lse_pad_2"));
         assert!(
             read_json::<Lease>(&pinned_lease_path).unwrap().invalidated,
             "pinned private lease.json must be invalidated on trimmed match"
@@ -2159,5 +2205,58 @@ mod session_end_callback_tests {
             "heartbeat stopper must match trimmed proxy ID against padded stored active_id"
         );
         assert_eq!(active.slot.lock().unwrap().retired.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lease_invalidators_return_false_when_lock_and_files_cannot_be_modified() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("agy-rt-ro");
+        let session = tmp.path().join("sess-ro");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&session).unwrap();
+
+        let group = Uuid::new_v4();
+        let gdir = group_dir(&root, group);
+        fs::create_dir_all(&gdir).unwrap();
+        let lease_path = gdir.join("lease.json");
+        write_json(&lease_path, &sample_lease("lse_ro_1")).unwrap();
+        write_json(
+            &session.join("membership.json"),
+            &Membership {
+                group,
+                lease_id: "lse_ro_1".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+        write_json(&root.join("shared.json"), &SharedGroup { group }).unwrap();
+
+        // Make both runtime root and lease dir read-only so lock acquisition, write, and unlink fail.
+        fs::set_permissions(&gdir, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let inv = lease_invalidator(root.clone(), session.clone(), group);
+        let ok_ro = inv("lse_ro_1");
+
+        // Restore permissions so tempdir cleanup and retry verification succeed.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&gdir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                !ok_ro,
+                "lease_invalidator must propagate false when lock/write/unlink all fail"
+            );
+            assert!(
+                root.join("shared.json").exists(),
+                "shared.json remained on disk while read-only"
+            );
+        }
+        assert!(inv("lse_ro_1"));
+        assert!(!root.join("shared.json").exists());
+        assert!(read_json::<Lease>(&lease_path).unwrap().invalidated);
     }
 }

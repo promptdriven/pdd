@@ -909,6 +909,7 @@ mod tests {
             "grant_gzip_test".into(),
             Some(Arc::new(move |_lease_id: &str| {
                 invalidations_cb.fetch_add(1, Ordering::SeqCst);
+                true
             })),
             Some(Arc::new(move || {
                 reacquires_cb.fetch_add(1, Ordering::SeqCst);

@@ -5,7 +5,7 @@ use hyper::header::{HeaderValue, CONNECTION, CONTENT_ENCODING};
 use hyper::HeaderMap;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -717,10 +717,10 @@ struct LiveDedupeInner {
     waiters: HashMap<(u64, DedupeCacheKey), watch::Sender<FlightOutcome>>,
 }
 
-pub(super) enum LiveLookup<'a> {
+pub(super) enum LiveLookup {
     CacheHit(CachedResponse),
     JoinSingleflight(SingleflightWaiter),
-    FetchLeader(LeaderGuard<'a>),
+    FetchLeader(LeaderGuard),
     BypassInFlightFull,
 }
 
@@ -753,15 +753,15 @@ impl SingleflightWaiter {
     }
 }
 
-pub(super) struct LeaderGuard<'a> {
-    cache: &'a DedupeCache,
+pub(super) struct LeaderGuard {
+    cache: Arc<DedupeCache>,
     cache_key: DedupeCacheKey,
     generation: u64,
     ttl_seconds: u64,
     completed: bool,
 }
 
-impl<'a> LeaderGuard<'a> {
+impl LeaderGuard {
     pub(super) fn generation(&self) -> u64 {
         self.generation
     }
@@ -824,7 +824,7 @@ impl<'a> LeaderGuard<'a> {
     }
 }
 
-impl Drop for LeaderGuard<'_> {
+impl Drop for LeaderGuard {
     fn drop(&mut self) {
         if !self.completed {
             self.cache
@@ -896,11 +896,11 @@ impl DedupeCache {
         self.inner.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    pub(super) fn lookup_or_begin<'a>(
-        &'a self,
+    pub(super) fn lookup_or_begin(
+        self: &Arc<Self>,
         cache_key: DedupeCacheKey,
         ttl_seconds: u64,
-    ) -> (LiveLookup<'a>, u64) {
+    ) -> (LiveLookup, u64) {
         let now_ms = self.now_ms();
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let lookup = guard
@@ -922,7 +922,7 @@ impl DedupeCache {
                 let (tx, _rx) = watch::channel(FlightOutcome::Pending);
                 guard.waiters.insert((generation, cache_key.clone()), tx);
                 LiveLookup::FetchLeader(LeaderGuard {
-                    cache: self,
+                    cache: Arc::clone(self),
                     cache_key,
                     generation,
                     ttl_seconds,

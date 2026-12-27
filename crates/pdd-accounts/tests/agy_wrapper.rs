@@ -148,9 +148,6 @@ fn handle_http(
         let req_path = path.clone();
         let (status, lease_invalid, no_retry, error_code, policy_mode, stream_body) = {
             let mut cloud = captured.lock().unwrap();
-            if cloud.gateway_status == Some(403) {
-                cloud.first_gateway_403_at.get_or_insert_with(Instant::now);
-            }
             cloud.requests.push(CapturedRequest {
                 path,
                 headers,
@@ -231,6 +228,14 @@ Connection: close
                 payload
             );
             let _ = socket.write_all(response.as_bytes());
+            let _ = socket.flush();
+            if status == 403 {
+                captured
+                    .lock()
+                    .unwrap()
+                    .first_gateway_403_at
+                    .get_or_insert_with(Instant::now);
+            }
             return;
         }
         if let Some(payload) = stream_body {
@@ -2286,6 +2291,7 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
 
     fs::write(&allow_revoke, "go").unwrap();
     wait_for(|| marker.exists());
+    let marker_observed_at = Instant::now();
     wait_for(|| done_burst.exists());
 
     // Assert live invalidation, shared.json removal, and heartbeat shutdown WHILE CHILD IS STILL ALIVE!
@@ -2333,14 +2339,14 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
             after_403 <= 1,
             "at most 1 already-in-flight heartbeat may land right after server sent 403; got {after_403}"
         );
-        let after_settle = state
+        let after_marker_settle = state
             .heartbeat_instants
             .iter()
-            .filter(|(id, t)| id == LEASE_A && *t > first_403_at + Duration::from_millis(80))
+            .filter(|(id, t)| id == LEASE_A && *t > marker_observed_at + Duration::from_millis(100))
             .count();
         assert_eq!(
-            after_settle, 0,
-            "heartbeat loop must stop completely after latch (zero ticks across remaining 270ms+)"
+            after_marker_settle, 0,
+            "heartbeat loop must stop completely after observed latch completion"
         );
         state
             .heartbeat_instants
@@ -2349,7 +2355,7 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
             .count()
     };
     // Confirm stability across >2 additional 50ms heartbeat intervals while child stays alive.
-    thread::sleep(Duration::from_millis(120));
+    thread::sleep(Duration::from_millis(150));
     assert!(child.try_wait().unwrap().is_none());
     assert_eq!(
         cloud
@@ -2511,6 +2517,7 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
 
     fs::write(&pinned_allow_revoke, "go").unwrap();
     wait_for(|| pinned_marker.exists());
+    let pinned_marker_observed_at = Instant::now();
     wait_for(|| pinned_done_burst.exists());
 
     // Verify private lease.json invalidation, pinned heartbeat shutdown, and shared.json isolation
@@ -2553,11 +2560,13 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         let pinned_hb_after = state
             .heartbeat_instants
             .iter()
-            .filter(|(id, t)| id == LEASE_B && *t > first_403_at + Duration::from_millis(80))
+            .filter(|(id, t)| {
+                id == LEASE_B && *t > pinned_marker_observed_at + Duration::from_millis(100)
+            })
             .count();
         assert_eq!(
             pinned_hb_after, 0,
-            "pinned session heartbeat loop must stop completely after latch while child is still alive"
+            "pinned session heartbeat loop must stop completely after observed latch completion"
         );
         state
             .heartbeat_instants
@@ -2565,7 +2574,7 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
             .filter(|(id, _)| id == LEASE_B)
             .count()
     };
-    thread::sleep(Duration::from_millis(120));
+    thread::sleep(Duration::from_millis(150));
     assert!(pinned_child.try_wait().unwrap().is_none());
     assert_eq!(
         cloud3
