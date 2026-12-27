@@ -523,6 +523,30 @@ fn open_hosts_file_readonly(path: &Path) -> Option<File> {
     Some(file)
 }
 
+fn drain_queued_hosts_events_on_timeout(
+    rx: &mpsc::Receiver<HostsScanEvent>,
+    display_path: &str,
+    display_host: &str,
+    mut entries: Vec<DoctorHostsOverrideEntry>,
+) -> HostsScanOutcome {
+    // Non-blocking drain after deadline expiration so an entry pushed between an empty check
+    // and deadline check/timeout is never dropped, bounded so a busy worker cannot stall return.
+    for _ in 0..1024 {
+        match rx.try_recv() {
+            Ok(HostsScanEvent::Entry(entry)) => entries.push(entry),
+            Ok(HostsScanEvent::Done) | Err(mpsc::TryRecvError::Disconnected) => {
+                return HostsScanOutcome::Done(build_hosts_override(
+                    display_path,
+                    display_host,
+                    entries,
+                ));
+            }
+            Ok(HostsScanEvent::TimedOut) | Err(mpsc::TryRecvError::Empty) => break,
+        }
+    }
+    HostsScanOutcome::TimedOut(build_hosts_override(display_path, display_host, entries))
+}
+
 fn receive_hosts_events_until_deadline(
     rx: &mpsc::Receiver<HostsScanEvent>,
     cancel: &AtomicBool,
@@ -539,7 +563,7 @@ fn receive_hosts_events_until_deadline(
                 entries.push(entry);
                 continue;
             }
-            Ok(HostsScanEvent::Done) => {
+            Ok(HostsScanEvent::Done) | Err(mpsc::TryRecvError::Disconnected) => {
                 return HostsScanOutcome::Done(build_hosts_override(
                     display_path,
                     display_host,
@@ -553,35 +577,20 @@ fn receive_hosts_events_until_deadline(
                     entries,
                 ));
             }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return HostsScanOutcome::Done(build_hosts_override(
-                    display_path,
-                    display_host,
-                    entries,
-                ));
-            }
             Err(mpsc::TryRecvError::Empty) => {}
         }
 
         let Some(wait_remaining) = dl.checked_duration_since(Instant::now()) else {
             cancel.store(true, Ordering::Relaxed);
-            return HostsScanOutcome::TimedOut(build_hosts_override(
-                display_path,
-                display_host,
-                entries,
-            ));
+            return drain_queued_hosts_events_on_timeout(rx, display_path, display_host, entries);
         };
         if wait_remaining.is_zero() {
             cancel.store(true, Ordering::Relaxed);
-            return HostsScanOutcome::TimedOut(build_hosts_override(
-                display_path,
-                display_host,
-                entries,
-            ));
+            return drain_queued_hosts_events_on_timeout(rx, display_path, display_host, entries);
         }
         match rx.recv_timeout(wait_remaining) {
             Ok(HostsScanEvent::Entry(entry)) => entries.push(entry),
-            Ok(HostsScanEvent::Done) => {
+            Ok(HostsScanEvent::Done) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return HostsScanOutcome::Done(build_hosts_override(
                     display_path,
                     display_host,
@@ -597,20 +606,12 @@ fn receive_hosts_events_until_deadline(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 cancel.store(true, Ordering::Relaxed);
-                // Return immediately in O(1) with already-received caller-owned entries — zero
-                // mutex acquisition and zero post-deadline cloning.
-                return HostsScanOutcome::TimedOut(build_hosts_override(
+                return drain_queued_hosts_events_on_timeout(
+                    rx,
                     display_path,
                     display_host,
                     entries,
-                ));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return HostsScanOutcome::Done(build_hosts_override(
-                    display_path,
-                    display_host,
-                    entries,
-                ));
+                );
             }
         }
     }
@@ -1433,6 +1434,30 @@ mod tests {
                 assert_eq!(ov.entries[0].address, "203.0.113.99");
             }
             other => panic!("expected queued entry preserved on expired deadline, got {other:?}"),
+        }
+        drop(tx);
+    }
+
+    #[test]
+    fn timeout_drain_preserves_entry_queued_between_empty_check_and_timeout() {
+        let (tx, rx) = mpsc::channel::<HostsScanEvent>();
+        tx.send(HostsScanEvent::Entry(DoctorHostsOverrideEntry {
+            line: 7,
+            address: "203.0.113.77".to_string(),
+        }))
+        .unwrap();
+        match drain_queued_hosts_events_on_timeout(
+            &rx,
+            "/etc/hosts",
+            "accounts.promptdriven.ai",
+            Vec::new(),
+        ) {
+            HostsScanOutcome::TimedOut(Some(ov)) => {
+                assert_eq!(ov.entries.len(), 1);
+                assert_eq!(ov.entries[0].line, 7);
+                assert_eq!(ov.entries[0].address, "203.0.113.77");
+            }
+            other => panic!("expected post-timeout drain to retain entry, got {other:?}"),
         }
         drop(tx);
     }

@@ -325,11 +325,65 @@ fn collect_known_secret_spans(
     }
 }
 
+fn find_url_spans(value: &str) -> Vec<(usize, usize)> {
+    static SCHEME_RE: OnceLock<Regex> = OnceLock::new();
+    let scheme_re = SCHEME_RE.get_or_init(|| Regex::new(r"(?i)https?://").expect("valid regex"));
+    let mut out = Vec::new();
+    let mut search_from = 0usize;
+
+    while let Some(m) = scheme_re.find_at(value, search_from) {
+        let url_start = m.start();
+        let scheme_end = m.end();
+        let single_quoted = value[..url_start].ends_with('\'');
+
+        let hard_end = value[scheme_end..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+            .map_or(value.len(), |r| scheme_end + r);
+
+        // Compute where the authority section ends (after any redundant leading `/` or `\`).
+        let extra_seps = value[scheme_end..hard_end]
+            .bytes()
+            .take_while(|&b| b == b'/' || b == b'\\')
+            .count();
+        let auth_start = scheme_end + extra_seps;
+        let auth_end = value[auth_start..hard_end]
+            .find(['/', '\\', '?', '#'])
+            .map_or(hard_end, |r| auth_start + r);
+        let last_auth_at = value[auth_start..auth_end]
+            .rfind('@')
+            .map(|r| auth_start + r);
+
+        let mut url_end = hard_end;
+        for (rel, ch) in value[scheme_end..hard_end].char_indices() {
+            if ch != '\'' {
+                continue;
+            }
+            let pos = scheme_end + rel;
+            // RFC 3986 allows apostrophes in userinfo (e.g. `https://o'connor:pw@host`).
+            // Never terminate before the `@` that closes authority userinfo.
+            if last_auth_at.is_some_and(|at| pos < at) {
+                continue;
+            }
+            let next_ch = value[pos + 1..hard_end].chars().next();
+            let looks_closing = single_quoted
+                || next_ch.is_none()
+                || next_ch.is_some_and(|n| matches!(n, ')' | ']' | '}' | ',' | ';' | '.' | ':'));
+            if looks_closing {
+                url_end = pos;
+                break;
+            }
+        }
+
+        if url_end > scheme_end {
+            out.push((url_start, url_end));
+        }
+        search_from = url_end.max(scheme_end);
+    }
+    out
+}
+
 fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactReplacement)>) {
-    static URL_RE: OnceLock<Regex> = OnceLock::new();
     static URL_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    let url_re =
-        URL_RE.get_or_init(|| Regex::new(r#"(?i)https?://[^\s"'<>]+"#).expect("valid regex"));
     let url_key_re = URL_KEY_RE.get_or_init(|| {
         Regex::new(
             r"(?i)token|password|secret|api[_-]?key|authorization|cookie|credential|^(?:key|auth|signature|sig)$",
@@ -337,10 +391,8 @@ fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactRe
         .expect("valid regex")
     });
 
-    for m in url_re.find_iter(value) {
-        let url_start = m.start();
-        let url_end = m.end();
-        let raw = m.as_str();
+    for (url_start, url_end) in find_url_spans(value) {
+        let raw = &value[url_start..url_end];
         let parsed = Url::parse(raw).ok();
         let valid_url = parsed.is_some();
 
@@ -420,7 +472,7 @@ fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactRe
                     let v_end = seg_end;
                     let decoded_k = percent_decode_str(raw_k).decode_utf8_lossy();
                     if (url_key_re.is_match(raw_k) || url_key_re.is_match(&decoded_k))
-                        && &value[v_start..v_end] != "[redacted]"
+                        && !is_placeholder_with_trailing_punct(&value[v_start..v_end])
                     {
                         spans.push((v_start, v_end, RedactReplacement::Placeholder));
                         covered_query_values.push((v_start, v_end));
@@ -434,7 +486,7 @@ fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactRe
             if let Some(ref p) = parsed {
                 let any_uncovered_secret_q = p.query_pairs().any(|(k, v)| {
                     !v.is_empty()
-                        && v != "[redacted]"
+                        && !is_placeholder_with_trailing_punct(&v)
                         && url_key_re.is_match(&k)
                         && !covered_query_values.iter().any(|&(vs, ve)| {
                             let seg_v = &value[vs..ve];
@@ -512,13 +564,26 @@ fn collect_token_pattern_spans(value: &str, spans: &mut Vec<(usize, usize, Redac
     for caps in kv_re.captures_iter(value) {
         if let (Some(full), Some(key)) = (caps.get(0), caps.get(1)) {
             let tail = &value[key.end()..full.end()];
-            let val_part = tail.trim_start_matches(|c: char| {
-                matches!(c, '"' | '\'' | ':' | '=') || c.is_whitespace()
-            });
+            let after_sep = tail
+                .trim_start_matches(['"', '\''])
+                .trim_start()
+                .trim_start_matches([':', '='])
+                .trim_start();
+            let val_part = after_sep.trim_start_matches(['"', '\'']);
             if is_placeholder_with_trailing_punct(val_part) {
                 continue;
             }
-            spans.push((key.end(), full.end(), RedactReplacement::EqualsPlaceholder));
+            let mut end = full.end();
+            // When an unquoted value sits inside a surrounding single-quoted string
+            // (e.g. `'https://host/v1?token=s1','...'`), preserve the closing quote.
+            if !after_sep.starts_with('\'')
+                && !after_sep.starts_with('"')
+                && value[..end].ends_with('\'')
+                && value[..key.start()].contains('\'')
+            {
+                end -= 1;
+            }
+            spans.push((key.end(), end, RedactReplacement::EqualsPlaceholder));
         }
     }
 }

@@ -2010,5 +2010,29 @@ mod tests {
                 "normalized URL redaction must be idempotent: {redacted}"
             );
         }
+
+        // RFC 3986 apostrophe in userinfo (both unquoted and single-quoted) must be redacted
+        // without swallowing adjacent single-quoted URLs or closing punctuation.
+        assert_eq!(
+            redact_secrets("https://o'connor:fixture-pass@proxy.example/v1", &[]),
+            "https://proxy.example/v1"
+        );
+        assert_eq!(
+            redact_secrets("'https://o'connor:fixture-pass@proxy.example/v1'", &[]),
+            "'https://proxy.example/v1'"
+        );
+        assert_eq!(
+            redact_secrets(
+                "err('https://a:p1@ex.invalid/v1?ok=1','https://b:p2@ex.invalid/v2')",
+                &[]
+            ),
+            "err('https://ex.invalid/v1?ok=1','https://ex.invalid/v2')"
+        );
+        let adj_q = redact_secrets(
+            "err('https://a:p1@ex.invalid/v1?token=s1','https://b:p2@ex.invalid/v2')",
+            &[],
+        );
+        assert!(!adj_q.contains("p1") && !adj_q.contains("s1") && !adj_q.contains("p2"));
+        assert_eq!(redact_secrets(&adj_q, &[]), adj_q);
     }
 }
