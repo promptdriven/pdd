@@ -500,11 +500,27 @@ fn parse_hosted_call_outcome(
         && !explicit_unknown
         && !has_non_null_error
     {
-        let result = parsed.get("result").cloned().unwrap_or(Value::Null);
+        if let Some(result) = parsed.get("result") {
+            return Ok(HostedStepOutcome {
+                result: Some(ExactValue::from_serde(result)),
+                error: None,
+                has_error: false,
+                world,
+                calls,
+                world_available,
+                calls_available,
+                ai_calls,
+                base_world_revision,
+                world_revision,
+                revision_contradiction,
+                side_effect_started,
+                outcome: Outcome::Returned,
+            });
+        }
         return Ok(HostedStepOutcome {
-            result: Some(ExactValue::from_serde(&result)),
+            result: None,
             error: None,
-            has_error: false,
+            has_error: true,
             world,
             calls,
             world_available,
@@ -514,7 +530,7 @@ fn parse_hosted_call_outcome(
             world_revision,
             revision_contradiction,
             side_effect_started,
-            outcome: Outcome::Returned,
+            outcome: Outcome::Unknown,
         });
     }
     if has_non_null_error
@@ -1487,7 +1503,7 @@ fn route(
                 if target_invokes(t).iter().any(|(callee, _)| {
                     targets
                         .get(callee)
-                        .is_none_or(|c| c["kind"].as_str() != Some("door"))
+                        .is_none_or(|c| !is_interpret_only(c) && c["kind"].as_str() != Some("door"))
                 }) {
                     return Err(io::Error::other("missing-binding"));
                 }
@@ -1623,6 +1639,7 @@ fn route(
     }
     if !run_cases.is_empty() {
         let mut executed_local = BTreeSet::new();
+        let mut hosted_runner_invoked = BTreeSet::new();
         let max_calls = super::check_options::opt_u64(&plan.options, "--max-calls");
         let no_repo_metadata = has("--no-repo-metadata");
         let fresh_hosted = has("--fresh") || has("--cache-clear");
@@ -1701,6 +1718,7 @@ fn route(
                     no_repo_metadata,
                 };
                 hosted_requests_sent = hosted_requests_sent.saturating_add(1);
+                hosted_runner_invoked.insert(owner.to_owned());
                 let (code, stdout) = run_call_captured_with_world(
                     opts.cwd,
                     &req,
@@ -1721,6 +1739,7 @@ fn route(
                 Ok(outcome)
             },
         );
+        executed_hosted.extend(hosted_runner_invoked);
         summary = match result {
             Err(err) if !executed_local.is_empty() || !executed_hosted.is_empty() => {
                 let engine = if !executed_hosted.is_empty() && !executed_local.is_empty() {
@@ -1879,21 +1898,80 @@ fn route(
                 .map(Some)
             }
             "door" => {
-                let req = call.ok_or_else(|| io::Error::other("use --call OP"))?;
-                let mut pool =
-                    open_door_graph(owner, &req.operation, &targets, open_direct_executor)?;
+                let comparison_only = has("--door-check") || plan.command_id == "door.check";
+                let json_out = call.map_or(has("--json"), |c| c.json);
+                let direct_op: Option<(String, Value)> = if let Some(req) = call {
+                    Some((req.operation.clone(), req.input.clone()))
+                } else if comparison_only {
+                    return Err(io::Error::other("use --call OP"));
+                } else if let Some(op) = plan.operands.get(1) {
+                    let input = match plan.operands.get(2) {
+                        Some(raw) => {
+                            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone()))
+                        }
+                        None => Value::Object(Default::default()),
+                    };
+                    Some((op.clone(), input))
+                } else if !opts.stdin_is_tty {
+                    let mut raw = String::new();
+                    io::stdin().read_to_string(&mut raw)?;
+                    if raw.trim().is_empty() {
+                        None
+                    } else {
+                        let parsed: Value = serde_json::from_str(raw.trim())
+                            .map_err(|_| io::Error::other("invalid-door-input"))?;
+                        let op = parsed
+                            .get("op")
+                            .or_else(|| parsed.get("operation"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| io::Error::other("invalid-door-input"))?
+                            .to_owned();
+                        let input = parsed
+                            .get("input")
+                            .cloned()
+                            .unwrap_or_else(|| Value::Object(Default::default()));
+                        Some((op, input))
+                    }
+                } else {
+                    None
+                };
+
+                let Some((operation, input)) = direct_op else {
+                    let _pool =
+                        open_door_graph(owner, "__ready__", &targets, open_direct_executor)?;
+                    emit_direct_labels();
+                    if json_out {
+                        println!(
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "ready": true,
+                                "prompt": owner,
+                                "boundary": "door",
+                                "engine": "local code",
+                                "prompt_proven": false,
+                                "ai_calls": 0,
+                            })
+                        );
+                    } else {
+                        println!("{owner}: Door ready (use --call OP to invoke an operation)");
+                    }
+                    return Ok(Some(0));
+                };
+
+                let mut pool = open_door_graph(owner, &operation, &targets, open_direct_executor)?;
                 emit_direct_labels();
                 let invocation = Call {
                     prompt: owner.clone(),
-                    op: req.operation.clone(),
-                    input: req.input.clone(),
+                    op: operation,
+                    input,
                 };
-                let comparison_only = has("--door-check") || plan.command_id == "door.check";
                 let step = match pool.run_step(invocation, comparison_only) {
                     Ok(step) => step,
                     Err(err) => {
                         let safe_msg = redact_str_secrets(&err.to_string(), &local_secret_values);
-                        if req.json {
+                        if json_out {
                             println!(
                                 "{}",
                                 json!({
@@ -1915,7 +1993,7 @@ fn route(
                 if let Some(door_err) = step.error {
                     let mut err_val = json!(door_err);
                     redact_json_secrets(&mut err_val, &local_secret_values);
-                    if req.json {
+                    if json_out {
                         println!(
                             "{}",
                             json!({
@@ -1937,7 +2015,7 @@ fn route(
                 }
                 let mut result_val = step.result.unwrap_or(Value::Null);
                 redact_json_secrets(&mut result_val, &local_secret_values);
-                if req.json {
+                if json_out {
                     println!(
                         "{}",
                         json!({"ok":true,"result":result_val,"engine":"local code","prompt_proven":false,"transaction":step.transaction})

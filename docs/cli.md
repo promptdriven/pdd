@@ -224,7 +224,7 @@ Client JIT compiles prompt operations into small local artifacts. A Check can th
 - Native Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd prove`, `pdd doctor`, `pdd setup`, `pdd accounts`) run without Node. Hosted Prompt Interpreter, live preview, `pdd mcp`, and Client JIT commands (`pdd jit status|compile|invalidate`, `pdd test --jit`) require Node.js >= 22.16.0.
 - `pdd test --jit` runs steps that have a validated local artifact on your machine. Other steps run on the PDD interpreter with your gh login, and the interpreter's compile hints build new local artifacts.
 - `pdd test --jit --offline` runs only local artifacts and makes no network call. `--offline` works only with `--jit`.
-- `pdd test` and `pdd test --no-jit` run the ordinary interpreter Check.
+- Plain `pdd test` uses approved ready local code offline when available and runs on the Prompt Interpreter otherwise; `pdd test --no-jit` and `pdd test --interpreter-only` always force the ordinary Prompt Interpreter Check.
 - Without Node.js >= 22.16.0, Client JIT commands stop with exit code 2 and this line: `Client JIT requires Node.js >= 22.16.0 (offline Rust commands such as lint, draw, status, and prove run without Node).`
 - The npm package ships the Client JIT host in `runtime-jit/`. To use another copy, set `PDD_JIT_BRIDGE_PATH` to its `bridge.mjs`. pdd never runs a `runtime-jit/` folder from the repository you are in.
 - The host gets `--root` (the Git root), `PDD_STATE_DIR`, `PDD_JIT_ROOT` and `PDD_JIT_WORKSPACE`. Every run except `pdd test --jit --offline` also gets `PDD_RUNTIME_URL`. Only `pdd test --jit` without `--offline` gets your token, as `PDD_RUNTIME_TOKEN`. The host's exit code becomes the exit code of pdd. pdd removes secrets from its output.

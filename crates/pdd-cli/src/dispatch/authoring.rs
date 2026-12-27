@@ -851,6 +851,19 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return code;
         }
         if has_flag(&plan.options, "--no-jit") || has_flag(&plan.options, "--interpreter-only") {
+            if has_flag(&plan.options, "--json") {
+                let envelope = serde_json::json!({
+                    "ok": false,
+                    "engine": "blocked",
+                    "error": {
+                        "code": "blocked",
+                        "message": "forced",
+                    },
+                    "prompt_proven": false,
+                    "exit_code": 1,
+                });
+                let _ = write_stdout_epipe_safe(&format!("{envelope}\n"));
+            }
             write_stderr_safe("blocked: forced\n");
             return 1;
         }
@@ -891,6 +904,19 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return code;
         }
         if has_flag(&plan.options, "--no-jit") || has_flag(&plan.options, "--interpreter-only") {
+            if has_flag(&plan.options, "--json") {
+                let envelope = serde_json::json!({
+                    "ok": false,
+                    "engine": "blocked",
+                    "error": {
+                        "code": "blocked",
+                        "message": "forced",
+                    },
+                    "prompt_proven": false,
+                    "exit_code": 1,
+                });
+                let _ = write_stdout_epipe_safe(&format!("{envelope}\n"));
+            }
             write_stderr_safe("blocked: forced\n");
             return 1;
         }

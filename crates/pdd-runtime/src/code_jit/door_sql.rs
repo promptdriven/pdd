@@ -1101,9 +1101,10 @@ impl DbPool {
                 }
                 for (table, row_values) in changed_tables {
                     let escaped_table = table.replace('"', "\"\"");
-                    let mut table_cols = BTreeSet::new();
+                    let mut all_cols = BTreeSet::new();
+                    let mut writable_cols = BTreeSet::new();
                     {
-                        let pragma = format!("PRAGMA table_info(\"{escaped_table}\")");
+                        let pragma = format!("PRAGMA table_xinfo(\"{escaped_table}\")");
                         let mut stmt = mounted
                             .conn
                             .prepare(&pragma)
@@ -1116,7 +1117,12 @@ impl DbPool {
                         {
                             let col: String =
                                 row.get(1).map_err(|_| error("door-db-operation-failed"))?;
-                            table_cols.insert(col);
+                            let hidden: i64 =
+                                row.get(6).map_err(|_| error("door-db-operation-failed"))?;
+                            all_cols.insert(col.clone());
+                            if hidden == 0 {
+                                writable_cols.insert(col);
+                            }
                         }
                     }
                     mounted
@@ -1127,10 +1133,16 @@ impl DbPool {
                         let Some(obj) = row_val.as_object() else {
                             return Err(error("door-db-operation-failed"));
                         };
-                        if obj.is_empty() || obj.keys().any(|k| !table_cols.contains(k)) {
+                        if obj.is_empty() || obj.keys().any(|k| !all_cols.contains(k)) {
                             return Err(error("door-db-operation-failed"));
                         }
-                        let cols: Vec<(&String, &Value)> = obj.iter().collect();
+                        let cols: Vec<(&String, &Value)> = obj
+                            .iter()
+                            .filter(|(k, _)| writable_cols.contains(k.as_str()))
+                            .collect();
+                        if cols.is_empty() {
+                            return Err(error("door-db-operation-failed"));
+                        }
                         let col_list = cols
                             .iter()
                             .map(|(k, _)| format!("\"{}\"", k.replace('"', "\"\"")))

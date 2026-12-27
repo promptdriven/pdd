@@ -1547,6 +1547,7 @@ impl Mcp {
         let mut pending_ids: Vec<Value> = Vec::new();
         let mut stdin_eof = false;
         let mut eof_deadline: Option<Instant> = None;
+        let mut drain_deadline: Option<Instant> = None;
         loop {
             self.wire.host.check()?;
             let mut progressed = false;
@@ -1573,17 +1574,10 @@ impl Mcp {
                             stdin_eof = true;
                             if pending_ids.is_empty() {
                                 self.wire.write_tx.take();
-                                let wait_dl = Instant::now() + Duration::from_millis(200);
-                                while Instant::now() < wait_dl {
-                                    if self.wire.process.has_exited().unwrap_or(false) {
-                                        let status = self.wire.process.reap_exited()?;
-                                        return Ok(status.code().unwrap_or(1));
-                                    }
-                                    thread::sleep(Duration::from_millis(5));
-                                }
-                                return Ok(0);
+                                drain_deadline = Some(Instant::now() + Duration::from_millis(200));
+                            } else {
+                                eof_deadline = Some(Instant::now() + self.wire.timeout());
                             }
-                            eof_deadline = Some(Instant::now() + self.wire.timeout());
                             break;
                         }
                     }
@@ -1610,17 +1604,9 @@ impl Mcp {
                         }
                         println!("{frame}");
                         io::stdout().flush()?;
-                        if stdin_eof && pending_ids.is_empty() {
+                        if stdin_eof && pending_ids.is_empty() && drain_deadline.is_none() {
                             self.wire.write_tx.take();
-                            let wait_dl = Instant::now() + Duration::from_millis(200);
-                            while Instant::now() < wait_dl {
-                                if self.wire.process.has_exited().unwrap_or(false) {
-                                    let status = self.wire.process.reap_exited()?;
-                                    return Ok(status.code().unwrap_or(1));
-                                }
-                                thread::sleep(Duration::from_millis(5));
-                            }
-                            return Ok(0);
+                            drain_deadline = Some(Instant::now() + Duration::from_millis(200));
                         }
                     }
                     Ok(Err(e)) => return Err(e),
@@ -1650,9 +1636,14 @@ impl Mcp {
 
             if stdin_eof {
                 if pending_ids.is_empty() {
-                    return Ok(0);
-                }
-                if eof_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    if !progressed && drain_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        if self.wire.process.has_exited().unwrap_or(false) {
+                            let status = self.wire.process.reap_exited()?;
+                            return Ok(status.code().unwrap_or(1));
+                        }
+                        return Ok(0);
+                    }
+                } else if eof_deadline.is_some_and(|dl| Instant::now() >= dl) {
                     return Err(self.wire.abort_on_timeout());
                 }
             }

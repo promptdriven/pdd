@@ -1131,3 +1131,133 @@ for line in sys.stdin:
         .unwrap();
     assert_eq!(res.result.as_ref().unwrap()["existed"], false);
 }
+
+#[test]
+fn round8_world_sync_generated_columns_kv_top_level_and_collection_keys() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "seed":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": 1, "val": "abc"}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "key-value.set", "args": {"key": "disk", "value": "A"}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "collection.put", "args": {"collection": "bag", "key": "alpha", "value": {"v": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "read_sql":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "sel", "params": {}}}}), flush=True)
+        rows = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"rows": rows}}), flush=True)
+    elif op == "get_kv":
+        print(json.dumps({"id": i, "port": {"op": "key-value.get", "args": {"key": "disk"}}}), flush=True)
+        val = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"disk": val}}), flush=True)
+    elif op == "del_alpha":
+        print(json.dumps({"id": i, "port": {"op": "collection.delete", "args": {"collection": "bag", "key": "alpha"}}}), flush=True)
+        existed = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"existed": existed}}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements.insert(
+        "ins".into(),
+        "INSERT INTO gen_items (id, val) VALUES (:id, :val)".into(),
+    );
+    cfg.statements.insert(
+        "sel".into(),
+        "SELECT id, val, size, v_size FROM gen_items ORDER BY id".into(),
+    );
+    for op in ["seed", "read_sql", "get_kv", "del_alpha"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from([
+                    "sql.execute".into(),
+                    "key-value.set".into(),
+                    "key-value.get".into(),
+                    "collection.put".into(),
+                    "collection.delete".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(
+        cfg,
+        "CREATE TABLE gen_items (id INTEGER PRIMARY KEY, val TEXT NOT NULL, size INT GENERATED ALWAYS AS (length(val)) STORED, v_size INT GENERATED ALWAYS AS (length(val) * 2) VIRTUAL);",
+    )
+    .unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+    pool.run_step_at(call("seed", Value::Null), false, 0)
+        .unwrap();
+    let snap = pool.current_world().unwrap();
+
+    // 1. R7 P1 #5: SQLite snapshots with STORED & VIRTUAL generated columns round-trip cleanly.
+    let mut gen_mut = snap.clone();
+    gen_mut["gen_items"] = json!([{"id": 1, "val": "hello", "size": 5, "v_size": 10}]);
+    pool.sync_hosted_state(Some(&gen_mut), 2).unwrap();
+    let rows = pool
+        .run_step_at(call("read_sql", Value::Null), false, 2)
+        .unwrap();
+    assert_eq!(
+        rows.result.as_ref().unwrap()["rows"],
+        json!([{"id": 1, "val": "hello", "size": 5, "v_size": 10}])
+    );
+    // Unknown columns still fail closed.
+    let bad_col = json!({"gen_items": [{"id": 1, "val": "x", "bogus": 1}]});
+    assert!(pool.sync_hosted_state(Some(&bad_col), 4).is_err());
+    assert_eq!(pool.revision(), 3);
+
+    // 2. R7 P1 #3: Hosted update to top-level KV field (`world.disk = "B"`) is honored
+    // even when echoed `world.values.disk` stays `"A"`, and conflicting updates fail closed.
+    let snap2 = pool.current_world().unwrap();
+    let mut kv_top = snap2.clone();
+    kv_top["disk"] = json!("B");
+    pool.sync_hosted_state(Some(&kv_top), 4).unwrap();
+    let kv_res = pool
+        .run_step_at(call("get_kv", Value::Null), false, 4)
+        .unwrap();
+    assert_eq!(kv_res.result.as_ref().unwrap()["disk"], json!("B"));
+    let snap3 = pool.current_world().unwrap();
+    assert_eq!(snap3["disk"], json!("B"));
+    assert_eq!(snap3["values"]["disk"], json!("B"));
+    // Omitted `values` with top-level KV update also works.
+    pool.sync_hosted_state(Some(&json!({"disk": "C"})), 6)
+        .unwrap();
+    let kv_res2 = pool
+        .run_step_at(call("get_kv", Value::Null), false, 6)
+        .unwrap();
+    assert_eq!(kv_res2.result.as_ref().unwrap()["disk"], json!("C"));
+    // Contradictory mutation of both `values.disk` and top-level `disk` fails closed.
+    let mut kv_conflict = pool.current_world().unwrap();
+    kv_conflict["disk"] = json!("D");
+    kv_conflict["values"]["disk"] = json!("E");
+    assert!(pool.sync_hosted_state(Some(&kv_conflict), 8).is_err());
+
+    // 3. R7 P1 #4: Updating `collections.bag` via array preserves existing key `"alpha"`.
+    let mut coll_mut = pool.current_world().unwrap();
+    coll_mut["collections"]["bag"] = json!([{"v": 1}, {"v": 2}]);
+    pool.sync_hosted_state(Some(&coll_mut), 8).unwrap();
+    let del_res = pool
+        .run_step_at(call("del_alpha", Value::Null), false, 8)
+        .unwrap();
+    assert_eq!(del_res.result.as_ref().unwrap()["existed"], json!(true));
+    let final_world = pool.current_world().unwrap();
+    assert_eq!(final_world["collections"]["bag"], json!([{"v": 2}]));
+}

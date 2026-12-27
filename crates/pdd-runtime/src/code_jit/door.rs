@@ -477,23 +477,20 @@ impl DoorPool {
             let Some(map) = world_val.as_object() else {
                 return Err(error("door-db-operation-failed"));
             };
+            let current_tables = self.ensure_dbs()?.snapshot_tables()?;
+            let current_default = current_tables.get("default");
+            let mounted_default_tables: BTreeSet<String> = current_default
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
             let mut next = State {
                 next: self.state.next,
                 ..Default::default()
             };
-            match map.get("values") {
-                Some(Value::Object(vals)) => {
-                    for (k, v) in vals {
-                        next.set_kv(k, v.clone())?;
-                    }
-                }
+            let raw_values = match map.get("values") {
+                Some(Value::Object(vals)) => Some(vals),
                 Some(_) => return Err(error("door-db-operation-failed")),
-                None => {
-                    for (k, v) in &self.state.values {
-                        next.set_kv(k, v.clone())?;
-                    }
-                }
-            }
+                None => None,
+            };
             let raw_entries = match map.get("collection_entries") {
                 Some(Value::Object(obj)) => Some(obj),
                 Some(_) => return Err(error("door-db-operation-failed")),
@@ -504,17 +501,139 @@ impl DoorPool {
                 Some(_) => return Err(error("door-db-operation-failed")),
                 None => None,
             };
+            let mut known_collections: BTreeSet<String> =
+                self.state.collections.keys().cloned().collect();
+            if let Some(obj) = raw_entries {
+                known_collections.extend(obj.keys().cloned());
+            }
+            if let Some(obj) = raw_colls {
+                known_collections.extend(obj.keys().cloned());
+            }
+            // Reconcile `values.<k>` and top-level `<k>` diff-aware against `self.state.values`
+            // so a hosted turn that mutates only the top-level alias (e.g. `world.disk = "B"`)
+            // updates KV state instead of being overwritten by the echoed `values.disk`.
+            let mut all_kv_keys: BTreeSet<String> = self.state.values.keys().cloned().collect();
+            if let Some(vals) = raw_values {
+                all_kv_keys.extend(vals.keys().cloned());
+            }
+            let mut deleted_kv_keys: BTreeSet<String> = BTreeSet::new();
+            for k in all_kv_keys {
+                let cur = self.state.values.get(&k);
+                let top_eligible = !matches!(
+                    k.as_str(),
+                    "values" | "collections" | "collection_entries" | "tables" | "databases"
+                ) && !mounted_default_tables.contains(&k)
+                    && !known_collections.contains(&k);
+                let from_top = if top_eligible { map.get(&k) } else { None };
+                if let Some(vals) = raw_values {
+                    match (vals.get(&k), from_top) {
+                        (Some(v_val), Some(t_val)) => {
+                            let v_changed = cur != Some(v_val);
+                            let t_changed = cur != Some(t_val);
+                            let chosen = match (v_changed, t_changed) {
+                                (true, false) | (false, false) => v_val,
+                                (false, true) => t_val,
+                                (true, true) => {
+                                    if v_val != t_val {
+                                        return Err(error("door-db-operation-failed"));
+                                    }
+                                    v_val
+                                }
+                            };
+                            next.set_kv(&k, chosen.clone())?;
+                        }
+                        (Some(v_val), None) => {
+                            next.set_kv(&k, v_val.clone())?;
+                        }
+                        (None, Some(t_val)) => {
+                            if cur != Some(t_val) {
+                                return Err(error("door-db-operation-failed"));
+                            }
+                            deleted_kv_keys.insert(k);
+                        }
+                        (None, None) => {
+                            deleted_kv_keys.insert(k);
+                        }
+                    }
+                } else if let Some(t_val) = from_top {
+                    next.set_kv(&k, t_val.clone())?;
+                } else if let Some(cur_val) = cur {
+                    next.set_kv(&k, cur_val.clone())?;
+                }
+            }
+
+            let map_array_preserving_keys = |items: &[Value],
+                                             cur_map: Option<&BTreeMap<String, Value>>|
+             -> BTreeMap<String, Value> {
+                let cur_entries: Vec<(&String, &Value)> =
+                    cur_map.map(|m| m.iter().collect()).unwrap_or_default();
+                let mut consumed = vec![false; cur_entries.len()];
+                let mut used_keys: BTreeSet<String> = BTreeSet::new();
+                let mut assigned: Vec<Option<String>> = vec![None; items.len()];
+                for (idx, item) in items.iter().enumerate() {
+                    if let Some(pos) = cur_entries
+                        .iter()
+                        .enumerate()
+                        .position(|(i, (_, v))| !consumed[i] && *v == item)
+                    {
+                        consumed[pos] = true;
+                        let existing_key = cur_entries[pos].0.clone();
+                        used_keys.insert(existing_key.clone());
+                        assigned[idx] = Some(existing_key);
+                    }
+                }
+                let mut out = BTreeMap::new();
+                let mut next_seq: usize = 0;
+                let use_tilde = !cur_entries.is_empty();
+                for (idx, item) in items.iter().enumerate() {
+                    let key = match assigned[idx].take() {
+                        Some(existing) => existing,
+                        None => loop {
+                            let cand = if use_tilde {
+                                format!("~{next_seq:020}")
+                            } else {
+                                format!("{next_seq:020}")
+                            };
+                            next_seq = next_seq.saturating_add(1);
+                            if used_keys.insert(cand.clone()) {
+                                break cand;
+                            }
+                        },
+                    };
+                    out.insert(key, item.clone());
+                }
+                out
+            };
+
+            let mut deleted_collection_keys: BTreeSet<String> = BTreeSet::new();
+            let mut all_cnames = known_collections.clone();
             if raw_entries.is_none() && raw_colls.is_none() {
-                for (cname, entries) in &self.state.collections {
-                    for (k, v) in entries {
-                        next.put_collection(cname, k.clone(), v.clone())?;
+                for cname in all_cnames {
+                    let cur_map = self.state.collections.get(&cname);
+                    let top_eligible = !matches!(
+                        cname.as_str(),
+                        "values" | "collections" | "collection_entries" | "tables" | "databases"
+                    ) && !mounted_default_tables.contains(&cname);
+                    let chosen = if top_eligible {
+                        match map.get(&cname) {
+                            Some(Value::Array(items)) => map_array_preserving_keys(items, cur_map),
+                            Some(Value::Object(obj)) => {
+                                obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                            }
+                            Some(_) => return Err(error("door-db-operation-failed")),
+                            None => cur_map.cloned().unwrap_or_default(),
+                        }
+                    } else {
+                        cur_map.cloned().unwrap_or_default()
+                    };
+                    for (k, v) in chosen {
+                        next.put_collection(&cname, k, v)?;
                     }
                 }
             } else {
-                // Reconcile `collection_entries` (keyed map) and `collections` (array/map)
-                // diff-aware against `self.state.collections` so a hosted handler that
-                // mutates only one alias (e.g. emptying `collections.bag`) is honored.
-                let mut all_cnames = BTreeSet::new();
+                // Reconcile `collection_entries` (keyed map), `collections` (array/map), and
+                // top-level `<cname>` alias diff-aware against `self.state.collections` while
+                // preserving existing entry keys for unchanged array items.
                 if let Some(obj) = raw_entries {
                     all_cnames.extend(obj.keys().cloned());
                 }
@@ -535,52 +654,93 @@ impl DoorPool {
                             }
                             Some(_) => return Err(error("door-db-operation-failed")),
                         };
-                    let colls_parsed: Option<BTreeMap<String, Value>> =
-                        match raw_colls.and_then(|o| o.get(&cname)) {
-                            None => None,
-                            Some(Value::Object(obj)) => {
-                                Some(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                            }
-                            Some(Value::Array(items)) => Some(
-                                items
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(idx, v)| (format!("{idx:020}"), v.clone()))
-                                    .collect(),
-                            ),
-                            Some(_) => return Err(error("door-db-operation-failed")),
-                        };
-
-                    let chosen = match (entries_parsed, colls_parsed) {
-                        (Some(e_map), Some(c_map)) => {
-                            let e_changed =
-                                cur_map.map_or(!e_map.is_empty(), |existing| existing != &e_map);
-                            let c_vals: Vec<Value> = c_map.values().cloned().collect();
-                            let c_changed = c_vals != cur_values;
-                            match (e_changed, c_changed) {
-                                (true, false) => e_map,
-                                (false, true) => c_map,
-                                (false, false) => e_map,
-                                (true, true) => {
-                                    let e_vals: Vec<Value> = e_map.values().cloned().collect();
-                                    if e_vals != c_vals {
-                                        return Err(error("door-db-operation-failed"));
-                                    }
-                                    e_map
+                    type ParsedCollection = (BTreeMap<String, Value>, Vec<Value>);
+                    let parse_coll_val =
+                        |val: Option<&Value>| -> io::Result<Option<ParsedCollection>> {
+                            match val {
+                                None => Ok(None),
+                                Some(Value::Object(obj)) => {
+                                    let m: BTreeMap<String, Value> =
+                                        obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                    let vals: Vec<Value> = m.values().cloned().collect();
+                                    Ok(Some((m, vals)))
                                 }
+                                Some(Value::Array(items)) => Ok(Some((
+                                    map_array_preserving_keys(items, cur_map),
+                                    items.clone(),
+                                ))),
+                                Some(_) => Err(error("door-db-operation-failed")),
                             }
-                        }
-                        (Some(e_map), None) => e_map,
-                        (None, Some(c_map)) => c_map,
-                        (None, None) => BTreeMap::new(),
+                        };
+                    let colls_parsed = parse_coll_val(raw_colls.and_then(|o| o.get(&cname)))?;
+                    let top_eligible = !matches!(
+                        cname.as_str(),
+                        "values" | "collections" | "collection_entries" | "tables" | "databases"
+                    ) && !mounted_default_tables.contains(&cname);
+                    let top_parsed = if top_eligible {
+                        parse_coll_val(map.get(&cname))?
+                    } else {
+                        None
                     };
-                    for (k, v) in chosen {
-                        next.put_collection(&cname, k, v)?;
+
+                    // Collect every alias that mutated relative to `cur_map` / `cur_values`.
+                    let mut mutated: Vec<(bool, BTreeMap<String, Value>, Vec<Value>)> = Vec::new();
+                    if let Some(e_map) = &entries_parsed {
+                        let e_changed =
+                            cur_map.map_or(!e_map.is_empty(), |existing| existing != e_map);
+                        if e_changed {
+                            let e_vals: Vec<Value> = e_map.values().cloned().collect();
+                            mutated.push((true, e_map.clone(), e_vals));
+                        }
+                    } else if raw_entries.is_some() && cur_map.is_some_and(|m| !m.is_empty()) {
+                        mutated.push((true, BTreeMap::new(), Vec::new()));
+                    }
+                    if let Some((c_map, c_vals)) = &colls_parsed {
+                        if c_vals != &cur_values {
+                            mutated.push((false, c_map.clone(), c_vals.clone()));
+                        }
+                    } else if raw_colls.is_some() && cur_map.is_some_and(|m| !m.is_empty()) {
+                        mutated.push((false, BTreeMap::new(), Vec::new()));
+                    }
+                    if let Some((t_map, t_vals)) = &top_parsed {
+                        if t_vals != &cur_values {
+                            mutated.push((false, t_map.clone(), t_vals.clone()));
+                        }
+                    }
+
+                    let chosen = if mutated.is_empty() {
+                        if let Some(e_map) = entries_parsed {
+                            e_map
+                        } else if let Some((c_map, _)) = colls_parsed {
+                            c_map
+                        } else if let Some((t_map, _)) = top_parsed {
+                            t_map
+                        } else {
+                            BTreeMap::new()
+                        }
+                    } else {
+                        let first_vals = &mutated[0].2;
+                        if mutated.iter().any(|(_, _, vals)| vals != first_vals) {
+                            return Err(error("door-db-operation-failed"));
+                        }
+                        // Prefer explicit keyed `collection_entries` when consistent.
+                        if let Some((_, e_map, _)) =
+                            mutated.iter().find(|(is_entries, _, _)| *is_entries)
+                        {
+                            e_map.clone()
+                        } else {
+                            mutated.into_iter().next().unwrap().1
+                        }
+                    };
+                    if chosen.is_empty() {
+                        deleted_collection_keys.insert(cname);
+                    } else {
+                        for (k, v) in chosen {
+                            next.put_collection(&cname, k, v)?;
+                        }
                     }
                 }
             }
-
-            let current_tables = self.ensure_dbs()?.snapshot_tables()?;
             let mut snapshots: TableSnapshots = BTreeMap::new();
             // Validate & collect non-default named databases directly from `world.databases`.
             match map.get("databases") {
@@ -641,7 +801,6 @@ impl DoorPool {
                         .push(rows.clone());
                 }
             }
-            let current_default = current_tables.get("default");
             for (k, v) in map {
                 if matches!(
                     k.as_str(),
@@ -689,9 +848,6 @@ impl DoorPool {
             if !default_tbl_map.is_empty() {
                 snapshots.insert("default".into(), default_tbl_map);
             }
-            let mounted_default_tables: BTreeSet<String> = current_default
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default();
             let mut next_extra = BTreeMap::new();
             for (k, v) in map {
                 if matches!(
@@ -699,7 +855,9 @@ impl DoorPool {
                     "values" | "collections" | "collection_entries" | "tables" | "databases"
                 ) || mounted_default_tables.contains(k)
                     || next.values.contains_key(k)
+                    || deleted_kv_keys.contains(k)
                     || next.collections.contains_key(k)
+                    || deleted_collection_keys.contains(k)
                 {
                     continue;
                 }

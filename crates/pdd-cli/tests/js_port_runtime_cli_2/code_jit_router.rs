@@ -5279,3 +5279,374 @@ if (process.argv[2] === 'call') {
         stderr(&env_bypass)
     );
 }
+
+#[test]
+fn round8_ready_door_prompt_interpret_only_callee_unknown_result_and_mcp_eof() {
+    use serde_json::Value;
+    use std::process::Stdio;
+    let stdout = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+
+    let caller = "prompts/caller.prompt.md";
+    let callee = "prompts/callee.prompt.md";
+    let hosted = "prompts/hosted.prompt.md";
+    let mcp_p = "prompts/mcp_notify.prompt.md";
+    fs::write(repo.join(caller), "# Caller\n").unwrap();
+    fs::write(repo.join(callee), "# Callee\n").unwrap();
+    fs::write(repo.join(hosted), "# Hosted\n").unwrap();
+    fs::write(repo.join(mcp_p), "# MCP Notify\n").unwrap();
+
+    fs::write(
+        repo.join("caller.py"),
+        format!(
+            r#"# Prompt: prompts/caller.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "ping":
+        print(json.dumps({{"id": i, "result": {{"pong": True}}}}), flush=True)
+    else:
+        print(json.dumps({{"id": i, "invoke": {{"prompt": {callee}, "op": "double", "input": {{"n": req["call"]["input"]["n"]}}}}}}), flush=True)
+        nested = json.loads(next(sys.stdin))
+        print(json.dumps({{"id": i, "result": {{"total": nested["invoke_result"]["val"]}}}}), flush=True)
+"#,
+            callee = serde_json::to_string(callee).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("callee.py"),
+        r#"# Prompt: prompts/callee.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": req["id"], "result": {"val": req["call"]["input"]["n"] * 2}}), flush=True)
+"#,
+    )
+    .unwrap();
+    // MCP server that sends response + trailing notification after a request,
+    // and emits a notification when receiving a client notification.
+    fs::write(
+        repo.join("mcp_notify.py"),
+        r#"import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" in msg:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/trailing", "params": {"after": msg["id"]}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/ack", "params": {"method": msg.get("method")}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("user_stories/caller.md"),
+        "# Caller\n\n## Acceptance criteria\n\n1. **caller-ok** Caller passes.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/caller.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": caller,
+            "steps": [
+                {"id": "s1", "op": "run", "input": {"n": 4}, "checks": {"caller-ok": [["result", "/total", "=", 8]]}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/callee.md"),
+        "# Callee\n\n## Acceptance criteria\n\n1. **callee-ok** Callee passes.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/callee.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": callee,
+            "steps": [
+                {"id": "c1", "op": "double", "input": {"n": 3}, "checks": {"callee-ok": [["result", "/val", "=", 6]]}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/mixed_null.md"),
+        "# Mixed Null\n\n## Acceptance criteria\n\n1. **mixed-null-ok** Local then hosted step.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/mixed_null.json"),
+        serde_json::to_string_pretty(&json!({
+            "entry_path": caller,
+            "steps": [
+                {"id": "m1", "entry_path": caller, "op": "ping", "input": {}, "checks": {"mixed-null-ok": [["result", "/pong", "=", true]]}},
+                {"id": "m2", "entry_path": hosted, "op": "noop", "input": {}, "checks": {"mixed-null-ok": [["result", "", "=", null]]}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let runner = home.path().join("runner.mjs");
+    fs::write(
+        &runner,
+        r#"
+const mode = process.env.FAKE_RUNNER_MODE || "check_ok";
+if (mode === "missing_result_uncertain") {
+  console.log(JSON.stringify({ ok: true, base_world_revision: 1, side_effect_started: true }));
+  process.exit(0);
+}
+if (mode === "explicit_null_result") {
+  console.log(JSON.stringify({ ok: true, result: null, base_world_revision: 1, world_revision: 2 }));
+  process.exit(0);
+}
+if (mode === "hosted_unavailable") {
+  console.log(JSON.stringify({ ok: false, error: { code: "runtime_unavailable", message: "down" } }));
+  process.exit(5);
+}
+if (process.argv.includes("call")) {
+  console.log(JSON.stringify({ ok: true, result: null, base_world_revision: 1, world_revision: 2 }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true, summary: { passed: 1, failed: 0 }, passed: 1, failed: 0 }));
+process.exit(0);
+"#,
+    )
+    .unwrap();
+
+    let write_cfg = |callee_target: Value| {
+        let mut targets = serde_json::Map::new();
+        targets.insert(
+            caller.into(),
+            json!({
+                "kind": "door",
+                "start": ["python3", "-u", "caller.py"],
+                "invokes": [[callee, "double"]]
+            }),
+        );
+        targets.insert(callee.into(), callee_target);
+        targets.insert(
+            mcp_p.into(),
+            json!({
+                "kind": "mcp",
+                "unowned": true,
+                "sources": ["mcp_notify.py"],
+                "start": ["python3", "-u", "mcp_notify.py"]
+            }),
+        );
+        fs::write(
+            repo.join("pdd.json"),
+            serde_json::to_string_pretty(&json!({
+                "entry": caller,
+                "code": { "targets": targets }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    let run = |mode: &str, stdin_data: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(&repo)
+            .args(args)
+            .env("HOME", home.path())
+            .env("PDD_STATE_DIR", home.path().join("state"))
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .env("PDD_RUNTIME_TOKEN", "test-token")
+            .env("FAKE_RUNNER_MODE", mode);
+        if let Some(data) = stdin_data {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(data.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        } else {
+            cmd.stdin(Stdio::null()).output().unwrap()
+        }
+    };
+
+    write_cfg(json!({"kind": "door", "start": ["python3", "-u", "callee.py"]}));
+    passed(&run(
+        "check_ok",
+        None,
+        &["test", "--approve-workspace", "caller"],
+    ));
+
+    // 1. R7 P1 #1: Ready Door prompt works directly without `--call` (`pdd prompts/...` and `pdd .`).
+    let bare_prompt = run("hosted_unavailable", None, &[caller]);
+    passed(&bare_prompt);
+    assert!(
+        stderr(&bare_prompt).contains("local code (ready, 0 AI calls)"),
+        "bare ready Door prompt must run locally: {}",
+        stderr(&bare_prompt)
+    );
+    let bare_dot = run("hosted_unavailable", None, &["."]);
+    passed(&bare_dot);
+    assert!(
+        stderr(&bare_dot).contains("local code (ready, 0 AI calls)"),
+        "pdd . with ready Door entry must run locally: {}",
+        stderr(&bare_dot)
+    );
+    assert!(
+        stdout(&bare_dot).contains("Door ready"),
+        "expected Door ready status: {}",
+        stdout(&bare_dot)
+    );
+    let stdin_door = run(
+        "hosted_unavailable",
+        Some(r#"{"op":"ping","input":{}}"#),
+        &[caller],
+    );
+    passed(&stdin_door);
+    let stdin_res: Value = serde_json::from_str(stdout(&stdin_door).trim()).unwrap();
+    assert_eq!(stdin_res["pong"], json!(true));
+
+    // 2. R7 P1 #6: Hosted reply missing `result` with `side_effect_started: true` must halt with `uncertain-effect`!
+    let missing_res = run("missing_result_uncertain", None, &["test", "mixed_null"]);
+    assert_eq!(
+        missing_res.status.code(),
+        Some(1),
+        "missing result key must not fabricate null: {}",
+        stderr(&missing_res)
+    );
+    assert!(
+        stderr(&missing_res).contains("uncertain-effect"),
+        "expected uncertain-effect: {}",
+        stderr(&missing_res)
+    );
+    // Explicit `"result": null` succeeds.
+    passed(&run("explicit_null_result", None, &["test", "mixed_null"]));
+
+    // 3. R7 P2 #2: Failed hosted step (`runtime_unavailable`, exit 5) in mixed Story reports `"engine": "mixed"`.
+    let failed_hosted = run(
+        "hosted_unavailable",
+        None,
+        &["test", "--json", "mixed_null"],
+    );
+    assert_eq!(failed_hosted.status.code(), Some(1));
+    let fh_env: Value = serde_json::from_str(stdout(&failed_hosted).trim()).unwrap();
+    assert_eq!(fh_env["ok"], json!(false));
+    assert_eq!(
+        fh_env["engine"],
+        json!("mixed"),
+        "failed hosted step must report mixed engine, not local code: {fh_env}"
+    );
+    assert!(
+        stderr(&failed_hosted).contains("prompts/hosted.prompt.md: Interpreter"),
+        "stderr must attribute hosted owner: {}",
+        stderr(&failed_hosted)
+    );
+
+    // 4. R7 P2 #1: MCP relay drains trailing server notifications on stdin EOF,
+    // AND delivers server output for notification-only client input.
+    let mcp_req = run(
+        "hosted_unavailable",
+        Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"),
+        &["mcp"],
+    );
+    passed(&mcp_req);
+    let mcp_out = stdout(&mcp_req);
+    assert!(
+        mcp_out.contains("\"id\":1") && mcp_out.contains("notifications/trailing"),
+        "MCP relay dropped trailing server notification on stdin EOF: {mcp_out}"
+    );
+    let mcp_notif = run(
+        "hosted_unavailable",
+        Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"),
+        &["mcp"],
+    );
+    passed(&mcp_notif);
+    assert!(
+        stdout(&mcp_notif).contains("notifications/ack"),
+        "MCP relay dropped server output on notification-only client input: {}",
+        stdout(&mcp_notif)
+    );
+
+    // 5. R7 P1 #2: An `interpret-only` callee routes its Door caller to Interpreter (`callee-interpreter`)
+    // instead of blocking with `missing-binding`.
+    write_cfg(json!({"kind": "interpret-only"}));
+    let io_callee = run("check_ok", None, &["test", "--approve-workspace", "caller"]);
+    passed(&io_callee);
+    assert!(
+        stderr(&io_callee).contains("prompts/caller.prompt.md: Interpreter (callee-interpreter)"),
+        "expected caller demotion to Interpreter: {}",
+        stderr(&io_callee)
+    );
+    assert!(
+        stderr(&io_callee).contains("prompts/callee.prompt.md: Interpreter (interpret-only)"),
+        "expected callee interpret-only label: {}",
+        stderr(&io_callee)
+    );
+
+    // 6. R7 P2 #3: Legacy-only repo with `--target code|both --no-jit|--interpreter-only --json` emits JSON envelope.
+    let legacy_repo = home.path().join("legacy");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(legacy_repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&legacy_repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    fs::write(
+        legacy_repo.join("pdd.json"),
+        serde_json::to_string_pretty(&json!({
+            "code": { "commands": { "prompts/app.prompt.md": "true" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for args in [
+        &["test", "--target", "code", "--no-jit", "--json"][..],
+        &["test", "--target", "both", "--interpreter-only", "--json"][..],
+    ] {
+        let out = Command::new(BIN)
+            .current_dir(&legacy_repo)
+            .args(args)
+            .env("HOME", home.path())
+            .env("PDD_STATE_DIR", home.path().join("legacy-state"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let env: Value = serde_json::from_str(stdout(&out).trim()).unwrap_or_else(|e| {
+            panic!(
+                "expected JSON envelope for {args:?}, got stdout={:?}: {e}",
+                stdout(&out)
+            )
+        });
+        assert_eq!(env["ok"], json!(false));
+        assert_eq!(env["engine"], json!("blocked"));
+        assert_eq!(env["error"]["message"], json!("forced"));
+    }
+}
