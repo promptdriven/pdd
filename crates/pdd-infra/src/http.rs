@@ -913,9 +913,14 @@ fn shared_probe_client_with_deadline(
         let spawn_res = std::thread::Builder::new()
             .name("pdd-probe-client-init".to_string())
             .spawn(|| {
-                struct ResetInFlightGuard;
+                struct ResetInFlightGuard {
+                    armed: bool,
+                }
                 impl Drop for ResetInFlightGuard {
                     fn drop(&mut self) {
+                        if !self.armed {
+                            return;
+                        }
                         let mut guard = INIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.in_flight {
                             guard.in_flight = false;
@@ -927,7 +932,7 @@ fn shared_probe_client_with_deadline(
                         }
                     }
                 }
-                let _reset_guard = ResetInFlightGuard;
+                let mut reset_guard = ResetInFlightGuard { armed: true };
                 let res = no_redirect_client_builder()
                     .no_proxy()
                     .pool_max_idle_per_host(0)
@@ -943,6 +948,9 @@ fn shared_probe_client_with_deadline(
                     }
                 }
                 guard.in_flight = false;
+                // Disarm BEFORE releasing `guard` so normal completion never races with a
+                // subsequent caller's initialization attempt.
+                reset_guard.armed = false;
                 INIT_CONDVAR.notify_all();
             });
         if let Err(err) = spawn_res {
@@ -1851,6 +1859,14 @@ mod tests {
         }
         let twice = redact_secrets(&once, &secrets);
         assert_eq!(twice, once, "combined redaction must be idempotent");
+
+        let prose_pass1 = redact_secrets("Bearer token", &["to".to_string()]);
+        assert_eq!(prose_pass1, "Bearer [redacted]ken");
+        let prose_pass2 = redact_secrets(&prose_pass1, &["to".to_string()]);
+        assert_eq!(
+            prose_pass2, prose_pass1,
+            "Bearer prose with short secret must remain idempotent across passes"
+        );
 
         let bare_bearer = redact_secrets("Bearer opaque_cred_9999 and er", &["er".to_string()]);
         assert_eq!(bare_bearer, "[redacted] and [redacted]");

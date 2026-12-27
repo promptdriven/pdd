@@ -18,7 +18,7 @@ use std::io::{self, BufRead, BufReader};
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -195,6 +195,12 @@ enum HostsScanOutcome {
     TimedOut(Option<DoctorHostsOverride>),
 }
 
+enum HostsScanEvent {
+    Entry(DoctorHostsOverrideEntry),
+    Done,
+    TimedOut,
+}
+
 fn build_hosts_override(
     display_path: &str,
     display_host: &str,
@@ -211,22 +217,20 @@ fn build_hosts_override(
     }
 }
 
-/// Streams a hosts file token by token in O(1) working memory without arbitrary line-length or
-/// file-size truncation limits, honoring an optional wall-clock deadline and cancellation flag so
-/// slow filesystems never exceed the doctor budget while preserving already-confirmed matches.
-#[allow(clippy::too_many_arguments)]
-fn inspect_hosts_reader_streaming<R: BufRead>(
+/// Streams a hosts file token by token in strictly O(1) working memory without arbitrary
+/// line-length or file-size truncation limits, delivering each confirmed match immediately via
+/// `on_match` (so the caller owns matches lock-free without duplicate vectors or post-deadline
+/// mutex contention). Returns `true` when stopped due to deadline or cancellation.
+fn stream_hosts_reader_matches<R: BufRead>(
     reader: &mut R,
-    display_path: &str,
     canonical_target: &str,
-    display_host: &str,
     env_secrets: &[String],
     deadline: Option<Instant>,
-    shared_entries: Option<&Mutex<Vec<DoctorHostsOverrideEntry>>>,
     cancel: Option<&AtomicBool>,
-) -> HostsScanOutcome {
+    on_match: &mut impl FnMut(DoctorHostsOverrideEntry),
+) -> bool {
     if canonical_target.is_empty() {
-        return HostsScanOutcome::Done(None);
+        return false;
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -238,7 +242,6 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
         SkipLine,
     }
 
-    let mut entries = Vec::new();
     let mut state = State::ExpectAddr;
     let mut line_no: usize = 1;
     let mut at_file_start = true;
@@ -262,28 +265,21 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
         *tok_overflow = false;
     };
 
-    let finish_host = |tok_buf: &mut Vec<u8>,
-                       tok_overflow: &mut bool,
-                       valid_addr: bool,
-                       line_matched: &mut bool,
-                       addr_buf: &[u8],
-                       line_no: usize,
-                       entries: &mut Vec<DoctorHostsOverrideEntry>| {
+    let mut emit_host = |tok_buf: &mut Vec<u8>,
+                         tok_overflow: &mut bool,
+                         valid_addr: bool,
+                         line_matched: &mut bool,
+                         addr_buf: &[u8],
+                         line_no: usize| {
         if !*tok_overflow && valid_addr && !*line_matched {
             if let Ok(tok) = std::str::from_utf8(tok_buf) {
                 if candidate_matches_canonical_target(tok, canonical_target) {
                     *line_matched = true;
                     let addr_str = String::from_utf8_lossy(addr_buf);
-                    let entry = DoctorHostsOverrideEntry {
+                    on_match(DoctorHostsOverrideEntry {
                         line: line_no,
                         address: clean_diag_text(&redact_secrets(&addr_str, env_secrets)),
-                    };
-                    if let Some(shared) = shared_entries {
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.push(entry.clone());
-                        }
-                    }
-                    entries.push(entry);
+                    });
                 }
             }
         }
@@ -295,43 +291,30 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
             || deadline.is_some_and(|dl| Instant::now() >= dl)
         {
-            return HostsScanOutcome::TimedOut(build_hosts_override(
-                display_path,
-                display_host,
-                entries,
-            ));
+            return true;
         }
         let buf = match reader.fill_buf() {
             Ok(b) => b,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                return HostsScanOutcome::Done(build_hosts_override(
-                    display_path,
-                    display_host,
-                    entries,
-                ));
-            }
+            Err(_) => return false,
         };
         if buf.is_empty() {
-            // Flush any trailing host token at EOF without trailing newline.
             if state == State::InHost {
-                finish_host(
+                emit_host(
                     &mut tok_buf,
                     &mut tok_overflow,
                     valid_addr,
                     &mut line_matched,
                     &addr_buf,
                     line_no,
-                    &mut entries,
                 );
             }
-            break;
+            return false;
         }
 
         let consumed = buf.len();
 
         for &b in buf {
-            // Handle optional UTF-8 BOM (0xEF 0xBB 0xBF) at byte 0 of line 1.
             if at_file_start {
                 const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
                 if b == BOM[bom_matched] {
@@ -343,7 +326,6 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
                 } else {
                     at_file_start = false;
                     if bom_matched > 0 {
-                        // Partial non-BOM bytes at start of file are not a valid IP address.
                         state = State::SkipLine;
                     }
                 }
@@ -351,14 +333,13 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
 
             if b == b'\n' {
                 if state == State::InHost {
-                    finish_host(
+                    emit_host(
                         &mut tok_buf,
                         &mut tok_overflow,
                         valid_addr,
                         &mut line_matched,
                         &addr_buf,
                         line_no,
-                        &mut entries,
                     );
                 }
                 line_no += 1;
@@ -407,25 +388,23 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
                 }
                 State::InHost => {
                     if b == b'#' {
-                        finish_host(
+                        emit_host(
                             &mut tok_buf,
                             &mut tok_overflow,
                             valid_addr,
                             &mut line_matched,
                             &addr_buf,
                             line_no,
-                            &mut entries,
                         );
                         state = State::SkipLine;
                     } else if b.is_ascii_whitespace() {
-                        finish_host(
+                        emit_host(
                             &mut tok_buf,
                             &mut tok_overflow,
                             valid_addr,
                             &mut line_matched,
                             &addr_buf,
                             line_no,
-                            &mut entries,
                         );
                         state = if line_matched {
                             State::SkipLine
@@ -443,8 +422,31 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
 
         reader.consume(consumed);
     }
+}
 
-    HostsScanOutcome::Done(build_hosts_override(display_path, display_host, entries))
+fn inspect_hosts_reader_streaming<R: BufRead>(
+    reader: &mut R,
+    display_path: &str,
+    canonical_target: &str,
+    display_host: &str,
+    env_secrets: &[String],
+    deadline: Option<Instant>,
+) -> HostsScanOutcome {
+    let mut entries = Vec::new();
+    let timed_out = stream_hosts_reader_matches(
+        reader,
+        canonical_target,
+        env_secrets,
+        deadline,
+        None,
+        &mut |entry| entries.push(entry),
+    );
+    let ov = build_hosts_override(display_path, display_host, entries);
+    if timed_out {
+        HostsScanOutcome::TimedOut(ov)
+    } else {
+        HostsScanOutcome::Done(ov)
+    }
 }
 
 /// Parses hosts-file text strictly read-only for active exact-hostname overrides of
@@ -460,16 +462,7 @@ pub fn parse_hosts_overrides(
         return None;
     }
     let mut cursor = std::io::Cursor::new(content.as_bytes());
-    match inspect_hosts_reader_streaming(
-        &mut cursor,
-        path_display,
-        &target,
-        &target,
-        &[],
-        None,
-        None,
-        None,
-    ) {
+    match inspect_hosts_reader_streaming(&mut cursor, path_display, &target, &target, &[], None) {
         HostsScanOutcome::Done(ov) | HostsScanOutcome::TimedOut(ov) => ov,
     }
 }
@@ -526,6 +519,68 @@ fn open_hosts_file_readonly(path: &Path) -> Option<File> {
     Some(file)
 }
 
+fn receive_hosts_events_until_deadline(
+    rx: &mpsc::Receiver<HostsScanEvent>,
+    cancel: &AtomicBool,
+    display_path: &str,
+    display_host: &str,
+    dl: Instant,
+) -> HostsScanOutcome {
+    let mut entries = Vec::new();
+    loop {
+        let Some(wait_remaining) = dl.checked_duration_since(Instant::now()) else {
+            cancel.store(true, Ordering::Relaxed);
+            return HostsScanOutcome::TimedOut(build_hosts_override(
+                display_path,
+                display_host,
+                entries,
+            ));
+        };
+        if wait_remaining.is_zero() {
+            cancel.store(true, Ordering::Relaxed);
+            return HostsScanOutcome::TimedOut(build_hosts_override(
+                display_path,
+                display_host,
+                entries,
+            ));
+        }
+        match rx.recv_timeout(wait_remaining) {
+            Ok(HostsScanEvent::Entry(entry)) => entries.push(entry),
+            Ok(HostsScanEvent::Done) => {
+                return HostsScanOutcome::Done(build_hosts_override(
+                    display_path,
+                    display_host,
+                    entries,
+                ));
+            }
+            Ok(HostsScanEvent::TimedOut) => {
+                return HostsScanOutcome::TimedOut(build_hosts_override(
+                    display_path,
+                    display_host,
+                    entries,
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancel.store(true, Ordering::Relaxed);
+                // Return immediately in O(1) with already-received caller-owned entries — zero
+                // mutex acquisition and zero post-deadline cloning.
+                return HostsScanOutcome::TimedOut(build_hosts_override(
+                    display_path,
+                    display_host,
+                    entries,
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return HostsScanOutcome::Done(build_hosts_override(
+                    display_path,
+                    display_host,
+                    entries,
+                ));
+            }
+        }
+    }
+}
+
 fn inspect_hosts_file_with_deadline(
     path: &Path,
     display_path: &str,
@@ -546,8 +601,6 @@ fn inspect_hosts_file_with_deadline(
             display_host,
             env_secrets,
             None,
-            None,
-            None,
         );
     };
 
@@ -558,88 +611,47 @@ fn inspect_hosts_file_with_deadline(
         return HostsScanOutcome::TimedOut(None);
     }
 
-    // Bound potentially blocking open/metadata/read syscalls (e.g. stalled network mounts or
-    // huge hosts files) to the single absolute deadline while preserving any confirmed matches.
-    // Never fall back to unbounded synchronous I/O if worker thread creation fails.
-    let (tx, rx) = mpsc::sync_channel::<HostsScanOutcome>(1);
-    let shared_entries = Arc::new(Mutex::new(Vec::<DoctorHostsOverrideEntry>::new()));
-    let shared_entries_c = Arc::clone(&shared_entries);
+    // Stream confirmed matches over a lock-free channel so the caller owns the single entries
+    // vector as matches arrive, never contends on a mutex after deadline expiry, and never falls
+    // back to unbounded synchronous I/O if worker thread creation fails.
+    let (tx, rx) = mpsc::channel::<HostsScanEvent>();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_c = Arc::clone(&cancel);
     let path_owned = path.to_path_buf();
-    let display_owned = display_path.to_string();
     let target_owned = canonical_target.to_string();
-    let display_host_owned = display_host.to_string();
     let secrets_owned = env_secrets.to_vec();
 
     let spawn_res = std::thread::Builder::new()
         .name("pdd-doctor-hosts".to_string())
         .spawn(move || {
-            let outcome = match open_hosts_file_readonly(&path_owned) {
-                None => HostsScanOutcome::Done(None),
-                Some(file) => {
-                    let mut reader = BufReader::new(file);
-                    inspect_hosts_reader_streaming(
-                        &mut reader,
-                        &display_owned,
-                        &target_owned,
-                        &display_host_owned,
-                        &secrets_owned,
-                        Some(dl),
-                        Some(&shared_entries_c),
-                        Some(&cancel_c),
-                    )
-                }
+            let Some(file) = open_hosts_file_readonly(&path_owned) else {
+                let _ = tx.send(HostsScanEvent::Done);
+                return;
             };
-            let _ = tx.send(outcome);
+            let mut reader = BufReader::new(file);
+            let timed_out = stream_hosts_reader_matches(
+                &mut reader,
+                &target_owned,
+                &secrets_owned,
+                Some(dl),
+                Some(&cancel_c),
+                &mut |entry| {
+                    let _ = tx.send(HostsScanEvent::Entry(entry));
+                },
+            );
+            let _ = tx.send(if timed_out {
+                HostsScanEvent::TimedOut
+            } else {
+                HostsScanEvent::Done
+            });
         });
     if spawn_res.is_err() {
-        return HostsScanOutcome::TimedOut(None);
+        // Distinguish unavailable worker resources from deadline exhaustion: skip unbounded sync
+        // I/O without falsely blaming the Cloud Accounts server for a timeout.
+        return HostsScanOutcome::Done(None);
     }
 
-    let Some(wait_remaining) = dl.checked_duration_since(Instant::now()) else {
-        cancel.store(true, Ordering::Relaxed);
-        let partial = shared_entries
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        return HostsScanOutcome::TimedOut(build_hosts_override(
-            display_path,
-            display_host,
-            partial,
-        ));
-    };
-    if wait_remaining.is_zero() {
-        cancel.store(true, Ordering::Relaxed);
-        let partial = shared_entries
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        return HostsScanOutcome::TimedOut(build_hosts_override(
-            display_path,
-            display_host,
-            partial,
-        ));
-    }
-
-    match rx.recv_timeout(wait_remaining) {
-        Ok(outcome) => outcome,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            cancel.store(true, Ordering::Relaxed);
-            let partial = shared_entries
-                .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or_default();
-            HostsScanOutcome::TimedOut(build_hosts_override(display_path, display_host, partial))
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            let partial = shared_entries
-                .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or_default();
-            HostsScanOutcome::Done(build_hosts_override(display_path, display_host, partial))
-        }
-    }
+    receive_hosts_events_until_deadline(&rx, &cancel, display_path, display_host, dl)
 }
 
 /// Reads the OS hosts file strictly read-only, atomically refusing symlinks/reparse points and
@@ -765,7 +777,8 @@ pub(super) fn check_cloud_access_health_with_providers(
                     },
                     _ => (Vec::new(), true),
                 },
-                Err(_) => (Vec::new(), true),
+                // Distinguish unavailable worker resources from deadline exhaustion so the reachability probe still runs within the remaining budget.
+                Err(_) => (Vec::new(), false),
             }
         }
     };
@@ -1147,8 +1160,6 @@ mod tests {
             "accounts.promptdriven.ai",
             &[],
             None,
-            None,
-            None,
         );
         let HostsScanOutcome::Done(Some(ov)) = outcome else {
             panic!("expected override past 4 MiB, got {outcome:?}");
@@ -1172,8 +1183,6 @@ mod tests {
             "accounts.promptdriven.ai",
             "accounts.promptdriven.ai",
             &[],
-            None,
-            None,
             None,
         );
         let HostsScanOutcome::Done(Some(ov2)) = outcome2 else {
@@ -1279,8 +1288,6 @@ mod tests {
             "accounts.promptdriven.ai",
             &[],
             Some(dl),
-            None,
-            None,
         );
         match outcome {
             HostsScanOutcome::TimedOut(Some(ov)) => {
@@ -1311,8 +1318,6 @@ mod tests {
             "accounts.promptdriven.ai",
             &[],
             None,
-            None,
-            None,
         );
         match outcome {
             HostsScanOutcome::Done(Some(ov)) => {
@@ -1322,5 +1327,48 @@ mod tests {
             }
             other => panic!("expected Done with preserved match, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn channel_hosts_receiver_returns_at_deadline_with_confirmed_matches_without_blocking() {
+        let (tx, rx) = mpsc::channel::<HostsScanEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_c = Arc::clone(&cancel);
+        let dl = Instant::now() + Duration::from_millis(40);
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(HostsScanEvent::Entry(DoctorHostsOverrideEntry {
+                line: 1,
+                address: "203.0.113.42".to_string(),
+            }));
+            for _ in 0..40 {
+                if cancel_c.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let start = Instant::now();
+        let outcome = receive_hosts_events_until_deadline(
+            &rx,
+            &cancel,
+            "/etc/hosts",
+            "accounts.promptdriven.ai",
+            dl,
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "timeout return blocked past deadline: {elapsed:?}"
+        );
+        assert!(cancel.load(Ordering::Relaxed));
+        match outcome {
+            HostsScanOutcome::TimedOut(Some(ov)) => {
+                assert_eq!(ov.entries.len(), 1);
+                assert_eq!(ov.entries[0].line, 1);
+                assert_eq!(ov.entries[0].address, "203.0.113.42");
+            }
+            other => panic!("expected TimedOut(Some(line 1)), got {other:?}"),
+        }
+        let _ = worker.join();
     }
 }

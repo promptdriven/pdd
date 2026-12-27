@@ -637,14 +637,10 @@ fn parse_direct_upstream_override(
             "invalid_direct_upstream",
         )
     };
-    let accounts_raw = env
-        .get("PDD_ACCOUNTS_URL")
-        .or_else(|| env.get("PDD_CLOUD_URL"))
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(invalid)?;
-    let accounts_url = Url::parse(accounts_raw).map_err(|_| invalid())?;
-    if !is_loopback_url(&accounts_url) {
+    let accounts_raw = crate::cloud::client::resolve_cloud_accounts_raw_url(env);
+    let endpoint =
+        pdd_infra::http::validate_cloud_accounts_endpoint(&accounts_raw).map_err(|_| invalid())?;
+    if !endpoint.is_loopback {
         return Err(invalid());
     }
     let url = Url::parse(raw).map_err(|_| invalid())?;
@@ -1248,11 +1244,10 @@ fn apply_agy_heartbeat_refresh_detect_rotation(path: &Path, id: &str, beat: &Val
 }
 
 fn agy_heartbeat_interval_ms(env: &BTreeMap<String, String>) -> u64 {
-    let is_loopback_accounts = env
-        .get("PDD_ACCOUNTS_URL")
-        .and_then(|raw| reqwest::Url::parse(raw.trim()).ok())
-        .and_then(|url| url.host_str().map(str::to_string))
-        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"));
+    let is_loopback_accounts = pdd_infra::http::validate_cloud_accounts_endpoint(
+        &crate::cloud::client::resolve_cloud_accounts_raw_url(env),
+    )
+    .is_ok_and(|ep| ep.is_loopback);
     if is_loopback_accounts {
         if let Some(ms) = env
             .get("PDD_AGY_HEARTBEAT_INTERVAL_MS")

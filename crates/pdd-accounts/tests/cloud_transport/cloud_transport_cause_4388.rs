@@ -1103,6 +1103,61 @@ fn real_claude_and_reusable_agy_shared_lease_fail_closed_in_one_call_on_tls_erro
     fs::set_permissions(&shared_path, fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(&lease_path, fs::Permissions::from_mode(0o600)).unwrap();
 
+    // First verify against a loopback HTTP path recorder that this exact seeded shared-lease
+    // fixture deterministically enters `validate_for_reuse` and sends the lease heartbeat route
+    // as its first HTTP request (rather than skipping straight to a fresh `/v1/accounts` list).
+    let seen_paths: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_paths_c = Arc::clone(&seen_paths);
+    let route_probe = ManagedTcpServer::start(move |_attempt, mut stream, _stop| {
+        let headers = read_http_request_headers(&mut stream);
+        if let Some(req_line) = headers.lines().next() {
+            seen_paths_c.lock().unwrap().push(req_line.to_string());
+        }
+        let body = r#"{"error":"temporary"}"#;
+        let resp = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+    let shared_bytes_before = fs::read(&shared_path).unwrap();
+    let lease_bytes_before = fs::read(&lease_path).unwrap();
+    {
+        let mut probe_env = env.clone();
+        probe_env.insert(
+            "PDD_ACCOUNTS_URL".to_string(),
+            format!("http://{}", route_probe.addr),
+        );
+        let mut o = Vec::new();
+        let mut e = Vec::new();
+        let _ = run_pdd_agy_cli(
+            &["chat".to_string()],
+            tmp.path(),
+            &probe_env,
+            &mut o,
+            &mut e,
+        );
+        let paths = seen_paths.lock().unwrap();
+        assert!(
+            paths
+                .first()
+                .is_some_and(|line| line
+                    .starts_with("POST /v1/accounts/leases/lease-existing-4388/heartbeat ")),
+            "seeded reusable fixture must enter validate_for_reuse heartbeat first; saw={paths:?}"
+        );
+    }
+    // HTTP 500 with auto-fail-open enabled legitimately fails open (creating sentinel), proving
+    // our sentinel check works; clear it and restore exact fixture bytes before the TLS check.
+    assert!(
+        sentinel.exists(),
+        "expected HTTP 500 auto-fail-open probe to launch fake agy sentinel"
+    );
+    fs::remove_file(&sentinel).unwrap();
+    fs::write(&shared_path, &shared_bytes_before).unwrap();
+    fs::write(&lease_path, &lease_bytes_before).unwrap();
+
     let hits_before_agy = server.hits();
     let mut agy_out = Vec::new();
     let mut agy_err_buf = Vec::new();
@@ -1142,6 +1197,16 @@ fn real_claude_and_reusable_agy_shared_lease_fail_closed_in_one_call_on_tls_erro
         lease_after["invalidated"],
         json!(false),
         "lease.json must not be marked invalidated on tls_error: {lease_after}"
+    );
+    assert_eq!(
+        fs::read(&shared_path).unwrap(),
+        shared_bytes_before,
+        "shared.json must remain byte-for-byte unchanged on tls_error"
+    );
+    assert_eq!(
+        fs::read(&lease_path).unwrap(),
+        lease_bytes_before,
+        "lease.json must remain byte-for-byte unchanged on tls_error"
     );
 }
 

@@ -50,7 +50,6 @@ pub fn resolve_cloud_accounts_raw_url(env: &BTreeMap<String, String>) -> String 
     non_blank_env(env, "PDD_ACCOUNTS_URL")
         .or_else(|| non_blank_env(env, "PDD_CLOUD_URL"))
         .unwrap_or(DEFAULT_CLOUD_URL)
-        .trim_end_matches('/')
         .to_string()
 }
 

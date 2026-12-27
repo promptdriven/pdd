@@ -580,6 +580,148 @@
           ]
         ]
       }
+    },
+    {
+      "id": "diagnose-structured-cert-without-english-marker",
+      "op": "diagnose_cloud_transport_error",
+      "input": {
+        "url": "https://accounts.promptdriven.ai/v1/accounts",
+        "error_chain": [
+          "Verbindungsfehler (TLS-Code 0x30)"
+        ],
+        "is_timeout": false,
+        "is_certificate": true,
+        "is_connection_refused": false
+      },
+      "checks": {
+        "wrong-certificate-explains-cause": [
+          [
+            "result",
+            "/code",
+            "=",
+            "tls_error"
+          ],
+          [
+            "result",
+            "/kind",
+            "=",
+            "certificate"
+          ],
+          [
+            "result",
+            "/retryable",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "wrong TLS certificate for accounts.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/next_step",
+            "contains",
+            "This computer reached the wrong server."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "diagnose-structured-localized-refused",
+      "op": "diagnose_cloud_transport_error",
+      "input": {
+        "url": "https://accounts.promptdriven.ai/v1/accounts",
+        "error_chain": [
+          "Verbindung abgelehnt (os error 111)"
+        ],
+        "is_timeout": false,
+        "is_certificate": false,
+        "is_connection_refused": true
+      },
+      "checks": {
+        "network-errors-redact-secrets": [
+          [
+            "result",
+            "/code",
+            "=",
+            "network_error"
+          ],
+          [
+            "result",
+            "/kind",
+            "=",
+            "connection_refused"
+          ],
+          [
+            "result",
+            "/retryable",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "connection refused for accounts.promptdriven.ai"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "diagnose-short-secret-and-bearer-in-malformed-url",
+      "op": "diagnose_cloud_transport_error",
+      "input": {
+        "url": "HTTPS://alice:malformed-pw-4388@badhost:badport/v1?%74oken=enc-q-4388",
+        "error_chain": [
+          "Authorization: Bearer opaque_tok_4388 failed with malformed-pw-4388 and enc-q-4388"
+        ],
+        "is_timeout": false,
+        "secrets": [
+          "er"
+        ]
+      },
+      "checks": {
+        "network-errors-redact-secrets": [
+          [
+            "result",
+            "/code",
+            "=",
+            "network_error"
+          ],
+          [
+            "result",
+            "/kind",
+            "=",
+            "network"
+          ],
+          [
+            "result",
+            "/message",
+            "not_contains",
+            "opaque_tok_4388"
+          ],
+          [
+            "result",
+            "/message",
+            "not_contains",
+            "malformed-pw-4388"
+          ],
+          [
+            "result",
+            "/message",
+            "not_contains",
+            "enc-q-4388"
+          ],
+          [
+            "result",
+            "/message",
+            "not_contains",
+            "alice:"
+          ]
+        ]
+      }
     }
   ]
 }

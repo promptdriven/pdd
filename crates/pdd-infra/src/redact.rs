@@ -418,7 +418,7 @@ fn collect_token_pattern_spans(value: &str, spans: &mut Vec<(usize, usize, Redac
         .get_or_init(|| Regex::new(r"(?i)\b(?:Bearer|Basic)\s+(\S+)").expect("valid regex"));
     for caps in bearer_re.captures_iter(value) {
         if let (Some(full), Some(arg)) = (caps.get(0), caps.get(1)) {
-            if !is_auth_scheme_prose_word(arg.as_str()) {
+            if !is_auth_scheme_prose_word(arg.as_str()) && !arg.as_str().contains("[redacted]") {
                 spans.push((full.start(), full.end(), RedactReplacement::Placeholder));
             }
         }
