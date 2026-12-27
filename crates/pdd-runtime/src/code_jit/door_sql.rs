@@ -40,6 +40,13 @@ const MAX_RETURNING_WORKING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FK_CHECK_ROWS: usize = 10_000;
 const CLOCK_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    static LAST_SQL_MEM_LIMIT_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_SQL_ROWS_FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_SQL_PEAK_MEM_DELTA: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 type FkViolation = (String, Option<i64>, String, i64);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,14 +293,21 @@ impl<'a> SqlDeadlineGuard<'a> {
             .as_ref()
             .map_or(4096, |(_, ps)| if *ps > 0 { *ps } else { 4096 });
         let mem_budget = mem_budget.map(|(b, _)| b);
-        let baseline_cache = if mem_budget.is_some() {
-            let raw = raw_db_addr as *mut rusqlite::ffi::sqlite3;
-            let _ = db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE, 1);
-            let _ = db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_SPILL, 1);
-            db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED, 0)
-        } else {
-            0
-        };
+        let (baseline_cache, baseline_stmt, baseline_lookaside, baseline_sqlite_mem) =
+            if mem_budget.is_some() {
+                let raw = raw_db_addr as *mut rusqlite::ffi::sqlite3;
+                let _ = db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE, 1);
+                let _ = db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_SPILL, 1);
+                let global_mem = unsafe { rusqlite::ffi::sqlite3_memory_used() }.max(0) as usize;
+                (
+                    db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED, 0),
+                    db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_STMT_USED, 0),
+                    db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_LOOKASIDE_USED, 0),
+                    global_mem,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
 
         let prog_timed_out = Arc::clone(&timed_out);
         let prog_mem_hit = Arc::clone(&mem_limit_hit);
@@ -311,16 +325,30 @@ impl<'a> SqlDeadlineGuard<'a> {
                         let raw = raw_db_addr as *mut rusqlite::ffi::sqlite3;
                         let cache_used =
                             db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED, 0);
+                        let stmt_used =
+                            db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_STMT_USED, 0);
+                        let lookaside_used =
+                            db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_LOOKASIDE_USED, 0);
                         let cache_writes =
                             db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE, 0);
                         let cache_spills =
                             db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_SPILL, 0);
+                        let global_mem =
+                            unsafe { rusqlite::ffi::sqlite3_memory_used() }.max(0) as usize;
+                        let global_delta = global_mem.saturating_sub(baseline_sqlite_mem);
                         let working_bytes = cache_used
                             .saturating_sub(baseline_cache)
+                            .saturating_add(stmt_used.saturating_sub(baseline_stmt))
+                            .saturating_add(lookaside_used.saturating_sub(baseline_lookaside))
                             .saturating_add(cache_writes.saturating_mul(page_size))
                             .saturating_add(cache_spills.saturating_mul(page_size));
-                        if working_bytes > budget {
+                        let observed_bytes = working_bytes.max(global_delta);
+                        #[cfg(test)]
+                        LAST_SQL_PEAK_MEM_DELTA.with(|c| c.set(c.get().max(observed_bytes)));
+                        if observed_bytes > budget {
                             prog_mem_hit.store(true, Ordering::Release);
+                            #[cfg(test)]
+                            LAST_SQL_MEM_LIMIT_HIT.with(|c| c.set(true));
                             return true;
                         }
                     }
@@ -408,6 +436,15 @@ fn map_deadline_err(err: rusqlite::Error, timed_out: &AtomicBool, deadline: Inst
     } else {
         error("door-db-operation-failed")
     }
+}
+
+pub(super) fn validate_database_configs(
+    resources: &BTreeMap<String, DatabaseResource>,
+) -> io::Result<()> {
+    for name in resources.keys() {
+        identifier(name)?;
+    }
+    Ok(())
 }
 
 impl DbPool {
@@ -559,6 +596,11 @@ impl DbPool {
                         collect_fk_violations(&mounted.conn, deadline).map(|current| {
                             let baseline = self.pre_tx_fk_violations.get(res_name);
                             current.iter().any(|(key, &cur_count)| {
+                                // WITHOUT ROWID tables report NULL rowid in PRAGMA foreign_key_check,
+                                // making violation identity ambiguous across mutations: fail closed!
+                                if key.1.is_none() {
+                                    return true;
+                                }
                                 let base_count =
                                     baseline.and_then(|b| b.get(key)).copied().unwrap_or(0);
                                 cur_count > base_count
@@ -755,12 +797,52 @@ impl DbPool {
     }
 }
 
+fn is_strict_rfc3339_utc_syntax(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    // Minimum: YYYY-MM-DDTHH:MM:SSZ (20 bytes)
+    if bytes.len() < 20 {
+        return false;
+    }
+    if !(bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && matches!(bytes[10], b'T' | b't')
+        && bytes[11..13].iter().all(u8::is_ascii_digit)
+        && bytes[13] == b':'
+        && bytes[14..16].iter().all(u8::is_ascii_digit)
+        && bytes[16] == b':'
+        && bytes[17..19].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let mut pos = 19;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let frac_len = pos - frac_start;
+        if frac_len == 0 || frac_len > 9 {
+            return false;
+        }
+    }
+    let tz = &raw[pos..];
+    matches!(tz, "Z" | "z" | "+00:00" | "-00:00")
+}
+
 pub(super) fn parse_fixed_time(raw: &str) -> io::Result<DateTime<Utc>> {
+    // Enforce identical strict RFC 3339 UTC syntax across Rust and JS (rejecting space
+    // separators, >9 fractional digits, non-zero offsets, and leap seconds).
+    if !is_strict_rfc3339_utc_syntax(raw) {
+        return Err(error("door-invalid-setup"));
+    }
     let dt = DateTime::parse_from_rfc3339(raw).map_err(|_| error("door-invalid-setup"))?;
     if dt.offset().local_minus_utc() != 0 {
         return Err(error("door-invalid-setup"));
     }
-    // Reject RFC 3339 leap seconds (:60) which JS Date.parse and SQLite both reject.
     if dt.nanosecond() >= 1_000_000_000 {
         return Err(error("door-invalid-setup"));
     }
@@ -840,10 +922,12 @@ fn install_clock_functions(
     let fixed_datetime = dt.format("%Y-%m-%d %H:%M:%S").to_string();
     let fixed_date = dt.format("%Y-%m-%d").to_string();
     let fixed_time_only = dt.format("%H:%M:%S").to_string();
+    // Preserve explicit UTC designator ('Z') for SQLite helper evaluations so timezone-sensitive
+    // modifiers ('localtime', 'utc') receive unambiguous UTC provenance across host timezones.
     let fixed_sql_ts = if dt.timestamp_subsec_nanos() == 0 {
-        fixed_datetime.clone()
+        dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
     } else {
-        dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+        dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
     };
     let helper_conn =
         Connection::open_in_memory().map_err(|_| error("door-db-operation-failed"))?;
@@ -1048,6 +1132,7 @@ fn open_isolated_db(
     conn.execute_batch(&format!(
         "PRAGMA trusted_schema = OFF;
          PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -4096;
          PRAGMA temp_store = FILE;
          PRAGMA max_page_count = {post_max_pages};
@@ -1578,6 +1663,12 @@ pub(super) fn execute_sql(
         deadline,
         Some((Arc::clone(&mem_budget), page_size)),
     )?;
+    #[cfg(test)]
+    {
+        LAST_SQL_MEM_LIMIT_HIT.with(|c| c.set(false));
+        LAST_SQL_ROWS_FETCHED.with(|c| c.set(0));
+        LAST_SQL_PEAK_MEM_DELTA.with(|c| c.set(0));
+    }
     let timed_out = deadline_guard.timed_out_flag();
     let mem_limit_hit = deadline_guard.mem_limit_flag();
     let returning_limit_hit = Arc::new(AtomicBool::new(false));
@@ -1642,6 +1733,8 @@ pub(super) fn execute_sql(
     }
     if is_write && returns_rows {
         mem_budget.store(MAX_RETURNING_WORKING_BYTES, Ordering::Release);
+    } else if returns_rows {
+        mem_budget.store(MAX_RETURNING_WORKING_BYTES * 2, Ordering::Release);
     }
 
     let count = stmt.parameter_count();
@@ -1651,15 +1744,33 @@ pub(super) fn execute_sql(
     if count != supplied {
         return Err(invalid_action());
     }
+    let mut consumed_keys: BTreeSet<String> = BTreeSet::new();
     for i in 1..=count {
         let param = if params.is_array() {
             &params[i - 1]
         } else {
-            let name = stmt.parameter_name(i).ok_or_else(invalid_action)?;
-            params
-                .get(name)
-                .or_else(|| params.get(&name[1..]))
-                .ok_or_else(invalid_action)?
+            let map = params.as_object().ok_or_else(invalid_action)?;
+            let (matched_key, val) = {
+                let name = stmt.parameter_name(i).ok_or_else(invalid_action)?;
+                let bare = &name[1..];
+                let has_exact = map.contains_key(name);
+                let has_bare = !bare.is_empty() && map.contains_key(bare);
+                if has_exact && has_bare {
+                    return Err(invalid_action());
+                }
+                if let Some(v) = map.get(name) {
+                    (name.to_owned(), v)
+                } else if let Some(v) = map.get(bare) {
+                    (bare.to_owned(), v)
+                } else {
+                    return Err(invalid_action());
+                }
+            };
+            // Reject duplicate consumption (e.g. `:x` and `@x` both mapping to `"x"`).
+            if !consumed_keys.insert(matched_key) {
+                return Err(invalid_action());
+            }
+            val
         };
         let value = match param {
             Value::Null => Sql::Null,
@@ -1720,6 +1831,8 @@ pub(super) fn execute_sql(
     {
         let mut rows = stmt.raw_query();
         while let Some(row) = rows.next().map_err(&map_sql_err)? {
+            #[cfg(test)]
+            LAST_SQL_ROWS_FETCHED.with(|c| c.set(c.get() + 1));
             if returning_limit_hit.load(Ordering::Acquire) {
                 return Err(error("door-result-limit"));
             }
@@ -2270,9 +2383,9 @@ mod tests {
         );
         let pool = DbPool::open(&resources, "", None, None, Duration::from_secs(5)).unwrap();
         let mounted = &pool.dbs["mem"];
-        // Seed 150 rows with 50 KiB payloads (~7.5 MiB total > 4 MiB RETURNING budget).
+        // Seed 250 rows with 50 KiB payloads (~12.5 MiB total >> 4 MiB RETURNING budget).
         mounted.conn.execute_batch("BEGIN").unwrap();
-        for i in 0..150i64 {
+        for i in 0..250i64 {
             mounted
                 .conn
                 .execute(
@@ -2300,6 +2413,155 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "door-result-limit");
+        assert!(
+            LAST_SQL_MEM_LIMIT_HIT.with(std::cell::Cell::get),
+            "working-memory watchdog must abort BEFORE row serialization"
+        );
+        assert_eq!(
+            LAST_SQL_ROWS_FETCHED.with(std::cell::Cell::get),
+            0,
+            "RETURNING statement must abort before emitting row #1"
+        );
+        let peak = LAST_SQL_PEAK_MEM_DELTA.with(std::cell::Cell::get);
+        assert!(
+            peak <= MAX_RETURNING_WORKING_BYTES + 2 * 1024 * 1024,
+            "peak SQLite working memory delta ({peak} bytes) must stay tightly bounded near 4 MiB cap"
+        );
+    }
+
+    #[test]
+    fn without_rowid_deferred_fk_ambiguous_violation_fails_closed() {
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            "app".into(),
+            DatabaseResource {
+                seed: "PRAGMA foreign_keys = OFF;
+                       CREATE TABLE parents (id INTEGER PRIMARY KEY);
+                       INSERT INTO parents VALUES (1);
+                       CREATE TABLE kids (
+                         code TEXT PRIMARY KEY,
+                         parent_id INTEGER NOT NULL REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+                       ) WITHOUT ROWID;
+                       INSERT INTO kids VALUES ('a', 999);
+                       PRAGMA foreign_keys = ON;".into(),
+                source_path: None,
+                grants: DbGrants { read: true, write: true },
+            },
+        );
+        let mut pool = DbPool::open(&resources, "", None, None, Duration::from_secs(5)).unwrap();
+        // Replacing an existing orphan in a WITHOUT ROWID table leaves an ambiguous NULL-rowid
+        // violation -> must fail closed and roll back!
+        pool.savepoint_begin("tx_wr").unwrap();
+        pool.dbs["app"]
+            .conn
+            .execute("DELETE FROM kids WHERE code = 'a'", [])
+            .unwrap();
+        pool.dbs["app"]
+            .conn
+            .execute("INSERT INTO kids VALUES ('b', 888)", [])
+            .unwrap();
+        pool.mark_dirty("app");
+        assert_eq!(
+            pool.savepoint_release("tx_wr").unwrap_err().to_string(),
+            "door-db-operation-failed"
+        );
+        let code: String = pool.dbs["app"]
+            .conn
+            .query_row("SELECT code FROM kids", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            code, "a",
+            "rollback must restore pre-tx WITHOUT ROWID orphan"
+        );
+
+        // Repairing ALL WITHOUT ROWID violations cleanly succeeds!
+        pool.savepoint_begin("tx_repair").unwrap();
+        pool.dbs["app"]
+            .conn
+            .execute("UPDATE kids SET parent_id = 1 WHERE code = 'a'", [])
+            .unwrap();
+        pool.mark_dirty("app");
+        pool.savepoint_release("tx_repair").unwrap();
+    }
+
+    #[test]
+    fn named_sql_params_reject_ambiguous_prefix_collision_and_strict_fixed_time() {
+        assert_eq!(
+            parse_fixed_time("2026-01-01 00:00:00Z")
+                .unwrap_err()
+                .to_string(),
+            "door-invalid-setup"
+        );
+        assert_eq!(
+            parse_fixed_time("2026-01-01T00:00:00.1234567890Z")
+                .unwrap_err()
+                .to_string(),
+            "door-invalid-setup"
+        );
+        assert!(parse_fixed_time("2026-01-01T00:00:00.123456789Z").is_ok());
+
+        let dt = parse_fixed_time("2026-01-15T12:00:00Z").unwrap();
+        let pool = DbPool::open(
+            &BTreeMap::new(),
+            "",
+            Some(dt),
+            Some("2026-01-15T12:00:00Z"),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mounted = &pool.dbs["default"];
+        let rw = DbGrants {
+            read: true,
+            write: true,
+        };
+        // :x and @x both resolving to bare "x" while "y" is unused must be rejected.
+        let err = execute_sql(
+            &mounted.conn,
+            "SELECT :x + @x AS sum",
+            &json!({"x": 2, "y": 99}),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+                active_deadline: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "door-invalid-action");
+        // Distinct exact prefixed keys :x and @x work cleanly.
+        let ok = execute_sql(
+            &mounted.conn,
+            "SELECT :x + @x AS sum",
+            &json!({":x": 2, "@x": 5}),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+                active_deadline: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.rows, vec![json!({"sum": 7})]);
+        // Explicit UTC provenance in SQLite helper keeps datetime('now') consistent.
+        let clock_ok = execute_sql(
+            &mounted.conn,
+            "SELECT datetime('now') AS a, datetime('now', '+1 hour') AS b",
+            &json!([]),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+                active_deadline: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            clock_ok.rows,
+            vec![json!({"a": "2026-01-15 12:00:00", "b": "2026-01-15 13:00:00"})]
+        );
     }
 
     #[test]

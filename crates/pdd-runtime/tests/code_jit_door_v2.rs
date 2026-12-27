@@ -3452,3 +3452,257 @@ export async function countMarker(_input, ports) {
         "permission"
     );
 }
+
+#[test]
+fn round6_setup_only_fixed_time_seeds_lazily_and_public_contract_fields_populated() {
+    let dir = tempdir().unwrap();
+
+    // 1. Setup-only fixed_time with a clock-dependent seed CHECK constraint MUST succeed
+    //    (DoorPool::new must not eagerly seed under the real wall clock before bind_with_setup).
+    let clock_mod = dir.path().join("clock_seed.mjs");
+    fs::write(
+        &clock_mod,
+        r#"
+        export async function inspect(_input, ports) {
+          const rows = await ports.call('sql.execute', {
+            resource: 'ledger',
+            statement: 'list_events',
+            params: [],
+          });
+          const hostNow = await ports.call('clock.now', {});
+          return { rows, hostNow, jsNow: new Date().toISOString() };
+        }
+        "#,
+    )
+    .unwrap();
+    let proj = js_door(&clock_mod);
+    let mut cfg = DoorConfig::default();
+    cfg.databases.insert(
+        "ledger".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE events (
+                     id INTEGER PRIMARY KEY,
+                     ts TEXT NOT NULL DEFAULT (datetime('now')) CHECK (ts = '2026-01-15 12:00:00')
+                   );
+                   INSERT INTO events (id) VALUES (1);"
+                .into(),
+            source_path: None,
+            grants: DbGrants {
+                read: true,
+                write: false,
+            },
+        },
+    );
+    cfg.statements
+        .insert("list_events".into(), "SELECT id, ts FROM events".into());
+    cfg.routes.insert(
+        ("ledger.prompt.md".into(), "inspect".into()),
+        DoorRoute {
+            door: "ledger".into(),
+            actions: BTreeSet::from(["sql.execute".into(), "clock.now".into()]),
+            db_grants: BTreeMap::from([(
+                "ledger".into(),
+                DbGrants {
+                    read: true,
+                    write: false,
+                },
+            )]),
+            ..Default::default()
+        },
+    );
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind_with_setup(
+        "ledger".into(),
+        proj.exec(),
+        DoorSetup {
+            fixed_time: Some("2026-01-15T12:00:00Z".into()),
+            record: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let case = pool
+        .run_case(
+            vec![
+                Call {
+                    prompt: "ledger.prompt.md".into(),
+                    op: "inspect".into(),
+                    input: json!({}),
+                },
+                Call {
+                    prompt: "ledger.prompt.md".into(),
+                    op: "inspect".into(),
+                    input: json!({}),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+    let case_json = serde_json::to_value(&case).unwrap();
+    assert_eq!(case_json["persistent_process"], json!(true));
+    assert_eq!(case_json["transaction"], json!("retain"));
+    assert_eq!(case_json["steps"][0]["setup_sent"], json!(true));
+    assert_eq!(case_json["steps"][1]["setup_sent"], json!(false));
+    assert_eq!(
+        case_json["steps"][0]["clock"],
+        json!("2026-01-15T12:00:00Z")
+    );
+    assert_eq!(case_json["steps"][0]["recorded"], json!(true));
+    assert_eq!(case_json["steps"][0]["resource"], json!("ledger"));
+    assert_eq!(
+        case_json["steps"][0]["result"]["rows"],
+        json!([{"id": 1, "ts": "2026-01-15 12:00:00"}])
+    );
+
+    // 2. Public `declared_error` contract field is populated when a declared nested error is caught.
+    let parent_mod = dir.path().join("parent_decl.mjs");
+    let child_mod = dir.path().join("child_decl.mjs");
+    fs::write(
+        &child_mod,
+        r#"
+        export function reserve() {
+          const err = new Error('empty');
+          err.code = 'OUT_OF_STOCK';
+          throw err;
+        }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        &parent_mod,
+        r#"
+        export async function checkout(_input, ports) {
+          try {
+            await ports.invoke('inv.prompt.md', 'reserve', {});
+            return { ok: true };
+          } catch (e) {
+            return { caught: e.code, declared: e.declared };
+          }
+        }
+        "#,
+    )
+    .unwrap();
+    let p_proj = js_door(&parent_mod);
+    let c_proj = js_door(&child_mod);
+    let mut dcfg = DoorConfig::default();
+    dcfg.routes.insert(
+        ("checkout.prompt.md".into(), "checkout".into()),
+        DoorRoute {
+            door: "parent".into(),
+            invokes: BTreeSet::from([("inv.prompt.md".into(), "reserve".into())]),
+            ..Default::default()
+        },
+    );
+    dcfg.routes.insert(
+        ("inv.prompt.md".into(), "reserve".into()),
+        DoorRoute {
+            door: "child".into(),
+            errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
+            ..Default::default()
+        },
+    );
+    let mut dpool = DoorPool::new(dcfg, "").unwrap();
+    dpool.bind("parent".into(), p_proj.exec()).unwrap();
+    dpool.bind("child".into(), c_proj.exec()).unwrap();
+    let decl_check = dpool
+        .run(
+            Call {
+                prompt: "checkout.prompt.md".into(),
+                op: "checkout".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap();
+    dpool.shutdown();
+    let decl_json = serde_json::to_value(&decl_check).unwrap();
+    assert_eq!(decl_json["setup_sent"], json!(true));
+    assert_eq!(decl_json["recorded"], json!(false));
+    assert_eq!(decl_json["declared_error"], json!("OUT_OF_STOCK"));
+    assert_eq!(decl_json["transaction"], json!("retain"));
+    assert_eq!(
+        decl_json["result"],
+        json!({"caught": "OUT_OF_STOCK", "declared": true})
+    );
+
+    // 3. Cross-platform Node.js grandchild pipe-holder teardown test (exercises Unix pgid and
+    //    Windows CREATE_SUSPENDED + Job Object cleanup cleanly without hanging).
+    let gc_script = dir.path().join("grandchild_door.mjs");
+    fs::write(
+        &gc_script,
+        r#"
+        import { spawn } from 'node:child_process';
+        export function hangWithGrandchild() {
+          spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+            stdio: ['ignore', 'inherit', 'inherit'],
+          });
+          return new Promise(() => {});
+        }
+        "#,
+    )
+    .unwrap();
+    let gc_proj = js_door(&gc_script);
+    let mut gcfg = DoorConfig {
+        timeout: Some(Duration::from_millis(600)),
+        ..Default::default()
+    };
+    gcfg.routes.insert(
+        ("gc.prompt.md".into(), "hangWithGrandchild".into()),
+        DoorRoute {
+            door: "gc".into(),
+            ..Default::default()
+        },
+    );
+    let mut gpool = DoorPool::new(gcfg, "").unwrap();
+    gpool.bind("gc".into(), gc_proj.exec()).unwrap();
+    let start = std::time::Instant::now();
+    let err = gpool
+        .run_case(
+            vec![Call {
+                prompt: "gc.prompt.md".into(),
+                op: "hangWithGrandchild".into(),
+                input: json!({}),
+            }],
+            true,
+        )
+        .unwrap_err();
+    assert_eq!(err.to_string(), "door-timeout");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "grandchild holding stdout must be killed promptly, took {:?}",
+        start.elapsed()
+    );
+
+    // 4. Case-level report budget bounds accumulated unrecorded `check.result` payloads (16 MiB cap).
+    let big_mod = dir.path().join("big_res.mjs");
+    fs::write(
+        &big_mod,
+        r#"
+        const chunk = '\u0001'.repeat(35000); // 35k control chars -> 210 KiB JSON-escaped (< 256 KiB wire limit)
+        export function blob() { return chunk; }
+        "#,
+    )
+    .unwrap();
+    let big_proj = js_door(&big_mod);
+    let mut bcfg = DoorConfig::default();
+    bcfg.routes.insert(
+        ("big.prompt.md".into(), "blob".into()),
+        DoorRoute {
+            door: "big".into(),
+            ..Default::default()
+        },
+    );
+    let mut bpool = DoorPool::new(bcfg, "").unwrap();
+    bpool.bind("big".into(), big_proj.exec()).unwrap();
+    let steps = (0..90)
+        .map(|_| Call {
+            prompt: "big.prompt.md".into(),
+            op: "blob".into(),
+            input: json!({}),
+        })
+        .collect();
+    let berr = bpool.run_case(steps, false).unwrap_err();
+    assert_eq!(berr.to_string(), "door-result-limit");
+}

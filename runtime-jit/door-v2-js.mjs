@@ -7,6 +7,8 @@ import * as nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, resolve, isAbsolute, relative, sep, parse } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { types as utilTypes } from 'node:util';
+import vm from 'node:vm';
 import { once } from 'node:events';
 
 const version = 'pdd.door.v2';
@@ -156,19 +158,33 @@ function boundedJsonStringify(root, maxBytes, { allowUndefinedObjectProp = false
     if (t !== 'object') return false;
 
     if (active.has(val)) return false;
-    if (typeof val.toJSON === 'function') {
-      let converted;
+    // Preflight binary views BEFORE any serialization so Buffer.toJSON() cannot allocate
+    // huge intermediate arrays exceeding maxBytes.
+    if (Buffer.isBuffer(val)) {
+      const minBytes = val.length === 0 ? 27 : val.length * 2 + 26;
+      if (minBytes > maxBytes - bytes) return false;
+      if (!append('{"type":"Buffer","data":[')) return false;
+      for (let i = 0; i < val.length; i += 1) {
+        if (i > 0 && !append(',')) return false;
+        if (!append(String(val[i]))) return false;
+      }
+      return append(']}');
+    }
+    if (ArrayBuffer.isView(val)) {
+      const minViewBytes = typeof val.length === 'number' ? val.length * 5 : val.byteLength * 2;
+      if (minViewBytes > maxBytes - bytes) return false;
+    }
+    // Only invoke native Date formatting via prototype (never user-overridden toJSON hooks
+    // that could allocate unbounded intermediates before limits apply).
+    if (utilTypes.isDate(val)) {
+      let ts;
       try {
-        converted = val.toJSON();
+        ts = Date.prototype.getTime.call(val);
       } catch {
         return false;
       }
-      if (converted !== val) {
-        active.add(val);
-        const ok = walk(converted, depth + 1);
-        active.delete(val);
-        return ok;
-      }
+      if (!Number.isFinite(ts)) return append('null');
+      return encodeString(Date.prototype.toISOString.call(val));
     }
 
     active.add(val);
@@ -182,10 +198,9 @@ function boundedJsonStringify(root, maxBytes, { allowUndefinedObjectProp = false
         return append(']');
       }
       if (!append('{')) return false;
-      const keys = Object.keys(val);
       let first = true;
-      for (let i = 0; i < keys.length; i += 1) {
-        const key = keys[i];
+      for (const key in val) {
+        if (!Object.hasOwn(val, key)) continue;
         const propVal = val[key];
         if (propVal === undefined) {
           if (allowUndefinedObjectProp) continue;
@@ -255,11 +270,23 @@ function parseStrictUtcRfc3339(isoString, RealDate) {
   const minute = Number(match[5]);
   const second = Number(match[6]);
   // Reject out-of-range fields and leap seconds (:60), matching Rust parse_fixed_time.
+  // Use setUTCFullYear (not Date.UTC) so years 0000-0099 never shift to 1900-1999.
   if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return NaN;
-  const daysInMonth = new RealDate(RealDate.UTC(year, month, 0)).getUTCDate();
-  if (day < 1 || day > daysInMonth) return NaN;
   const millis = match[7] ? Number(match[7].slice(0, 3).padEnd(3, '0')) : 0;
-  const ms = RealDate.UTC(year, month - 1, day, hour, minute, second, millis);
+  const d = new RealDate(0);
+  d.setUTCFullYear(year, month - 1, day);
+  d.setUTCHours(hour, minute, second, millis);
+  if (
+    d.getUTCFullYear() !== year
+    || d.getUTCMonth() !== month - 1
+    || d.getUTCDate() !== day
+    || d.getUTCHours() !== hour
+    || d.getUTCMinutes() !== minute
+    || d.getUTCSeconds() !== second
+  ) {
+    return NaN;
+  }
+  const ms = d.getTime();
   return Number.isFinite(ms) ? ms : NaN;
 }
 
@@ -492,6 +519,7 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
   }
 
   const pinnedSources = new Map();
+  const pinnedLexicalUrls = new Map();
   if (hashEntries !== null) {
     const verifiedCanonical = new Set();
     for (const [relPath, expected] of hashEntries) {
@@ -518,7 +546,10 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
       const actual = createHash('sha256').update(bytes).digest('hex');
       if (actual !== expected.toLowerCase()) return { ok: false, pinnedSources: null };
       verifiedCanonical.add(realTarget);
-      pinnedSources.set(pathToFileURL(realTarget).href, bytes);
+      const canonUrl = pathToFileURL(realTarget).href;
+      pinnedSources.set(canonUrl, bytes);
+      pinnedLexicalUrls.set(pathToFileURL(lexical).href, canonUrl);
+      pinnedLexicalUrls.set(canonUrl, canonUrl);
     }
     // Fail closed if file_hashes was supplied (even empty `{}`) without verifying the exact
     // canonical entry module being imported.
@@ -527,17 +558,66 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
     }
   }
 
-  return { ok: true, pinnedSources };
+  return { ok: true, pinnedSources, pinnedLexicalUrls, realRoot };
 }
 
-function formatForPinnedUrl(cleanUrl, hintedFormat) {
+function nearestPackageType(filePath, realRoot) {
+  let cur = dirname(filePath);
+  for (let depth = 0; depth < 64; depth += 1) {
+    if (realRoot && !isContainedIn(realRoot, cur)) break;
+    const pkgPath = resolve(cur, 'package.json');
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      if (pkg && typeof pkg === 'object') {
+        if (pkg.type === 'module') return 'module';
+        if (pkg.type === 'commonjs') return 'commonjs';
+      }
+      break;
+    } catch {
+      // Walk parent directory until root.
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function detectJsFormatFromSource(sourceBytes) {
+  if (!sourceBytes) return 'module';
+  let src = Buffer.isBuffer(sourceBytes) ? sourceBytes.toString('utf8') : String(sourceBytes);
+  if (src.startsWith('#!')) {
+    const nl = src.indexOf('\n');
+    src = nl === -1 ? '' : src.slice(nl + 1);
+  }
+  try {
+    // Parse with Node's CJS wrapper without executing: valid CJS parses cleanly,
+    // whereas static import/export declarations throw SyntaxError.
+    new vm.Script(`(function(exports, require, module, __filename, __dirname) {\n${src}\n})`);
+    return 'commonjs';
+  } catch {
+    return 'module';
+  }
+}
+
+function formatForPinnedUrl(cleanUrl, hintedFormat, sourceBytes = null, realRoot = null) {
   if (SUPPORTED_MODULE_FORMATS.has(hintedFormat)) {
     return hintedFormat;
   }
+  if (cleanUrl.endsWith('.mjs')) return 'module';
   if (cleanUrl.endsWith('.cts')) return 'commonjs-typescript';
   if (cleanUrl.endsWith('.ts') || cleanUrl.endsWith('.mts')) return 'module-typescript';
   if (cleanUrl.endsWith('.cjs')) return 'commonjs';
   if (cleanUrl.endsWith('.json')) return 'json';
+  if (cleanUrl.endsWith('.js')) {
+    try {
+      const pkgType = nearestPackageType(fileURLToPath(cleanUrl), realRoot);
+      if (pkgType) return pkgType;
+    } catch {
+      // Fall through to syntax detection on verified bytes.
+    }
+    return detectJsFormatFromSource(sourceBytes);
+  }
   return 'module';
 }
 
@@ -574,12 +654,24 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName) {
   ].join('\n') + '\n';
 }
 
-function installModuleHooks(pinnedSources, substitutions, bridgeKeyName) {
-  const needsHooks = (pinnedSources && pinnedSources.size > 0) || (substitutions && substitutions.size > 0);
+function installModuleHooks(
+  pinnedSources,
+  pinnedLexicalUrls,
+  realRoot,
+  substitutions,
+  bridgeKeyName,
+  onHashMismatch,
+) {
+  const hasPins = Boolean(pinnedSources && pinnedSources.size > 0);
+  const needsHooks = hasPins || Boolean(substitutions && substitutions.size > 0);
   if (!needsHooks) return { ok: true, hook: null };
   if (typeof nodeModule.registerHooks !== 'function') {
     return { ok: false, hook: null };
   }
+  const failHash = () => {
+    if (typeof onHashMismatch === 'function') onHashMismatch();
+    throw new ProtocolError('door-hash-mismatch');
+  };
   const subPrefix = 'pdd-sub:///';
   const hook = nodeModule.registerHooks({
     resolve(specifier, context, nextResolve) {
@@ -589,6 +681,42 @@ function installModuleHooks(pinnedSources, substitutions, bridgeKeyName) {
           format: 'module',
           shortCircuit: true,
         };
+      }
+      // When hash pinning is active, intercept relative/file specifiers lexically BEFORE
+      // Node follows a symlink that may have been swapped on disk after setup verification.
+      if (hasPins && pinnedLexicalUrls) {
+        let candidateUrl = null;
+        if (specifier.startsWith('file://')) {
+          candidateUrl = specifier.split(/[?#]/)[0];
+        } else if (
+          (specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('/'))
+          && context.parentURL?.startsWith('file://')
+        ) {
+          try {
+            candidateUrl = new URL(specifier, context.parentURL).href.split(/[?#]/)[0];
+          } catch {
+            candidateUrl = null;
+          }
+        }
+        if (candidateUrl && pinnedLexicalUrls.has(candidateUrl)) {
+          const canonUrl = pinnedLexicalUrls.get(candidateUrl);
+          // Verify the path was not swapped to a different symlink target after setup.
+          let liveCanon = null;
+          try {
+            liveCanon = pathToFileURL(realpathSync(fileURLToPath(candidateUrl))).href;
+          } catch {
+            // Deleted file still falls back to setup-verified bytes only if not swapped.
+            liveCanon = canonUrl;
+          }
+          if (liveCanon !== canonUrl) {
+            failHash();
+          }
+          return {
+            url: canonUrl,
+            format: formatForPinnedUrl(canonUrl, undefined, pinnedSources.get(canonUrl), realRoot),
+            shortCircuit: true,
+          };
+        }
       }
       return nextResolve(specifier, context);
     },
@@ -604,22 +732,29 @@ function installModuleHooks(pinnedSources, substitutions, bridgeKeyName) {
           };
         }
       }
-      if (pinnedSources && pinnedSources.size > 0) {
+      if (hasPins && url.startsWith('file://')) {
         let lookupUrl = url.split(/[?#]/)[0];
-        if (!pinnedSources.has(lookupUrl) && lookupUrl.startsWith('file://')) {
+        if (!pinnedSources.has(lookupUrl)) {
           try {
-            lookupUrl = pathToFileURL(realpathSync(fileURLToPath(lookupUrl))).href;
+            const realTarget = realpathSync(fileURLToPath(lookupUrl));
+            if (realRoot && isContainedIn(realRoot, realTarget)) {
+              lookupUrl = pathToFileURL(realTarget).href;
+            }
           } catch {
-            // fall through to nextLoad
+            // fall through to fail-closed check below
           }
         }
         if (pinnedSources.has(lookupUrl)) {
+          const bytes = pinnedSources.get(lookupUrl);
           return {
-            format: formatForPinnedUrl(lookupUrl, context.format),
-            source: pinnedSources.get(lookupUrl),
+            format: formatForPinnedUrl(lookupUrl, context.format, bytes, realRoot),
+            source: bytes,
             shortCircuit: true,
           };
         }
+        // Fail closed: when file_hashes pinning is active, never load an unpinned file: module
+        // (prevents symlink-swap escapes or unverified transitive disk reads).
+        failHash();
       }
       return nextLoad(url, context);
     },
@@ -627,11 +762,87 @@ function installModuleHooks(pinnedSources, substitutions, bridgeKeyName) {
   return { ok: true, hook };
 }
 
+function validateEnvelopeJson(line) {
+  // Reject duplicate top-level envelope keys and non-canonical/fractional/unsafe `id` tokens
+  // before JSON.parse collapses duplicates or rounds large integers.
+  let i = 0;
+  const len = line.length;
+  const skipWs = () => {
+    while (i < len && (line[i] === ' ' || line[i] === '\t' || line[i] === '\r' || line[i] === '\n')) i += 1;
+  };
+  const readString = () => {
+    requireFrame(line[i] === '"');
+    const start = i;
+    i += 1;
+    while (i < len) {
+      const ch = line[i];
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '"') { i += 1; return JSON.parse(line.slice(start, i)); }
+      i += 1;
+    }
+    throw new ProtocolError('door-invalid-frame');
+  };
+  const skipValue = () => {
+    skipWs();
+    requireFrame(i < len);
+    const ch = line[i];
+    if (ch === '"') { readString(); return; }
+    if (ch === '{' || ch === '[') {
+      let depth = 0;
+      while (i < len) {
+        const c = line[i];
+        if (c === '"') { readString(); continue; }
+        if (c === '{' || c === '[') depth += 1;
+        else if (c === '}' || c === ']') {
+          depth -= 1;
+          i += 1;
+          if (depth === 0) return;
+          continue;
+        }
+        i += 1;
+      }
+      throw new ProtocolError('door-invalid-frame');
+    }
+    while (i < len && line[i] !== ',' && line[i] !== '}' && line[i] !== ']' && !/\s/.test(line[i])) {
+      i += 1;
+    }
+  };
+  skipWs();
+  if (i >= len || line[i] !== '{') return;
+  i += 1;
+  const seen = new Set();
+  skipWs();
+  if (i < len && line[i] === '}') return;
+  while (i < len) {
+    skipWs();
+    const key = readString();
+    requireFrame(!seen.has(key));
+    seen.add(key);
+    skipWs();
+    requireFrame(line[i] === ':');
+    i += 1;
+    skipWs();
+    if (key === 'id') {
+      const tokStart = i;
+      skipValue();
+      const rawTok = line.slice(tokStart, i).trim();
+      requireFrame(/^[1-9][0-9]{0,15}$/.test(rawTok) && Number.isSafeInteger(Number(rawTok)));
+    } else {
+      skipValue();
+    }
+    skipWs();
+    if (line[i] === ',') { i += 1; continue; }
+    if (line[i] === '}') return;
+    throw new ProtocolError('door-invalid-frame');
+  }
+}
+
 function parseFrameJson(line) {
+  validateEnvelopeJson(line);
   const parsed = JSON.parse(line);
   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
     if (Object.hasOwn(parsed, 'id')) {
-      requireFrame(Number.isSafeInteger(parsed.id));
+      requireFrame(Number.isSafeInteger(parsed.id) && parsed.id > 0);
     }
   }
   return parsed;
@@ -715,6 +926,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   let activeSetup = null;
   let declaredErrors = new Set();
   let moduleHook = null;
+  let hashViolation = false;
   let loadedModule = typeof moduleOrLoader === 'function' ? null : moduleOrLoader;
   const rawModulePath = options.rawModulePath ?? null;
   const canonicalModulePath = options.canonicalModulePath ?? null;
@@ -775,13 +987,32 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
           installFixedClock(setup.fixed_time);
         }
         activeSetup = setup;
-        const hookRes = installModuleHooks(verified.pinnedSources, substitutions, bridgeKeyName);
+        const hookRes = installModuleHooks(
+          verified.pinnedSources,
+          verified.pinnedLexicalUrls,
+          verified.realRoot,
+          substitutions,
+          bridgeKeyName,
+          () => { hashViolation = true; },
+        );
         if (!hookRes.ok) {
           await send({ v: version, error: { code: 'door-hash-mismatch' } });
           return;
         }
         moduleHook = hookRes.hook;
-        await ensureModule();
+        try {
+          await ensureModule();
+        } catch (err) {
+          if (hashViolation || (err instanceof ProtocolError && err.code === 'door-hash-mismatch')) {
+            await send({ v: version, error: { code: 'door-hash-mismatch' } });
+            return;
+          }
+          throw err;
+        }
+        if (hashViolation) {
+          await send({ v: version, error: { code: 'door-hash-mismatch' } });
+          return;
+        }
         await send({ v: version, setup_ok: true });
         continue;
       }
@@ -835,11 +1066,20 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
         ));
         reply = { result: result === undefined ? null : result };
       } catch (error) {
-        if (error instanceof ProtocolError) throw error;
-        reply = { error: sanitizeApplicationError(error, declaredErrors) };
+        if (hashViolation || (error instanceof ProtocolError && error.code === 'door-hash-mismatch')) {
+          hashViolation = true;
+        } else if (error instanceof ProtocolError) {
+          throw error;
+        } else {
+          reply = { error: sanitizeApplicationError(error, declaredErrors) };
+        }
       } finally {
         active = false;
         await tail;
+      }
+      if (hashViolation) {
+        await send({ id, error: { code: 'door-hash-mismatch', declared: false } });
+        return;
       }
       requireFrame(!broken);
       await send({ id, ...reply });

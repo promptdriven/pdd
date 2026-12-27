@@ -812,3 +812,163 @@ test('module substitutions replace prompt and database imports live and pinned T
     { id: 1, result: 750 },
   ]);
 });
+
+test('round-6: symlink-swap lazy import blocked, unpinned file blocked, pinned CJS .js, year 0042, huge Buffer preflight, and strict envelope validation', async t => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'pdd-door-r6-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'pdd-door-r6-out-'));
+  t.after(() => {
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  // 1. Symlink swap of pinned file before lazy dynamic import must fail closed with door-hash-mismatch
+  //    and NEVER execute attacker code (even if handler wraps import() in try/catch!).
+  const markerPath = join(outsideDir, 'pwned.txt');
+  const evilPath = join(outsideDir, 'evil.mjs');
+  writeFileSync(evilPath, `
+    import { writeFileSync } from 'node:fs';
+    writeFileSync(${JSON.stringify(markerPath)}, 'executed');
+    export const value = 'evil';
+  `);
+  const helperPath = join(rootDir, 'lazy_dep.mjs');
+  writeFileSync(helperPath, `export const value = 'safe';\n`);
+  const entryPath = join(rootDir, 'lazy_entry.mjs');
+  writeFileSync(entryPath, `
+    import { unlinkSync, symlinkSync } from 'node:fs';
+    export async function swapAndImport() {
+      unlinkSync(${JSON.stringify(helperPath)});
+      symlinkSync(${JSON.stringify(evilPath)}, ${JSON.stringify(helperPath)});
+      try {
+        const mod = await import('./lazy_dep.mjs');
+        return { loaded: mod.value };
+      } catch {
+        return { swallowed: true };
+      }
+    }
+  `);
+  const entryHash = createHash('sha256').update(readFileSync(entryPath)).digest('hex');
+  const helperHash = createHash('sha256').update(readFileSync(helperPath)).digest('hex');
+  const swapRes = spawnSync(process.execPath, [host, '--root', rootDir, entryPath], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: { file: 'lazy_entry.mjs', file_hashes: { 'lazy_entry.mjs': entryHash, 'lazy_dep.mjs': helperHash } } },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'lazy.prompt.md', op: 'swapAndImport', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(existsSync(markerPath), false, 'symlink-swapped evil module must NEVER execute');
+  const swapFrames = swapRes.stdout.trim().split('\n').filter(Boolean).map(x => JSON.parse(x));
+  assert.deepEqual(swapFrames, [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, error: { code: 'door-hash-mismatch', declared: false } },
+  ]);
+
+  // 2. Unpinned transitive/lazy file: module import while file_hashes is active must fail closed.
+  const unpinnedPath = join(rootDir, 'unpinned.mjs');
+  writeFileSync(unpinnedPath, `export const secret = 'nope';\n`);
+  const unpinnedEntry = join(rootDir, 'only_entry_pinned.mjs');
+  writeFileSync(unpinnedEntry, `
+    export async function loadUnpinned() {
+      const m = await import('./unpinned.mjs');
+      return m.secret;
+    }
+  `);
+  const unpinnedEntryHash = createHash('sha256').update(readFileSync(unpinnedEntry)).digest('hex');
+  const unpinnedRes = spawnSync(process.execPath, [host, '--root', rootDir, unpinnedEntry], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: { file: 'only_entry_pinned.mjs', file_hashes: { 'only_entry_pinned.mjs': unpinnedEntryHash } } },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'unpinned.prompt.md', op: 'loadUnpinned', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.deepEqual(unpinnedRes.stdout.trim().split('\n').filter(Boolean).map(x => JSON.parse(x)), [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, error: { code: 'door-hash-mismatch', declared: false } },
+  ]);
+
+  // 3. Pinned ambiguous .js CommonJS module (no package.json "type") executes as CommonJS.
+  const cjsDir = join(rootDir, 'cjs_pkg');
+  mkdirSync(cjsDir, { recursive: true });
+  const cjsPath = join(cjsDir, 'legacy.js');
+  writeFileSync(cjsPath, `
+    const path = require('node:path');
+    module.exports = {
+      joinName(input) { return path.posix.join(input.a, input.b); }
+    };
+  `);
+  const cjsHash = createHash('sha256').update(readFileSync(cjsPath)).digest('hex');
+  const cjsRes = spawnSync(process.execPath, [host, '--root', rootDir, cjsPath], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: { file: 'cjs_pkg/legacy.js', file_hashes: { 'cjs_pkg/legacy.js': cjsHash } } },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'legacy.prompt.md', op: 'joinName', input: { a: 'orders', b: '42' } } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(cjsRes.status, 0, cjsRes.stderr);
+  assert.deepEqual(cjsRes.stdout.trim().split('\n').map(x => JSON.parse(x)), [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, result: 'orders/42' },
+  ]);
+
+  // 4. Early calendar year 0042 stays 0042 (never shifts to 1942), huge 10 MiB Buffer and
+  //    spoofed Date.toJSON are preflight-bounded without OOM.
+  const miscPath = join(rootDir, 'misc.mjs');
+  writeFileSync(miscPath, `
+    export function earlyDate() { return new Date().toISOString(); }
+    export function hugeBuf() { return Buffer.alloc(10 * 1024 * 1024); }
+    export function spoofedDate() {
+      const d = new Date();
+      d.toJSON = () => 'x'.repeat(5_000_000);
+      return d;
+    }
+  `);
+  const earlyRes = spawnSync(process.execPath, [host, '--root', rootDir, miscPath], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: { fixed_time: '0042-01-01T00:00:00Z' } },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'misc.prompt.md', op: 'earlyDate', input: {} } },
+      { v: 'pdd.door.v2', id: 2, call: { prompt: 'misc.prompt.md', op: 'spoofedDate', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(earlyRes.status, 0, earlyRes.stderr);
+  assert.deepEqual(earlyRes.stdout.trim().split('\n').map(x => JSON.parse(x)), [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, result: '0042-01-01T00:00:00.000Z' },
+    { id: 2, result: '0042-01-01T00:00:00.000Z' },
+  ]);
+
+  const hugeBufRes = spawnSync(process.execPath, [host, '--root', rootDir, miscPath], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: {} },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'misc.prompt.md', op: 'hugeBuf', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.notEqual(hugeBufRes.status, 0, '10 MiB Buffer response must fail closed at serializer limit');
+  assert.match(hugeBufRes.stderr, /door-invalid-frame/);
+
+  // 5. Duplicate top-level keys and fractional/unsafe IDs rejected before JSON.parse.
+  for (const badLine of [
+    '{"v":"pdd.door.v2","id":1,"id":2,"call":{"op":"earlyDate","input":{}}}',
+    '{"v":"pdd.door.v2","id":1.0,"call":{"op":"earlyDate","input":{}}}',
+    '{"v":"pdd.door.v2","id":9007199254740993,"call":{"op":"earlyDate","input":{}}}',
+  ]) {
+    const badRes = spawnSync(process.execPath, [host, '--root', rootDir, miscPath], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      timeout: 5000,
+      input: JSON.stringify({ v: 'pdd.door.v2', setup: {} }) + '\n' + badLine + '\n',
+    });
+    assert.notEqual(badRes.status, 0, `expected rejection for ${badLine}`);
+    assert.match(badRes.stderr, /door-invalid-frame/);
+  }
+});

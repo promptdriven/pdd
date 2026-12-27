@@ -631,6 +631,21 @@ mod win_job {
     type Handle = *mut c_void;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub(super) const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+    #[repr(C)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -679,6 +694,11 @@ mod win_job {
         ) -> i32;
         fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
         fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> i32;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
+        fn Thread32First(h_snapshot: Handle, lpte: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(h_snapshot: Handle, lpte: *mut ThreadEntry32) -> i32;
+        fn OpenThread(dw_desired_access: u32, b_inherit_handle: i32, dw_thread_id: u32) -> Handle;
+        fn ResumeThread(h_thread: Handle) -> u32;
         fn CloseHandle(h_object: Handle) -> i32;
     }
 
@@ -719,6 +739,57 @@ mod win_job {
         }
     }
 
+    pub(super) fn resume_process_threads(pid: u32) -> io::Result<()> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entry = ThreadEntry32 {
+            dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+            cnt_usage: 0,
+            th32_thread_id: 0,
+            th32_owner_process_id: 0,
+            tp_base_pri: 0,
+            tp_delta_pri: 0,
+            dw_flags: 0,
+        };
+        let mut resumed = 0usize;
+        let mut first_err: Option<io::Error> = None;
+        let mut has_entry = unsafe { Thread32First(snap, &mut entry) } != 0;
+        while has_entry {
+            if entry.th32_owner_process_id == pid {
+                let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+                if th.is_null() {
+                    first_err.get_or_insert_with(io::Error::last_os_error);
+                } else {
+                    let prev = unsafe { ResumeThread(th) };
+                    unsafe {
+                        let _ = CloseHandle(th);
+                    }
+                    if prev == u32::MAX {
+                        first_err.get_or_insert_with(io::Error::last_os_error);
+                    } else {
+                        resumed += 1;
+                    }
+                }
+            }
+            entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
+            has_entry = unsafe { Thread32Next(snap, &mut entry) } != 0;
+        }
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+        if resumed == 0 {
+            return Err(first_err.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    "failed to resume suspended child thread",
+                )
+            }));
+        }
+        Ok(())
+    }
+
     impl Drop for WindowsJob {
         fn drop(&mut self) {
             unsafe {
@@ -751,20 +822,31 @@ impl Process {
                 });
             }
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Spawn suspended so the child cannot execute or spawn descendants before
+            // Job Object ownership is established.
+            cmd.creation_flags(win_job::CREATE_SUSPENDED);
+        }
         let mut child = cmd.spawn()?;
         #[cfg(windows)]
-        let job = match win_job::WindowsJob::create_and_assign(&child) {
-            Ok(job) => Some(job),
-            Err(err) => {
-                // If the process already exited cleanly before assignment, keep going; otherwise
-                // terminate the unmanaged child and fail closed.
-                if child.try_wait().ok().flatten().is_none() {
+        let job = {
+            let job = match win_job::WindowsJob::create_and_assign(&child) {
+                Ok(job) => job,
+                Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(err);
                 }
-                None
+            };
+            if let Err(err) = win_job::resume_process_threads(child.id()) {
+                job.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
             }
+            Some(job)
         };
         #[cfg(not(windows))]
         let _ = &mut child;

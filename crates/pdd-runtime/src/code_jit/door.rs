@@ -2,8 +2,8 @@
 
 use super::{
     door_sql::{
-        execute_sql, identifier, invalid_action, parse_fixed_time, DatabaseResource, DbGrants,
-        DbPool, SqlExecOptions, TableSnapshots,
+        execute_sql, identifier, invalid_action, parse_fixed_time, validate_database_configs,
+        DatabaseResource, DbGrants, DbPool, SqlExecOptions, TableSnapshots,
     },
     executor::{error, Executor, Wire},
 };
@@ -144,6 +144,14 @@ pub struct Check {
     pub invoked: Vec<Target>,
     pub actions: Vec<String>,
     pub transaction: &'static str,
+    pub setup_sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<String>,
+    pub recorded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<ExecutionRecording>,
 }
@@ -152,10 +160,11 @@ pub struct Check {
 pub struct CaseReport {
     pub steps: Vec<Check>,
     pub transaction: &'static str,
+    pub persistent_process: bool,
 }
 
 pub struct DoorPool {
-    dbs: DbPool,
+    dbs: Option<DbPool>,
     seed: String,
     config: DoorConfig,
     fixed_time: Option<String>,
@@ -271,18 +280,25 @@ impl DoorPool {
                 }
             }
         }
-        let fixed_dt = match effective_fixed_time.as_deref() {
-            Some(raw) => Some(parse_fixed_time(raw)?),
-            None => None,
-        };
+        validate_database_configs(&config.databases)?;
         let timeout = config.timeout.unwrap_or(Duration::from_secs(5));
-        let dbs = DbPool::open(
-            &config.databases,
-            seed,
-            fixed_dt,
-            effective_fixed_time.as_deref(),
-            timeout,
-        )?;
+        // When fixed_time is already known (or no custom DB/seed needs deferred clock binding),
+        // open databases eagerly; otherwise defer seeding until bind_with_setup or first run
+        // so a setup-only fixed_time binds the SQLite clock BEFORE seed SQL executes.
+        let dbs = if let Some(raw) = effective_fixed_time.as_deref() {
+            let dt = parse_fixed_time(raw)?;
+            Some(DbPool::open(
+                &config.databases,
+                seed,
+                Some(dt),
+                Some(raw),
+                timeout,
+            )?)
+        } else if config.databases.is_empty() && seed.is_empty() {
+            Some(DbPool::open(&config.databases, seed, None, None, timeout)?)
+        } else {
+            None
+        };
         Ok(Self {
             dbs,
             seed: seed.to_owned(),
@@ -298,6 +314,24 @@ impl DoorPool {
 
     fn timeout(&self) -> Duration {
         self.config.timeout.unwrap_or(Duration::from_secs(5))
+    }
+
+    fn ensure_dbs(&mut self) -> io::Result<&mut DbPool> {
+        if self.dbs.is_none() {
+            let dt = match self.fixed_time.as_deref() {
+                Some(raw) => Some(parse_fixed_time(raw)?),
+                None => None,
+            };
+            let opened = DbPool::open(
+                &self.config.databases,
+                &self.seed,
+                dt,
+                self.fixed_time.as_deref(),
+                self.timeout(),
+            )?;
+            self.dbs = Some(opened);
+        }
+        Ok(self.dbs.as_mut().expect("dbs initialized"))
     }
 
     fn record_enabled(&self) -> bool {
@@ -349,7 +383,7 @@ impl DoorPool {
         };
         let wire = Wire::with_timeout(executor, "door", self.timeout())?;
         if let Some((ts, new_dbs)) = staged_clock {
-            self.dbs = new_dbs;
+            self.dbs = Some(new_dbs);
             self.fixed_time = Some(ts);
         }
         self.setups.insert(name.clone(), setup);
@@ -371,12 +405,16 @@ impl DoorPool {
     }
 
     pub fn run(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
-        self.dbs.ensure_healthy()?;
+        self.ensure_dbs()?.ensure_healthy()?;
         self.has_executed = true;
         let record_enabled = self.record_enabled();
         let mut recording_bytes = 0usize;
         let before_tables = if record_enabled {
-            let bt = self.dbs.snapshot_tables()?;
+            let bt = self
+                .dbs
+                .as_ref()
+                .expect("dbs initialized")
+                .snapshot_tables()?;
             let bt_bytes = estimate_snapshots_bytes(&bt, MAX_TURN_RECORDING_BYTES)
                 .ok_or_else(|| error("door-result-limit"))?;
             recording_bytes = recording_bytes.saturating_add(bt_bytes);
@@ -384,7 +422,10 @@ impl DoorPool {
         } else {
             None
         };
-        self.dbs.savepoint_begin("pdd_turn")?;
+        self.dbs
+            .as_mut()
+            .expect("dbs initialized")
+            .savepoint_begin("pdd_turn")?;
         let mut staged = self.state.clone();
         let recording = before_tables.map(|bt| ExecutionRecording {
             before_tables: bt,
@@ -392,7 +433,7 @@ impl DoorPool {
         });
         let outcome = {
             let mut turn = Turn {
-                dbs: &mut self.dbs,
+                dbs: self.dbs.as_mut().expect("dbs initialized"),
                 config: &self.config,
                 fixed_time: self.fixed_time.as_deref(),
                 record_enabled,
@@ -419,33 +460,34 @@ impl DoorPool {
         };
 
         let (result, failed, mut report, mut recording, mut recording_bytes) = outcome;
+        let dbs = self.dbs.as_mut().expect("dbs initialized");
         let value = match result {
             Ok(Ok(val)) => val,
             Ok(Err(door_err)) => {
-                let _ = self.dbs.savepoint_rollback("pdd_turn");
+                let _ = dbs.savepoint_rollback("pdd_turn");
                 return Err(error(&door_err.code));
             }
             Err(err) => {
-                let _ = self.dbs.savepoint_rollback("pdd_turn");
+                let _ = dbs.savepoint_rollback("pdd_turn");
                 return Err(err);
             }
         };
         if let Some(code) = failed {
-            let _ = self.dbs.savepoint_rollback("pdd_turn");
+            let _ = dbs.savepoint_rollback("pdd_turn");
             return Err(error(&code));
         }
 
         if let Some(rec) = recording.as_mut() {
-            let after_tables = match self.dbs.snapshot_tables() {
+            let after_tables = match dbs.snapshot_tables() {
                 Ok(tables) => tables,
                 Err(err) => {
-                    let _ = self.dbs.savepoint_rollback("pdd_turn");
+                    let _ = dbs.savepoint_rollback("pdd_turn");
                     return Err(err);
                 }
             };
             let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(recording_bytes);
             let Some(after_bytes) = estimate_snapshots_bytes(&after_tables, rem) else {
-                let _ = self.dbs.savepoint_rollback("pdd_turn");
+                let _ = dbs.savepoint_rollback("pdd_turn");
                 return Err(error("door-result-limit"));
             };
             recording_bytes = recording_bytes.saturating_add(after_bytes);
@@ -453,13 +495,15 @@ impl DoorPool {
             rec.after_tables = after_tables;
         }
         report.result = value;
+        report.clock = self.fixed_time.clone();
+        report.recorded = record_enabled;
         report.recording = recording;
 
         if comparison_only {
-            self.dbs.savepoint_rollback("pdd_turn")?;
+            dbs.savepoint_rollback("pdd_turn")?;
             report.transaction = "rollback";
         } else {
-            self.dbs.savepoint_release("pdd_turn")?;
+            dbs.savepoint_release("pdd_turn")?;
             self.state = staged;
             report.transaction = "retain";
         }
@@ -481,47 +525,59 @@ impl DoorPool {
         steps: Vec<Call>,
         comparison_only: bool,
     ) -> io::Result<CaseReport> {
-        self.dbs.ensure_healthy()?;
+        self.ensure_dbs()?.ensure_healthy()?;
         self.has_executed = true;
         let initial_state = self.state.clone();
-        self.dbs.savepoint_begin("pdd_case")?;
+        self.dbs
+            .as_mut()
+            .expect("dbs initialized")
+            .savepoint_begin("pdd_case")?;
         let mut reports = Vec::with_capacity(steps.len());
-        let mut case_recording_bytes = 0usize;
+        let mut case_report_bytes = 0usize;
         for step in steps {
             match self.run(step, false) {
                 Ok(check) => {
-                    if let Some(rec) = &check.recording {
-                        let rem = MAX_CASE_RECORDING_BYTES.saturating_sub(case_recording_bytes);
-                        let Some(step_bytes) = estimate_recording_bytes(rec, rem) else {
-                            let _ = self.dbs.savepoint_rollback("pdd_case");
-                            self.state = initial_state;
-                            return Err(error("door-result-limit"));
-                        };
-                        case_recording_bytes = case_recording_bytes.saturating_add(step_bytes);
-                    }
+                    let rem = MAX_CASE_RECORDING_BYTES.saturating_sub(case_report_bytes);
+                    let Some(step_bytes) = estimate_check_bytes(&check, rem) else {
+                        let _ = self
+                            .dbs
+                            .as_mut()
+                            .expect("dbs initialized")
+                            .savepoint_rollback("pdd_case");
+                        self.state = initial_state;
+                        return Err(error("door-result-limit"));
+                    };
+                    case_report_bytes = case_report_bytes.saturating_add(step_bytes);
                     reports.push(check);
                 }
                 Err(err) => {
-                    let _ = self.dbs.savepoint_rollback("pdd_case");
+                    let _ = self
+                        .dbs
+                        .as_mut()
+                        .expect("dbs initialized")
+                        .savepoint_rollback("pdd_case");
                     self.state = initial_state;
                     return Err(err);
                 }
             }
         }
+        let dbs = self.dbs.as_mut().expect("dbs initialized");
         let transaction = if comparison_only {
             self.state = initial_state;
-            self.dbs.savepoint_rollback("pdd_case")?;
+            dbs.savepoint_rollback("pdd_case")?;
             "rollback"
         } else {
-            if let Err(err) = self.dbs.savepoint_release("pdd_case") {
+            if let Err(err) = dbs.savepoint_release("pdd_case") {
                 self.state = initial_state;
                 return Err(err);
             }
             "retain"
         };
+        let persistent_process = reports.len() >= 2;
         Ok(CaseReport {
             steps: reports,
             transaction,
+            persistent_process,
         })
     }
 }
@@ -555,7 +611,7 @@ impl Turn<'_> {
         self.recording_bytes = next;
         Ok(())
     }
-    fn ensure_setup(&self, door_name: &str, wire: &mut Wire) -> io::Result<()> {
+    fn ensure_setup(&mut self, door_name: &str, wire: &mut Wire) -> io::Result<()> {
         if wire.is_setup_done() {
             return Ok(());
         }
@@ -590,6 +646,7 @@ impl Turn<'_> {
         let ack = wire.read_until(deadline)?;
         validate_setup_ack(&ack)?;
         wire.mark_setup_done();
+        self.report.setup_sent = true;
         Ok(())
     }
 
@@ -724,6 +781,7 @@ impl Turn<'_> {
                         }
                         deadline = Instant::now() + wire.timeout();
                         if door_err.declared {
+                            self.report.declared_error = Some(door_err.code.clone());
                             wire.send_until(json!({"id": id, "error": door_err}), deadline)?;
                         } else {
                             self.failed = Some(door_err.code.clone());
@@ -913,6 +971,7 @@ impl Turn<'_> {
                         },
                     )?
                 };
+                self.report.resource = Some(resource.to_owned());
                 if exec.did_write {
                     self.dbs.mark_dirty(resource);
                 }
@@ -970,6 +1029,7 @@ impl Turn<'_> {
                         },
                     )?
                 };
+                self.report.resource = Some(resource.to_owned());
                 if exec.did_write {
                     self.dbs.mark_dirty(resource);
                 }
@@ -1008,6 +1068,25 @@ impl Turn<'_> {
     }
 }
 
+fn json_escaped_str_bytes(s: &str, max_remaining: usize) -> Option<usize> {
+    let mut used = 2usize; // surrounding quotes
+    if used > max_remaining {
+        return None;
+    }
+    for &b in s.as_bytes() {
+        let add = match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6, // \u00XX
+            _ => 1,
+        };
+        used = used.checked_add(add)?;
+        if used > max_remaining {
+            return None;
+        }
+    }
+    Some(used)
+}
+
 fn bounded_json_bytes(val: &Value, max_remaining: usize) -> Option<usize> {
     fn walk(val: &Value, rem: &mut usize) -> Option<()> {
         let charge = |n: usize, rem: &mut usize| -> Option<()> {
@@ -1022,7 +1101,11 @@ fn bounded_json_bytes(val: &Value, max_remaining: usize) -> Option<usize> {
             Value::Null => charge(4, rem),
             Value::Bool(b) => charge(if *b { 4 } else { 5 }, rem),
             Value::Number(_) => charge(24, rem),
-            Value::String(s) => charge(s.len().saturating_add(2), rem),
+            Value::String(s) => {
+                let n = json_escaped_str_bytes(s, *rem)?;
+                *rem -= n;
+                Some(())
+            }
             Value::Array(items) => {
                 charge(2, rem)?;
                 for item in items {
@@ -1034,7 +1117,9 @@ fn bounded_json_bytes(val: &Value, max_remaining: usize) -> Option<usize> {
             Value::Object(map) => {
                 charge(2, rem)?;
                 for (k, v) in map {
-                    charge(k.len().saturating_add(4), rem)?;
+                    let kn = json_escaped_str_bytes(k, *rem)?;
+                    *rem -= kn;
+                    charge(2, rem)?; // : and ,
                     walk(v, rem)?;
                 }
                 Some(())
@@ -1052,12 +1137,14 @@ fn estimate_snapshots_bytes(snaps: &TableSnapshots, max_remaining: usize) -> Opt
         return None;
     }
     for (res, tables) in snaps {
-        used = used.checked_add(res.len().saturating_add(6))?;
+        let rbytes = json_escaped_str_bytes(res, max_remaining.saturating_sub(used))?;
+        used = used.checked_add(rbytes.saturating_add(4))?;
         if used > max_remaining {
             return None;
         }
         for (table, rows) in tables {
-            used = used.checked_add(table.len().saturating_add(6))?;
+            let tbytes = json_escaped_str_bytes(table, max_remaining.saturating_sub(used))?;
+            used = used.checked_add(tbytes.saturating_add(4))?;
             if used > max_remaining {
                 return None;
             }
@@ -1081,23 +1168,30 @@ fn estimate_recorded_call_bytes(
     err: Option<&DoorError>,
     max_remaining: usize,
 ) -> Option<usize> {
-    let mut used = prompt.len().saturating_add(op.len()).saturating_add(64);
+    let mut used = 64usize;
     if used > max_remaining {
         return None;
     }
+    used = used.checked_add(json_escaped_str_bytes(prompt, max_remaining - used)?)?;
+    used = used.checked_add(json_escaped_str_bytes(
+        op,
+        max_remaining.saturating_sub(used),
+    )?)?;
     used = used.checked_add(bounded_json_bytes(input, max_remaining - used)?)?;
     if let Some(out) = output {
         used = used.checked_add(bounded_json_bytes(out, max_remaining.saturating_sub(used))?)?;
     }
     if let Some(e) = err {
-        let meta = e
-            .code
-            .len()
-            .saturating_add(e.message.as_ref().map_or(0, String::len))
-            .saturating_add(32);
-        used = used.checked_add(meta)?;
+        used = used.checked_add(32)?;
         if used > max_remaining {
             return None;
+        }
+        used = used.checked_add(json_escaped_str_bytes(&e.code, max_remaining - used)?)?;
+        if let Some(msg) = &e.message {
+            used = used.checked_add(json_escaped_str_bytes(
+                msg,
+                max_remaining.saturating_sub(used),
+            )?)?;
         }
         if let Some(details) = &e.details {
             used = used.checked_add(bounded_json_bytes(
@@ -1118,15 +1212,25 @@ fn estimate_recorded_db_call_bytes(
     rows: &[Value],
     max_remaining: usize,
 ) -> Option<usize> {
-    let mut used = resource
-        .len()
-        .saturating_add(action.len())
-        .saturating_add(statement.map_or(0, str::len))
-        .saturating_add(sql.len())
-        .saturating_add(96);
+    let mut used = 96usize;
     if used > max_remaining {
         return None;
     }
+    used = used.checked_add(json_escaped_str_bytes(resource, max_remaining - used)?)?;
+    used = used.checked_add(json_escaped_str_bytes(
+        action,
+        max_remaining.saturating_sub(used),
+    )?)?;
+    if let Some(st) = statement {
+        used = used.checked_add(json_escaped_str_bytes(
+            st,
+            max_remaining.saturating_sub(used),
+        )?)?;
+    }
+    used = used.checked_add(json_escaped_str_bytes(
+        sql,
+        max_remaining.saturating_sub(used),
+    )?)?;
     used = used.checked_add(bounded_json_bytes(params, max_remaining - used)?)?;
     for row in rows {
         let rb = bounded_json_bytes(row, max_remaining.saturating_sub(used))?;
@@ -1134,6 +1238,58 @@ fn estimate_recorded_db_call_bytes(
         if used > max_remaining {
             return None;
         }
+    }
+    (used <= max_remaining).then_some(used)
+}
+
+fn estimate_check_bytes(check: &Check, max_remaining: usize) -> Option<usize> {
+    let mut used = 128usize;
+    if used > max_remaining {
+        return None;
+    }
+    used = used.checked_add(bounded_json_bytes(&check.result, max_remaining - used)?)?;
+    for (p, op) in &check.invoked {
+        used = used.checked_add(json_escaped_str_bytes(
+            p,
+            max_remaining.saturating_sub(used),
+        )?)?;
+        used = used.checked_add(json_escaped_str_bytes(
+            op,
+            max_remaining.saturating_sub(used),
+        )?)?;
+        used = used.checked_add(4)?;
+        if used > max_remaining {
+            return None;
+        }
+    }
+    for a in &check.actions {
+        used = used.checked_add(json_escaped_str_bytes(
+            a,
+            max_remaining.saturating_sub(used),
+        )?)?;
+        used = used.checked_add(1)?;
+        if used > max_remaining {
+            return None;
+        }
+    }
+    for opt in [
+        check.clock.as_deref(),
+        check.resource.as_deref(),
+        check.declared_error.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        used = used.checked_add(json_escaped_str_bytes(
+            opt,
+            max_remaining.saturating_sub(used),
+        )?)?;
+    }
+    if let Some(rec) = &check.recording {
+        used = used.checked_add(estimate_recording_bytes(
+            rec,
+            max_remaining.saturating_sub(used),
+        )?)?;
     }
     (used <= max_remaining).then_some(used)
 }
@@ -1228,6 +1384,9 @@ fn parse_door_error(failure: &Value, route: &DoorRoute) -> io::Result<DoorError>
         }
     };
     let details = obj.get("details").cloned();
+    if code == "door-hash-mismatch" {
+        return Err(error("door-hash-mismatch"));
+    }
     if route.errors.contains(code) {
         Ok(DoorError {
             code: code.to_owned(),
