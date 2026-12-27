@@ -577,26 +577,33 @@ fn strict_parity_reuses_the_same_answers_on_explicit_retry() {
     let pin = unit.capture(ws.root()).unwrap();
     let calc = Calculator::default();
     let options = explicit();
-    let answers = ws.state_dir().join("cache");
+    let answers = ws.state_dir().join("answers").join(ws.id());
     // Simulate a server-side reference answer mismatch on unchanged workspace inputs,
-    // then clear the mock override to prove explicit retry reuses the saved answer cache.
+    // then clear the mock override to prove explicit retry (even with different model/effort/fresh)
+    // reuses the saved Prompt-Space-keyed answer cache (P1-4).
     *calc.reference_override.lock().unwrap() = Some("9".into());
     assert_eq!(
         promote(&ws, &pin, &options, &calc).unwrap_err().to_string(),
         "parity"
     );
     assert!(!ws.root().join(TARGET).exists());
-    let entry = fs::read_dir(answers)
+    let entry = fs::read_dir(&answers)
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .path()
-        .join("answers/answer");
+        .join("answer");
     assert_eq!(fs::read_to_string(&entry).unwrap(), "9");
     *calc.reference_override.lock().unwrap() = None;
+    let mut alt_options = explicit();
+    alt_options.model = Some("alt-model".into());
+    alt_options.effort = Some("low".into());
+    alt_options.fresh = true;
     assert_eq!(
-        promote(&ws, &pin, &options, &calc).unwrap_err().to_string(),
+        promote(&ws, &pin, &alt_options, &calc)
+            .unwrap_err()
+            .to_string(),
         "parity"
     );
     assert_eq!(calc.suites.load(Ordering::SeqCst), 2);
@@ -3266,4 +3273,38 @@ fn verify_local_propagates_package_approval_and_allows_empty_dist_build_outputs(
             .to_string(),
         "start command cannot install packages"
     );
+}
+
+#[test]
+fn newly_declared_top_level_build_json_edited_during_generation_triggers_conflict() {
+    // P1-5: An existing ordinary JSON file under top-level `build/` (excluded from default
+    // `jit_is_workspace_input`) that generation newly declares as an input MUST be snapshotted
+    // before generation so concurrent edits trigger `conflict` instead of becoming the baseline.
+    let (_tmp, ws, unit) = project();
+    fs::create_dir_all(ws.root().join("build")).unwrap();
+    let rates = ws.root().join("build/rates.json");
+    fs::write(&rates, r#"{"rate":1}"#).unwrap();
+
+    // Concurrent edit to `build/rates.json` during generation MUST fail closed with `conflict`.
+    let calc_conflict = Calculator {
+        extra_input: Some("build/rates.json"),
+        edit: Some(rates.clone()),
+        ..Default::default()
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc_conflict)
+            .unwrap_err()
+            .to_string(),
+        "conflict"
+    );
+
+    // Without a concurrent edit, newly declaring existing `build/rates.json` succeeds cleanly.
+    let calc_ok = Calculator {
+        extra_input: Some("build/rates.json"),
+        ..Default::default()
+    };
+    let pin2 = unit.capture(ws.root()).unwrap();
+    let res = promote(&ws, &pin2, &explicit(), &calc_ok).unwrap();
+    assert_eq!(res.action, "review");
 }

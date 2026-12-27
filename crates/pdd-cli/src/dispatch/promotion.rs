@@ -2,9 +2,12 @@
 
 use super::{find_local_project_root, RunCliOptions};
 use crate::parser::{OptionValue, ParsedPlan};
-use pdd_core::{code_jit::*, discovery::discover_project};
+use pdd_core::{
+    code_jit::*,
+    discovery::{discover_project, DiscoveredProject},
+};
 use pdd_runtime::code_jit::{
-    builder::{build_trust, promote, verify_local_with_options},
+    builder::{build_trust, effective_revision, promote, verify_local_with_options},
     frequency::{advisory_for_workspace, consumer, status, Options},
     language::{detect_project_languages, verification_toolchain_fingerprint},
     patch_store::{accept_pending_patch, patch_dir, pending_review_id},
@@ -13,6 +16,7 @@ use pdd_runtime::code_jit::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::Path,
     process::{Command, Stdio},
@@ -89,10 +93,103 @@ fn open_workspace_for_root(root: &Path) -> io::Result<(serde_json::Map<String, V
     Ok((target_map, ws))
 }
 
+fn build_owner_pin(
+    root: &Path,
+    found: &DiscoveredProject,
+    ws: &Workspace,
+    target: &Value,
+    owner: &str,
+    pdd_bin: Option<&Path>,
+) -> io::Result<Snapshot> {
+    let mut inputs: Vec<String> = target["inputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(String::from))
+        .collect();
+    inputs.extend(ws.recorded_inputs(owner)?);
+    // P1-9: Bind real compiler/interpreter & verification engine identity into Unit.toolchain.
+    let langs = detect_project_languages(root, Some(owner), &[])?;
+    let toolchain_fp = verification_toolchain_fingerprint(root, &langs, None, pdd_bin);
+    let unit = Unit::discover(found, owner, inputs, toolchain_fp);
+    unit.capture(root).map_err(|d| io::Error::other(d.reason))
+}
+
+fn parse_bg_owners_env(raw: &str) -> Option<BTreeMap<String, Option<String>>> {
+    if let Ok(pinned) = serde_json::from_str::<BTreeMap<String, String>>(raw) {
+        return Some(pinned.into_iter().map(|(k, v)| (k, Some(v))).collect());
+    }
+    serde_json::from_str::<Vec<String>>(raw)
+        .ok()
+        .map(|list| list.into_iter().map(|k| (k, None)).collect())
+}
+
+/// Validate a warm Ready local receipt without spawning `git ls-files` or reading unrelated
+/// workspace source files (P1-6). Succeeds ONLY when the stored receipt is workspace-scoped,
+/// approved, passes `ContextFastManifest` validation across the entire workspace (proving zero
+/// files were added, deleted, or modified), matches the active toolchain & verifier version,
+/// and `base_pin.current(root)` confirms every unit file is intact on disk.
+fn try_warm_ready_reuse(
+    root: &Path,
+    ws: &Workspace,
+    target: &Value,
+    owner: &str,
+    pdd_bin: Option<&Path>,
+) -> io::Result<bool> {
+    if target.is_null() || interpret_only(target) || target["unowned"] == true {
+        return Ok(false);
+    }
+    let Some(base_pin) = ws.recorded_baseline(owner)? else {
+        return Ok(false);
+    };
+    if !base_pin.unit().has_owner()
+        || base_pin.unit().owner() != owner
+        || base_pin.unit().verifier() != env!("CARGO_PKG_VERSION")
+    {
+        return Ok(false);
+    }
+    let excluded_by_prompt = fs::read_to_string(root.join(owner))
+        .map(|text| {
+            text.lines().any(|line| {
+                matches!(
+                    line.trim(),
+                    "interpret-only" | "jit: interpret-only" | "<!-- interpret-only -->"
+                )
+            })
+        })
+        .unwrap_or(true);
+    if excluded_by_prompt {
+        return Ok(false);
+    }
+    let langs = detect_project_languages(root, Some(owner), &[])?;
+    let toolchain_fp = verification_toolchain_fingerprint(root, &langs, None, pdd_bin);
+    if base_pin.unit().toolchain() != toolchain_fp {
+        return Ok(false);
+    }
+    if !base_pin.current(root) {
+        return Ok(false);
+    }
+    let trust = build_trust(ws, owner, &base_pin)?;
+    let valid_receipt = (trust.route == Route::Local)
+        .then_some(trust.receipt.as_ref())
+        .flatten();
+    if valid_receipt.is_none() {
+        return Ok(false);
+    }
+    let decision = classify_code_unit_freshness(
+        trust.receipt.as_ref().map(Receipt::baseline),
+        Ok(&base_pin),
+        valid_receipt,
+        Policy {
+            new_prompt: false,
+            ..Default::default()
+        },
+    );
+    Ok(decision.state == State::Ready)
+}
+
 fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>> {
     let root = find_local_project_root(opts.cwd).ok_or_else(|| io::Error::other("no project"))?;
-    let found =
-        discover_project(&root, true).map_err(|e| io::Error::other(e.message().to_owned()))?;
     let config = if root.join("pdd.json").exists() {
         serde_json::from_slice::<Value>(&fs::read(root.join("pdd.json"))?)?
     } else {
@@ -106,7 +203,7 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             .map(String::from)
     };
     let run_id = opts.env.get("PDD_JIT_RUN_ID").cloned();
-    let mut options = Options {
+    let options = Options {
         explicit: run_id.is_none(),
         packages_approved: run_id.is_none()
             && opts
@@ -135,27 +232,67 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
     // P0-5: Capture and approve the initial workspace command/configuration fingerprint ONCE
     // before iterating selected owners. If `pdd.json` or bindings drift mid-invocation during
     // a multi-prompt compile, abort cleanly instead of silently approving new commands.
-    let (_, initial_ws) = open_workspace_for_root(&root)?;
+    let (initial_targets, initial_ws) = open_workspace_for_root(&root)?;
     let initial_commands = initial_ws.commands_fingerprint().to_owned();
     if plan.command_id != "jit.apply" && plan.options.contains_key("--trust-workspace") {
         initial_ws.approve()?;
     }
 
+    let bg_owners_filter: Option<BTreeMap<String, Option<String>>> = opts
+        .env
+        .get("PDD_JIT_BG_OWNERS")
+        .and_then(|raw| parse_bg_owners_env(raw));
+
+    // P1-6: Warm Ready fast path for explicit prompt targets — validates the stored workspace-
+    // scoped receipt via `ContextFastManifest` (O(stat)) BEFORE running `discover_project`
+    // (`git ls-files` + reading source headers) or `advisory_for_workspace` (full content hash),
+    // meeting the < 5 ms warm CLI reuse budget even on large multi-file repositories.
+    if plan.command_id == "jit.compile" && !options.fresh {
+        let fast_candidates: Vec<String> = if let Some(ref bg) = bg_owners_filter {
+            bg.keys()
+                .filter(|p| p.ends_with(".prompt.md"))
+                .cloned()
+                .collect()
+        } else if !plan.operands.is_empty()
+            && plan.operands.iter().all(|p| p.ends_with(".prompt.md"))
+        {
+            plan.operands.clone()
+        } else {
+            vec![]
+        };
+        if !fast_candidates.is_empty() {
+            let mut fast_results = Vec::with_capacity(fast_candidates.len());
+            let mut all_ready = true;
+            for owner in &fast_candidates {
+                let target = initial_targets.get(owner).unwrap_or(&Value::Null);
+                if try_warm_ready_reuse(&root, &initial_ws, target, owner, Some(&adapter.pdd))? {
+                    fast_results.push(json!({
+                        "owner": owner,
+                        "result": pdd_runtime::code_jit::patch_store::ResultInfo::reuse(),
+                    }));
+                } else {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if all_ready {
+                return Ok(fast_results);
+            }
+        }
+    }
+
+    let found =
+        discover_project(&root, true).map_err(|e| io::Error::other(e.message().to_owned()))?;
     let mut results = vec![];
     let mut deferred_reason: Option<String> = None;
     let is_consumer_bookkeeping = opts.env.contains_key("PDD_JIT_CONSUMER_BOOKKEEPING");
-    let bg_owners_filter: Option<std::collections::BTreeSet<String>> = opts
-        .env
-        .get("PDD_JIT_BG_OWNERS")
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
-        .map(|list| list.into_iter().collect());
     let mut selected_owners: Vec<String> = found
         .visible()
         .iter()
         .filter(|p| {
             p.ends_with(".prompt.md")
                 && if let Some(ref bg) = bg_owners_filter {
-                    bg.contains(*p)
+                    bg.contains_key(*p)
                 } else {
                     plan.operands.is_empty() || plan.operands.contains(p)
                 }
@@ -209,106 +346,171 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             )?)?);
             continue;
         }
-        let mut inputs: Vec<String> = target["inputs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p.as_str().map(String::from))
-            .collect();
-        inputs.extend(ws.recorded_inputs(owner)?);
-        // P1-9: Bind real compiler/interpreter & verification engine identity into Unit.toolchain.
-        let langs = detect_project_languages(&root, Some(owner), &[])?;
-        let toolchain_fp =
-            verification_toolchain_fingerprint(&root, &langs, None, Some(&adapter.pdd));
-        let unit = Unit::discover(&found, owner, inputs, toolchain_fp);
-        let pin = unit
-            .capture(&root)
-            .map_err(|d| io::Error::other(d.reason))?;
-        let trust = build_trust(&ws, owner, &pin)?;
-        let valid_receipt = (trust.route == Route::Local)
-            .then_some(trust.receipt.as_ref())
-            .flatten();
-        let decision = classify_code_unit_freshness(
-            trust.receipt.as_ref().map(Receipt::baseline),
-            Ok(&pin),
-            valid_receipt,
-            Policy {
-                new_prompt: unbound,
-                ..Default::default()
-            },
-        );
-        options.excluded = interpret_only(target)
-            || target["unowned"] == true
-            || fs::read_to_string(root.join(owner))?.lines().any(|line| {
-                matches!(
-                    line.trim(),
-                    "interpret-only" | "jit: interpret-only" | "<!-- interpret-only -->"
-                )
-            });
-        if plan.command_id == "jit.status" {
-            let dir = patch_dir(&ws, owner)?;
-            let rev_id = pending_review_id(&ws, owner)?;
-            results.push(json!({"owner":owner,"decision":decision,"frequency":status(&ws,&pin)?,"patch":dir.join("candidate.json").exists().then(||dir.join("verified.diff")),"review_id":rev_id}));
-            continue;
-        }
-        options.compile_hints = advisory_for_workspace(&ws, opts.env, &pin);
-        let mut iter_options = options.clone();
-        // P1-2: In batched background mode (`PDD_JIT_BG_OWNERS`), record qualifying runs for EVERY
-        // executed prompt (zero starvation) while capping AI generation to 1 per wakeup.
-        if !iter_options.explicit && bg_generation_performed {
-            iter_options.disabled = true;
-        }
-        // P1-12: Validated workspace-scoped warm hit returns immediately without redundant
-        // language discovery, workspace re-hashing, or flight lock contention.
-        let info = if !iter_options.excluded
-            && !iter_options.fresh
-            && decision.state == State::Ready
-            && valid_receipt.is_some()
-        {
-            pdd_runtime::code_jit::patch_store::ResultInfo::reuse()
-        } else if !is_consumer_bookkeeping
-            && !iter_options.excluded
-            && !unbound
-            && !pin.unit().owned().is_empty()
-            && valid_receipt.is_none()
-            && !decision.reverse
-            && !matches!(decision.state, State::Conflict)
-            && (trust.receipt.is_none() || trust.receipt.as_ref().is_some_and(|r| r.matches(&pin)))
-            && ws.is_approved()?
-            && watchable(&ws, owner)?
-            && committed(&root, &pin)
-        {
-            // P1-1 & P1-4: Route first-time committed teammate verification and matching
-            // unit-scoped/stale-context receipt migration to `verify_local_with_options`,
-            // propagating explicit `packages_approved` while keeping `start` restricted.
-            verify_local_with_options(
-                &ws,
-                &pin,
-                &adapter,
-                iter_options.explicit,
-                iter_options.packages_approved,
-            )?
-        } else {
-            if !unbound && pin.unit().owned().is_empty() {
-                iter_options.excluded = true;
-            }
-            promote(&ws, &pin, &iter_options, &adapter)?
-        };
-        if !iter_options.explicit && matches!(info.action, "publish" | "review") {
-            bg_generation_performed = true;
-        }
-        if plan.command_id == "jit.compile" && iter_options.explicit {
-            if info.action == "review" {
-                deferred_reason = Some(format!(
-                    "pending review created for {owner}; apply it before compiling remaining prompts"
-                ));
-            } else if info.action == "publish" && info.written.iter().any(|p| p == "pdd.json") {
-                deferred_reason = Some(format!(
-                    "pdd.json created by {owner}; inspect generated commands and re-run with --trust-workspace for remaining prompts"
+        let expected_bg_rev = bg_owners_filter
+            .as_ref()
+            .and_then(|m| m.get(owner))
+            .and_then(Option::as_deref);
+        let step = (|| -> io::Result<(Value, bool, Option<String>)> {
+            let pin = build_owner_pin(&root, &found, &ws, target, owner, Some(&adapter.pdd))?;
+            let trust = build_trust(&ws, owner, &pin)?;
+            let valid_receipt = (trust.route == Route::Local)
+                .then_some(trust.receipt.as_ref())
+                .flatten();
+            let decision = classify_code_unit_freshness(
+                trust.receipt.as_ref().map(Receipt::baseline),
+                Ok(&pin),
+                valid_receipt,
+                Policy {
+                    new_prompt: unbound,
+                    ..Default::default()
+                },
+            );
+            let mut iter_options = options.clone();
+            iter_options.excluded = interpret_only(target)
+                || target["unowned"] == true
+                || fs::read_to_string(root.join(owner))?.lines().any(|line| {
+                    matches!(
+                        line.trim(),
+                        "interpret-only" | "jit: interpret-only" | "<!-- interpret-only -->"
+                    )
+                });
+            if plan.command_id == "jit.status" {
+                let dir = patch_dir(&ws, owner)?;
+                let rev_id = pending_review_id(&ws, owner)?;
+                return Ok((
+                    json!({
+                        "owner": owner,
+                        "decision": decision,
+                        "frequency": status(&ws, &pin)?,
+                        "patch": dir.join("candidate.json").exists().then(|| dir.join("verified.diff")),
+                        "review_id": rev_id,
+                    }),
+                    false,
+                    None,
                 ));
             }
+            // P1-2: In batched background mode (`PDD_JIT_BG_OWNERS`), record qualifying runs for
+            // EVERY executed prompt (zero starvation) while capping AI generation to 1 per wakeup.
+            if !iter_options.explicit && bg_generation_performed {
+                iter_options.disabled = true;
+            }
+            // P1-6 & P1-12: Validated workspace-scoped warm hit returns immediately BEFORE any
+            // `advisory_for_workspace` / `effective_revision` workspace content scan, preserving
+            // the < 5 ms warm CLI reuse budget.
+            if !iter_options.excluded
+                && !iter_options.fresh
+                && decision.state == State::Ready
+                && valid_receipt.is_some()
+            {
+                return Ok((
+                    json!({
+                        "owner": owner,
+                        "result": pdd_runtime::code_jit::patch_store::ResultInfo::reuse(),
+                    }),
+                    false,
+                    None,
+                ));
+            }
+            // P1-1: For revision-pinned background observations, verify the prompt/workspace
+            // effective revision still matches the revision that actually executed before crediting.
+            if let Some(expected_rev) = expected_bg_rev {
+                let current_rev = effective_revision(&ws, &pin)?;
+                if current_rev != expected_rev {
+                    return Ok((
+                        json!({
+                            "owner": owner,
+                            "result": {
+                                "action": "skip",
+                                "written": [],
+                                "saved": [],
+                                "patch": null,
+                                "reason": "revision changed since execution",
+                            }
+                        }),
+                        false,
+                        None,
+                    ));
+                }
+            }
+            let info = if !is_consumer_bookkeeping
+                && !iter_options.excluded
+                && !unbound
+                && !pin.unit().owned().is_empty()
+                && valid_receipt.is_none()
+                && !decision.reverse
+                && !matches!(decision.state, State::Conflict)
+                && (trust.receipt.is_none()
+                    || trust.receipt.as_ref().is_some_and(|r| r.matches(&pin)))
+                && ws.is_approved()?
+                && watchable(&ws, owner)?
+                && committed(&root, &pin)
+            {
+                // P1-1 & P1-4: Route first-time committed teammate verification and matching
+                // unit-scoped/stale-context receipt migration to `verify_local_with_options`,
+                // propagating explicit `packages_approved` while keeping `start` restricted.
+                verify_local_with_options(
+                    &ws,
+                    &pin,
+                    &adapter,
+                    iter_options.explicit,
+                    iter_options.packages_approved,
+                )?
+            } else {
+                if !unbound && pin.unit().owned().is_empty() {
+                    iter_options.excluded = true;
+                }
+                // P1-6: Compute hosted advisory hints ONLY on the non-warm promotion path.
+                iter_options.compile_hints = advisory_for_workspace(&ws, opts.env, &pin);
+                promote(&ws, &pin, &iter_options, &adapter)?
+            };
+            let generated = !iter_options.explicit && matches!(info.action, "publish" | "review");
+            let next_defer = if plan.command_id == "jit.compile" && iter_options.explicit {
+                if info.action == "review" {
+                    Some(format!(
+                        "pending review created for {owner}; apply it before compiling remaining prompts"
+                    ))
+                } else if info.action == "publish" && info.written.iter().any(|p| p == "pdd.json") {
+                    Some(format!(
+                        "pdd.json created by {owner}; inspect generated commands and re-run with --trust-workspace for remaining prompts"
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok((
+                json!({"owner": owner, "result": info}),
+                generated,
+                next_defer,
+            ))
+        })();
+        // P1-2: In batched background mode, isolate per-owner errors so one failing prompt NEVER
+        // prevents subsequent executed prompts in the same batch from receiving qualifying credit.
+        match step {
+            Ok((row, generated, next_defer)) => {
+                if generated {
+                    bg_generation_performed = true;
+                }
+                if next_defer.is_some() {
+                    deferred_reason = next_defer;
+                }
+                results.push(row);
+            }
+            Err(err) if bg_owners_filter.is_some() => {
+                results.push(json!({
+                    "owner": owner,
+                    "result": {
+                        "action": "error",
+                        "written": [],
+                        "saved": [],
+                        "patch": null,
+                        "error": err.to_string(),
+                    }
+                }));
+            }
+            Err(err) => return Err(err),
         }
-        results.push(json!({"owner":owner,"result":info}));
     }
     if results.is_empty() {
         return Err(io::Error::other("no matching prompt"));
@@ -333,102 +535,13 @@ pub(super) fn dispatch(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     }
 }
 
-pub(super) fn capture_last_batch_id(opts: &RunCliOptions<'_>) -> Option<String> {
-    let root = find_local_project_root(opts.cwd)?;
-    let state =
-        pdd_runtime::client::auth::resolve_runtime_state_dir(opts.env, Some(&root), false, true)
-            .ok()?;
-    pdd_runtime::compiled_test::target_both::read_last_batch_id(&state, &root)
+pub(super) struct PreRunSnapshot {
+    prev_batch: Option<String>,
+    revisions: BTreeMap<String, String>,
 }
 
-/// Resolve the exact set of prompts that actually executed and passed, paired with the
-/// qualifying run identity (P1-1):
-/// - For `pdd test` (`runtime-check`): reads ONLY the newly created batch `summary.json`
-///   (`cur_batch != prev_batch`) and extracts prompts strictly from `rows` whose `state == "passed"`,
-///   so filtered runs (`--lf`, `--affected`, `--journeys`) NEVER credit unexecuted prompts.
-/// - For direct runs (`runtime-try`): extracts ONLY the explicitly targeted prompt/Story
-///   (`--prompt`, explicit operands, or configured `pdd.json` `"entry"`).
-fn resolve_executed_owners_and_run_id(
-    plan: &ParsedPlan,
-    opts: &RunCliOptions<'_>,
-    root: &Path,
-    prev_batch: Option<&str>,
-) -> Option<(Vec<String>, String)> {
-    let found = discover_project(root, true).ok()?;
-    let mut owners = std::collections::BTreeSet::new();
-
-    if plan.local == "runtime-check" {
-        let state =
-            pdd_runtime::client::auth::resolve_runtime_state_dir(opts.env, Some(root), false, true)
-                .ok()?;
-        let cur_batch = pdd_runtime::compiled_test::target_both::read_last_batch_id(&state, root)?;
-        if Some(cur_batch.as_str()) == prev_batch {
-            return None;
-        }
-        if !cur_batch
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        {
-            return None;
-        }
-        let summary_path = state.join("batches").join(&cur_batch).join("summary.json");
-        let summary: Value = serde_json::from_slice(&fs::read(summary_path).ok()?).ok()?;
-        let passed_tests: std::collections::BTreeSet<&str> = summary
-            .get("rows")
-            .and_then(Value::as_array)?
-            .iter()
-            .filter(|r| r.get("state").and_then(Value::as_str) == Some("passed"))
-            .filter_map(|r| r.get("test").and_then(Value::as_str))
-            .collect();
-        for case in found.tests() {
-            if passed_tests.contains(case.path()) {
-                owners.extend(pdd_core::verification_records::scenario_prompts(case));
-            }
-        }
-        if owners.is_empty() {
-            return None;
-        }
-        return Some((owners.into_iter().collect(), format!("batch-{cur_batch}")));
-    }
-
-    if let Some(prompt_opt) = plan.options.get("--prompt").and_then(OptionValue::as_str) {
-        if prompt_opt.ends_with(".prompt.md") {
-            owners.insert(prompt_opt.to_owned());
-        }
-    }
-    for operand in &plan.operands {
-        if operand.ends_with(".prompt.md") {
-            owners.insert(operand.clone());
-        }
-    }
-    if owners.is_empty() && !plan.operands.is_empty() && plan.operands.iter().all(|o| o != ".") {
-        let selection = pdd_core::discovery::select_tests(&found, &plan.operands);
-        for case in selection.selected() {
-            owners.extend(pdd_core::verification_records::scenario_prompts(case));
-        }
-    }
-    if owners.is_empty() {
-        if let Ok(raw) = fs::read(root.join("pdd.json")) {
-            if let Ok(cfg) = serde_json::from_slice::<Value>(&raw) {
-                if let Some(entry) = cfg.get("entry").and_then(Value::as_str) {
-                    if entry.ends_with(".prompt.md") {
-                        owners.insert(entry.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    if owners.is_empty() {
-        return None;
-    }
-    Some((
-        owners.into_iter().collect(),
-        pdd_runtime::code_jit::frequency::run_id(),
-    ))
-}
-
-pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>, prev_batch: Option<&str>) {
-    if opts.env.contains_key("PDD_JIT_VERIFY")
+fn background_disabled(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
+    opts.env.contains_key("PDD_JIT_VERIFY")
         || plan.options.keys().any(|k| {
             matches!(
                 k.as_str(),
@@ -456,14 +569,196 @@ pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>, prev_batch
                     | "--request"
             )
         })
-    {
+}
+
+/// Snapshot pre-execution batch ID and non-Ready prompt effective revisions BEFORE running
+/// `runtime-check` / `runtime-try` so edits during or after execution can NEVER be credited to
+/// the wrong revision (P1-1), while warm already-Ready prompts skip full workspace hashing (P1-6).
+pub(super) fn capture_pre_run(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+) -> Option<PreRunSnapshot> {
+    if background_disabled(plan, opts) {
+        return None;
+    }
+    let root = find_local_project_root(opts.cwd)?;
+    let prev_batch = (plan.local == "runtime-check")
+        .then(|| {
+            let state = pdd_runtime::client::auth::resolve_runtime_state_dir(
+                opts.env,
+                Some(&root),
+                false,
+                true,
+            )
+            .ok()?;
+            pdd_runtime::compiled_test::target_both::read_last_batch_id(&state, &root)
+        })
+        .flatten();
+    let mut revisions = BTreeMap::new();
+    if let (Ok(found), Ok((target_map, ws))) = (
+        discover_project(&root, true),
+        open_workspace_for_root(&root),
+    ) {
+        let pdd_bin = opts
+            .current_bin
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_exe().ok());
+        for owner in found.visible().iter().filter(|p| p.ends_with(".prompt.md")) {
+            let target = target_map.get(owner).unwrap_or(&Value::Null);
+            let unbound = target.is_null();
+            let Ok(pin) = build_owner_pin(&root, &found, &ws, target, owner, pdd_bin.as_deref())
+            else {
+                continue;
+            };
+            if let Ok(trust) = build_trust(&ws, owner, &pin) {
+                let valid_receipt = (trust.route == Route::Local)
+                    .then_some(trust.receipt.as_ref())
+                    .flatten();
+                let decision = classify_code_unit_freshness(
+                    trust.receipt.as_ref().map(Receipt::baseline),
+                    Ok(&pin),
+                    valid_receipt,
+                    Policy {
+                        new_prompt: unbound,
+                        ..Default::default()
+                    },
+                );
+                if decision.state == State::Ready && valid_receipt.is_some() {
+                    continue;
+                }
+            }
+            if let Ok(rev) = effective_revision(&ws, &pin) {
+                revisions.insert(owner.clone(), rev);
+            }
+        }
+    }
+    Some(PreRunSnapshot {
+        prev_batch,
+        revisions,
+    })
+}
+
+/// Resolve the exact set of prompts that actually executed and passed, pinned to the exact
+/// effective revision that ran (P1-1):
+/// - For `pdd test` (`runtime-check`): reads ONLY the newly created batch `summary.json`
+///   (`cur_batch != prev_batch`) and extracts prompts strictly from `rows` whose `state == "passed"`,
+///   so filtered runs (`--lf`, `--affected`, `--journeys`) NEVER credit unexecuted prompts.
+/// - For direct runs (`runtime-try`): extracts ONLY the explicitly targeted prompt/Story
+///   (`--prompt`, explicit operands, or configured `pdd.json` `"entry"`).
+/// - Every returned owner is pinned to its verified pre/post effective revision so mid-run or
+///   post-run edits can NEVER credit a newer revision with an older run.
+fn resolve_executed_owners_and_run_id(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    root: &Path,
+    pre_run: Option<&PreRunSnapshot>,
+) -> Option<(BTreeMap<String, String>, String)> {
+    let found = discover_project(root, true).ok()?;
+    let mut owners = BTreeSet::new();
+    let run_id = if plan.local == "runtime-check" {
+        let prev_batch = pre_run.and_then(|s| s.prev_batch.as_deref());
+        let state =
+            pdd_runtime::client::auth::resolve_runtime_state_dir(opts.env, Some(root), false, true)
+                .ok()?;
+        let cur_batch = pdd_runtime::compiled_test::target_both::read_last_batch_id(&state, root)?;
+        if Some(cur_batch.as_str()) == prev_batch {
+            return None;
+        }
+        if !cur_batch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return None;
+        }
+        let summary_path = state.join("batches").join(&cur_batch).join("summary.json");
+        let summary: Value = serde_json::from_slice(&fs::read(summary_path).ok()?).ok()?;
+        let passed_tests: BTreeSet<&str> = summary
+            .get("rows")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter(|r| r.get("state").and_then(Value::as_str) == Some("passed"))
+            .filter_map(|r| r.get("test").and_then(Value::as_str))
+            .collect();
+        for case in found.tests() {
+            if passed_tests.contains(case.path()) {
+                owners.extend(pdd_core::verification_records::scenario_prompts(case));
+            }
+        }
+        format!("batch-{cur_batch}")
+    } else {
+        if let Some(prompt_opt) = plan.options.get("--prompt").and_then(OptionValue::as_str) {
+            if prompt_opt.ends_with(".prompt.md") {
+                owners.insert(prompt_opt.to_owned());
+            }
+        }
+        for operand in &plan.operands {
+            if operand.ends_with(".prompt.md") {
+                owners.insert(operand.clone());
+            }
+        }
+        if owners.is_empty() && !plan.operands.is_empty() && plan.operands.iter().all(|o| o != ".")
+        {
+            let selection = pdd_core::discovery::select_tests(&found, &plan.operands);
+            for case in selection.selected() {
+                owners.extend(pdd_core::verification_records::scenario_prompts(case));
+            }
+        }
+        if owners.is_empty() {
+            if let Ok(raw) = fs::read(root.join("pdd.json")) {
+                if let Ok(cfg) = serde_json::from_slice::<Value>(&raw) {
+                    if let Some(entry) = cfg.get("entry").and_then(Value::as_str) {
+                        if entry.ends_with(".prompt.md") {
+                            owners.insert(entry.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        pdd_runtime::code_jit::frequency::run_id()
+    };
+    if owners.is_empty() {
+        return None;
+    }
+    let (target_map, ws) = open_workspace_for_root(root).ok()?;
+    let pdd_bin = opts
+        .current_bin
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok());
+    let mut pinned = BTreeMap::new();
+    for owner in owners {
+        let target = target_map.get(&owner).unwrap_or(&Value::Null);
+        let Ok(pin) = build_owner_pin(root, &found, &ws, target, &owner, pdd_bin.as_deref()) else {
+            continue;
+        };
+        let Ok(post_rev) = effective_revision(&ws, &pin) else {
+            continue;
+        };
+        if let Some(pre) = pre_run {
+            if pre.revisions.get(&owner) != Some(&post_rev) {
+                continue;
+            }
+        }
+        pinned.insert(owner, post_rev);
+    }
+    if pinned.is_empty() {
+        return None;
+    }
+    Some((pinned, run_id))
+}
+
+pub(super) fn background(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    pre_run: Option<&PreRunSnapshot>,
+) {
+    if background_disabled(plan, opts) {
         return;
     }
     let Some(bin) = opts.current_bin else { return };
     let Some(root) = find_local_project_root(opts.cwd) else {
         return;
     };
-    let Some((owners, run_id)) = resolve_executed_owners_and_run_id(plan, opts, &root, prev_batch)
+    let Some((owners, run_id)) = resolve_executed_owners_and_run_id(plan, opts, &root, pre_run)
     else {
         return;
     };
@@ -497,5 +792,130 @@ pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>, prev_batch
         let _ = run_bounded_status(&mut cmd, CONSUMER_BOOKKEEPING_TOTAL_BUDGET);
     } else {
         let _ = cmd.spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn cli_warm_ready_path_skips_workspace_hashing_and_meets_5ms_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let owner = "prompts/add.prompt.md";
+        fs::write(root.join(owner), "# Add\nAdd one.\n").unwrap();
+        fs::write(
+            root.join("src/add.py"),
+            format!("# Prompt: {owner}\nimport sys\nprint(int(sys.argv[1])+1)\n"),
+        )
+        .unwrap();
+        // Create 50 unrelated 256 KiB Python files (~12.8 MB total): a full workspace content
+        // hash would take tens of milliseconds, whereas the O(stat) warm CLI path stays < 5 ms.
+        let payload = "# ".to_owned() + &"x".repeat(256 * 1024) + "\n";
+        for i in 0..50 {
+            fs::write(root.join(format!("src/mod_{i:02}.py")), &payload).unwrap();
+        }
+        fs::write(
+            root.join("pdd.json"),
+            json!({"code": {"targets": {owner: {"kind": "cli", "start": ["python3", "src/add.py"]}}}})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        // Ensure pre-existing files have kernel mtime/ctime strictly older than `recorded_at_secs`.
+        std::thread::sleep(Duration::from_millis(1100));
+
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("XDG_STATE_HOME", v),
+                    None => std::env::remove_var("XDG_STATE_HOME"),
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("XDG_STATE_HOME"));
+        std::env::set_var("XDG_STATE_HOME", &state);
+        {
+            let found = discover_project(&root, true).unwrap();
+            let (target_map, ws) = open_workspace_for_root(&root).unwrap();
+            ws.approve().unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let target = target_map.get(owner).unwrap();
+            let pin = build_owner_pin(&root, &found, &ws, target, owner, Some(&exe)).unwrap();
+            let ctx = pdd_runtime::code_jit::patch_store::context_digest(
+                ws.root(),
+                pin.unit(),
+                ws.binding(owner).ok(),
+            )
+            .unwrap();
+            ws.record_pass_with_context(owner, &pin, Origin::LocalPddBuild, ctx)
+                .unwrap();
+
+            // Write a hosted batch summary with compile_hints to verify `execute()` skips
+            // `advisory_for_workspace` completely on the warm Ready path (P1-6).
+            let batch_dir = state.join("batches/b1");
+            fs::create_dir_all(&batch_dir).unwrap();
+            fs::write(
+                batch_dir.join("summary.json"),
+                json!({"compile_hints": [{"revision": "other", "count": 9}]}).to_string(),
+            )
+            .unwrap();
+
+            let mut env = BTreeMap::new();
+            env.insert(
+                "XDG_STATE_HOME".to_owned(),
+                state.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                "PDD_STATE_DIR".to_owned(),
+                state.to_string_lossy().into_owned(),
+            );
+            let plan = ParsedPlan {
+                command_id: "jit.compile".to_owned(),
+                local: "jit".to_owned(),
+                topic: None,
+                options: BTreeMap::new(),
+                operands: vec![owner.to_owned()],
+                help_prefix: vec![],
+                show_all: false,
+            };
+            let opts = RunCliOptions {
+                cwd: &root,
+                env: &env,
+                package_root: None,
+                current_bin: Some(&exe),
+                stdin_is_tty: false,
+                stdout_is_tty: false,
+                stderr_is_tty: false,
+            };
+
+            let mut samples_us = Vec::with_capacity(11);
+            for _ in 0..11 {
+                let start = Instant::now();
+                let rows = execute(&plan, &opts).unwrap();
+                let elapsed = start.elapsed().as_micros();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["result"]["action"], "reuse");
+                samples_us.push(elapsed);
+            }
+            samples_us.sort_unstable();
+            let median_us = samples_us[samples_us.len() / 2];
+            assert!(
+                median_us < 5_000,
+                "P1-6: warm CLI reuse median was {median_us}us (> 5000us) across 50x256KiB files"
+            );
+        }
     }
 }

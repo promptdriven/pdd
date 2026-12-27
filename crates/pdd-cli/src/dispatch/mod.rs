@@ -745,8 +745,8 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     }
 
-    let prev_batch = (plan.local == "runtime-check")
-        .then(|| promotion::capture_last_batch_id(opts))
+    let pre_run = matches!(plan.local.as_str(), "runtime-try" | "runtime-check")
+        .then(|| promotion::capture_pre_run(&plan, opts))
         .flatten();
     let code = match plan.local.as_str() {
         "help" => {
@@ -834,7 +834,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
     };
 
     if code == 0 && matches!(plan.local.as_str(), "runtime-try" | "runtime-check") {
-        promotion::background(&plan, opts, prev_batch.as_deref());
+        promotion::background(&plan, opts, pre_run.as_ref());
     }
     let call_mode = plan.local == "runtime-try" && plan.options.contains_key("--call");
     let quiet_direct = plan.local == "runtime-try"

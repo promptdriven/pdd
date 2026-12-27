@@ -1589,13 +1589,23 @@ print(json.dumps(out))
         "attempt 1 must call Interpreter /v1/check once"
     );
 
-    // Attempt 2: explicit retry with unchanged prompts/Stories and fixed code MUST reuse cached
-    // Interpreter measurements with ZERO additional `/v1/check` calls (P1-7)!
+    // Attempt 2: explicit retry with DIFFERENT `--model` and `--effort` on unchanged
+    // prompts/Stories and fixed code MUST STILL reuse cached Interpreter measurements with ZERO
+    // additional `/v1/check` calls (P1-4 + P1-7)!
     write_builder(false);
-    let attempt2 = run_cli(&["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"]);
+    let attempt2 = run_cli(&[
+        "jit",
+        "compile",
+        "prompts/a.prompt.md",
+        "--model",
+        "alt-model",
+        "--effort",
+        "low",
+        "--trust-workspace",
+    ]);
     assert!(
         attempt2.status.success(),
-        "retry with fixed code must pass strict parity: stderr={}",
+        "retry with different model/effort must pass strict parity: stderr={}",
         String::from_utf8_lossy(&attempt2.stderr)
     );
     let checks_after_2 = seen
@@ -1606,7 +1616,200 @@ print(json.dumps(out))
         .count();
     assert_eq!(
         checks_after_2, checks_after_1,
-        "P1-7: retry on unchanged prompt/Stories MUST make ZERO repeat Interpreter /v1/check calls!"
+        "P1-4: retry with different --model/--effort MUST make ZERO repeat Interpreter /v1/check calls!"
+    );
+
+    // Attempt 3 (P1-3): Switching `PDD_RUNTIME_URL` to a DIFFERENT Interpreter service endpoint
+    // MUST invalidate cached Interpreter measurements and call the new service's `/v1/check`!
+    let (origin2, seen2) = super::fake_runtime(|_doc| {
+        (
+            "passed".to_string(),
+            json!({
+                "samples": [{
+                    "steps": [{
+                        "step_id": "one",
+                        "checks": [
+                            {"criterion_id": "ok", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true},
+                            {"criterion_id": "ok", "target": "result", "path": "/exit_code", "op": "equals", "expected": 0, "actual": 0, "passed": true}
+                        ]
+                    }]
+                }]
+            }),
+        )
+    });
+    let path_env = format!(
+        "{}:{}",
+        sb.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let attempt3 = Command::new(BIN)
+        .args([
+            "jit",
+            "compile",
+            "prompts/a.prompt.md",
+            "--fresh",
+            "--trust-workspace",
+        ])
+        .current_dir(&root)
+        .env("HOME", &sb.home)
+        .env("XDG_STATE_HOME", &sb.state)
+        .env("XDG_CONFIG_HOME", sb.home.join("config"))
+        .env("PDD_STATE_DIR", &sb.state)
+        .env("PDD_RUNTIME_URL", &origin2)
+        .envs(super::mock_lint::HOSTED_TEST_ENV)
+        .env("PATH", path_env)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_JIT_BUILDER", &builder)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    assert!(
+        attempt3.status.success(),
+        "P1-3: compile against new Interpreter service must succeed: stderr={}",
+        String::from_utf8_lossy(&attempt3.stderr)
+    );
+    let checks_on_server2 = seen2
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.path == "/v1/check")
+        .count();
+    assert_eq!(
+        checks_on_server2, 1,
+        "P1-3: switching PDD_RUNTIME_URL MUST NOT reuse cached measurements from the previous service!"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn background_batch_pins_revisions_and_isolates_owner_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::write(root.join("prompts/p1.prompt.md"), "# P1\nReturn 1.\n").unwrap();
+    fs::write(root.join("prompts/p2.prompt.md"), "# P2\nReturn 2.\n").unwrap();
+    fs::write(root.join("prompts/p3.prompt.md"), "# P3\nReturn 3.\n").unwrap();
+    // Committed target for `p2` with NO Stories -> `verify_local_with_options` returns an error.
+    fs::write(
+        root.join("p2.py"),
+        "# Prompt: prompts/p2.prompt.md\nimport sys\nsys.exit(1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pdd.json"),
+        json!({"code": {"targets": {"prompts/p2.prompt.md": {"kind": "cli", "start": ["python3", "p2.py"]}}}})
+            .to_string(),
+    )
+    .unwrap();
+    super::init_git(&root);
+    assert!(Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+
+    let ws = Workspace::at(&root, &state, Default::default()).unwrap();
+    ws.approve().unwrap();
+    // Approve real binding fingerprint via CLI `--trust-workspace` by checking status first, then approving.
+    let status_rev = |owner: &str| -> String {
+        let out = Command::new(BIN)
+            .args(["jit", "status", owner])
+            .current_dir(&root)
+            .env("XDG_STATE_HOME", &state)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        rows[0]["frequency"]["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let p2_rev = status_rev("prompts/p2.prompt.md");
+    let p3_rev = status_rev("prompts/p3.prompt.md");
+
+    // Approve the bound workspace (`pdd.json` binding) cleanly.
+    let target_map = pdd_runtime::code_jit::process::targets(&root).unwrap();
+    let bindings = target_map
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                pdd_runtime::code_jit::process::parse_binding(v).unwrap(),
+            )
+        })
+        .collect();
+    Workspace::at(&root, &state, bindings)
+        .unwrap()
+        .approve()
+        .unwrap();
+
+    // P1-1 + P1-2: Run a single batched background compile with run_id "0" (offset 48 % 3 == 0,
+    // deterministic order [p1, p2, p3]):
+    // - p1 carries a STALE revision pin -> MUST be skipped (count stays 0, never credits newer rev).
+    // - p2 fails `verify_local_with_options` (no Story proof) -> MUST be isolated as `"error"`.
+    // - p3 carries its matching revision pin -> MUST STILL receive qualifying observation `count == 1`!
+    let owners_map = json!({
+        "prompts/p1.prompt.md": "stale-rev-from-prior-edit",
+        "prompts/p2.prompt.md": p2_rev,
+        "prompts/p3.prompt.md": p3_rev,
+    });
+    let bg = Command::new(BIN)
+        .args(["jit", "compile"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_JIT_RUN_ID", "0")
+        .env("PDD_JIT_INTERACTIVE", "1")
+        .env("PDD_JIT_BG_OWNERS", owners_map.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        bg.status.success(),
+        "batched background compile must isolate owner errors and exit 0: stderr={}",
+        String::from_utf8_lossy(&bg.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&bg.stdout).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 3, "all 3 owners must be reported: {rows}");
+    assert_eq!(arr[0]["owner"], "prompts/p1.prompt.md");
+    assert_eq!(arr[0]["result"]["action"], "skip");
+    assert_eq!(arr[1]["owner"], "prompts/p2.prompt.md");
+    assert_eq!(arr[1]["result"]["action"], "error");
+    assert_eq!(arr[2]["owner"], "prompts/p3.prompt.md");
+
+    let count_of = |owner: &str| -> u64 {
+        let out = Command::new(BIN)
+            .args(["jit", "status", owner])
+            .current_dir(&root)
+            .env("XDG_STATE_HOME", &state)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        rows[0]["frequency"]["count"].as_u64().unwrap()
+    };
+    assert_eq!(
+        count_of("prompts/p1.prompt.md"),
+        0,
+        "P1-1: stale revision pin MUST NOT credit the edited revision!"
+    );
+    assert_eq!(
+        count_of("prompts/p3.prompt.md"),
+        1,
+        "P1-2: error on earlier owner p2 MUST NOT prevent later owner p3 from receiving credit!"
     );
 }
 

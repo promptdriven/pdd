@@ -269,16 +269,15 @@ pub fn advisory(
     advisory_for_revision(root, env, pin, None)
 }
 
-/// Match hosted advisory hints against the workspace's effective revision (falling back to the
-/// server-known base `revision(pin)` only when bound to the caller's `effective_rev`) so
-/// `observe_revision` never discards valid hosted hints (P2-1).
+/// Match hosted advisory hints strictly against the workspace's exact `effective_rev` so a
+/// helper or Story edit never retains stale advisory evidence from an earlier revision (P2-1).
 pub fn advisory_for_workspace(
     ws: &Workspace,
     env: &BTreeMap<String, String>,
     pin: &Snapshot,
 ) -> Option<Hint> {
-    let effective_rev = super::builder::effective_revision(ws, pin).ok();
-    advisory_for_revision(ws.root(), env, pin, effective_rev.as_deref())
+    let effective_rev = super::builder::effective_revision(ws, pin).ok()?;
+    advisory_for_revision(ws.root(), env, pin, Some(&effective_rev))
 }
 
 fn advisory_for_revision(
@@ -299,27 +298,17 @@ fn advisory_for_revision(
     let summary: serde_json::Value =
         read(&state.join("batches").join(batch).join("summary.json")).ok()??;
     let hints = &summary["compile_hints"];
-    let base_rev = revision(pin);
-    let parsed: Vec<Hint> = hints
+    let target_rev = match effective_rev {
+        Some(eff) => eff.to_owned(),
+        None => revision(pin),
+    };
+    hints
         .as_array()
         .into_iter()
         .flatten()
         .chain(std::iter::once(hints))
         .filter_map(|v| serde_json::from_value::<Hint>(v.clone()).ok())
-        .collect();
-    if let Some(eff) = effective_rev {
-        if let Some(h) = parsed.iter().find(|h| h.revision == eff) {
-            return Some(h.clone());
-        }
-        return parsed
-            .into_iter()
-            .find(|h| h.revision == base_rev)
-            .map(|h| Hint {
-                revision: eff.to_owned(),
-                count: h.count,
-            });
-    }
-    parsed.into_iter().find(|h| h.revision == base_rev)
+        .find(|h| h.revision == target_rev)
 }
 
 pub fn status(ws: &Workspace, pin: &Snapshot) -> io::Result<serde_json::Value> {

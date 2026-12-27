@@ -98,6 +98,12 @@ impl Unit {
     pub fn inputs(&self) -> &[String] {
         &self.inputs
     }
+    pub fn toolchain(&self) -> &str {
+        &self.toolchain
+    }
+    pub fn verifier(&self) -> &str {
+        &self.verifier
+    }
 
     fn owns(&self, path: &String) -> bool {
         self.owned.binary_search(path).is_ok()

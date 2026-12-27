@@ -9,8 +9,8 @@ use super::{
         verification_toolchain_fingerprint,
     },
     patch_store::{
-        artifact_dir, compute_candidate_toolchain_id, context_digest, context_digest_from,
-        copy_declared, copy_workspace, diff, file_hash, filter_fresh_build_outputs, is_secret_path,
+        compute_candidate_toolchain_id, context_digest, context_digest_from, copy_declared,
+        copy_workspace, diff, file_hash, filter_fresh_build_outputs, is_secret_path,
         is_story_or_scenario_path, patch_dir, safe, scoped, snapshot_artifact_build_inputs,
         snapshot_stories, snapshot_workspace_inputs, snapshot_workspace_state, Candidate, Files,
         Pending, ResultInfo,
@@ -260,7 +260,7 @@ pub fn extract_owner_target_entry<'a>(config: &'a Value, owner: &str) -> Option<
 /// Effective revision incorporating the unit snapshot, full Story content hashes,
 /// workspace source/config inputs, and `pdd.json` so frequency, failure suppression,
 /// and cache lookup stay strictly consistent.
-pub(super) fn effective_revision(ws: &Workspace, pin: &Snapshot) -> io::Result<String> {
+pub fn effective_revision(ws: &Workspace, pin: &Snapshot) -> io::Result<String> {
     let owner = pin.unit().has_owner().then(|| pin.unit().owner());
     let langs = detect_project_languages(ws.root(), owner, pin.unit().owned())?;
     let binding = owner.and_then(|o| ws.binding(o).ok());
@@ -1043,7 +1043,7 @@ fn build(
     prior_prompt: Option<String>,
     opts: &Options,
     adapter: &dyn Adapter,
-    flight: &Flight,
+    _flight: &Flight,
     locked_ws: &Files,
     locked_stories: &Files,
 ) -> io::Result<Candidate> {
@@ -1161,11 +1161,11 @@ fn build(
                         .filter(|p| safe(p) && !is_secret_path(p))
                         .ok_or_else(|| err("unsafe target input"))?;
                     if unit.add_input(path.to_owned()) && !generated.files.contains_key(path) {
-                        let in_artifact_dir = Path::new(path).parent().is_some_and(|p| {
-                            p.iter().any(|s| s.to_str().is_some_and(artifact_dir))
-                        });
                         copy_declared(ws.root(), copy, path)?;
-                        if in_artifact_dir && !initial_ws.contains_key(path) {
+                        // P1-5: ANY newly declared input absent from `initial_ws` (including data
+                        // files under top-level `build/`/`dist/` like `build/rates.json` or docs
+                        // like `README.md`) MUST match its pre-generation digest or fail closed.
+                        if !initial_ws.contains_key(path) {
                             let copied_hash = file_hash(copy, path)?;
                             if pre_gen_artifact_inputs.get(path) != copied_hash.as_ref()
                                 || copied_hash.is_none()
@@ -1233,7 +1233,35 @@ fn build(
     if cancel() {
         return Err(err("conflict"));
     }
-    let answers = directory(flight.dir().join("answers"))?;
+    // P1-4 + P1-3: Key persistent Prompt Interpreter answers strictly by Prompt Space inputs
+    // and active Interpreter service endpoint (independent of `model`, `effort`, `fresh`, and
+    // generated code) so retrying with different generation settings reuses measured answers with
+    // ZERO repeat Interpreter billing while service endpoint changes isolate cleanly.
+    let mut prompt_space: std::collections::BTreeMap<&str, &str> =
+        std::collections::BTreeMap::new();
+    for (rel, digest) in &initial_ws {
+        let lower = rel.to_ascii_lowercase();
+        if lower.ends_with(".prompt.md")
+            || lower.starts_with("prompts/")
+            || lower.starts_with("contracts/")
+        {
+            prompt_space.insert(rel.as_str(), digest.as_str());
+        }
+    }
+    let service_id = pdd_core::code_jit::jit_interpreter_service_identity();
+    let answers_key = hash(serde_json::to_vec(&(
+        &owner,
+        &prompt,
+        &prompt_space,
+        &initial_stories,
+        &service_id,
+    ))?);
+    let answers = directory(
+        ws.state_dir()
+            .join("answers")
+            .join(ws.id())
+            .join(answers_key),
+    )?;
     check(
         adapter.verify(
             &owner,

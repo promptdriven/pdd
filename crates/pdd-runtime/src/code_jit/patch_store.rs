@@ -224,15 +224,17 @@ pub(super) fn copy_declared(root: &Path, copy: &Path, path: &str) -> io::Result<
     Ok(())
 }
 
-/// Pre-generation snapshot of source/config files inside `build/` or `dist/` directories
-/// (such as `tools/build/constants.py`), capped for safety. If a candidate newly declares
-/// an artifact-directory input after generation, its copied bytes must match this pre-gen digest.
+/// Pre-generation snapshot of non-secret, non-ephemeral workspace files excluded from the
+/// default `snapshot_workspace_inputs` predicate (such as data files under top-level `build/` /
+/// `dist/` like `build/rates.json`, or doc/notes files like `README.md`), capped for safety (P1-5).
+/// If a candidate newly declares any file absent from `initial_ws` after generation, its copied
+/// bytes must match this pre-generation digest or generation fails closed with `conflict`.
 pub(super) fn snapshot_artifact_build_inputs(root: &Path) -> io::Result<Files> {
     const MAX_FILES: usize = 512;
     const MAX_FILE_BYTES: u64 = 1024 * 1024;
     let mut files = Files::new();
-    let mut dirs = vec![(PathBuf::new(), false)];
-    while let Some((dir, in_build_dir)) = dirs.pop() {
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(dir) = dirs.pop() {
         if files.len() >= MAX_FILES {
             break;
         }
@@ -249,22 +251,20 @@ pub(super) fn snapshot_artifact_build_inputs(root: &Path) -> io::Result<Files> {
             let rel = dir.join(entry.file_name());
             let Some(name) = rel.to_str() else { continue };
             let rel_slash = name.replace(std::path::MAIN_SEPARATOR, "/");
-            if !safe(&rel_slash) || is_secret_path(&rel_slash) {
+            if !safe(&rel_slash)
+                || is_secret_path(&rel_slash)
+                || pdd_core::code_jit::jit_is_ephemeral_file(&rel_slash)
+            {
                 continue;
             }
             let ty = entry.file_type()?;
             if ty.is_dir() {
-                let part = entry.file_name();
-                let part_str = part.to_str().unwrap_or("");
-                if artifact_dir(part_str) {
+                if entry.file_name().to_str().is_some_and(artifact_dir) {
                     continue;
                 }
-                let next_in_build =
-                    in_build_dir || matches!(part_str, "build" | "dist" | ".build" | "out" | "bin");
-                dirs.push((rel, next_in_build));
-            } else if in_build_dir
-                && ty.is_file()
-                && is_workspace_input(&rel_slash)
+                dirs.push(rel);
+            } else if ty.is_file()
+                && !is_workspace_input(&rel_slash)
                 && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE_BYTES)
             {
                 if let Ok(bytes) = fs::read(entry.path()) {
@@ -513,11 +513,7 @@ pub(super) fn context_digest_from(
 }
 
 /// Deterministic digest combining verified workspace inputs, Stories, and toolchain identity.
-pub(super) fn context_digest(
-    root: &Path,
-    unit: &Unit,
-    binding: Option<&Binding>,
-) -> io::Result<String> {
+pub fn context_digest(root: &Path, unit: &Unit, binding: Option<&Binding>) -> io::Result<String> {
     jit_workspace_context_digest(root, unit, binding)
 }
 
@@ -1128,14 +1124,12 @@ mod atomic_fs {
 #[cfg(target_os = "windows")]
 mod windows_fs {
     use super::hash;
+    use pdd_core::code_jit::Workspace;
     use std::{
         fs, io,
         os::windows::ffi::OsStrExt,
         path::{Path, PathBuf},
-        sync::atomic::{AtomicU64, Ordering},
     };
-
-    static WIN_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1155,8 +1149,7 @@ mod windows_fs {
     }
 
     fn unique_sibling(parent: &Path, prefix: &str) -> PathBuf {
-        let seq = WIN_SEQ.fetch_add(1, Ordering::Relaxed);
-        parent.join(format!("{prefix}-{}-{seq}", std::process::id()))
+        parent.join(format!("{prefix}-{}", super::unique_tx_id()))
     }
 
     pub(super) fn move_noclobber(from: &Path, to: &Path) -> io::Result<()> {
@@ -1172,6 +1165,9 @@ mod windows_fs {
     /// Replace `target` with `replacement` using `ReplaceFileW`, preserving the displaced
     /// original at `backup` until the enclosing transaction commits.
     pub(super) fn replace_existing(
+        ws: &Workspace,
+        tx_id: &str,
+        rel: &str,
         target: &Path,
         replacement: &Path,
         expected_old_hash: &str,
@@ -1203,7 +1199,7 @@ mod windows_fs {
             return Ok(backup);
         }
         // Unexpected concurrent edit displaced into `backup`. Only swap back if `target`
-        // still contains `ours_hash`, and verify the post-recovery backup before unlinking.
+        // still contains `ours_hash`; ALWAYS retain displaced backups instead of unlinking (P0-1).
         let target_still_ours = fs::read(target).map(hash).ok().as_deref() == Some(ours_hash);
         if target_still_ours {
             let recovery_bak = unique_sibling(parent, ".pdd-rbak");
@@ -1218,21 +1214,33 @@ mod windows_fs {
                     core::ptr::null_mut(),
                 )
             } != 0;
-            // P0-1: Preserve `recovery_bak` in case an editor held an open writer; do not unlink.
-            let _ = ok;
+            if ok && recovery_bak.exists() {
+                let _ = super::retain_displaced_backup(ws, tx_id, rel, &recovery_bak, ours_hash);
+            } else if backup.exists() {
+                let _ = super::retain_displaced_backup(ws, tx_id, rel, &backup, expected_old_hash);
+            }
+        } else if backup.exists() {
+            let _ = super::retain_displaced_backup(ws, tx_id, rel, &backup, expected_old_hash);
         }
         Err(io::Error::other("conflict"))
     }
 
     pub(super) fn rollback_existing_from_backup(
+        ws: &Workspace,
+        rollback_tx_id: &str,
+        rel: &str,
         target: &Path,
         backup: &Path,
+        expected_old_hash: &str,
         ours_hash: &str,
     ) -> io::Result<()> {
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::other("missing parent for rollback"))?;
         if fs::read(target).map(hash).ok().as_deref() != Some(ours_hash) {
+            // Concurrent developer edit on target; preserve target and retain displaced backup.
+            let _ =
+                super::retain_displaced_backup(ws, rollback_tx_id, rel, backup, expected_old_hash);
             return Ok(());
         }
         let recovery_bak = unique_sibling(parent, ".pdd-rbak");
@@ -1252,13 +1260,20 @@ mod windows_fs {
         {
             return Err(io::Error::last_os_error());
         }
-        if fs::read(&recovery_bak).map(hash).ok().as_deref() == Some(ours_hash) {
-            let _ = fs::remove_file(&recovery_bak);
-        }
+        // P0-1: NEVER unlink `recovery_bak` during Windows rollback — an editor with delete-sharing
+        // enabled can hold an open write handle on the displaced file and lose its save on unlink.
+        // Retain it via noclobber move under durable displaced recovery storage instead.
+        super::retain_displaced_backup(ws, rollback_tx_id, rel, &recovery_bak, ours_hash)?;
         Ok(())
     }
 
-    pub(super) fn rollback_new_file(target: &Path, ours_hash: &str) -> io::Result<()> {
+    pub(super) fn rollback_new_file(
+        ws: &Workspace,
+        rollback_tx_id: &str,
+        rel: &str,
+        target: &Path,
+        ours_hash: &str,
+    ) -> io::Result<()> {
         let Some(parent) = target.parent() else {
             return Ok(());
         };
@@ -1268,7 +1283,9 @@ mod windows_fs {
         let staging = unique_sibling(parent, ".pdd-rb");
         move_noclobber(target, &staging)?;
         if fs::read(&staging).map(hash).ok().as_deref() == Some(ours_hash) {
-            fs::remove_file(&staging)?;
+            // P0-1: NEVER unlink `staging` during Windows rollback — retain it in displaced
+            // recovery storage so any concurrent open write handle is preserved intact.
+            super::retain_displaced_backup(ws, rollback_tx_id, rel, &staging, ours_hash)?;
         } else {
             move_noclobber(&staging, target)?;
         }
@@ -1401,7 +1418,9 @@ fn install(
                 return Err(io::Error::other("conflict"));
             }
             let tmp_path = tmp.into_temp_path().keep().map_err(|e| e.error)?;
-            match windows_fs::replace_existing(&target, &tmp_path, expected, &ours_hash) {
+            match windows_fs::replace_existing(
+                ws, tx_id, path, &target, &tmp_path, expected, &ours_hash,
+            ) {
                 Ok(backup_path) => Ok(InstalledFile {
                     rel: path.to_owned(),
                     ours_hash,
@@ -1501,10 +1520,13 @@ fn rollback_existing_file(
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = (rollback_tx_id, expected_old_hash);
         windows_fs::rollback_existing_from_backup(
+            ws,
+            rollback_tx_id,
+            &entry.rel,
             &root.join(&entry.rel),
             backup_path,
+            expected_old_hash,
             &entry.ours_hash,
         )
     }
@@ -2161,9 +2183,13 @@ impl Candidate {
                         rollback_errors.push(format!("{}: {rb_err}", entry.rel));
                     }
                     #[cfg(target_os = "windows")]
-                    if let Err(rb_err) =
-                        windows_fs::rollback_new_file(&root.join(&entry.rel), &entry.ours_hash)
-                    {
+                    if let Err(rb_err) = windows_fs::rollback_new_file(
+                        ws,
+                        &rollback_tx_id,
+                        &entry.rel,
+                        &root.join(&entry.rel),
+                        &entry.ours_hash,
+                    ) {
                         rollback_errors.push(format!("{}: {rb_err}", entry.rel));
                     }
                     #[cfg(not(any(

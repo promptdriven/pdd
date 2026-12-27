@@ -86,10 +86,6 @@ impl Drop for Flight {
     }
 }
 impl Flight {
-    pub(super) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     pub(super) fn waited(&self) -> bool {
         self.waited
     }

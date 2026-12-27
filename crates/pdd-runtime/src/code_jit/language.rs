@@ -876,11 +876,13 @@ pub fn detect_project_languages(
                     languages.insert(lang);
                 }
                 if let Some(lang) = extension_language(&rel_slash) {
-                    let newly_owned_by_target = owner.is_some_and(|o| {
-                        !known_owned.contains(&rel_slash) && has_owner_header(&entry.path(), o)
-                    });
-                    if !newly_owned_by_target {
-                        languages.insert(lang);
+                    if !languages.contains(&lang) {
+                        let newly_owned_by_target = owner.is_some_and(|o| {
+                            !known_owned.contains(&rel_slash) && has_owner_header(&entry.path(), o)
+                        });
+                        if !newly_owned_by_target {
+                            languages.insert(lang);
+                        }
                     }
                 }
             }

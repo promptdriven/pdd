@@ -169,7 +169,9 @@ fn write(path: &Path, value: &impl Serialize) -> io::Result<()> {
 }
 fn load<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     match File::open(path) {
-        Ok(f) if fs::symlink_metadata(path)?.is_file() => Ok(Some(serde_json::from_reader(f)?)),
+        Ok(f) if fs::symlink_metadata(path)?.is_file() => {
+            Ok(Some(serde_json::from_reader(io::BufReader::new(f))?))
+        }
         Ok(_) => Err(io::Error::other("linked local evidence")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -269,10 +271,17 @@ impl Workspace {
         load(&self.checkpoint(stem))
     }
     /// Extra input paths captured in the current local receipt baseline (such as edited shared files).
-    pub fn recorded_inputs(&self, stem: &str) -> io::Result<Vec<String>> {
+    /// Baseline snapshot stored in the current passing local receipt, if any.
+    pub fn recorded_baseline(&self, stem: &str) -> io::Result<Option<Snapshot>> {
         Ok(load::<Record>(&self.path(stem))?
             .filter(|r| r.passed && r.workspace == self.id && r.stem == stem)
-            .map(|r| r.baseline.unit().inputs().to_vec())
+            .map(|r| r.baseline))
+    }
+    /// Extra input paths captured in the current local receipt baseline (such as edited shared files).
+    pub fn recorded_inputs(&self, stem: &str) -> io::Result<Vec<String>> {
+        Ok(self
+            .recorded_baseline(stem)?
+            .map(|b| b.unit().inputs().to_vec())
             .unwrap_or_default())
     }
     /// Serialize save, resume and worker events against the last local checkpoint.
@@ -743,7 +752,7 @@ pub fn jit_is_story_or_scenario_path(path: &str) -> bool {
     false
 }
 
-fn jit_is_ephemeral_file(path: &str) -> bool {
+pub fn jit_is_ephemeral_file(path: &str) -> bool {
     let Some(filename) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -1002,13 +1011,28 @@ fn jit_external_tool_identity(root: &Path, argv: &[String]) -> Option<String> {
     Some(format!("{prog}=missing"))
 }
 
-/// Deterministic identity of the active verification engine and resolved external binding
-/// toolchain executables (P1-9), computed without spawning subprocesses.
-pub fn jit_binding_toolchain_identity(root: &Path, binding: Option<&Binding>) -> String {
+/// Deterministic identity of the active Prompt Interpreter service endpoint and runtime client
+/// binary (P1-3), computed without spawning subprocesses.
+pub fn jit_interpreter_service_identity() -> String {
+    let runtime_url = std::env::var("PDD_RUNTIME_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let interp_url = std::env::var("PDD_INTERPRETER_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let runtime_client = std::env::var_os("PDD_RUNTIME_CLIENT_PATH")
         .map(PathBuf::from)
         .and_then(|p| jit_file_stat_token(&p))
         .unwrap_or_default();
+    digest(serde_json::to_vec(&(runtime_url, interp_url, runtime_client)).unwrap_or_default())
+}
+
+/// Deterministic identity of the active verification engine, Interpreter service endpoint, and
+/// resolved external binding toolchain executables (P1-9, P1-3), computed without spawning subprocesses.
+pub fn jit_binding_toolchain_identity(root: &Path, binding: Option<&Binding>) -> String {
+    let service_id = jit_interpreter_service_identity();
     let selectors = jit_toolchain_selector_identity();
     let build_tool = binding.and_then(|b| jit_external_tool_identity(root, &b.build));
     let start_tool = binding.and_then(|b| jit_external_tool_identity(root, &b.start));
@@ -1017,7 +1041,7 @@ pub fn jit_binding_toolchain_identity(root: &Path, binding: Option<&Binding>) ->
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
-            runtime_client,
+            service_id,
             selectors,
             build_tool,
             start_tool,

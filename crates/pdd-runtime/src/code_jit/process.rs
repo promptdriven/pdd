@@ -888,6 +888,8 @@ const ANSWERS_MANIFEST_NAME: &str = ".pdd-answers-manifest.json";
 #[derive(Debug, Serialize, Deserialize)]
 struct AnswersManifest {
     owner: String,
+    #[serde(default)]
+    service_id: String,
     expected_stories: BTreeSet<String>,
     story_hashes: BTreeMap<String, String>,
     files: BTreeMap<String, String>,
@@ -1003,7 +1005,9 @@ fn stage_verified_answers(
     let Some(manifest) = read::<AnswersManifest>(&manifest_path)? else {
         return Ok(());
     };
+    let current_service_id = pdd_core::code_jit::jit_interpreter_service_identity();
     if manifest.owner != owner
+        || manifest.service_id != current_service_id
         || &manifest.expected_stories != expected_stories
         || &manifest.story_hashes != story_hashes
     {
@@ -1116,6 +1120,7 @@ fn admit_verified_answers(
             &answers_dir.join(ANSWERS_MANIFEST_NAME),
             &AnswersManifest {
                 owner: owner.to_owned(),
+                service_id: pdd_core::code_jit::jit_interpreter_service_identity(),
                 expected_stories: expected_stories.clone(),
                 story_hashes: story_hashes.clone(),
                 files: admitted_files,
@@ -1725,10 +1730,12 @@ impl Adapter for ProcessAdapter {
                     prompt_inputs.insert(rel.clone(), digest.clone());
                 }
             }
+            let service_id = pdd_core::code_jit::jit_interpreter_service_identity();
             let fp = hash(serde_json::to_vec(&(
                 owner,
                 &prompt_inputs,
                 &copy_story_hashes,
+                &service_id,
             ))?);
             let staged_path = test_scratch.path().join("parity-interp.json");
             let saved_path = answers.join("parity-interp.json");
@@ -1940,6 +1947,19 @@ impl Adapter for ProcessAdapter {
             )?;
         }
         if !run_out.status.success() {
+            // P2-2: Distinguish pure Story failures (both sides agreed, `disagree == 0` and
+            // `not_compared == 0`) from parity disagreements for clearer diagnostics.
+            let disagree = report["summary"]["disagree"].as_u64().unwrap_or(0);
+            let not_compared = report["summary"]["not_compared"].as_u64().unwrap_or(0);
+            let story_failed = report["code"]["exit_code"] != 0
+                || report["interpreter"]["exit_code"] != 0
+                || rows.iter().any(|r| {
+                    r.get("code_status").and_then(Value::as_str) != Some("passed")
+                        || r.get("interpreter_status").and_then(Value::as_str) != Some("passed")
+                });
+            if disagree == 0 && not_compared == 0 && story_failed {
+                return Err(io::Error::other("stories"));
+            }
             return Err(io::Error::other("parity"));
         }
 
