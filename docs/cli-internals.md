@@ -125,12 +125,6 @@ docs/guide.md: no owner
 
 With `--json`, `pdd owner` prints `{"schema_version":"pdd.owner.v1","files":[...]}` where each row has `path`, `owner`, `owners`, `source` (`header` or `null`), `certain`, `note`, and `headers`. Each `headers` row reports `prompt`, `sha256`, `expected`, `state` (`current`, `stale`, `none`, or `unknown`), and `legacy`. Canonical path-only headers (`none`) add no extra warning line; stale or legacy hashes report the expected hash. If a prompt claims ownership of a test file (`test/**`, `tests/**`, `*.test.*`, `*_test.*`, or `test_*.*`), `pdd owner` writes a non-blocking warning to stderr and keeps exit `0`. Paths outside a Git repository exit `2`.
 
-## Move owners into file comments
-
-Run `pdd migrate` from anywhere in the checkout to move the owners in `pdd-bindings.json` into file comments. PDD preserves required preambles, prints each file it leaves unowned, and removes the list after saving the owner lines. If a path or owner conflicts, PDD keeps the list for a retry. A checkout without the list prints `No pdd-bindings.json found.` and exits `0`.
-
-`pdd owner`, `pdd status`, and `pdd test` stop with exit `2` when the list is present and direct you to `pdd migrate`.
-
 ## Inspect changed code files against owning prompts
 
 `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` inspects changed code files against their owning `.prompt.md` contracts using local Git metadata and working-tree files only (read-only, zero AI calls, zero network calls). `--from`, `--branch`, or `--check` implies `--changed`.
@@ -257,7 +251,7 @@ For extra Git-visible files outside automatic discovery, add `"runtime": { "incl
 {"runtime": {"include": ["docs/shared-policy.md", "data/menu.json"]}}
 ```
 
-Each entry must be an exact safe repository-relative file path. Root `pdd.json` remains optional for standard repositories that need zero configuration. Existing root `pdd-source.json` files (`{"include": [...]}`) remain readable with a soft deprecation warning when `pdd.json` omits `runtime.include`, and are ignored with a deprecation warning when `pdd.json` defines `runtime.include`. Legacy `pdd-bindings.json` stays separate as a migration-only input removed by `pdd migrate` in favor of file-level `Prompt:` comment headers. PDD stores runtime state in `~/.pdd/runtime`, local test cache in `.pdd/cache/test/`, and session files in `.pdd/try/`.
+Each entry must be an exact safe repository-relative file path. Root `pdd.json` remains optional for standard repositories that need zero configuration. Existing root `pdd-source.json` files (`{"include": [...]}`) remain readable with a soft deprecation warning when `pdd.json` omits `runtime.include`, and are ignored with a deprecation warning when `pdd.json` defines `runtime.include`. PDD stores runtime state in `~/.pdd/runtime`, local test cache in `.pdd/cache/test/`, and session files in `.pdd/try/`.
 
 ## Tests on the Prompt Interpreter
 

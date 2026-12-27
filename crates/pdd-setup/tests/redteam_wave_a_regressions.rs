@@ -684,38 +684,204 @@ fn wave_c_item3_native_binary_never_classifies_as_npm_global_when_pdd_package_ro
 #[test]
 fn wave_c_item4_version_metadata_enforces_single_total_deadline_across_headers_and_body() {
     use pdd_setup::release::get_version_metadata_with_deadline;
-    use std::io::Write;
-    use std::net::TcpListener;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv_thread = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            // Stall 300ms before headers + partial body, then 450ms before finishing body (750ms total > 500ms deadline).
-            std::thread::sleep(Duration::from_millis(300));
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"engine_sha\":\"a\r\n",
-            );
-            let _ = stream.flush();
-            std::thread::sleep(Duration::from_millis(450));
-            let _ = stream.write_all(b"0\r\n\r\n");
+    fn wait_or_stop(stop_signal: &(Mutex<bool>, Condvar), dur: Duration) -> bool {
+        let (lock, cvar) = stop_signal;
+        let mut stopped = lock.lock().unwrap();
+        let until = Instant::now() + dur;
+        while !*stopped {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = cvar.wait_timeout(stopped, remaining).unwrap();
+            stopped = guard;
         }
-    });
+        true
+    }
 
-    let origin = format!("http://127.0.0.1:{}", addr.port());
-    let start = Instant::now();
-    let res = get_version_metadata_with_deadline(&origin, "tok", Duration::from_millis(500));
-    let elapsed = start.elapsed();
-    assert!(
-        res.is_none(),
-        "slow headers+body must abort at total deadline"
-    );
-    assert!(
-        elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(680),
-        "expected abort near 500ms total deadline (not 750ms+), got {elapsed:?}"
-    );
-    let _ = srv_thread.join();
+    fn read_request_or_stop(stream: &mut TcpStream, stop_signal: &(Mutex<bool>, Condvar)) -> bool {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if *stop_signal.0.lock().unwrap() {
+                return false;
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") || req.len() >= 4096 {
+                        return true;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    // 1. Slow-trickle body (immediate headers + 50 * 200ms = 10s trickle against 500ms deadline):
+    //    - Proves the client actually connected and received headers + partial body (`headers_sent`),
+    //      rejecting non-connecting sleep stubs.
+    //    - Each chunk gap (200ms) is well below the 500ms deadline, so a broken per-read/per-chunk
+    //      timeout reset keeps reading to completion at ~10s and fails.
+    //    - Generous 5s wall-clock ceiling (10x headroom) prevents CI scheduling jitter flakes while
+    //      `!completed_before_abort` proves abort happened before the 10s body finished.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let accepted = Arc::new(AtomicBool::new(false));
+        let headers_sent = Arc::new(AtomicBool::new(false));
+        let body_completed = Arc::new(AtomicBool::new(false));
+
+        let srv_stop = Arc::clone(&stop_signal);
+        let srv_accepted = Arc::clone(&accepted);
+        let srv_headers = Arc::clone(&headers_sent);
+        let srv_completed = Arc::clone(&body_completed);
+        let srv_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                srv_accepted.store(true, Ordering::SeqCst);
+                if !read_request_or_stop(&mut stream, &srv_stop) {
+                    return;
+                }
+                if stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"engine_sha\":\"a\r\n",
+                    )
+                    .is_err()
+                    || stream.flush().is_err()
+                {
+                    return;
+                }
+                srv_headers.store(true, Ordering::SeqCst);
+                for _ in 0..50 {
+                    if wait_or_stop(&srv_stop, Duration::from_millis(200)) {
+                        return;
+                    }
+                    if stream.write_all(b"1\r\na\r\n").is_err() || stream.flush().is_err() {
+                        return;
+                    }
+                }
+                if stream.write_all(b"2\r\n\"}\r\n0\r\n\r\n").is_ok() && stream.flush().is_ok() {
+                    srv_completed.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let start = Instant::now();
+        let res = get_version_metadata_with_deadline(&origin, "tok", Duration::from_millis(500));
+        let elapsed = start.elapsed();
+
+        let headers_sent_before_abort = headers_sent.load(Ordering::SeqCst);
+        let completed_before_abort = body_completed.load(Ordering::SeqCst);
+        {
+            let (lock, cvar) = &*stop_signal;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        if !accepted.load(Ordering::SeqCst) {
+            let _ = TcpStream::connect(addr);
+        }
+        srv_thread.join().expect("trickle server thread panicked");
+
+        assert!(
+            res.is_none(),
+            "slow trickled body must abort at total deadline"
+        );
+        assert!(
+            headers_sent_before_abort,
+            "client must actually connect and receive headers before deadline abort"
+        );
+        assert!(
+            !completed_before_abort,
+            "server must not finish streaming the 10s body before client aborts"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(450) && elapsed < Duration::from_secs(5),
+            "expected abort near 500ms total deadline (well below 10s server trickle), got {elapsed:?}"
+        );
+    }
+
+    // 2. Split-phase headers + body (350ms pre-header + 450ms body = 800ms against 600ms deadline):
+    //    - Each individual phase fits under 600ms, so a broken implementation that resets a fresh
+    //      600ms deadline after headers (or ignores the deadline with a hardcoded 1s-4s timeout)
+    //      receives `Some(...)` and fails `res.is_none()` without needing a tight wall-clock cap.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let accepted = Arc::new(AtomicBool::new(false));
+
+        let srv_stop = Arc::clone(&stop_signal);
+        let srv_accepted = Arc::clone(&accepted);
+        let srv_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                srv_accepted.store(true, Ordering::SeqCst);
+                if !read_request_or_stop(&mut stream, &srv_stop) {
+                    return;
+                }
+                if wait_or_stop(&srv_stop, Duration::from_millis(350)) {
+                    return;
+                }
+                if stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"engine_sha\":\"a\r\n",
+                    )
+                    .is_err()
+                    || stream.flush().is_err()
+                {
+                    return;
+                }
+                if wait_or_stop(&srv_stop, Duration::from_millis(450)) {
+                    return;
+                }
+                let _ = stream.write_all(b"2\r\n\"}\r\n0\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let start = Instant::now();
+        let res = get_version_metadata_with_deadline(&origin, "tok", Duration::from_millis(600));
+        let elapsed = start.elapsed();
+
+        {
+            let (lock, cvar) = &*stop_signal;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        if !accepted.load(Ordering::SeqCst) {
+            let _ = TcpStream::connect(addr);
+        }
+        srv_thread
+            .join()
+            .expect("split-phase server thread panicked");
+
+        assert!(
+            res.is_none(),
+            "split headers (350ms) + body (450ms) must abort under single 600ms total deadline"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(550) && elapsed < Duration::from_secs(5),
+            "expected abort near 600ms total deadline, got {elapsed:?}"
+        );
+    }
 }
 
 #[test]

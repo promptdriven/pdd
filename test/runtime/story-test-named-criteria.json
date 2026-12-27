@@ -332,7 +332,7 @@
             "/warnings",
             "=",
             [
-              "Run pdd migrate to switch to named criteria"
+              "Switch Story criteria and tests to named criteria"
             ]
           ]
         ]

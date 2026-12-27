@@ -9,7 +9,7 @@ As a developer using PDD in the terminal, I want help to show the canonical comm
 3. **lint-help-modes** `pdd lint --help` lists `pdd lint`, `pdd lint --ai`, and `pdd lint --graph`, prints nothing to stderr, and exits with code 0.
 4. **draw-and-prove-help** `pdd draw --help` and `pdd prove --help` show their usage, options, and exit codes offline, print nothing to stderr, and exit with code 0.
 5. **test-unknown-option** `pdd test --bogus` prints a usage error to stderr naming the unknown option without "Unknown command", prints nothing to stdout, and exits with code 2.
-6. **direct-help-and-refusals** `pdd . --help` shows `pdd [options] <PROMPT.md|STORY|.> [args...]` and `Prompt Interpreter` with exit code 0, while unknown commands like `pdd run --help` and typos like `pdd statis` print `Unknown command "<word>". Run pdd --help to see the commands.` to stderr (never mentioning "was removed") and exit with code 2.
+6. **direct-help-and-refusals** `pdd . --help` shows `pdd [options] <PROMPT.md|STORY|.> [args...]` and `Prompt Interpreter` with exit code 0, while unknown commands like `pdd run --help`, `pdd migrate`, and typos like `pdd statis` print `Unknown command "<word>". Run pdd --help to see the commands.` to stderr (never mentioning "was removed") and exit with code 2.
 
 ## What must not change
 

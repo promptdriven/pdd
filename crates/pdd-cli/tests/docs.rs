@@ -24,7 +24,7 @@ fn route_group(route: &RouteSpec) -> &'static str {
     let id = route.id;
     match id {
         "setup" | "uninstall" | "request-access" | "telemetry" | "init" | "status" | "owner"
-        | "migrate" | "update" | "install" | "doctor" => "setup",
+        | "update" | "install" | "doctor" => "setup",
         _ if id.starts_with("telemetry.") => "setup",
         "check" | "lint" | "draw" | "prove" | "prove.contrast" | "try" => "interpreter",
         "autopilot" | "metrics" => "autopilot",

@@ -1,17 +1,22 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  accessSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DEPRECATED_SOURCE_IGNORED_WARNING,
   DEPRECATED_SOURCE_WARNING,
@@ -19,6 +24,7 @@ import {
   allowsUploadPath,
   assertCaptureAllowed,
   checkRegularNoSymlink,
+  installIgnoredBindingsOverlay,
   installRuntimeScopeOverlay,
   loadRuntimeInclude,
   loadRuntimeUploadPolicy,
@@ -614,4 +620,286 @@ test('runtime.include replaces pdd-source.json via virtual overlay with backward
       err => err instanceof RuntimeScopeError && err.code === 'runtime-config-invalid' && err.exitCode === 4,
     );
   }
+});
+
+test('installIgnoredBindingsOverlay hides leftover root pdd-bindings.json across fs/git/symlinks and stacks cleanly over runtime scope', t => {
+  const root = makeTmp(t);
+  initGit(root);
+  writeRel(root, 'pdd-bindings.json', '{not-json');
+  writeRel(root, 'prompts/app.prompt.md', '# App\n');
+  spawnSync('git', ['add', '-A'], { cwd: root, encoding: 'utf8' });
+  spawnSync('git', ['commit', '-q', '-m', 'seed'], { cwd: root, encoding: 'utf8' });
+
+  const aliasParent = makeTmp(t);
+  const rootAlias = join(aliasParent, 'repo-link');
+  symlinkSync(root, rootAlias);
+
+  const bindingsPath = join(root, 'pdd-bindings.json');
+  const aliasBindingsPath = join(rootAlias, 'pdd-bindings.json');
+  const promptPath = join(root, 'prompts/app.prompt.md');
+
+  // Install after scope overlay so scopeOverlay.origIo stays raw.
+  const scopeOverlay = installRuntimeScopeOverlay(root);
+  const overlay = installIgnoredBindingsOverlay(root);
+  try {
+    // scopeOverlay.origIo retains raw disk access
+    assert.equal(scopeOverlay.origIo.readFileSync(bindingsPath, 'utf8'), '{not-json');
+
+    // String, URL, Buffer, and symlinked-root alias paths are all hidden
+    for (const candidate of [
+      bindingsPath,
+      pathToFileURL(bindingsPath),
+      Buffer.from(bindingsPath, 'utf8'),
+      aliasBindingsPath,
+    ]) {
+      assert.equal(existsSync(candidate), false);
+      assert.throws(() => accessSync(candidate), err => err?.code === 'ENOENT');
+      assert.equal(lstatSync(candidate, { throwIfNoEntry: false }), undefined);
+      assert.equal(statSync(candidate, { throwIfNoEntry: false }), undefined);
+      assert.throws(() => lstatSync(candidate), err => err?.code === 'ENOENT');
+      assert.throws(() => statSync(candidate), err => err?.code === 'ENOENT');
+      assert.throws(() => openSync(candidate, 'r'), err => err?.code === 'ENOENT');
+      assert.throws(() => readFileSync(candidate, 'utf8'), err => err?.code === 'ENOENT');
+    }
+
+    // git ls-files (-z and newline) drops root pdd-bindings.json while keeping prompts
+    const nulList = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' });
+    assert.equal(nulList.status, 0);
+    const nulEntries = nulList.stdout.split('\0').filter(Boolean);
+    assert.ok(!nulEntries.includes('pdd-bindings.json'), JSON.stringify(nulEntries));
+    assert.ok(nulEntries.includes('prompts/app.prompt.md'), JSON.stringify(nulEntries));
+
+    const lineList = spawnSync('git', ['-c', 'core.fsmonitor=false', 'ls-files'], { cwd: root, encoding: 'utf8' });
+    assert.equal(lineList.status, 0);
+    const lineEntries = lineList.stdout.split('\n').filter(Boolean);
+    assert.ok(!lineEntries.includes('pdd-bindings.json'), JSON.stringify(lineEntries));
+    assert.ok(lineEntries.includes('prompts/app.prompt.md'), JSON.stringify(lineEntries));
+    assert.equal(lineList.output[1], lineList.stdout);
+
+    // Other files pass through untouched
+    assert.equal(existsSync(promptPath), true);
+    assert.equal(readFileSync(promptPath, 'utf8'), '# App\n');
+  } finally {
+    overlay.cleanup();
+    scopeOverlay.cleanup();
+  }
+
+  // Cleanup restores both fs and git ls-files cleanly
+  assert.equal(existsSync(bindingsPath), true);
+  assert.equal(readFileSync(bindingsPath, 'utf8'), '{not-json');
+  const afterList = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' });
+  assert.ok(afterList.stdout.split('\0').includes('pdd-bindings.json'));
+});
+
+test('runtime-runner capture-source succeeds on a tracked malformed pdd-bindings.json and omits it', t => {
+  const located = resolveRuntimeClientLocation(process.env);
+  if (!located) { t.skip('runtime-client not available'); return; }
+  const root = makeTmp(t);
+  initGit(root);
+  writeRel(
+    root,
+    'prompts/app.prompt.md',
+    '# App\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `ping` | `{}` | `{ ok: bool }` | — | — |\n\n</details>\n\n## Ping\n\n### `ping`\n\n**Returns `ok: true`.**\n',
+  );
+  writeRel(
+    root,
+    'user_stories/app.md',
+    '# Ping app\n\n## Acceptance criteria\n\n1. **ping-ok** Returns `ok: true`.\n',
+  );
+  writeRel(
+    root,
+    'tests/app.json',
+    JSON.stringify({
+      schema_version: 'prompt-runtime.program-scenario.v1',
+      story_path: 'user_stories/app.md',
+      criteria: [{ id: 'AC1', text: '**ping-ok** Returns `ok: true`.' }],
+      initial_world: {},
+      steps: [{
+        step_id: 's1',
+        entry_path: 'prompts/app.prompt.md',
+        operation: 'ping',
+        input: {},
+        checks: [{ criterion_id: 'AC1', target: 'result', path: '/ok', op: 'equals', value: true }],
+      }],
+    }),
+  );
+  writeRel(root, 'pdd-bindings.json', '{not-json');
+  spawnSync('git', ['add', '-A'], { cwd: root, encoding: 'utf8' });
+  spawnSync('git', ['commit', '-q', '-m', 'seed'], { cwd: root, encoding: 'utf8' });
+
+  const runnerPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'runtime-jit', 'runtime-runner.mjs');
+  const res = spawnSync(process.execPath, [runnerPath, 'capture-source'], {
+    cwd: root,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PDD_RUNTIME_CLIENT_PATH: located.dir,
+      PDD_RUNTIME_PAYLOAD: JSON.stringify({ root, tests: ['tests/app.json'] }),
+    },
+  });
+  assert.equal(res.status, 0, `capture-source failed: stdout=${res.stdout}\nstderr=${res.stderr}`);
+  const out = JSON.parse(res.stdout);
+  assert.ok(Array.isArray(out.files) && out.files.includes('tests/app.json'), res.stdout);
+  assert.ok(out.files.includes('prompts/app.prompt.md'), res.stdout);
+  assert.ok(!out.files.includes('pdd-bindings.json'), res.stdout);
+});
+
+test('installIgnoredBindingsOverlay tracks git -C effective cwd across single, chained, and symlinked -C flags', t => {
+  const root = makeTmp(t);
+  initGit(root);
+  writeRel(root, 'pdd-bindings.json', '{root-bad');
+  writeRel(root, 'prompts/app.prompt.md', '# App\n');
+  writeRel(root, 'subdir/pdd-bindings.json', '{"sub":true}');
+  writeRel(root, 'subdir/nested/pdd-bindings.json', '{"nested":true}');
+  spawnSync('git', ['add', '-A'], { cwd: root, encoding: 'utf8' });
+  spawnSync('git', ['commit', '-q', '-m', 'seed'], { cwd: root, encoding: 'utf8' });
+
+  const subdir = join(root, 'subdir');
+  const nested = join(subdir, 'nested');
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(subdir, join(subdir, 'self-link'), dirLinkType);
+
+  const overlay = installIgnoredBindingsOverlay(root);
+  try {
+    // git -C subdir ls-files must NOT hide subdir/pdd-bindings.json
+    const subNewline = spawnSync('git', ['-C', 'subdir', 'ls-files'], { cwd: root, encoding: 'utf8' });
+    assert.equal(subNewline.status, 0);
+    const subEntries = subNewline.stdout.split('\n').filter(Boolean);
+    assert.ok(subEntries.includes('pdd-bindings.json'), JSON.stringify(subEntries));
+    assert.ok(subEntries.includes('nested/pdd-bindings.json'), JSON.stringify(subEntries));
+
+    const subNul = spawnSync('git', ['-C', 'subdir', 'ls-files', '-z'], { cwd: root, encoding: 'utf8' });
+    assert.equal(subNul.status, 0);
+    assert.ok(subNul.stdout.split('\0').includes('pdd-bindings.json'));
+
+    // git -C .. ls-files from subdir MUST hide root pdd-bindings.json while keeping subdir/pdd-bindings.json
+    const parentNewline = spawnSync('git', ['-C', '..', 'ls-files'], { cwd: subdir, encoding: 'utf8' });
+    assert.equal(parentNewline.status, 0);
+    const parentEntries = parentNewline.stdout.split('\n').filter(Boolean);
+    assert.ok(!parentEntries.includes('pdd-bindings.json'), JSON.stringify(parentEntries));
+    assert.ok(parentEntries.includes('subdir/pdd-bindings.json'), JSON.stringify(parentEntries));
+    assert.ok(parentEntries.includes('prompts/app.prompt.md'), JSON.stringify(parentEntries));
+
+    const parentNul = spawnSync('git', ['-C', '..', 'ls-files', '-z'], { cwd: subdir, encoding: 'utf8' });
+    assert.equal(parentNul.status, 0);
+    const parentNulEntries = parentNul.stdout.split('\0').filter(Boolean);
+    assert.ok(!parentNulEntries.includes('pdd-bindings.json'), JSON.stringify(parentNulEntries));
+    assert.ok(parentNulEntries.includes('subdir/pdd-bindings.json'), JSON.stringify(parentNulEntries));
+
+    // Binary Buffer stdout preserves raw bytes (e.g. non-UTF-8 POSIX filenames) when stripping pdd-bindings.json
+    const rawBufRes = spawnSync('git', ['-C', '..', 'ls-files', '-z'], { cwd: subdir });
+    assert.equal(rawBufRes.status, 0);
+    assert.ok(Buffer.isBuffer(rawBufRes.stdout));
+    assert.ok(!rawBufRes.stdout.toString('utf8').split('\0').includes('pdd-bindings.json'));
+    assert.ok(rawBufRes.stdout.toString('utf8').split('\0').includes('prompts/app.prompt.md'));
+
+    // Chained -C flags
+    const chainedNested = spawnSync('git', ['-C', 'subdir', '-C', 'nested', 'ls-files'], { cwd: root, encoding: 'utf8' });
+    assert.equal(chainedNested.status, 0);
+    assert.ok(chainedNested.stdout.split('\n').includes('pdd-bindings.json'));
+
+    const chainedBackToRoot = spawnSync('git', ['-C', 'subdir', '-C', '..', 'ls-files'], { cwd: root, encoding: 'utf8' });
+    assert.equal(chainedBackToRoot.status, 0);
+    const chainedRootEntries = chainedBackToRoot.stdout.split('\n').filter(Boolean);
+    assert.ok(!chainedRootEntries.includes('pdd-bindings.json'), JSON.stringify(chainedRootEntries));
+    assert.ok(chainedRootEntries.includes('subdir/pdd-bindings.json'), JSON.stringify(chainedRootEntries));
+
+    const chainedUpTwo = spawnSync('git', ['-C', '..', '-C', '..', 'ls-files'], { cwd: nested, encoding: 'utf8' });
+    assert.equal(chainedUpTwo.status, 0);
+    const upTwoEntries = chainedUpTwo.stdout.split('\n').filter(Boolean);
+    assert.ok(!upTwoEntries.includes('pdd-bindings.json'), JSON.stringify(upTwoEntries));
+    assert.ok(upTwoEntries.includes('subdir/nested/pdd-bindings.json'), JSON.stringify(upTwoEntries));
+
+    // Symlinked -C traversal to repo root (subdir/self-link -> subdir, then .. -> root)
+    const symChained = spawnSync('git', ['-C', 'subdir/self-link', '-C', '..', 'ls-files'], { cwd: root, encoding: 'utf8' });
+    assert.equal(symChained.status, 0);
+    assert.ok(!symChained.stdout.split('\n').includes('pdd-bindings.json'));
+    if (process.platform !== 'win32') {
+      const symSingle = spawnSync('git', ['-C', 'subdir/self-link/..', 'ls-files'], { cwd: root, encoding: 'utf8' });
+      assert.equal(symSingle.status, 0);
+      assert.ok(!symSingle.stdout.split('\n').includes('pdd-bindings.json'));
+    }
+  } finally {
+    overlay.cleanup();
+  }
+
+  // Cleanup restores root visibility from git -C .. ls-files
+  const after = spawnSync('git', ['-C', '..', 'ls-files'], { cwd: subdir, encoding: 'utf8' });
+  assert.ok(after.stdout.split('\n').includes('pdd-bindings.json'));
+});
+
+test('installIgnoredBindingsOverlay blocks symlink dot-dot traversal and normalizes case on win32', t => {
+  const root = makeTmp(t);
+  writeRel(root, 'pdd-bindings.json', '{root-bad');
+  writeRel(root, 'sub/pdd-bindings.json', '{"sub":true}');
+  const subDir = join(root, 'sub');
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(subDir, join(subDir, 'link'), dirLinkType);
+
+  const outside = makeTmp(t);
+  writeRel(outside, 'pdd-bindings.json', '{"outside":true}');
+  writeRel(outside, 'deep/keep.txt', 'ok');
+  symlinkSync(join(outside, 'deep'), join(root, 'outside-link'), dirLinkType);
+
+  const subBindings = join(root, 'sub/pdd-bindings.json');
+  const subViaLink = join(root, 'sub', 'link', 'pdd-bindings.json');
+
+  const overlay = installIgnoredBindingsOverlay(root);
+  const prevCwd = process.cwd();
+  try {
+    if (process.platform !== 'win32') {
+      // On POSIX, sub/link/../pdd-bindings.json resolves through sub/link -> sub -> .. -> root/pdd-bindings.json
+      const traversalAbs = `${root}/sub/link/../pdd-bindings.json`;
+      for (const candidate of [traversalAbs, Buffer.from(traversalAbs, 'utf8')]) {
+        assert.equal(existsSync(candidate), false);
+        assert.throws(() => accessSync(candidate), err => err?.code === 'ENOENT');
+        assert.equal(lstatSync(candidate, { throwIfNoEntry: false }), undefined);
+        assert.equal(statSync(candidate, { throwIfNoEntry: false }), undefined);
+        assert.throws(() => openSync(candidate, 'r'), err => err?.code === 'ENOENT');
+        assert.throws(() => readFileSync(candidate, 'utf8'), err => err?.code === 'ENOENT');
+      }
+
+      // Relative symlink traversal from repo root is also hidden
+      process.chdir(root);
+      assert.equal(existsSync('sub/link/../pdd-bindings.json'), false);
+      assert.throws(() => readFileSync('sub/link/../pdd-bindings.json', 'utf8'), err => err?.code === 'ENOENT');
+
+      // Outside-repo symlink traversal (realizes to outside/pdd-bindings.json, not root) remains visible
+      const outsideViaLink = `${root}/outside-link/../pdd-bindings.json`;
+      assert.equal(existsSync(outsideViaLink), true);
+      assert.equal(readFileSync(outsideViaLink, 'utf8'), '{"outside":true}');
+    }
+
+    // Subdirectory pdd-bindings.json remains visible on all platforms
+    assert.equal(existsSync(subBindings), true);
+    assert.equal(readFileSync(subBindings, 'utf8'), '{"sub":true}');
+    assert.equal(existsSync(subViaLink), true);
+    assert.equal(readFileSync(subViaLink, 'utf8'), '{"sub":true}');
+  } finally {
+    process.chdir(prevCwd);
+    overlay.cleanup();
+  }
+
+  if (process.platform !== 'win32') {
+    assert.equal(readFileSync(`${root}/sub/link/../pdd-bindings.json`, 'utf8'), '{root-bad');
+  }
+
+  // Windows case-insensitive path matching with real positive pre-install and post-cleanup controls
+  const mixedParent = makeTmp(t);
+  const mixedRoot = join(mixedParent, 'MyRepo');
+  const upperBindings = join(mixedRoot, 'PDD-BINDINGS.JSON');
+  writeRel(mixedRoot, 'PDD-BINDINGS.JSON', '{upper-bad');
+  writeRel(mixedRoot, 'prompts/app.prompt.md', '# App\n');
+  assert.equal(existsSync(upperBindings), true);
+  assert.equal(readFileSync(upperBindings, 'utf8'), '{upper-bad');
+  const winOverlay = installIgnoredBindingsOverlay(mixedRoot, { platform: 'win32' });
+  try {
+    assert.equal(existsSync(upperBindings), false);
+    assert.throws(() => readFileSync(upperBindings, 'utf8'), err => err?.code === 'ENOENT');
+    assert.equal(existsSync(join(mixedRoot, 'prompts/app.prompt.md')), true);
+  } finally {
+    winOverlay.cleanup();
+  }
+  assert.equal(existsSync(upperBindings), true);
+  assert.equal(readFileSync(upperBindings, 'utf8'), '{upper-bad');
 });
