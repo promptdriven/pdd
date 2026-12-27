@@ -272,6 +272,7 @@ struct StepOutput {
     result: Option<ExactValue>,
     error: Option<ExactValue>,
     has_error: bool,
+    retained_writes: bool,
     world: Option<ExactValue>,
     calls: Option<ExactValue>,
     world_available: bool,
@@ -407,6 +408,7 @@ impl Session {
                     result: Some(ExactValue::from_serde(&val)),
                     error: None,
                     has_error: false,
+                    retained_writes: true,
                     world: None,
                     calls: None,
                     world_available: false,
@@ -436,6 +438,7 @@ impl Session {
                     result: result_exact,
                     error: error_exact,
                     has_error: step.error.is_some(),
+                    retained_writes: step.transaction == "retain",
                     world: Some(ExactValue::from_serde(&step.world)),
                     calls: Some(ExactValue::from_serde(&step.calls)),
                     world_available: true,
@@ -451,6 +454,7 @@ impl Session {
                             result: None,
                             error: Some(mcp_error_value(&reply)),
                             has_error: true,
+                            retained_writes: false,
                             world: None,
                             calls: None,
                             world_available: false,
@@ -466,6 +470,7 @@ impl Session {
                     result: Some(ExactValue::from_serde(val)),
                     error: None,
                     has_error: false,
+                    retained_writes: true,
                     world: None,
                     calls: None,
                     world_available: false,
@@ -481,6 +486,7 @@ impl Session {
                             result: None,
                             error: Some(http_error_value(status, &body)),
                             has_error: true,
+                            retained_writes: false,
                             world: None,
                             calls: None,
                             world_available: false,
@@ -491,6 +497,7 @@ impl Session {
                         result: Some(ExactValue::from_serde(&body)),
                         error: None,
                         has_error: false,
+                        retained_writes: true,
                         world: None,
                         calls: None,
                         world_available: false,
@@ -503,6 +510,7 @@ impl Session {
                     result: Some(ExactValue::from_serde(&val)),
                     error: None,
                     has_error: false,
+                    retained_writes: true,
                     world: None,
                     calls: None,
                     world_available: false,
@@ -838,7 +846,7 @@ pub fn run_stories_with_hosted(
                         return Err(err);
                     }
                 };
-                let local_outcome = if out.has_error {
+                let local_outcome = if out.has_error && !out.retained_writes {
                     Outcome::DomainError
                 } else {
                     Outcome::Returned
@@ -894,6 +902,7 @@ pub fn run_stories_with_hosted(
                         result: out.result,
                         error: out.error,
                         has_error: out.has_error,
+                        retained_writes: !out.has_error,
                         world: out.world,
                         calls: out.calls,
                         world_available: out.world_available,

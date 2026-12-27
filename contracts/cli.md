@@ -44,6 +44,11 @@ erDiagram
         string interpreter_sha "nullable 40-char hex"
         string service_sha "nullable 40-char hex"
     }
+    RealCodeHandoff {
+        string schema_version "pdd.real-code-handoff.v1"
+        string commit "Git HEAD SHA or dirty:sha256 prefix (<=160 chars)"
+        string worktree "canonical repo root folder (<=1024 chars)"
+    }
 
     CliConfig ||..o{ RuntimeBinding : "configures origin"
     CliConfig ||..o{ CliInvocation : "supplies settings"
@@ -52,6 +57,7 @@ erDiagram
     CliCommandSpec ||..o{ HelpTopic : "renders forms"
     CliInvocation ||..|| CliOutput : "returns result"
     RuntimeBinding ||..o{ InterpreterVersionInfo : "queries /v1/version"
+    RuntimeBinding ||..o{ RealCodeHandoff : "authorizes local code"
 ```
 
 ## Records
@@ -157,3 +163,30 @@ Returned by `pdd -VV [--verbose] [--json]` after one bounded `GET /v1/version` t
 | service_sha | text | no | 40 lowercase hex service SHA when present, else null. |
 | formats | object | no | Supported `interface`, `test`, `app_map` lists (`<= 32` IDs matching `^prompt-runtime\.[a-z0-9][a-z0-9._-]{0,127}$`), or null. |
 | runtime_url | text | no | Origin from [RuntimeBinding](#runtimebinding); no redirects, retries, or raw server prose. |
+
+### RealCodeHandoff
+Sent locally from the PDD host (`bridge.rs` → `runtime-jit/runtime-runner.mjs`) into `runCheck(input, ports)` and `runTry(input, ports)` as `input.realCode` (`real_code` in the bridge payload) to tell the runtime client which local code units it may execute for this Check or Try; never saved and never transmitted to the hosted Prompt Interpreter.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema_version | text | yes | Exact string `"pdd.real-code-handoff.v1"`. |
+| commit | text | yes | Non-empty revision identity (`<= 160` chars): clean Git `HEAD` SHA, or `"dirty:<sha256_prefix>"` for uncommitted or non-git workspace state. |
+| worktree | text | yes | Canonical repository root folder path (`<= 1024` chars) containing the permitted programs. |
+| units | object | yes | Non-empty map keyed by repo-relative prompt path (e.g. `"prompts/basket.prompt.md"`), containing ONLY units currently authorized by PDD's unified tracker and workspace trust policy. |
+
+Each `units[prompt]` entry is a `RealCodeUnit` object with:
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| prompt | text | yes | Repo-relative prompt path matching the map key. |
+| state | text | yes | `"ready"` or `"declared-unowned"`, or `"unverified"` only in explicit dev code-only Try mode (never for Check, CI, or proof). |
+| kind | text | yes | `"door"`, `"cli"`, `"http"`, or `"mcp"`. |
+| program | array | yes | Non-empty UTF-8 argv array for the permitted local program (no indirect launchers). |
+| cwd | text | yes | Canonical working folder path (`<= 1024` chars) contained within `worktree`. |
+| env | object | yes | Explicit allowlisted environment map (`Record<string, string>`, `{}` when none); local host-to-client only and never sent to the hosted Interpreter. |
+| operations | array | yes | Sorted list of permitted operation names (empty array when unscoped). |
+| files | array | yes | Sorted repo-relative owned or bound file paths. |
+| file_hashes | object | yes | Map of repo-relative file path to lowercase 64-char hex SHA-256 pinned at handoff time. |
+| setup | object | no | Optional `DoorSetup` payload (`modules`, `errors`, `declared_errors`, `fixed_time`, `file_hashes`, etc.) when `kind` is `"door"`. |
+
+Fail-closed rules: omit `realCode` completely when `units` is empty, workspace approval is missing, or `--no-jit`, `--interpreter-only`, `--target interpreter`, `--target both`, `--live-local`, or diagnostic modes apply. When `input.realCode` is absent or a prompt is not listed in `units`, the client MUST NOT execute local code for that prompt and must use the hosted Interpreter.

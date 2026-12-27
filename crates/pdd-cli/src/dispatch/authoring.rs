@@ -987,6 +987,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     live_local: ll,
                     skip_auto_reconcile: false,
                     suppress_stdout: json_flag,
+                    real_code: None,
                 };
                 run_check_ext(opts.cwd, scoped_operands, &ext, bridge_env)
             };
@@ -1011,13 +1012,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             || check_opts.reconcile.is_some()
             || check_opts.reconcile_stale
             || check_opts.lint_only;
-        let ext = CheckOptionsExt {
-            base: check_opts,
-            retry_unresolved: None,
-            live_local,
-            skip_auto_reconcile: false,
-            suppress_stdout: false,
-        };
         if let Some(code) = super::code_jit::dispatch_with_selection(
             plan,
             opts,
@@ -1027,6 +1021,18 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         ) {
             return code;
         }
+        let ext = CheckOptionsExt {
+            base: check_opts,
+            retry_unresolved: None,
+            live_local,
+            skip_auto_reconcile: false,
+            suppress_stdout: false,
+            real_code: if is_diagnostic {
+                None
+            } else {
+                super::code_jit::real_code_handoff(plan, opts, true)
+            },
+        };
         let exit_code = run_check_ext(opts.cwd, &plan.operands, &ext, opts.env);
         if exit_code == 0 && !json_flag && !is_diagnostic {
             maybe_emit_stage1_live_hint(opts.cwd, opts.env);
@@ -1275,6 +1281,7 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
                 base: try_opts.clone(),
                 serve_options: serve_options.clone(),
                 live_local: ll,
+                real_code: None,
             };
             run_try_ext(opts.cwd, scoped_operands, &ext, bridge_env)
         };
@@ -1292,13 +1299,16 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         );
     }
 
+    if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
+        return code;
+    }
     let ext = TryOptionsExt {
         base: try_opts,
         serve_options,
         live_local,
+        real_code: super::code_jit::real_code_handoff(plan, opts, false),
     };
-    super::code_jit::dispatch(plan, opts, None)
-        .unwrap_or_else(|| run_try_ext(opts.cwd, &plan.operands, &ext, opts.env))
+    run_try_ext(opts.cwd, &plan.operands, &ext, opts.env)
 }
 
 fn emit_call_input_error(json: bool, code: &str, message: &str) -> i32 {

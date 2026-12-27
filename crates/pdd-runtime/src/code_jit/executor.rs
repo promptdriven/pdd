@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
+use super::door::{validate_setup, DoorSetup};
 use pdd_core::code_jit::{reverse_sync::Outcome, *};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
@@ -42,6 +43,10 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     }
     path
 }
+pub fn validate_binding(binding: &Binding) -> io::Result<()> {
+    validate(binding)
+}
+
 fn validate(binding: &Binding) -> io::Result<()> {
     match binding.kind.as_str() {
         "cli" | "http" | "door" | "mcp" => {}
@@ -162,8 +167,31 @@ pub enum Use {
     Unowned,
     Development,
 }
+/// A workspace, with a door's setup if it has one. The build needs the setup too, because a
+/// compiled language can only swap modules there.
+pub struct Opening {
+    workspace: Workspace,
+    setup: Option<DoorSetup>,
+}
+impl From<Workspace> for Opening {
+    fn from(workspace: Workspace) -> Self {
+        Self {
+            workspace,
+            setup: None,
+        }
+    }
+}
+impl From<(Workspace, DoorSetup)> for Opening {
+    fn from((workspace, setup): (Workspace, DoorSetup)) -> Self {
+        Self {
+            workspace,
+            setup: Some(setup),
+        }
+    }
+}
 pub struct Executor {
     workspace: Workspace,
+    setup: Option<DoorSetup>,
     units: Vec<Required>,
     usage: Use,
     env: BTreeMap<String, String>,
@@ -171,57 +199,72 @@ pub struct Executor {
     artifact: Option<String>,
 }
 impl Executor {
-    pub fn verified(workspace: Workspace, units: Vec<Required>) -> io::Result<Self> {
-        Self::open_with_timeout(workspace, units, Use::Verified, DEFAULT_BUILD_TIMEOUT)
+    pub fn verified(opening: impl Into<Opening>, units: Vec<Required>) -> io::Result<Self> {
+        Self::open_with_timeout(opening.into(), units, Use::Verified, DEFAULT_BUILD_TIMEOUT)
     }
     pub fn verified_with_build_timeout(
-        workspace: Workspace,
+        opening: impl Into<Opening>,
         units: Vec<Required>,
         build_timeout: Duration,
     ) -> io::Result<Self> {
-        Self::open_with_timeout(workspace, units, Use::Verified, build_timeout)
+        Self::open_with_timeout(opening.into(), units, Use::Verified, build_timeout)
     }
-    pub fn stories(workspace: Workspace, unit: Required) -> io::Result<Self> {
-        Self::open(workspace, vec![unit], Use::Stories)
+    pub fn stories(opening: impl Into<Opening>, unit: Required) -> io::Result<Self> {
+        Self::open(opening.into(), vec![unit], Use::Stories)
     }
-    pub fn unowned(workspace: Workspace, unit: Required) -> io::Result<Self> {
-        Self::open(workspace, vec![unit], Use::Unowned)
+    pub fn unowned(opening: impl Into<Opening>, unit: Required) -> io::Result<Self> {
+        Self::open(opening.into(), vec![unit], Use::Unowned)
     }
     pub fn development(
-        workspace: Workspace,
+        opening: impl Into<Opening>,
         unit: Required,
         outcome: &Outcome,
     ) -> io::Result<Self> {
+        let opening = opening.into();
+        let workspace = &opening.workspace;
         if workspace.history(&unit.stem)?.as_ref() != Some(&outcome.snapshot)
             || outcome.snapshot.unit != unit.stem
             || !outcome.development_allowed(&unit.snapshot.code_revision())
         {
             return Err(error("permission"));
         }
-        Self::open(workspace, vec![unit], Use::Development)
+        Self::open(opening, vec![unit], Use::Development)
     }
-    fn open(workspace: Workspace, units: Vec<Required>, usage: Use) -> io::Result<Self> {
-        Self::open_with_timeout(workspace, units, usage, DEFAULT_BUILD_TIMEOUT)
+    fn open(opening: Opening, units: Vec<Required>, usage: Use) -> io::Result<Self> {
+        Self::open_with_timeout(opening, units, usage, DEFAULT_BUILD_TIMEOUT)
     }
     fn open_with_timeout(
-        workspace: Workspace,
+        opening: Opening,
         units: Vec<Required>,
         usage: Use,
         build_timeout: Duration,
     ) -> io::Result<Self> {
+        let Opening { workspace, setup } = opening;
         let first = units.first().ok_or_else(|| error("missing-binding"))?;
         let binding = workspace.binding(&first.stem)?;
         validate(binding)?;
+        if let Some(setup) = &setup {
+            if binding.kind != "door" {
+                return Err(error("wrong-boundary"));
+            }
+            validate_setup(setup, None)?;
+        }
         let scratch = tempfile::tempdir()?;
         let ambient = binding
             .env
             .iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
             .collect();
-        let env = try_environment(&binding.env, &ambient, scratch.path());
+        let mut env = try_environment(&binding.env, &ambient, scratch.path());
+        if let Some(setup) = &setup {
+            let path = scratch.path().join("door-setup.json");
+            fs::write(&path, serde_json::to_vec(setup)?)?;
+            env.insert("PDD_DOOR_SETUP".into(), path.to_string_lossy().into_owned());
+        }
         let mut host = Self {
             artifact: None,
             workspace,
+            setup,
             units,
             usage,
             env,
@@ -231,6 +274,12 @@ impl Executor {
         host.artifact = host.build_with_timeout(build_timeout)?;
         host.check()?;
         Ok(host)
+    }
+    pub fn setup(&self) -> Option<&DoorSetup> {
+        self.setup.as_ref()
+    }
+    pub(super) fn is_js_door(&self) -> bool {
+        self.js_door_script_index().is_some()
     }
     pub fn usage(&self) -> Use {
         self.usage
@@ -428,10 +477,16 @@ impl Executor {
             .iter()
             .map(|unit| (&unit.stem, &unit.snapshot.proof_hash))
             .collect();
+        // The proof hash does not cover the setup. The time and the record change nothing in a build.
+        let build_setup = self.setup.clone().map(|setup| DoorSetup {
+            fixed_time: None,
+            record: false,
+            ..setup
+        });
         let marker = dir.join("build.json");
         if let Ok(bytes) = fs::read(&marker) {
             if let Ok(artifact) = self.artifact_digest() {
-                if serde_json::to_vec(&(&proofs, &artifact))? == bytes {
+                if serde_json::to_vec(&(&proofs, &build_setup, &artifact))? == bytes {
                     return Ok(artifact);
                 }
             }
@@ -460,7 +515,10 @@ impl Executor {
         }
         self.check()?;
         let artifact = self.artifact_digest()?;
-        fs::write(marker, serde_json::to_vec(&(&proofs, &artifact))?)?;
+        fs::write(
+            marker,
+            serde_json::to_vec(&(&proofs, &build_setup, &artifact))?,
+        )?;
         Ok(artifact)
     }
     fn start(&self, kind: &str) -> io::Result<Command> {
@@ -1367,6 +1425,9 @@ impl Wire {
     }
     pub fn pid(&self) -> u32 {
         self.process.id()
+    }
+    pub fn requires_setup(&self) -> bool {
+        self.host.is_js_door()
     }
     pub fn is_setup_done(&self) -> bool {
         self.setup_done

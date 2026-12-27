@@ -22,6 +22,7 @@ const MAX_PACKAGE_JSON_BYTES = 256 * 1024;
 const MAX_JSON_DEPTH = 64;
 const MAX_DECLARED_ERRORS = 256;
 const MAX_SUBSTITUTIONS = 256;
+const MAX_REENTRY_DEPTH = 16;
 
 const RFC3339_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|[+-]00:00)$/;
 const IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
@@ -453,11 +454,28 @@ function deriveRawBaseDir(setup, defaultBaseDir, rawModulePath, explicitBaseDir)
 
 function validateDeclaredErrors(setup) {
   const declared = new Set();
-  if (setup.declared_errors === undefined) return declared;
-  requireFrame(Array.isArray(setup.declared_errors) && setup.declared_errors.length <= MAX_DECLARED_ERRORS);
-  for (const code of setup.declared_errors) {
-    requireFrame(isValidErrorCode(code) && !code.startsWith('door-'));
-    declared.add(code);
+  if (setup.declared_errors !== undefined) {
+    requireFrame(Array.isArray(setup.declared_errors) && setup.declared_errors.length <= MAX_DECLARED_ERRORS);
+    for (const code of setup.declared_errors) {
+      requireFrame(isValidErrorCode(code) && !code.startsWith('door-'));
+      declared.add(code);
+    }
+  }
+  if (setup.modules !== undefined) {
+    requireFrame(setup.modules && typeof setup.modules === 'object' && !Array.isArray(setup.modules));
+    const modEntries = Object.entries(setup.modules);
+    requireFrame(modEntries.length <= MAX_SUBSTITUTIONS);
+    for (const [, mod] of modEntries) {
+      requireFrame(mod && typeof mod === 'object' && !Array.isArray(mod));
+      if (mod.errors !== undefined) {
+        requireFrame(mod.errors && typeof mod.errors === 'object' && !Array.isArray(mod.errors));
+        for (const code of Object.keys(mod.errors)) {
+          requireFrame(isValidErrorCode(code) && !code.startsWith('door-'));
+          requireFrame(declared.size < MAX_DECLARED_ERRORS || declared.has(code));
+          declared.add(code);
+        }
+      }
+    }
   }
   return declared;
 }
@@ -1063,6 +1081,91 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
     await write(serialized + '\n');
   }
 
+  let reentryDepth = 0;
+
+  async function answer(frame) {
+    requireFrame(seenSetup);
+    requireFrame(shape(frame, 'v', 'id', 'call') && frame.v === version);
+    seenCall = true;
+    const module = await ensureModule();
+    const { id, call } = frame;
+    requireFrame(Number.isSafeInteger(id) && id > previous);
+    previous = id;
+    requireFrame(shape(call, 'op', 'input') || (shape(call, 'prompt', 'op', 'input')
+      && typeof call.prompt === 'string' && call.prompt.length > 0 && call.prompt.length <= 512));
+    requireFrame(typeof call.op === 'string' && call.op.length > 0 && call.op.length <= 128);
+    let active = true;
+    let tail = Promise.resolve();
+    let broken = false;
+    function exchange(kind, payload) {
+      requireFrame(active);
+      const work = tail.then(async () => {
+        requireFrame(!broken);
+        await send({ id, [kind]: payload });
+        let { value } = await stream.next();
+        // A prompt may call this program back before it answers.
+        while (kind === 'invoke' && shape(value, 'v', 'id', 'call')) {
+          requireFrame(reentryDepth < MAX_REENTRY_DEPTH);
+          reentryDepth += 1;
+          try {
+            await answer(value);
+          } finally {
+            reentryDepth -= 1;
+          }
+          if (hashViolation) {
+            throw new ProtocolError('door-hash-mismatch');
+          }
+          ({ value } = await stream.next());
+        }
+        const key = kind === 'invoke' ? 'invoke_result' : 'reply';
+        requireFrame(value?.id === id);
+        if (shape(value, 'id', 'error') && isSafeErrorObject(value.error)) {
+          const err = new Error(value.error.message ?? value.error.code);
+          err.code = value.error.code;
+          err.declared = Boolean(value.error.declared);
+          if (value.error.details !== undefined) err.details = value.error.details;
+          throw err;
+        }
+        requireFrame(shape(value, 'id', key));
+        return value[key];
+      });
+      tail = work.catch(error => { broken ||= error instanceof ProtocolError || error instanceof SyntaxError; });
+      return work;
+    }
+    const ports = {
+      setup: activeSetup,
+      call: (op, args) => exchange('port', { op, args }),
+      invoke: (prompt, op, input) => exchange('invoke', { prompt, op, input }),
+    };
+    let reply;
+    try {
+      const handler = Object.hasOwn(module, call.op) ? module[call.op] : module.execute;
+      const result = await portsStore.run(ports, () => (
+        typeof module.dispatch === 'function'
+          ? module.dispatch(call.prompt, call.op, call.input, ports)
+          : handler(call.input, ports)
+      ));
+      reply = { result: result === undefined ? null : result };
+    } catch (error) {
+      if (hashViolation || (error instanceof ProtocolError && error.code === 'door-hash-mismatch')) {
+        hashViolation = true;
+      } else if (error instanceof ProtocolError) {
+        throw error;
+      } else {
+        reply = { error: sanitizeApplicationError(error, declaredErrors) };
+      }
+    } finally {
+      active = false;
+      await tail;
+    }
+    if (hashViolation) {
+      await send({ id, error: { code: 'door-hash-mismatch', declared: false } });
+      return;
+    }
+    requireFrame(!broken);
+    await send({ id, ...reply });
+  }
+
   try {
     for await (const frame of stream) {
       if (shape(frame, 'v', 'setup')) {
@@ -1118,72 +1221,8 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
         continue;
       }
 
-      requireFrame(seenSetup);
-      requireFrame(shape(frame, 'v', 'id', 'call') && frame.v === version);
-      seenCall = true;
-      const module = await ensureModule();
-      const { id, call } = frame;
-      requireFrame(Number.isSafeInteger(id) && id > previous);
-      previous = id;
-      requireFrame(shape(call, 'op', 'input') || (shape(call, 'prompt', 'op', 'input')
-        && typeof call.prompt === 'string' && call.prompt.length > 0 && call.prompt.length <= 512));
-      requireFrame(typeof call.op === 'string' && call.op.length > 0 && call.op.length <= 128);
-      let active = true;
-      let tail = Promise.resolve();
-      let broken = false;
-      function exchange(kind, payload) {
-        requireFrame(active);
-        const work = tail.then(async () => {
-          requireFrame(!broken);
-          await send({ id, [kind]: payload });
-          const { value } = await stream.next();
-          const key = kind === 'invoke' ? 'invoke_result' : 'reply';
-          requireFrame(value?.id === id);
-          if (shape(value, 'id', 'error') && isSafeErrorObject(value.error)) {
-            const err = new Error(value.error.message ?? value.error.code);
-            err.code = value.error.code;
-            err.declared = Boolean(value.error.declared);
-            if (value.error.details !== undefined) err.details = value.error.details;
-            throw err;
-          }
-          requireFrame(shape(value, 'id', key));
-          return value[key];
-        });
-        tail = work.catch(error => { broken ||= error instanceof ProtocolError || error instanceof SyntaxError; });
-        return work;
-      }
-      const ports = {
-        setup: activeSetup,
-        call: (op, args) => exchange('port', { op, args }),
-        invoke: (prompt, op, input) => exchange('invoke', { prompt, op, input }),
-      };
-      let reply;
-      try {
-        const handler = Object.hasOwn(module, call.op) ? module[call.op] : module.execute;
-        const result = await portsStore.run(ports, () => (
-          typeof module.dispatch === 'function'
-            ? module.dispatch(call.prompt, call.op, call.input, ports)
-            : handler(call.input, ports)
-        ));
-        reply = { result: result === undefined ? null : result };
-      } catch (error) {
-        if (hashViolation || (error instanceof ProtocolError && error.code === 'door-hash-mismatch')) {
-          hashViolation = true;
-        } else if (error instanceof ProtocolError) {
-          throw error;
-        } else {
-          reply = { error: sanitizeApplicationError(error, declaredErrors) };
-        }
-      } finally {
-        active = false;
-        await tail;
-      }
-      if (hashViolation) {
-        await send({ id, error: { code: 'door-hash-mismatch', declared: false } });
-        return;
-      }
-      requireFrame(!broken);
-      await send({ id, ...reply });
+      await answer(frame);
+      if (hashViolation) return;
     }
   } finally {
     delete globalThis[bridgeSym];

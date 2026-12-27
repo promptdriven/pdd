@@ -41,9 +41,28 @@ pub struct Substitution {
     pub resource: Option<String>,
 }
 
+/// One module that a program answers for, or that a prompt or a database answers for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoorModule {
+    pub file: String,
+    /// Function name to its parameter names, in order.
+    #[serde(default)]
+    pub operations: BTreeMap<String, Vec<String>>,
+    /// Set when a prompt or a database answers instead of this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<Substitution>,
+    /// Error code to what the code raises and its callers catch, as `file#name`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub errors: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoorSetup {
+    /// Every module of the case, by prompt path, so that one program can run them all.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modules: BTreeMap<String, DoorModule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +113,8 @@ pub struct RecordedDbCall {
     pub statement: Option<String>,
     pub sql: String,
     pub params: Value,
+    #[serde(default)]
+    pub columns: Vec<String>,
     pub rows: Vec<Value>,
     pub row_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +163,9 @@ pub struct DoorConfig {
 #[derive(Debug, Default, Serialize)]
 pub struct Check {
     pub result: Value,
+    /// The expected error that ended the call. What the code wrote before it stays written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<DoorError>,
     pub invoked: Vec<Target>,
     pub actions: Vec<String>,
     pub transaction: &'static str,
@@ -386,6 +410,9 @@ impl DoorPool {
     }
 
     pub fn bind(&mut self, name: String, executor: Executor) -> io::Result<()> {
+        if let Some(setup) = executor.setup().cloned() {
+            return self.bind_with_setup(name, executor, setup);
+        }
         let wire = Wire::with_timeout(executor, "door", self.timeout())?;
         self.setups.remove(&name);
         self.doors.insert(name, wire);
@@ -445,8 +472,14 @@ impl DoorPool {
         self.run(call, true)
     }
 
+    /// Runs one call. An expected error is an `Err` here, so no caller can take it for an answer.
     pub fn run(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
         self.run_at(call, comparison_only, self.revision)
+    }
+
+    /// Runs one call and reports an expected error in the `Check`, together with its record.
+    pub fn turn(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
+        self.turn_at(call, comparison_only, self.revision)
     }
 
     pub fn revision(&self) -> u64 {
@@ -962,6 +995,19 @@ impl DoorPool {
         comparison_only: bool,
         expected_world_revision: u64,
     ) -> io::Result<Check> {
+        let check = self.turn_at(call, comparison_only, expected_world_revision)?;
+        match &check.error {
+            Some(expected) => Err(error(&expected.code)),
+            None => Ok(check),
+        }
+    }
+
+    pub fn turn_at(
+        &mut self,
+        call: Call,
+        comparison_only: bool,
+        expected_world_revision: u64,
+    ) -> io::Result<Check> {
         if self.uncertain {
             return Err(error("uncertain-effect"));
         }
@@ -1029,6 +1075,8 @@ impl DoorPool {
         let turn_outcome = match &result {
             Err(err) if Self::is_deterministic_host_error(err) => Outcome::DomainError,
             Err(_) => Outcome::Unknown,
+            // What the code wrote before an expected error stays, so the world has a new revision.
+            Ok(Err(e)) if e.declared && failed.is_none() && !comparison_only => Outcome::Returned,
             Ok(Err(_)) => Outcome::DomainError,
             Ok(Ok(_)) if failed.is_some() || comparison_only => Outcome::DomainError,
             Ok(Ok(_)) => Outcome::Returned,
@@ -1052,6 +1100,13 @@ impl DoorPool {
         }
         let value = match result {
             Ok(Ok(val)) => val,
+            Ok(Err(door_err)) if door_err.declared && failed.is_none() => {
+                report
+                    .declared_error
+                    .get_or_insert_with(|| door_err.code.clone());
+                report.error = Some(door_err);
+                Value::Null
+            }
             Ok(Err(door_err)) => {
                 self.rollback_savepoint("pdd_turn");
                 if let Some(code) = failed {
@@ -1263,6 +1318,8 @@ impl DoorPool {
         let turn_outcome = match &result {
             Err(err) if Self::is_deterministic_host_error(err) => Outcome::DomainError,
             Err(_) => Outcome::Unknown,
+            // Declared errors keep earlier writes made in this turn unless comparison-only.
+            Ok(Err(e)) if e.declared && failed.is_none() && !comparison_only => Outcome::Returned,
             Ok(Err(_)) => Outcome::DomainError,
             Ok(Ok(_)) if failed.is_some() || comparison_only => Outcome::DomainError,
             Ok(Ok(_)) => Outcome::Returned,
@@ -1284,133 +1341,102 @@ impl DoorPool {
             self.uncertain = true;
             return Err(error("uncertain-effect"));
         }
-        match result {
-            Ok(Ok(val)) => {
-                if let Some(code) = failed {
-                    self.rollback_savepoint("pdd_turn");
-                    return Err(error(&code));
-                }
-                if let Some(code) = advance.error_code {
-                    self.rollback_savepoint("pdd_turn");
-                    return Err(error(code));
-                }
-                let after_tables = match self
-                    .dbs
-                    .as_ref()
-                    .expect("dbs initialized")
-                    .snapshot_tables()
-                {
-                    Ok(tables) => tables,
-                    Err(err) => {
-                        self.rollback_savepoint("pdd_turn");
-                        return Err(err);
-                    }
-                };
-                if let Some(rec) = recording.as_mut() {
-                    let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(recording_bytes);
-                    if estimate_snapshots_bytes(&after_tables, rem).is_none() {
-                        self.rollback_savepoint("pdd_turn");
-                        return Err(error("door-result-limit"));
-                    }
-                    rec.after_tables = after_tables.clone();
-                }
-                let transaction = if comparison_only {
-                    let dbs = self.dbs.as_mut().expect("dbs initialized");
-                    let validation = dbs.validate_outermost_constraints();
-                    if let Err(err) = dbs.savepoint_rollback("pdd_turn") {
-                        self.uncertain = true;
-                        return Err(err);
-                    }
-                    validation?;
-                    "rollback"
-                } else {
-                    let dbs = self.dbs.as_mut().expect("dbs initialized");
-                    if let Err(err) = dbs.savepoint_release("pdd_turn") {
-                        if dbs.ensure_healthy().is_err() {
-                            self.uncertain = true;
-                        }
-                        return Err(err);
-                    }
-                    for k in &staged.pruned_extra {
-                        self.extra_world.remove(k);
-                    }
-                    staged.pruned_extra.clear();
-                    self.state = staged;
-                    self.revision = advance.world_revision;
-                    "retain"
-                };
-                let effective_tables = if comparison_only {
-                    self.dbs
-                        .as_ref()
-                        .expect("dbs initialized")
-                        .snapshot_tables()?
-                } else {
-                    after_tables
-                };
-                let world = self.world_snapshot(&effective_tables);
-                let calls = build_door_calls(&owner, &route_actions, &report, recording.as_ref());
-                Ok(DoorStepResult {
-                    result: Some(val),
-                    error: None,
-                    invoked: report.invoked,
-                    actions: report.actions,
-                    transaction,
-                    recording,
-                    world,
-                    calls,
-                })
-            }
+        let (step_result, step_error) = match result {
+            Ok(Ok(val)) => (Some(val), None),
+            Ok(Err(door_err)) if door_err.declared && failed.is_none() => (None, Some(door_err)),
             Ok(Err(door_err)) => {
-                if let Err(err) = self
-                    .dbs
-                    .as_mut()
-                    .expect("dbs initialized")
-                    .savepoint_rollback("pdd_turn")
-                {
-                    self.uncertain = true;
-                    return Err(err);
-                }
+                self.rollback_savepoint("pdd_turn");
                 if let Some(code) = failed {
                     return Err(error(&code));
                 }
-                if !door_err.declared {
-                    return Err(error(&door_err.code));
-                }
-                if let Some(code) = advance.error_code {
-                    return Err(error(code));
-                }
-                let after_tables = self
-                    .dbs
-                    .as_ref()
-                    .expect("dbs initialized")
-                    .snapshot_tables()?;
-                if let Some(rec) = recording.as_mut() {
-                    rec.after_tables = after_tables.clone();
-                }
-                let world = self.world_snapshot(&after_tables);
-                let calls = build_door_calls(&owner, &route_actions, &report, recording.as_ref());
-                Ok(DoorStepResult {
-                    result: None,
-                    error: Some(door_err),
-                    invoked: report.invoked,
-                    actions: report.actions,
-                    transaction: "rollback",
-                    recording,
-                    world,
-                    calls,
-                })
+                return Err(error(&door_err.code));
             }
             Err(err) => {
                 self.rollback_savepoint("pdd_turn");
-                Err(err)
+                return Err(err);
             }
+        };
+        if let Some(code) = failed {
+            self.rollback_savepoint("pdd_turn");
+            return Err(error(&code));
         }
+        if let Some(code) = advance.error_code {
+            self.rollback_savepoint("pdd_turn");
+            return Err(error(code));
+        }
+        let after_tables = match self
+            .dbs
+            .as_ref()
+            .expect("dbs initialized")
+            .snapshot_tables()
+        {
+            Ok(tables) => tables,
+            Err(err) => {
+                self.rollback_savepoint("pdd_turn");
+                return Err(err);
+            }
+        };
+        if let Some(rec) = recording.as_mut() {
+            let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(recording_bytes);
+            if estimate_snapshots_bytes(&after_tables, rem).is_none() {
+                self.rollback_savepoint("pdd_turn");
+                return Err(error("door-result-limit"));
+            }
+            rec.after_tables = after_tables.clone();
+        }
+        let transaction = if comparison_only {
+            let dbs = self.dbs.as_mut().expect("dbs initialized");
+            let validation = dbs.validate_outermost_constraints();
+            if let Err(err) = dbs.savepoint_rollback("pdd_turn") {
+                self.uncertain = true;
+                return Err(err);
+            }
+            validation?;
+            "rollback"
+        } else {
+            let dbs = self.dbs.as_mut().expect("dbs initialized");
+            if let Err(err) = dbs.savepoint_release("pdd_turn") {
+                if dbs.ensure_healthy().is_err() {
+                    self.uncertain = true;
+                }
+                return Err(err);
+            }
+            for k in &staged.pruned_extra {
+                self.extra_world.remove(k);
+            }
+            staged.pruned_extra.clear();
+            self.state = staged;
+            self.revision = advance.world_revision;
+            "retain"
+        };
+        let effective_tables = if comparison_only {
+            self.dbs
+                .as_ref()
+                .expect("dbs initialized")
+                .snapshot_tables()?
+        } else {
+            after_tables
+        };
+        let world = self.world_snapshot(&effective_tables);
+        let calls = build_door_calls(&owner, &route_actions, &report, recording.as_ref());
+        Ok(DoorStepResult {
+            result: step_result,
+            error: step_error,
+            invoked: report.invoked,
+            actions: report.actions,
+            transaction,
+            recording,
+            world,
+            calls,
+        })
     }
 
     /// Run sequential steps of a case against the same persistent door processes.
     /// Sends `setup` once per door process, preserves in-memory module state and
     /// intermediate database/state mutations across steps, and always tears down all
     /// door child processes cleanly before returning (including on every error path).
+    /// A step that ends in an expected error reports it, keeps earlier writes, and the
+    /// next step runs.
     pub fn run_case(&mut self, steps: Vec<Call>, comparison_only: bool) -> io::Result<CaseReport> {
         let res = self.run_case_inner(steps, comparison_only);
         self.shutdown();
@@ -1433,7 +1459,7 @@ impl DoorPool {
         let mut reports = Vec::with_capacity(steps.len());
         let mut case_report_bytes = 0usize;
         for step in steps {
-            match self.run(step, false) {
+            match self.turn(step, false) {
                 Ok(check) => {
                     let rem = MAX_CASE_RECORDING_BYTES.saturating_sub(case_report_bytes);
                     let Some(step_bytes) = estimate_check_bytes(&check, rem) else {
@@ -1514,16 +1540,30 @@ impl Turn<'_> {
         self.recording_bytes = next;
         Ok(())
     }
-    fn ensure_setup(&mut self, door_name: &str, wire: &mut Wire) -> io::Result<()> {
-        if wire.is_setup_done() {
+    fn wire(&mut self, door_name: &str) -> io::Result<&mut Wire> {
+        self.doors
+            .get_mut(door_name)
+            .ok_or_else(|| error("door-transport-busy"))
+    }
+
+    fn ensure_setup(&mut self, door_name: &str) -> io::Result<()> {
+        let (setup_done, requires_setup) = {
+            let wire = self.wire(door_name)?;
+            (wire.is_setup_done(), wire.requires_setup())
+        };
+        if setup_done {
             return Ok(());
         }
-        let mut setup = self
+        let explicit = self
             .setups
             .get(door_name)
-            .or_else(|| self.config.setups.get(door_name))
-            .cloned()
-            .unwrap_or_default();
+            .or_else(|| self.config.setups.get(door_name));
+        // A program written before the setup frame existed takes only calls unless a setup,
+        // fixed time, or the bundled JS door runner requires the setup handshake.
+        if explicit.is_none() && self.fixed_time.is_none() && !requires_setup {
+            return Ok(());
+        }
+        let mut setup = explicit.cloned().unwrap_or_default();
         if setup.fixed_time.is_none() {
             setup.fixed_time = self.fixed_time.map(str::to_owned);
         }
@@ -1541,9 +1581,17 @@ impl Turn<'_> {
                     }
                 }
             }
+            for module in setup.modules.values() {
+                for code in module.errors.keys() {
+                    if is_valid_error_code(code) && !code.starts_with("door-") {
+                        declared.insert(code.clone());
+                    }
+                }
+            }
             setup.declared_errors = declared.into_iter().collect();
         }
         validate_setup(&setup, self.fixed_time)?;
+        let wire = self.wire(door_name)?;
         let deadline = Instant::now() + wire.timeout();
         wire.send_until(json!({"v": "pdd.door.v2", "setup": setup}), deadline)?;
         let ack = wire.read_until(deadline)?;
@@ -1567,31 +1615,30 @@ impl Turn<'_> {
             .get(&target)
             .ok_or_else(|| error("door-invoke-denied"))?
             .clone();
-        // An active channel cannot consume another call until its final reply.
-        let mut wire = self
-            .doors
-            .remove(&route.door)
-            .ok_or_else(|| error("door-transport-busy"))?;
+        if !self.doors.contains_key(&route.door) {
+            return Err(error("door-transport-busy"));
+        }
         self.stack.push(target);
+        // The program may already be waiting for a prompt. It answers this call first, then goes on.
         let result = self
-            .ensure_setup(&route.door, &mut wire)
-            .and_then(|()| self.exchange(&mut wire, &route, call));
+            .ensure_setup(&route.door)
+            .and_then(|()| self.exchange(&route, call));
         self.stack.pop();
         // Never reuse a channel left waiting for an intermediate response or broken on setup/timeout.
-        if result.is_ok() {
-            self.doors.insert(route.door, wire);
+        if result.is_err() {
+            self.doors.remove(&route.door);
         }
         result
     }
 
-    fn exchange(&mut self, wire: &mut Wire, route: &DoorRoute, call: Call) -> io::Result<Reply> {
+    fn exchange(&mut self, route: &DoorRoute, call: Call) -> io::Result<Reply> {
         *self.sequence += 1;
         let id = *self.sequence;
         if id > 9_007_199_254_740_991 {
             return Err(error("door-id-limit"));
         }
-        let mut deadline = Instant::now() + wire.timeout();
-        wire.send_until(
+        let mut deadline = Instant::now() + self.wire(&route.door)?.timeout();
+        self.wire(&route.door)?.send_until(
             json!({"v": "pdd.door.v2", "id": id, "call": call}),
             deadline,
         )?;
@@ -1600,7 +1647,7 @@ impl Turn<'_> {
             if self.frames > 256 {
                 return Err(error("door-frame-limit"));
             }
-            let frame = wire.read_until(deadline)?;
+            let frame = self.wire(&route.door)?.read_until(deadline)?;
             if frame["id"].as_u64() != Some(id) || frame.as_object().is_none_or(|m| m.len() != 2) {
                 return Err(error("door-invalid-frame"));
             }
@@ -1654,12 +1701,18 @@ impl Turn<'_> {
                                 });
                             }
                         }
-                        deadline = Instant::now() + wire.timeout();
-                        wire.send_until(json!({"id": id, "invoke_result": result}), deadline)?;
+                        deadline = Instant::now() + self.wire(&route.door)?.timeout();
+                        self.wire(&route.door)?
+                            .send_until(json!({"id": id, "invoke_result": result}), deadline)?;
                     }
                     Ok(Err(door_err)) => {
-                        self.dbs.savepoint_rollback(&sp)?;
-                        *self.state = saved_state;
+                        // Ordinary code keeps what it wrote before an expected error, and so does a prompt.
+                        if door_err.declared {
+                            self.dbs.savepoint_release(&sp)?;
+                        } else {
+                            self.dbs.savepoint_rollback(&sp)?;
+                            *self.state = saved_state;
+                        }
                         if self.recording.is_some() {
                             let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
                             let cost = estimate_recorded_call_bytes(
@@ -1682,13 +1735,14 @@ impl Turn<'_> {
                                 });
                             }
                         }
-                        deadline = Instant::now() + wire.timeout();
+                        deadline = Instant::now() + self.wire(&route.door)?.timeout();
                         if door_err.declared {
                             self.report.declared_error = Some(door_err.code.clone());
-                            wire.send_until(json!({"id": id, "error": door_err}), deadline)?;
+                            self.wire(&route.door)?
+                                .send_until(json!({"id": id, "error": door_err}), deadline)?;
                         } else {
                             self.failed = Some(door_err.code.clone());
-                            wire.send_until(
+                            self.wire(&route.door)?.send_until(
                                 json!({
                                     "id": id,
                                     "error": {"code": door_err.code, "declared": false}
@@ -1707,8 +1761,9 @@ impl Turn<'_> {
                 }
             } else if let Some(action) = frame.get("port") {
                 let result = self.port(route, action)?;
-                deadline = Instant::now() + wire.timeout();
-                wire.send_until(json!({"id": id, "reply": result}), deadline)?;
+                deadline = Instant::now() + self.wire(&route.door)?.timeout();
+                self.wire(&route.door)?
+                    .send_until(json!({"id": id, "reply": result}), deadline)?;
             } else {
                 return Err(error("door-invalid-frame"));
             }
@@ -1907,6 +1962,7 @@ impl Turn<'_> {
                         Some(name),
                         &sql,
                         params,
+                        &exec.columns,
                         &exec.rows,
                         rem,
                     )
@@ -1919,6 +1975,7 @@ impl Turn<'_> {
                             statement: Some(name.to_owned()),
                             sql,
                             params: params.clone(),
+                            columns: exec.columns,
                             row_count: exec.rows.len(),
                             rows: exec.rows,
                             affected_rows: exec.affected_rows,
@@ -1966,6 +2023,7 @@ impl Turn<'_> {
                         None,
                         sql,
                         params,
+                        &exec.columns,
                         &exec.rows,
                         rem,
                     )
@@ -1978,6 +2036,7 @@ impl Turn<'_> {
                             statement: None,
                             sql: sql.to_owned(),
                             params: params.clone(),
+                            columns: exec.columns,
                             row_count: exec.rows.len(),
                             rows: exec.rows,
                             affected_rows: exec.affected_rows,
@@ -2128,12 +2187,14 @@ fn estimate_recorded_call_bytes(
     (used <= max_remaining).then_some(used)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn estimate_recorded_db_call_bytes(
     resource: &str,
     action: &str,
     statement: Option<&str>,
     sql: &str,
     params: &Value,
+    columns: &[String],
     rows: &[Value],
     max_remaining: usize,
 ) -> Option<usize> {
@@ -2157,6 +2218,13 @@ fn estimate_recorded_db_call_bytes(
         max_remaining.saturating_sub(used),
     )?)?;
     used = used.checked_add(bounded_json_bytes(params, max_remaining - used)?)?;
+    for col in columns {
+        let cb = json_escaped_str_bytes(col, max_remaining.saturating_sub(used))?;
+        used = used.checked_add(cb.saturating_add(1))?;
+        if used > max_remaining {
+            return None;
+        }
+    }
     for row in rows {
         let rb = bounded_json_bytes(row, max_remaining.saturating_sub(used))?;
         used = used.checked_add(rb.saturating_add(1))?;
@@ -2173,6 +2241,28 @@ fn estimate_check_bytes(check: &Check, max_remaining: usize) -> Option<usize> {
         return None;
     }
     used = used.checked_add(bounded_json_bytes(&check.result, max_remaining - used)?)?;
+    if let Some(e) = &check.error {
+        used = used.checked_add(32)?;
+        if used > max_remaining {
+            return None;
+        }
+        used = used.checked_add(json_escaped_str_bytes(
+            &e.code,
+            max_remaining.saturating_sub(used),
+        )?)?;
+        if let Some(msg) = &e.message {
+            used = used.checked_add(json_escaped_str_bytes(
+                msg,
+                max_remaining.saturating_sub(used),
+            )?)?;
+        }
+        if let Some(details) = &e.details {
+            used = used.checked_add(bounded_json_bytes(
+                details,
+                max_remaining.saturating_sub(used),
+            )?)?;
+        }
+    }
     for (p, op) in &check.invoked {
         used = used.checked_add(json_escaped_str_bytes(
             p,
@@ -2243,6 +2333,7 @@ fn estimate_recording_bytes(rec: &ExecutionRecording, max_remaining: usize) -> O
             db_call.statement.as_deref(),
             &db_call.sql,
             &db_call.params,
+            &db_call.columns,
             &db_call.rows,
             max_remaining.saturating_sub(used),
         )?;
@@ -2413,7 +2504,17 @@ fn parse_door_error(failure: &Value, route: &DoorRoute) -> io::Result<DoorError>
     }
 }
 
-fn validate_setup(setup: &DoorSetup, effective_fixed_time: Option<&str>) -> io::Result<()> {
+pub fn validate_door_setup(
+    setup: &DoorSetup,
+    effective_fixed_time: Option<&str>,
+) -> io::Result<()> {
+    validate_setup(setup, effective_fixed_time)
+}
+
+pub(crate) fn validate_setup(
+    setup: &DoorSetup,
+    effective_fixed_time: Option<&str>,
+) -> io::Result<()> {
     if let Some(file) = setup.file.as_deref() {
         if !is_safe_relative_path(file) {
             return Err(error("door-invalid-setup"));
@@ -2440,7 +2541,45 @@ fn validate_setup(setup: &DoorSetup, effective_fixed_time: Option<&str>) -> io::
             }
         }
     }
-    for (spec, sub) in &setup.substitutions {
+    if setup.modules.len() > 256 {
+        return Err(error("door-invalid-setup"));
+    }
+    for (prompt_path, module) in &setup.modules {
+        if !is_safe_relative_path(prompt_path) || !is_safe_relative_path(&module.file) {
+            return Err(error("door-invalid-setup"));
+        }
+        if module.operations.len() > 256 || module.errors.len() > 256 {
+            return Err(error("door-invalid-setup"));
+        }
+        for (op_name, params) in &module.operations {
+            if op_name.is_empty()
+                || op_name.contains('\0')
+                || params.len() > 64
+                || params.iter().any(|p| p.is_empty() || p.contains('\0'))
+            {
+                return Err(error("door-invalid-setup"));
+            }
+        }
+        for (code, target_type) in &module.errors {
+            if !is_valid_error_code(code)
+                || code.starts_with("door-")
+                || target_type.is_empty()
+                || target_type.contains('\0')
+            {
+                return Err(error("door-invalid-setup"));
+            }
+            if let Some((err_file, err_sym)) = target_type.split_once('#') {
+                if !is_safe_relative_path(err_file) || err_sym.is_empty() {
+                    return Err(error("door-invalid-setup"));
+                }
+            }
+        }
+    }
+    let module_swaps = setup
+        .modules
+        .values()
+        .filter_map(|m| Some((&m.file, m.swap.as_ref()?)));
+    for (spec, sub) in setup.substitutions.iter().chain(module_swaps) {
         if spec.is_empty() || spec.contains('\0') {
             return Err(error("door-invalid-setup"));
         }

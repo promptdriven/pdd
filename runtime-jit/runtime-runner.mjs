@@ -44,6 +44,161 @@ import {
 } from './runtime-scope.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
+const REAL_CODE_HANDOFF_SCHEMA_VERSION = 'pdd.real-code-handoff.v1';
+const REAL_CODE_KINDS = new Set(['door', 'cli', 'http', 'mcp']);
+const INDIRECT_LAUNCHERS = new Set(['cargo', 'go', 'npm', 'gradle', 'gradlew']);
+const FORBIDDEN_HANDOFF_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeHandoffRelPath(relPath) {
+  if (typeof relPath !== 'string' || relPath.length === 0 || relPath.length > 1024 || relPath.includes('\0')) {
+    return false;
+  }
+  if (isAbsolute(relPath) || relPath.startsWith('/') || relPath.startsWith('\\') || /^[a-zA-Z]:/.test(relPath)) {
+    return false;
+  }
+  return !relPath.split(/[\\/]/).includes('..');
+}
+
+function isIndirectLauncher(program) {
+  if (!Array.isArray(program) || program.length === 0) return true;
+  const first = program[0];
+  if (typeof first !== 'string' || first.trim().length === 0) return true;
+  const stem = basename(first).replace(/\.[^.]+$/, '').toLowerCase();
+  return INDIRECT_LAUNCHERS.has(stem) && program.slice(1).some(arg => arg === 'run' || arg === 'run-script');
+}
+
+function isContainedOrSameDir(worktree, candidateCwd) {
+  const rel = relative(worktree, candidateCwd);
+  if (rel === '') return true;
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+}
+
+/**
+ * Validates and clones a host-to-client RealCodeHandoff (`payload.real_code`).
+ * Fails closed (returns `undefined`) whenever missing, empty, or malformed.
+ */
+export function sanitizeRealCodeHandoff(raw, { allowUnverified = false } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const allowedTop = new Set(['schema_version', 'commit', 'worktree', 'units']);
+  for (const k of Object.keys(raw)) {
+    if (!allowedTop.has(k)) return undefined;
+  }
+  if (raw.schema_version !== REAL_CODE_HANDOFF_SCHEMA_VERSION) return undefined;
+  if (typeof raw.commit !== 'string' || raw.commit.length === 0 || raw.commit.length > 160 || raw.commit.includes('\0')) {
+    return undefined;
+  }
+  if (
+    typeof raw.worktree !== 'string'
+    || raw.worktree.length === 0
+    || raw.worktree.length > 1024
+    || raw.worktree.includes('\0')
+    || !isAbsolute(raw.worktree)
+  ) {
+    return undefined;
+  }
+  if (!raw.units || typeof raw.units !== 'object' || Array.isArray(raw.units)) return undefined;
+  const entries = Object.entries(raw.units);
+  if (entries.length === 0 || entries.length > 256) return undefined;
+  const cleanUnits = {};
+  const allowedUnit = new Set([
+    'prompt', 'state', 'kind', 'program', 'cwd', 'env', 'operations', 'files', 'file_hashes', 'setup',
+  ]);
+  for (const [key, unit] of entries) {
+    if (FORBIDDEN_HANDOFF_KEYS.has(key) || !isSafeHandoffRelPath(key)) return undefined;
+    if (!unit || typeof unit !== 'object' || Array.isArray(unit)) return undefined;
+    for (const k of Object.keys(unit)) {
+      if (!allowedUnit.has(k)) return undefined;
+    }
+    if (unit.prompt !== key) return undefined;
+    const stateOk = unit.state === 'ready'
+      || unit.state === 'declared-unowned'
+      || (allowUnverified && unit.state === 'unverified');
+    if (!stateOk) return undefined;
+    if (!REAL_CODE_KINDS.has(unit.kind)) return undefined;
+    if (
+      !Array.isArray(unit.program)
+      || unit.program.length === 0
+      || unit.program.some(a => typeof a !== 'string' || a.includes('\0'))
+      || isIndirectLauncher(unit.program)
+    ) {
+      return undefined;
+    }
+    if (
+      typeof unit.cwd !== 'string'
+      || unit.cwd.length === 0
+      || unit.cwd.length > 1024
+      || unit.cwd.includes('\0')
+      || !isAbsolute(unit.cwd)
+      || !isContainedOrSameDir(raw.worktree, unit.cwd)
+    ) {
+      return undefined;
+    }
+    if (!unit.env || typeof unit.env !== 'object' || Array.isArray(unit.env)) return undefined;
+    const cleanEnv = {};
+    for (const [ek, ev] of Object.entries(unit.env)) {
+      if (
+        FORBIDDEN_HANDOFF_KEYS.has(ek)
+        || ek.length === 0
+        || ek.includes('\0')
+        || ek.includes('=')
+        || typeof ev !== 'string'
+        || ev.includes('\0')
+      ) {
+        return undefined;
+      }
+      cleanEnv[ek] = ev;
+    }
+    if (
+      !Array.isArray(unit.operations)
+      || unit.operations.some(op => typeof op !== 'string' || op.length === 0 || op.length > 256 || op.includes('\0'))
+    ) {
+      return undefined;
+    }
+    if (!Array.isArray(unit.files) || unit.files.some(f => !isSafeHandoffRelPath(f))) {
+      return undefined;
+    }
+    if (!unit.file_hashes || typeof unit.file_hashes !== 'object' || Array.isArray(unit.file_hashes)) {
+      return undefined;
+    }
+    const cleanHashes = {};
+    for (const [fhPath, fhVal] of Object.entries(unit.file_hashes)) {
+      if (
+        FORBIDDEN_HANDOFF_KEYS.has(fhPath)
+        || !isSafeHandoffRelPath(fhPath)
+        || typeof fhVal !== 'string'
+        || !/^[0-9a-f]{64}$/.test(fhVal)
+      ) {
+        return undefined;
+      }
+      cleanHashes[fhPath] = fhVal;
+    }
+    let cleanSetup;
+    if (unit.setup !== undefined) {
+      if (unit.kind !== 'door' || !unit.setup || typeof unit.setup !== 'object' || Array.isArray(unit.setup)) {
+        return undefined;
+      }
+      cleanSetup = structuredClone(unit.setup);
+    }
+    cleanUnits[key] = {
+      prompt: unit.prompt,
+      state: unit.state,
+      kind: unit.kind,
+      program: [...unit.program],
+      cwd: unit.cwd,
+      env: cleanEnv,
+      operations: [...unit.operations],
+      files: [...unit.files],
+      file_hashes: cleanHashes,
+      ...(cleanSetup !== undefined ? { setup: cleanSetup } : {}),
+    };
+  }
+  return {
+    schema_version: REAL_CODE_HANDOFF_SCHEMA_VERSION,
+    commit: raw.commit,
+    worktree: raw.worktree,
+    units: cleanUnits,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // SemVer parsing and comparison (handles X.Y.Z and prerelease identifiers)
@@ -2824,6 +2979,7 @@ async function main() {
     const checkPorts = archGraphPath
       ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
       : ports;
+    const realCode = sanitizeRealCodeHandoff(payload.real_code, { allowUnverified: false });
     let code;
     try {
       code = await mod.runCheck(
@@ -2834,6 +2990,7 @@ async function main() {
           cache: payload.cache !== false && !scenarioOnly && !readback && !scope.size,
           ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
           ...(archGraphPath ? { archGraphPath } : {}),
+          ...(realCode ? { realCode } : {}),
           client: {
             version: ports.clientVersion,
             pddVersion: ports.clientVersion,
@@ -2911,6 +3068,7 @@ async function main() {
     const tryPorts = archGraphPath
       ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
       : ports;
+    const realCode = sanitizeRealCodeHandoff(payload.real_code, { allowUnverified: true });
     const code = await mod.runTry(
       {
         cwd: payload.cwd ?? process.cwd(),
@@ -2918,6 +3076,7 @@ async function main() {
         options: payload.options ?? {},
         ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
         ...(archGraphPath ? { archGraphPath } : {}),
+        ...(realCode ? { realCode } : {}),
         client: {
           version: ports.clientVersion,
           pddVersion: ports.clientVersion,

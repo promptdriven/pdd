@@ -100,6 +100,7 @@ pub(super) struct DbPool {
 
 #[derive(Debug)]
 pub(super) struct SqlExecution {
+    pub columns: Vec<String>,
     pub rows: Vec<Value>,
     pub affected_rows: Option<usize>,
     pub wire_value: Value,
@@ -1901,11 +1902,14 @@ fn exact_text_json_len(s: &str) -> usize {
 
 fn bounded_cell_to_json(
     cell: ValueRef<'_>,
-    col_name: &str,
+    col_name: Option<&str>,
     running_bytes: &mut usize,
     max_bytes: usize,
 ) -> io::Result<Value> {
-    let overhead = exact_text_json_len(col_name).saturating_add(2); // "col": + comma
+    let overhead = match col_name {
+        Some(name) => exact_text_json_len(name).saturating_add(2), // "col": + comma
+        None => 1,                                                 // positional array comma
+    };
     match cell {
         ValueRef::Null => {
             *running_bytes = running_bytes.saturating_add(overhead + 4);
@@ -2281,12 +2285,20 @@ pub(super) fn execute_sql(
         }
         // SQLite leaves sqlite3_changes() stale on DDL; report 0 for non-DML statements.
         let affected = if is_ddl { 0 } else { raw_affected };
+        let last_insert_id = (is_write && !is_ddl).then(|| db.last_insert_rowid());
         let wire_value = if local_query {
-            json!({"rows": [], "rowCount": 0, "affectedRows": affected})
+            json!({
+                "columns": [],
+                "rows": [],
+                "rowCount": 0,
+                "affectedRows": affected,
+                "lastInsertId": last_insert_id
+            })
         } else {
             json!({"affectedRows": affected})
         };
         return Ok(SqlExecution {
+            columns: vec![],
             rows: vec![],
             affected_rows: Some(affected),
             wire_value,
@@ -2313,8 +2325,9 @@ pub(super) fn execute_sql(
     };
 
     let names: Vec<_> = stmt.column_names().into_iter().map(String::from).collect();
-    // Reject duplicate result column names instead of silently discarding earlier values.
-    {
+    // For object-keyed `sql.execute`, reject duplicate column names instead of silently
+    // overwriting earlier values. `sql.local_query` returns positional arrays + `columns`.
+    if !local_query {
         let mut seen_cols: BTreeSet<&str> = BTreeSet::new();
         for col in &names {
             if !seen_cols.insert(col.as_str()) {
@@ -2323,7 +2336,13 @@ pub(super) fn execute_sql(
         }
     }
     let mut result = vec![];
-    let mut approx_bytes: usize = 64;
+    let mut approx_bytes: usize = 96;
+    for col in &names {
+        approx_bytes = approx_bytes.saturating_add(exact_text_json_len(col).saturating_add(1));
+        if approx_bytes > MAX_SQL_RESULT_BYTES {
+            return Err(error("door-result-limit"));
+        }
+    }
     {
         let mut rows = stmt.raw_query();
         while let Some(row) = rows.next().map_err(&map_sql_err)? {
@@ -2338,18 +2357,34 @@ pub(super) fn execute_sql(
             if result.len() >= MAX_SQL_ROWS {
                 return Err(error("door-result-limit"));
             }
-            approx_bytes = approx_bytes.saturating_add(3); // "{},"
+            approx_bytes = approx_bytes.saturating_add(3); // "{}," or "[],"
             if approx_bytes > MAX_SQL_RESULT_BYTES {
                 return Err(error("door-result-limit"));
             }
-            let mut item = serde_json::Map::new();
-            for (i, name) in names.iter().enumerate() {
-                let cell = row.get_ref(i).map_err(&map_sql_err)?;
-                let val =
-                    bounded_cell_to_json(cell, name, &mut approx_bytes, MAX_SQL_RESULT_BYTES)?;
-                item.insert(name.clone(), val);
+            if local_query {
+                // Two columns can share a name, and Python and Rust read them by position.
+                let mut list = Vec::with_capacity(names.len());
+                for i in 0..names.len() {
+                    let cell = row.get_ref(i).map_err(&map_sql_err)?;
+                    let val =
+                        bounded_cell_to_json(cell, None, &mut approx_bytes, MAX_SQL_RESULT_BYTES)?;
+                    list.push(val);
+                }
+                result.push(Value::Array(list));
+            } else {
+                let mut item = serde_json::Map::new();
+                for (i, name) in names.iter().enumerate() {
+                    let cell = row.get_ref(i).map_err(&map_sql_err)?;
+                    let val = bounded_cell_to_json(
+                        cell,
+                        Some(name),
+                        &mut approx_bytes,
+                        MAX_SQL_RESULT_BYTES,
+                    )?;
+                    item.insert(name.clone(), val);
+                }
+                result.push(Value::Object(item));
             }
-            result.push(Value::Object(item));
         }
     }
     if returning_limit_hit.load(Ordering::Acquire) {
@@ -2361,11 +2396,19 @@ pub(super) fn execute_sql(
     let row_count = result.len();
     let affected_rows = (is_write && !is_ddl).then(|| db.changes() as usize);
     let wire_value = if local_query {
-        json!({"rows": result.clone(), "rowCount": row_count, "affectedRows": affected_rows.unwrap_or(0)})
+        let last_insert_id = affected_rows.map(|_| db.last_insert_rowid());
+        json!({
+            "columns": names.clone(),
+            "rows": result.clone(),
+            "rowCount": row_count,
+            "affectedRows": affected_rows.unwrap_or(0),
+            "lastInsertId": last_insert_id
+        })
     } else {
         Value::Array(result.clone())
     };
     Ok(SqlExecution {
+        columns: names,
         rows: result,
         affected_rows,
         wire_value,
@@ -2487,7 +2530,7 @@ fn snapshot_connection(
                 let cell = row
                     .get_ref(i)
                     .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
-                let val = bounded_cell_to_json(cell, col, used_bytes, MAX_SNAPSHOT_BYTES)?;
+                let val = bounded_cell_to_json(cell, Some(col), used_bytes, MAX_SNAPSHOT_BYTES)?;
                 obj.insert(col.clone(), val);
             }
             items.push(Value::Object(obj));
@@ -2801,7 +2844,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(unicode.rows, vec![json!({"n": 42})]);
+        assert_eq!(unicode.columns, vec!["n"]);
+        assert_eq!(unicode.rows, vec![json!([42])]);
 
         // DDL reports affected_rows = 0 (not stale DML changes) and TEMP DDL is denied by authorizer.
         execute_sql(
@@ -3066,7 +3110,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(ok.rows, vec![json!({"sum": 7})]);
+        assert_eq!(ok.columns, vec!["sum"]);
+        assert_eq!(ok.rows, vec![json!([7])]);
         // Explicit UTC provenance in SQLite helper keeps datetime('now') consistent.
         let clock_ok = execute_sql(
             &mounted.conn,
@@ -3081,9 +3126,10 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(clock_ok.columns, vec!["a", "b"]);
         assert_eq!(
             clock_ok.rows,
-            vec![json!({"a": "2026-01-15 12:00:00", "b": "2026-01-15 13:00:00"})]
+            vec![json!(["2026-01-15 12:00:00", "2026-01-15 13:00:00"])]
         );
     }
 
@@ -3220,7 +3266,8 @@ mod tests {
             read: true,
             write: true,
         };
-        let dup_err = execute_sql(
+        // Positional `sql.local_query` preserves duplicate column names cleanly...
+        let dup_local = execute_sql(
             &pool.dbs["app"].conn,
             "SELECT 1 AS dup, 2 AS dup",
             &json!([]),
@@ -3228,6 +3275,22 @@ mod tests {
                 grants: rw,
                 enforce_single_stmt: true,
                 local_query: true,
+                timeout: Duration::from_secs(5),
+                active_deadline: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(dup_local.columns, vec!["dup", "dup"]);
+        assert_eq!(dup_local.rows, vec![json!([1, 2])]);
+        // ...while object-keyed `sql.execute` still rejects duplicate column names!
+        let dup_err = execute_sql(
+            &pool.dbs["app"].conn,
+            "SELECT 1 AS dup, 2 AS dup",
+            &json!([]),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: false,
                 timeout: Duration::from_secs(5),
                 active_deadline: None,
             },

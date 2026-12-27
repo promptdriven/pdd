@@ -480,9 +480,6 @@ export async function save({disk},ports) {
     .unwrap();
     fs::write(repo.join("read.py"),r#"# Prompt: prompts/read.prompt.md
 import sys,json
-setup=json.loads(next(sys.stdin))
-assert setup["v"]=="pdd.door.v2" and "setup" in setup
-print(json.dumps(dict(v="pdd.door.v2",setup_ok=True)),flush=True)
 for line in sys.stdin:
     i=json.loads(line)["id"]
     print(json.dumps(dict(id=i,port=dict(op="sql.execute",args=dict(statement="all",params=[])))),flush=True)
@@ -723,9 +720,6 @@ fn target_code_flag_precedence_and_affected_with_start_bindings() {
         repo.join("inc.py"),
         r#"# Prompt: prompts/inc.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-assert setup["v"] == "pdd.door.v2" and "setup" in setup
-print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     print(json.dumps({"id": req["id"], "result": {"n": req["call"]["input"]["n"] + 1}}), flush=True)
@@ -974,8 +968,6 @@ fn legacy_code_commands_stay_hosted_and_target_both_scopes_start_bindings() {
         repo.join("jit.py"),
         r#"# Prompt: prompts/jit.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     print(json.dumps({"id": req["id"], "result": {"n": req["call"]["input"]["n"] + 1}}), flush=True)
@@ -1146,8 +1138,6 @@ fn ci_stale_freshness_enforced_across_all_selectors() {
         repo.join("inc.py"),
         r#"# Prompt: prompts/inc.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     print(json.dumps({"id": req["id"], "result": {"n": req["call"]["input"]["n"] + 1}}), flush=True)
@@ -1261,8 +1251,6 @@ fn cold_co_owner_closure_and_affected_scoping() {
         format!(
             r#"# Prompt: prompts/alpha.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     op = req["call"]["op"]
@@ -1285,8 +1273,6 @@ for line in sys.stdin:
         format!(
             r#"# Prompt: prompts/zeta.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     op = req["call"]["op"]
@@ -1468,8 +1454,6 @@ fn mixed_story_executes_ready_local_step_and_hosted_step_end_to_end() {
         format!(
             r#"# Prompt: prompts/local_inc.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     open({mark}, "a").write(str(req["call"]["input"]["n"]) + "\n")
@@ -1629,8 +1613,6 @@ fn door_grading_checks_world_calls_and_expected_errors() {
         repo.join("bank.py"),
         r#"# Prompt: prompts/bank.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     i = req["id"]
@@ -1699,7 +1681,7 @@ for line in sys.stdin:
                     "rejected": [
                         ["error", "/code", "=", "invalid_move"],
                         ["error", "/message", "=", "disk too large"],
-                        ["world", "/moves", "=", [{"disk": 2}]],
+                        ["world", "/moves", "=", [{"disk": 2}, {"disk": 99}]],
                         ["calls", "sql.execute", "=", 1]
                     ]
                 }
@@ -3277,18 +3259,25 @@ for line in sys.stdin:
     }
 
     // 3. P1 #11: Declared local Door errors emit structured `{"ok":false,"error":...}` JSON on stdout!
-    for args in [
-        vec![caller, "--call", "fail_declared", "--input", "{}", "--json"],
-        vec![
-            "door",
-            "check",
-            caller,
-            "--call",
-            "fail_declared",
-            "--input",
-            "{}",
-            "--json",
-        ],
+    // Real calls retain earlier writes (`retain`), while comparison-only `door check` rolls back (`rollback`).
+    for (args, expected_tx) in [
+        (
+            vec![caller, "--call", "fail_declared", "--input", "{}", "--json"],
+            "retain",
+        ),
+        (
+            vec![
+                "door",
+                "check",
+                caller,
+                "--call",
+                "fail_declared",
+                "--input",
+                "{}",
+                "--json",
+            ],
+            "rollback",
+        ),
     ] {
         let out = run(&args);
         assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
@@ -3303,7 +3292,7 @@ for line in sys.stdin:
         assert_eq!(v["error"]["declared"], true, "{v}");
         assert_eq!(v["engine"], "local code", "{v}");
         assert_eq!(v["prompt_proven"], false, "{v}");
-        assert_eq!(v["transaction"], "rollback", "{v}");
+        assert_eq!(v["transaction"], expected_tx, "{v}");
     }
 
     // 4. Blocked `door check --no-jit --json` also emits structured `{"ok":false,"error":...}` JSON on stdout!
@@ -6252,4 +6241,331 @@ for line in sys.stdin:
         !logged.lines().any(|l| l == "call"),
         "direct run must not invoke hosted `call` during cold verification: {logged:?}"
     );
+}
+
+// The code takes the last tea, then says OUT_OF_STOCK. The Story expects both.
+#[test]
+fn a_story_step_can_expect_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let owner = "prompts/stock.prompt.md";
+    let files = [
+        (
+            owner,
+            "# Stock\n\nTake one tea. With none left, stop with OUT_OF_STOCK.\n".to_string(),
+        ),
+        (
+            "stock.py",
+            r#"# Prompt: prompts/stock.prompt.md
+import json, sys
+left = 1
+for line in sys.stdin:
+    reply = {"result": "taken"} if left else {"error": {"code": "OUT_OF_STOCK"}}
+    left = 0
+    print(json.dumps({"id": json.loads(line)["id"], **reply}), flush=True)
+"#
+            .into(),
+        ),
+        (
+            "pdd.json",
+            json!({"code": {"targets": {(owner): {"kind": "door", "start": ["python3", "stock.py"], "errors": ["OUT_OF_STOCK"]}}}}).to_string(),
+        ),
+        (
+            "user_stories/stock.md",
+            "# Stock\n\n## Acceptance criteria\n\n1. **taken** Takes the last tea.\n2. **none** Says when there is none left.\n".into(),
+        ),
+    ];
+    for (path, text) in files {
+        fs::write(repo.join(path), text).unwrap();
+    }
+    for (code, passes) in [("OUT_OF_STOCK", true), ("SOLD", false)] {
+        let step = |id: &str, checks| json!({"id": id, "entry_path": owner, "op": "take", "input": {}, "checks": checks});
+        let steps = [
+            step("take", json!({"taken": [["result", "", "=", "taken"]]})),
+            step("again", json!({"none": [["error", "/code", "=", code]]})),
+        ];
+        let story = json!({"entry_path": owner, "steps": steps}).to_string();
+        fs::write(repo.join("tests/stock.json"), story).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let tested = Command::new(BIN)
+            .args(["test", "--approve-workspace"])
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", state.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .output()
+            .unwrap();
+        assert_eq!(
+            tested.status.success(),
+            passes,
+            "{code}: {}",
+            stderr(&tested)
+        );
+    }
+}
+
+#[test]
+fn real_code_handoff_flows_to_check_and_try_and_fails_closed_on_opt_out_or_unapproved() {
+    use sha2::{Digest, Sha256};
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("shop");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.email", "ci@example.com"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.name", "CI"])
+            .output()
+            .unwrap(),
+    );
+
+    let ready_owner = "prompts/ready.prompt.md";
+    let stale_owner = "prompts/stale.prompt.md";
+    let interp_owner = "prompts/interp.prompt.md";
+    let unverified_owner = "prompts/unverified.prompt.md";
+
+    fs::write(
+        repo.join(ready_owner),
+        "# Ready\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `redeem` | `{}` | `{ n: int }` | `OUT_OF_STOCK` | — |\n",
+    )
+    .unwrap();
+    fs::write(repo.join(stale_owner), "# Stale\n\nQuote v1.\n").unwrap();
+    fs::write(repo.join(interp_owner), "# Interp\n\nAlways interpret.\n").unwrap();
+    fs::write(repo.join(unverified_owner), "# Unverified\n\nCompute v1.\n").unwrap();
+
+    let ready_code = "# Prompt: prompts/ready.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"n\": 1}}), flush=True)\n";
+    let stale_code = "# Prompt: prompts/stale.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"n\": 2}}), flush=True)\n";
+    let unverified_code = "# Prompt: prompts/unverified.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"n\": 3}}), flush=True)\n";
+
+    fs::write(repo.join("ready.py"), ready_code).unwrap();
+    fs::write(repo.join("stale.py"), stale_code).unwrap();
+    fs::write(repo.join("unverified.py"), unverified_code).unwrap();
+
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (ready_owner): {
+                        "kind": "door",
+                        "start": ["python3", "ready.py"],
+                        "env": ["ALLOWED_FLAG"],
+                        "errors": ["OUT_OF_STOCK"]
+                    },
+                    (stale_owner): {
+                        "kind": "door",
+                        "start": ["python3", "stale.py"]
+                    },
+                    (interp_owner): {
+                        "interpret_only": true
+                    },
+                    (unverified_owner): {
+                        "kind": "door",
+                        "start": ["python3", "unverified.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (name, owner, op, expected_n) in [
+        ("ready", ready_owner, "redeem", 1),
+        ("stale", stale_owner, "quote", 2),
+        ("unverified", unverified_owner, "calc", 3),
+    ] {
+        fs::write(
+            repo.join(format!("user_stories/{name}.md")),
+            format!("# {name}\n\n## Acceptance criteria\n\n1. **ok** Returns {expected_n}.\n"),
+        )
+        .unwrap();
+        fs::write(
+            repo.join(format!("tests/{name}.json")),
+            json!({
+                "entry_path": owner,
+                "steps": [{"id": "s1", "op": op, "input": {}, "checks": {"ok": [["result", "/n", "=", expected_n]]}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    // Mint approved passing local receipts for ready, stale, and unverified.
+    passed(
+        &Command::new(BIN)
+            .args(["test", "--approve-workspace"])
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .output()
+            .unwrap(),
+    );
+
+    // Make `stale` stale (prompt edit) and `unverified` unverified (code edit), then commit clean HEAD.
+    fs::write(repo.join(stale_owner), "# Stale\n\nQuote v2 changed.\n").unwrap();
+    fs::write(
+        repo.join("unverified.py"),
+        format!("{unverified_code}# edited\n"),
+    )
+    .unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["add", "."])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["commit", "-q", "-m", "initial"])
+            .output()
+            .unwrap(),
+    );
+    let head_sha = String::from_utf8(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    // Create a fake runner that records the exact bridge payload JSON to CAPTURE_FILE.
+    let capture_dir = tempfile::tempdir().unwrap();
+    let capture_file = capture_dir.path().join("payload.json");
+    let fake_runner = capture_dir.path().join("fake-runner.mjs");
+    fs::write(
+        &fake_runner,
+        r#"
+import { readFileSync, writeFileSync } from 'node:fs';
+const raw = process.env.PDD_RUNTIME_PAYLOAD_FD
+  ? readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD), 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD_STDIN === '1'
+    ? readFileSync(0, 'utf8')
+    : process.env.PDD_RUNTIME_PAYLOAD_FILE
+      ? readFileSync(process.env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8')
+      : (process.env.PDD_RUNTIME_PAYLOAD ?? '{}');
+writeFileSync(process.env.CAPTURE_FILE, raw);
+process.exit(0);
+"#,
+    )
+    .unwrap();
+
+    let run_capture = |args: &[&str], custom_home: &std::path::Path| -> serde_json::Value {
+        let _ = fs::remove_file(&capture_file);
+        let out = Command::new(BIN)
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", custom_home)
+            .env("PATH", test_path())
+            .env("ALLOWED_FLAG", "yes-1")
+            .env("UNALLOWLISTED_SECRET", "must-not-leak")
+            .env("PDD_RUNTIME_RUNNER_PATH", &fake_runner)
+            .env("CAPTURE_FILE", &capture_file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        serde_json::from_str(&fs::read_to_string(&capture_file).unwrap()).unwrap()
+    };
+
+    let canon_repo = fs::canonicalize(&repo).unwrap().display().to_string();
+    let ready_sha = hex::encode(Sha256::digest(ready_code.as_bytes()));
+
+    // 1. Mixed Try on stale prompt sends `real_code` with ONLY `ready` unit + clean HEAD commit!
+    let try_payload = run_capture(&[stale_owner], home.path());
+    let rc = &try_payload["real_code"];
+    assert_eq!(rc["schema_version"], "pdd.real-code-handoff.v1");
+    assert_eq!(rc["commit"], head_sha);
+    assert_eq!(rc["worktree"], canon_repo);
+    let units = rc["units"].as_object().unwrap();
+    assert_eq!(units.len(), 1, "only ready unit permitted: {rc}");
+    let u = &units[ready_owner];
+    assert_eq!(u["prompt"], ready_owner);
+    assert_eq!(u["state"], "ready");
+    assert_eq!(u["kind"], "door");
+    assert_eq!(u["program"], json!(["python3", "ready.py"]));
+    assert_eq!(u["cwd"], canon_repo);
+    assert_eq!(u["env"], json!({"ALLOWED_FLAG": "yes-1"}));
+    assert_eq!(u["operations"], json!(["redeem"]));
+    assert_eq!(u["files"], json!(["ready.py"]));
+    assert_eq!(u["file_hashes"], json!({"ready.py": ready_sha}));
+    assert_eq!(u["setup"]["declared_errors"], json!(["OUT_OF_STOCK"]));
+    assert_eq!(u["setup"]["file_hashes"], json!({"ready.py": ready_sha}));
+
+    // 2. Mixed Check on stale Story sends `real_code` with ONLY `ready` unit!
+    let check_payload = run_capture(&["test", "stale"], home.path());
+    assert_eq!(check_payload["real_code"], try_payload["real_code"]);
+
+    // 3. Uncommitted dirty workspace produces deterministic `dirty:<32hex>` commit identity!
+    fs::write(repo.join("untracked.txt"), "wip\n").unwrap();
+    let dirty_payload = run_capture(&[stale_owner], home.path());
+    let dirty_commit = dirty_payload["real_code"]["commit"].as_str().unwrap();
+    assert!(
+        dirty_commit.starts_with("dirty:") && dirty_commit.len() <= 160,
+        "expected dirty:<sha256_prefix>, got {dirty_commit}"
+    );
+    fs::remove_file(repo.join("untracked.txt")).unwrap();
+
+    // 4. --no-jit and --interpreter-only omit `real_code` completely on BOTH Check and Try!
+    for args in [
+        vec![stale_owner, "--no-jit"],
+        vec![stale_owner, "--interpreter-only"],
+        vec!["test", "stale", "--no-jit"],
+        vec!["test", "stale", "--interpreter-only"],
+    ] {
+        let p = run_capture(&args, home.path());
+        assert!(
+            p.get("real_code").is_none(),
+            "opt-out {args:?} must omit real_code: {p}"
+        );
+    }
+
+    // 5. Unapproved workspace (fresh HOME without approval) omits `real_code` completely!
+    let unapproved_home = tempfile::tempdir().unwrap();
+    for args in [vec![stale_owner], vec!["test", "stale"]] {
+        let p = run_capture(&args, unapproved_home.path());
+        assert!(
+            p.get("real_code").is_none(),
+            "unapproved workspace {args:?} must omit real_code: {p}"
+        );
+    }
 }

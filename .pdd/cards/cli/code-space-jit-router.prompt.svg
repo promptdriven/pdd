@@ -109,11 +109,13 @@
 <rect x="653" y="920" width="182" height="22" class="f1l"/>
 <path d="M653 942H835V960A7 7 0 0 1 828 967H660A7 7 0 0 1 653 960Z" class="f1g"/>
 <rect x="653" y="874" width="182" height="93" rx="7" fill="none" class="s1b"/>
-<rect x="180" y="1007" width="560" height="50" rx="10" class="f1g s1b"/>
-<rect x="302.3" y="1019" width="166.4" height="26" rx="13" class="f2 s3"/>
-<circle cx="316.3" cy="1032" r="8" class="f1"/>
-<rect x="476.7" y="1019" width="166.4" height="26" rx="13" class="f2 s3"/>
-<circle cx="490.7" cy="1032" r="8" class="f1"/>
+<rect x="100" y="1007" width="720" height="50" rx="10" class="f1g s1b"/>
+<rect x="222.3" y="1019" width="188.57" height="26" rx="13" class="f2 s3"/>
+<circle cx="236.3" cy="1032" r="8" class="f1"/>
+<rect x="418.86" y="1019" width="188.57" height="26" rx="13" class="f2 s3"/>
+<circle cx="432.86" cy="1032" r="8" class="f1"/>
+<rect x="615.43" y="1019" width="188.57" height="26" rx="13" class="f2 s3"/>
+<circle cx="629.43" cy="1032" r="8" class="f1"/>
 <g fill="none" stroke-width="1.5">
 <path d="M267 248H297M267 534H297M267 754H297M267 920.5H297M615 248H645M615 534H645M615 754H645M615 920.5H645M460 977V999" class="s1d"/>
 </g>
@@ -134,8 +136,8 @@
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="653" y="43">OUTPUTS</text></g>
 <g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="257" y="97.5">2 req · 11 opt</text><text x="257" y="449.5">5 req · 2 opt</text><text x="257" y="669.5">3 req · 4 opt</text><text x="257" y="889.5">3 req</text><text x="825" y="129">11 req</text><text x="825" y="470">6 req</text><text x="825" y="679">7 req</text><text x="825" y="889.5">3 req</text></g>
 <g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="96" y="162.8">OPTIONAL (11)</text><text x="96" y="580.8">OPTIONAL (2)</text><text x="96" y="756.8">OPTIONAL (4)</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="196" y="1036">CONTRACTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="316.3" y="1035.5">C</text><text x="490.7" y="1035.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="116" y="1036">CONTRACTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="236.3" y="1035.5">C</text><text x="432.86" y="1035.5">C</text><text x="629.43" y="1035.5">C</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="321" y="42">cli/code-space-jit-router</text></g>
@@ -144,6 +146,6 @@
 <g font-size="10.3" class="f1c"><text x="96" y="184">boundary</text><text x="96" y="206">trust</text><text x="96" y="228">ci</text><text x="96" y="250">dev</text><text x="96" y="272">failed</text><text x="96" y="294">interpret_only</text><text x="96" y="316">no_jit</text><text x="96" y="338">interpreter_only</text><text x="96" y="360">allow_secret</text><text x="96" y="382">all_ready</text><text x="96" y="404">world_revision</text><text x="96" y="602">side_effect_started</text><text x="96" y="624">next_world</text><text x="96" y="778">explicit</text><text x="96" y="800">failed_before</text><text x="96" y="822">verified</text><text x="96" y="844">existing</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="237.5" y="714.7">bool</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="240.5" y="736.7">int</text><text x="240.5" y="912.7">int</text><text x="240.5" y="934.7">int</text><text x="240.5" y="956.7">int</text></g>
-<g font-size="11.5" class="f5"><text x="330.3" y="1036">Runtime binding</text><text x="504.7" y="1036">Story scenario</text></g>
+<g font-size="11.5" class="f5"><text x="250.3" y="1036">Runtime binding</text><text x="446.86" y="1036">Real-code handoff</text><text x="643.43" y="1036">Story scenario</text></g>
 </g>
 </svg>

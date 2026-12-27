@@ -26,6 +26,7 @@ A warm session should work without a network connection. A change on disk can ma
 ## Dependencies
 
 - [Runtime binding](../../contracts/cli.md#runtimebinding)
+- [Real-code handoff](../../contracts/cli.md#realcodehandoff)
 - [Story scenario](../../contracts/lint-and-prove.md#scenariospec)
 
 </details>
@@ -84,6 +85,8 @@ Report `exit_code` of `1` for blocked dispatch and `0` for permitted dispatch. A
 **A committed record in `.pdd/records/` never grants trust or supplies another person's local receipt.** For a clone with `pdd.json` commands, trust is `new` until the person explicitly approves this workspace once. Store approval outside Git and ask again on command changes (`changed`). Until approval, stay visibly on the Interpreter and run no workspace command, build or local verification. If hosted execution is unavailable, stop with the diagnostic. The dispatcher may omit `trust` only for an already authorized workspace (`approved`). Treat absent approval evidence on disk as `new`. A teammate with approved pulled code runs fast local Stories once with `0` AI calls to mint a receipt outside Git.
 
 Try hides `.env` and live credentials by default, including from child processes. Give it an isolated scratch database. For the test key, `visible_env` is `[]` unless the local Try allowlist in `pdd.json` under `env` explicitly names it (`allow_secret`). Then report `["SECRET_TEST_KEY"]` for local execution. Never include values in reports or send them to the Interpreter.
+
+When delegating a mixed Check or Try to the runtime client, pass a [RealCodeHandoff](../../contracts/cli.md#realcodehandoff) (`schema_version: "pdd.real-code-handoff.v1"`) naming the exact `commit`, canonical `worktree` folder, and only the `units` currently authorized by the unified tracker and workspace trust policy (each with its `program`, `cwd`, allowlisted `env`, `operations`, `files`, pinned SHA-256 `file_hashes`, and optional Door `setup`). Exclude stale, conflicting, failed-contract, interpret-only, unapproved, and non-dev unverified units. Omit `realCode` entirely under `--no-jit`, `--interpreter-only`, `--target both`, `--live-local`, or missing workspace approval so the client fails closed to the hosted Interpreter.
 
 Use the same executor for all four v1 boundaries. Separate one `build` per proof hash from direct warm `start`.
 

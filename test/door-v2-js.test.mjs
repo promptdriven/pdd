@@ -65,6 +65,20 @@ for (const python of [false, true]) {
   });
 }
 
+test('a program that waits for a prompt answers another call first', t => {
+  const setup = { v: 'pdd.door.v2', setup: {} };
+  const result = run(t, [setup, call(1), call(2, 'handle_event'), call(3), { id: 2, invoke_result: 1000 }, { id: 2, reply: 'stored' }]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n').map(x => JSON.parse(x)), [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, result: 1 },
+    { id: 2, invoke: { prompt: 'tax.prompt.md', op: 'price', input: 9 } },
+    { id: 3, result: 2 },
+    { id: 2, port: { op: 'sql.execute', args: { statement: 'save', params: [1000] } } },
+    { id: 2, result: 'stored' },
+  ]);
+});
+
 test('call before setup, invalid IDs, duplicate calls and mismatched replies terminate the wire', t => {
   const setup = { v: 'pdd.door.v2', setup: {} };
   for (const frames of [
