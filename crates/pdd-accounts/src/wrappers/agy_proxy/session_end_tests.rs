@@ -6231,6 +6231,8 @@ fn router_snapshot_gate_and_lookup_dedupe_retains_session_end_lock_through_looku
         dedupe: Arc::clone(&dedupe),
         session_end: Arc::new(Mutex::new(SessionEndState::default())),
         detached_inspection_timeout: super::DETACHED_INSPECTION_TIMEOUT,
+        reacquire_waiters: Arc::new(AtomicUsize::new(0)),
+        published_403_bodies: Arc::new(AtomicUsize::new(0)),
     });
 
     // Hold `dedupe.inner` so Thread 1 enters `snapshot_gate_and_lookup_dedupe`, passes
@@ -7388,16 +7390,30 @@ fn live_proxy_completed_body_commits_before_unlock_blocking_queued_rotation() {
         tokio::time::timeout(Duration::from_secs(2), req2_served.notified())
             .await
             .expect("req2 must reach upstream and queue behind req1 on reacquire_lock");
-        // Give Req 2's pump a moment to finish its instant `{}` body and park on `reacquire_lock`.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Wait deterministically until Req 2 is actually parked waiting on `reacquire_lock`.
+        let queue_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while proxy.reacquire_waiters() < 1 {
+            assert!(
+                std::time::Instant::now() < queue_deadline,
+                "req2 must deterministically queue on reacquire_lock before completing req1 body"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
 
         // 3. Complete Req 1's definitive `lease_revoked` body WHILE Req 1 still holds `reacquire_lock`.
         release_req1_body.notify_one();
         tokio::time::timeout(Duration::from_secs(2), req1_stream_dropped.notified())
             .await
             .expect("req1 pump must drain completed body concurrently while recovery is running");
-        // Allow pump loop one turn to store extracted code into `shared_error_code`.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Wait deterministically until Req 1's pump publishes the extracted code to `shared_body_state`.
+        let pub_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while proxy.published_403_bodies() < 1 {
+            assert!(
+                std::time::Instant::now() < pub_deadline,
+                "req1 pump must deterministically publish completed body code before releasing recovery"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
 
         // 4. Fail Req 1's recovery -> Req 1 MUST commit `lease_revoked` BEFORE unlocking `reacquire_lock`,
         // so queued Req 2 observes `AlreadyEnded` and NEVER initiates a second `reacquire()` call!
@@ -7510,6 +7526,8 @@ fn router_resolve_singleflight_waiter_blocks_stale_replay_after_latch_rotation_o
         dedupe: Arc::clone(&dedupe),
         session_end: Arc::new(Mutex::new(SessionEndState::default())),
         detached_inspection_timeout: super::DETACHED_INSPECTION_TIMEOUT,
+        reacquire_waiters: Arc::new(AtomicUsize::new(0)),
+        published_403_bodies: Arc::new(AtomicUsize::new(0)),
     };
 
     let mut cached_headers = hyper::HeaderMap::new();
@@ -7664,5 +7682,326 @@ fn router_resolve_singleflight_waiter_blocks_stale_replay_after_latch_rotation_o
                 .unwrap();
         assert_eq!(latched_json["code"], "gateway_grant_revoked");
         assert_eq!(gw_hits.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn live_proxy_slow_rotatable_403_overflowing_16kib_during_recovery_never_latches() {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let gw_hits = Arc::new(AtomicUsize::new(0));
+    let release_overflow = Arc::new(Notify::new());
+    let overflow_sent = Arc::new(Notify::new());
+    let gw_addr = rt.block_on({
+        let gw_hits = Arc::clone(&gw_hits);
+        let release_overflow = Arc::clone(&release_overflow);
+        let overflow_sent = Arc::clone(&overflow_sent);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let gw_hits = Arc::clone(&gw_hits);
+                    let release_overflow = Arc::clone(&release_overflow);
+                    let overflow_sent = Arc::clone(&overflow_sent);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let gw_hits = Arc::clone(&gw_hits);
+                            let release_overflow = Arc::clone(&release_overflow);
+                            let overflow_sent = Arc::clone(&overflow_sent);
+                            let path = req.uri().path().to_string();
+                            async move {
+                                gw_hits.fetch_add(1, Ordering::SeqCst);
+                                if path.contains("healthCheck") {
+                                    let body = Full::new(Bytes::from_static(br#"{"ok":true}"#))
+                                        .map_err(|never| match never {})
+                                        .boxed_unsync();
+                                    let mut resp = Response::new(body);
+                                    *resp.status_mut() = StatusCode::OK;
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                // Chunk 1 is valid definitive JSON <= 16 KiB; chunk 2 arrives during
+                                // blocking failed recovery and pushes total body > 16 KiB!
+                                let body_stream = futures_util::stream::unfold(
+                                    (0u8, release_overflow, overflow_sent),
+                                    |(step, rel, sent)| async move {
+                                        match step {
+                                            0 => Some((
+                                                Ok::<_, Infallible>(Frame::data(
+                                                    Bytes::from_static(
+                                                        br#"{"code":"lease_revoked"}"#,
+                                                    ),
+                                                )),
+                                                (1, rel, sent),
+                                            )),
+                                            1 => {
+                                                rel.notified().await;
+                                                sent.notify_one();
+                                                Some((
+                                                    Ok::<_, Infallible>(Frame::data(Bytes::from(
+                                                        vec![b' '; MAX_ERROR_BODY_BYTES + 32],
+                                                    ))),
+                                                    (2, rel, sent),
+                                                ))
+                                            }
+                                            _ => None,
+                                        }
+                                    },
+                                );
+                                let mut resp =
+                                    Response::new(StreamBody::new(body_stream).boxed_unsync());
+                                *resp.status_mut() = StatusCode::FORBIDDEN;
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(LEASE_INVALID_HEADER),
+                                    HeaderValue::from_static("1"),
+                                );
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hb_stops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reacquire_started = Arc::new(Notify::new());
+    let (release_reacquire_tx, release_reacquire_rx) = std::sync::mpsc::channel::<()>();
+    let release_reacquire_rx = Arc::new(Mutex::new(Some(release_reacquire_rx)));
+
+    let n_cb = Arc::clone(&notices);
+    let hb_cb = Arc::clone(&hb_stops);
+    let rs_cb = Arc::clone(&reacquire_started);
+
+    let proxy = SessionProxy::start_with_hooks(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-overflow-commit".into(),
+            route: Url::parse(&format!(
+                "http://{gw_addr}/v1/agy-gateway/ls-overflow-commit"
+            ))
+            .unwrap(),
+            grant: "pddg_overflow_commit".into(),
+        },
+        SessionProxyHooks {
+            reacquire_lease: Some(Arc::new(move || {
+                rs_cb.notify_one();
+                if let Some(rx) = release_reacquire_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                None
+            })),
+            stop_heartbeat: Some(Arc::new(move |lid| {
+                hb_cb.lock().unwrap().push(lid.to_string());
+            })),
+            notice_sink: Some(Arc::new(move |m| n_cb.lock().unwrap().push(m.to_string()))),
+            ..Default::default()
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::new(DedupeCache::new()),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let c1 = client.clone();
+        let req_task = tokio::spawn(async move {
+            let resp = c1
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:overflowCommit")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let bytes = resp.bytes().await.unwrap();
+            assert!(bytes.len() > MAX_ERROR_BODY_BYTES);
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), reacquire_started.notified())
+            .await
+            .expect("blocking reacquire must start after 500ms peek");
+
+        // Send the >16 KiB overflow chunk WHILE recovery is blocked so concurrent commit draining
+        // records `overflow = Some(chunk2)`.
+        release_overflow.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), overflow_sent.notified())
+            .await
+            .expect("overflow chunk must be flushed while recovery is blocked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Fail recovery -> Phase 2 MUST NOT inspect the <=16 KiB prefix once overflow occurred!
+        release_reacquire_tx.send(()).unwrap();
+        req_task.await.unwrap();
+
+        assert!(
+            notices.lock().unwrap().is_empty(),
+            "oversized >16 KiB rotatable 403 overflowing during recovery must NEVER latch"
+        );
+        assert!(hb_stops.lock().unwrap().is_empty());
+
+        // Subsequent request MUST still forward upstream normally (200 OK).
+        let follow = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:healthCheck")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(follow.status(), StatusCode::OK);
+        assert_eq!(gw_hits.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn commit_403_transition_linearizes_late_body_publication_before_unlocking_reacquire_lock() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let lease_route = Arc::new(std::sync::RwLock::new(LeaseRoute {
+        lease_id: "ls-lin-1".into(),
+        route: Url::parse("http://127.0.0.1:9999/v1/agy-gateway/ls-lin-1").unwrap(),
+        grant: "pddg_lin_1".into(),
+    }));
+    let session_end = Arc::new(Mutex::new(SessionEndState::default()));
+    let reacquire_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let dedupe = Arc::new(DedupeCache::new());
+    let hb_stops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let invalidated = Arc::new(Mutex::new(Vec::<String>::new()));
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let shared_body_state = Arc::new(Mutex::new(super::Shared403BodyState::new(None)));
+
+    let inv_entered = Arc::new(Notify::new());
+    let (release_inv_tx, release_inv_rx) = std::sync::mpsc::channel::<()>();
+    let release_inv_rx = Arc::new(Mutex::new(Some(release_inv_rx)));
+
+    // Exercise the EXACT late-publication race window: `commit_403_transition` first snapshots
+    // `error_code == None` (producing `session_ended == false`), then runs `invalidate_lease`
+    // while still holding `transition_guard`. During that window (AFTER the initial snapshot,
+    // BEFORE unlock), the pump publishes `Some("lease_revoked")`. The pre-unlock linearization
+    // loop MUST commit the latch + purge + heartbeat stop BEFORE dropping `transition_guard` so
+    // a queued waiter on `reacquire_lock` immediately observes `ended == true`.
+    let ie_cb = Arc::clone(&inv_entered);
+    let sbs_cb = Arc::clone(&shared_body_state);
+    let hb_cb = Arc::clone(&hb_stops);
+    let inv_cb = Arc::clone(&invalidated);
+    let n_cb = Arc::clone(&notices);
+
+    let ctx = super::TransitionCommitContext {
+        lease_route: Arc::clone(&lease_route),
+        session_end: Arc::clone(&session_end),
+        reacquire_lock: Arc::clone(&reacquire_lock),
+        dedupe: Arc::clone(&dedupe),
+        invalidate_lease: Some(Arc::new(move |lid| {
+            inv_cb.lock().unwrap().push(format!("inv:{lid}"));
+            ie_cb.notify_one();
+            if let Some(rx) = release_inv_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        })),
+        invalidate_ended_lease: None,
+        reacquire_lease: None,
+        stop_heartbeat: Some(Arc::new(move |lid| {
+            hb_cb.lock().unwrap().push(lid.to_string());
+        })),
+        notice_sink: Some(Arc::new(move |m| n_cb.lock().unwrap().push(m.to_string()))),
+        reacquire_waiters: Arc::new(AtomicUsize::new(0)),
+    };
+
+    let current = lease_route.read().unwrap().clone();
+    let recovery_purge_guard = super::RecoveryPurgeGuard::new(
+        Arc::clone(&lease_route),
+        Arc::clone(&dedupe),
+        current.lease_id.clone(),
+    );
+
+    rt.block_on(async {
+        let decision = super::stream::GatewayResponseDecision {
+            invalidate_lease: true,
+            reacquire_lease: false,
+            stream_scan_mode: super::stream::StreamScanMode::Plain,
+        };
+        let commit_task = tokio::spawn(ctx.commit_403_transition(
+            current,
+            decision,
+            true,
+            false,
+            Arc::clone(&shared_body_state),
+            recovery_purge_guard,
+        ));
+
+        // Wait until `commit_403_transition` has already snapshotted `error_code == None` and
+        // entered `invalidate_lease` while holding `transition_guard`.
+        tokio::time::timeout(Duration::from_secs(2), inv_entered.notified())
+            .await
+            .expect("commit_403_transition must snapshot None and enter invalidate_lease");
+        assert!(
+            !session_end.lock().unwrap().ended,
+            "initial snapshot was None so session must still be unlatched at this point"
+        );
+
+        // Park a queued task waiting on `reacquire_lock`.
+        let lock_waiter = Arc::clone(&reacquire_lock);
+        let end_waiter = Arc::clone(&session_end);
+        let queued_task = tokio::spawn(async move {
+            let _g = lock_waiter.lock().await;
+            let state = end_waiter.lock().unwrap();
+            (state.ended, state.reason_code.clone())
+        });
+        tokio::task::yield_now().await;
+
+        // Publish `lease_revoked` AFTER the initial snapshot and BEFORE unlock!
+        let after_unlock = sbs_cb.lock().unwrap().publish(Some("lease_revoked".into()));
+        assert!(
+            !after_unlock,
+            "late publication before transition_unlocked must report after_unlock == false"
+        );
+
+        release_inv_tx.send(()).unwrap();
+        let (outcome, _ran_inv, _scan_inv, reacquire_ok) = commit_task.await.unwrap();
+        assert!(!reacquire_ok);
+        assert!(outcome.session_ended);
+        assert_eq!(outcome.reason_code.as_deref(), Some("lease_revoked"));
+
+        // The queued task acquiring `reacquire_lock` MUST see `ended == true` immediately!
+        let (queued_saw_ended, queued_reason) = queued_task.await.unwrap();
+        assert!(
+            queued_saw_ended,
+            "late-published body must commit BEFORE releasing reacquire_lock to queued waiters"
+        );
+        assert_eq!(queued_reason.as_deref(), Some("lease_revoked"));
+        assert!(sbs_cb.lock().unwrap().transition_unlocked);
+        assert_eq!(
+            hb_stops.lock().unwrap().as_slice(),
+            &["ls-lin-1".to_string()]
+        );
+        assert_eq!(
+            notices.lock().unwrap().as_slice(),
+            &[SESSION_ENDED_STDERR_NOTICE.to_string()]
+        );
     });
 }

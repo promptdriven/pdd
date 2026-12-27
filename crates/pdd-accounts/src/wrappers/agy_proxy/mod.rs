@@ -50,6 +50,8 @@ use std::convert::Infallible;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -106,6 +108,29 @@ async fn emit_notice_decoupled(notice_sink: Option<NoticeSink>, notice: &'static
         });
     if spawned.is_ok() {
         let _ = tokio::time::timeout(NOTICE_WRITE_WAIT_CAP, done_rx).await;
+    }
+}
+
+/// Linearizes concurrent 403 body-code publication by `spawn_403_upstream_pump` against
+/// `commit_403_transition` releasing `reacquire_lock`.
+struct Shared403BodyState {
+    error_code: Option<String>,
+    transition_unlocked: bool,
+}
+
+impl Shared403BodyState {
+    fn new(error_code: Option<String>) -> Self {
+        Self {
+            error_code,
+            transition_unlocked: false,
+        }
+    }
+
+    /// Publishes an extracted error code from a completed bounded 403 body.
+    /// Returns `true` iff `commit_403_transition` already unlocked without seeing this code.
+    fn publish(&mut self, error_code: Option<String>) -> bool {
+        self.error_code = error_code;
+        self.transition_unlocked
     }
 }
 
@@ -262,6 +287,10 @@ struct Router {
     dedupe: Arc<DedupeCache>,
     session_end: Arc<Mutex<SessionEndState>>,
     detached_inspection_timeout: Duration,
+    #[cfg(test)]
+    reacquire_waiters: Arc<AtomicUsize>,
+    #[cfg(test)]
+    published_403_bodies: Arc<AtomicUsize>,
 }
 
 pub(super) struct SessionProxy {
@@ -269,6 +298,10 @@ pub(super) struct SessionProxy {
     userinfo_url: String,
     ca_cert: PathBuf,
     dedupe: Arc<DedupeCache>,
+    #[cfg(test)]
+    reacquire_waiters: Arc<AtomicUsize>,
+    #[cfg(test)]
+    published_403_bodies: Arc<AtomicUsize>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -440,6 +473,10 @@ impl SessionProxy {
         let userinfo_url = format!("http://127.0.0.1:{}{userinfo_path}", addr.port());
         let (shutdown, mut stop) = oneshot::channel();
         initial_lease.lease_id = initial_lease.lease_id.trim().to_string();
+        #[cfg(test)]
+        let reacquire_waiters = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let published_403_bodies = Arc::new(AtomicUsize::new(0));
         let router = Arc::new(Router {
             upstream,
             lease_route: Arc::new(RwLock::new(initial_lease)),
@@ -459,12 +496,17 @@ impl SessionProxy {
             dedupe: Arc::clone(&dedupe),
             session_end: Arc::new(Mutex::new(SessionEndState::default())),
             detached_inspection_timeout,
+            #[cfg(test)]
+            reacquire_waiters: Arc::clone(&reacquire_waiters),
+            #[cfg(test)]
+            published_403_bodies: Arc::clone(&published_403_bodies),
         });
         let thread = thread::Builder::new()
             .name("pdd-agy-proxy".into())
             .spawn(move || {
                 runtime.block_on(async {
                     let mut next_accept_warning = Instant::now();
+                    let accept_warn_in_flight = Arc::new(AtomicBool::new(false));
                     loop {
                         let result = tokio::select! {
                             _ = &mut stop => break,
@@ -473,15 +515,23 @@ impl SessionProxy {
                         let socket = match result {
                             Ok((socket, _)) => socket,
                             Err(error) => {
-                                if Instant::now() >= next_accept_warning {
+                                if Instant::now() >= next_accept_warning
+                                    && !accept_warn_in_flight.swap(true, Ordering::AcqRel)
+                                {
                                     let msg = format!("pdd-agy: proxy accept failed: {error}");
-                                    let _ = thread::Builder::new()
+                                    let flag = Arc::clone(&accept_warn_in_flight);
+                                    if thread::Builder::new()
                                         .name("pdd-agy-accept-warn".into())
                                         .spawn(move || {
                                             let mut err = io::stderr().lock();
                                             let _ = writeln!(err, "{msg}");
                                             let _ = err.flush();
-                                        });
+                                            flag.store(false, Ordering::Release);
+                                        })
+                                        .is_err()
+                                    {
+                                        accept_warn_in_flight.store(false, Ordering::Release);
+                                    }
                                     next_accept_warning = Instant::now() + ACCEPT_WARNING_INTERVAL;
                                 }
                                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -507,9 +557,24 @@ impl SessionProxy {
             userinfo_url,
             ca_cert,
             dedupe,
+            #[cfg(test)]
+            reacquire_waiters,
+            #[cfg(test)]
+            published_403_bodies,
             shutdown: Some(shutdown),
             thread: Some(thread),
         })
+    }
+}
+
+#[cfg(test)]
+impl SessionProxy {
+    pub(super) fn reacquire_waiters(&self) -> usize {
+        self.reacquire_waiters.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn published_403_bodies(&self) -> usize {
+        self.published_403_bodies.load(Ordering::SeqCst)
     }
 }
 
@@ -933,6 +998,8 @@ impl Router {
             reacquire_lease: self.reacquire_lease.clone(),
             stop_heartbeat: self.stop_heartbeat.clone(),
             notice_sink: self.notice_sink.clone(),
+            #[cfg(test)]
+            reacquire_waiters: Arc::clone(&self.reacquire_waiters),
         }
     }
 
@@ -1568,9 +1635,8 @@ impl Router {
         // Fast path for declared oversized 403 bodies (> 16 KiB): skip body-code inspection,
         // commit any header-driven transition inside a detached runtime task, and stream directly.
         if declared_content_length.is_some_and(|cl| cl > MAX_ERROR_BODY_BYTES) {
-            let shared_error_code = Arc::new(Mutex::new(extract_gateway_error_code(
-                None,
-                Some(MAX_ERROR_BODY_BYTES + 1),
+            let shared_body_state = Arc::new(Mutex::new(Shared403BodyState::new(
+                extract_gateway_error_code(None, Some(MAX_ERROR_BODY_BYTES + 1)),
             )));
             let commit_ctx = self.transition_commit_context();
             let current_owned = current.clone();
@@ -1581,7 +1647,7 @@ impl Router {
                         response_decision,
                         lease_invalid_header,
                         no_retry_header,
-                        shared_error_code,
+                        shared_body_state,
                         recovery_purge_guard,
                     )
                     .await
@@ -1635,6 +1701,8 @@ impl Router {
             declared_content_length,
             recovery_purge_guard,
             self.detached_inspection_timeout,
+            #[cfg(test)]
+            Arc::clone(&self.published_403_bodies),
         );
 
         let Ok(initial) = initial_rx.await else {
@@ -2036,6 +2104,7 @@ fn spawn_403_upstream_pump<S>(
     declared_content_length: Option<usize>,
     recovery_purge_guard: RecoveryPurgeGuard,
     detached_inspection_timeout: Duration,
+    #[cfg(test)] published_403_bodies: Arc<AtomicUsize>,
 ) -> oneshot::Receiver<Initial403Outcome>
 where
     S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -2127,11 +2196,11 @@ where
                 StreamScanMode::PassthroughOnly
             );
 
-        // Share extracted error code with `commit_403_initial` via a leaf mutex so any bounded
-        // <=16 KiB body that completes while recovery/re-acquisition runs commits its definitive
-        // latch BEFORE releasing `reacquire_lock` and singleflight waiters (preventing a queued
-        // rotation from initiating a redundant recovery).
-        let shared_error_code = Arc::new(Mutex::new(error_code));
+        // Linearize extracted error code publication with `commit_403_transition` unlocking
+        // `reacquire_lock` via `Shared403BodyState` so any bounded <=16 KiB body that completes
+        // before unlock commits its definitive latch BEFORE releasing `reacquire_lock` and
+        // singleflight waiters.
+        let shared_body_state = Arc::new(Mutex::new(Shared403BodyState::new(error_code)));
 
         // Spawn the initial transition commit onto its own runtime task so timing out or
         // dropping an abandoned upstream drain can never cancel rotation, latch, invalidation,
@@ -2141,12 +2210,28 @@ where
             response_decision,
             lease_invalid_header,
             no_retry_header,
-            Arc::clone(&shared_error_code),
+            Arc::clone(&shared_body_state),
             recovery_purge_guard,
         ));
 
         let mut upstream_stream = Some(upstream_stream);
         let mut drained_during_commit_eof = false;
+        let mut published_after_unlock = false;
+
+        let publish_completed_body = |buf: &[u8],
+                                      ce: Option<&str>,
+                                      shared: &Arc<Mutex<Shared403BodyState>>,
+                                      #[cfg(test)] counter: &Arc<AtomicUsize>|
+         -> bool {
+            let extracted = extract_gateway_error_code_from_wire(buf, ce);
+            let after_unlock = shared
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .publish(extracted);
+            #[cfg(test)]
+            counter.fetch_add(1, Ordering::SeqCst);
+            after_unlock
+        };
 
         let commit_result = loop {
             if can_defer_error_inspection
@@ -2156,11 +2241,13 @@ where
                 && upstream_stream.is_some()
                 && declared_content_length.is_some_and(|len| buf.len() >= len)
             {
-                let extracted =
-                    extract_gateway_error_code_from_wire(&buf, content_encoding.as_deref());
-                *shared_error_code
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner()) = extracted;
+                published_after_unlock = publish_completed_body(
+                    &buf,
+                    content_encoding.as_deref(),
+                    &shared_body_state,
+                    #[cfg(test)]
+                    &published_403_bodies,
+                );
                 drained_during_commit_eof = true;
                 upstream_stream = None;
             }
@@ -2188,13 +2275,13 @@ where
                                     }
                                     buf.extend_from_slice(&chunk);
                                     if declared_content_length.is_some_and(|len| buf.len() >= len) {
-                                        let extracted = extract_gateway_error_code_from_wire(
+                                        published_after_unlock = publish_completed_body(
                                             &buf,
                                             content_encoding.as_deref(),
+                                            &shared_body_state,
+                                            #[cfg(test)]
+                                            &published_403_bodies,
                                         );
-                                        *shared_error_code
-                                            .lock()
-                                            .unwrap_or_else(|err| err.into_inner()) = extracted;
                                         drained_during_commit_eof = true;
                                         upstream_stream = None;
                                     }
@@ -2206,16 +2293,16 @@ where
                                 }
                                 Ok(None) => {
                                     // Complete <=16 KiB body finished within the detached window:
-                                    // publish extracted code to `shared_error_code`, drop the
+                                    // publish extracted code to `shared_body_state`, drop the
                                     // upstream socket immediately, and wait for `commit_handle`
                                     // so recovery commits it before unlocking (and survives caps).
-                                    let extracted = extract_gateway_error_code_from_wire(
+                                    published_after_unlock = publish_completed_body(
                                         &buf,
                                         content_encoding.as_deref(),
+                                        &shared_body_state,
+                                        #[cfg(test)]
+                                        &published_403_bodies,
                                     );
-                                    *shared_error_code
-                                        .lock()
-                                        .unwrap_or_else(|err| err.into_inner()) = extracted;
                                     drained_during_commit_eof = true;
                                     upstream_stream = None;
                                 }
@@ -2256,13 +2343,13 @@ where
                                     } else {
                                         buf.extend_from_slice(&chunk);
                                         if declared_content_length.is_some_and(|len| buf.len() >= len) {
-                                            let extracted = extract_gateway_error_code_from_wire(
+                                            published_after_unlock = publish_completed_body(
                                                 &buf,
                                                 content_encoding.as_deref(),
+                                                &shared_body_state,
+                                                #[cfg(test)]
+                                                &published_403_bodies,
                                             );
-                                            *shared_error_code
-                                                .lock()
-                                                .unwrap_or_else(|err| err.into_inner()) = extracted;
                                             drained_during_commit_eof = true;
                                             upstream_stream = None;
                                         }
@@ -2272,13 +2359,13 @@ where
                                     stream_err = Some(err);
                                 }
                                 None => {
-                                    let extracted = extract_gateway_error_code_from_wire(
+                                    published_after_unlock = publish_completed_body(
                                         &buf,
                                         content_encoding.as_deref(),
+                                        &shared_body_state,
+                                        #[cfg(test)]
+                                        &published_403_bodies,
                                     );
-                                    *shared_error_code
-                                        .lock()
-                                        .unwrap_or_else(|err| err.into_inner()) = extracted;
                                     drained_during_commit_eof = true;
                                     upstream_stream = None;
                                 }
@@ -2334,9 +2421,9 @@ where
         }
 
         if overflow.is_none() && (!timed_out || drained_during_commit_eof) {
-            // Belt-and-suspenders fallback: if EOF arrived right after `commit_handle` read
-            // `shared_error_code == None` and before returning, finalize before sending Complete.
-            if drained_during_commit_eof
+            // Only finalize here if the body completed STRICTLY AFTER `commit_handle` unlocked
+            // (so `commit_handle` could not observe it) and recovery did not succeed or latch.
+            if published_after_unlock
                 && can_defer_error_inspection
                 && !reacquire_succeeded
                 && !end_outcome.session_ended
@@ -2374,23 +2461,30 @@ where
         }
 
         // Phase 2: Spilled stream (either >16 KiB overflow or >500ms peek timeout).
+        // Whenever `overflow.is_some()` (from either Phase 1 or concurrent commit draining),
+        // deferred body-code inspection MUST stay disabled so a <=16 KiB prefix of an oversized
+        // 403 body can never latch the session.
         let prefix = Bytes::from(buf);
+        let has_overflow = overflow.is_some();
         let overflow_chunk = overflow.unwrap_or_default();
-        let mut inspector =
-            if can_defer_error_inspection && !reacquire_succeeded && !end_outcome.session_ended {
-                Some(Deferred403Inspector::new(
-                    deferred_ctx,
-                    current,
-                    content_encoding,
-                    declared_content_length,
-                    lease_invalid_header,
-                    no_retry_header,
-                    ran_invalidation_cb,
-                    &prefix,
-                ))
-            } else {
-                None
-            };
+        let mut inspector = if can_defer_error_inspection
+            && !has_overflow
+            && !reacquire_succeeded
+            && !end_outcome.session_ended
+        {
+            Some(Deferred403Inspector::new(
+                deferred_ctx,
+                current,
+                content_encoding,
+                declared_content_length,
+                lease_invalid_header,
+                no_retry_header,
+                ran_invalidation_cb,
+                &prefix,
+            ))
+        } else {
+            None
+        };
 
         if inspector
             .as_ref()
@@ -2536,7 +2630,7 @@ where
 struct Rotation403Finalize {
     lease_invalid_header: bool,
     no_retry_header: bool,
-    shared_error_code: Arc<Mutex<Option<String>>>,
+    shared_body_state: Arc<Mutex<Shared403BodyState>>,
 }
 
 struct ReacquireTaskResult {
@@ -2558,6 +2652,8 @@ struct TransitionCommitContext {
     reacquire_lease: Option<LeaseReacquirer>,
     stop_heartbeat: Option<HeartbeatStopper>,
     notice_sink: Option<NoticeSink>,
+    #[cfg(test)]
+    reacquire_waiters: Arc<AtomicUsize>,
 }
 
 impl TransitionCommitContext {
@@ -2575,7 +2671,7 @@ impl TransitionCommitContext {
         response_decision: self::stream::GatewayResponseDecision,
         lease_invalid_header: bool,
         no_retry_header: bool,
-        shared_error_code: Arc<Mutex<Option<String>>>,
+        shared_body_state: Arc<Mutex<Shared403BodyState>>,
         mut recovery_purge_guard: RecoveryPurgeGuard,
     ) -> (
         self::session_end::RecordGatewayResponseOutput,
@@ -2583,20 +2679,28 @@ impl TransitionCommitContext {
         bool,
         bool,
     ) {
-        let initial_error_code = shared_error_code
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone();
-        let is_latch_candidate = canonical_definitive_code(initial_error_code.as_deref()).is_some()
-            || (lease_invalid_header && no_retry_header);
-        if response_decision.reacquire_lease || is_latch_candidate {
+        let (initial_error_code, enter_transition) = {
+            let mut state = shared_body_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let code = state.error_code.clone();
+            let is_latch_candidate = canonical_definitive_code(code.as_deref()).is_some()
+                || (lease_invalid_header && no_retry_header);
+            let enter = response_decision.reacquire_lease || is_latch_candidate;
+            if !enter {
+                // Hand off any later body completion to `Deferred403Inspector::finalize_eof()`.
+                state.transition_unlocked = true;
+            }
+            (code, enter)
+        };
+        if enter_transition {
             return self
                 .commit_403_transition(
                     current,
                     response_decision,
                     lease_invalid_header,
                     no_retry_header,
-                    shared_error_code,
+                    shared_body_state,
                     recovery_purge_guard,
                 )
                 .await;
@@ -2637,7 +2741,7 @@ impl TransitionCommitContext {
         response_decision: self::stream::GatewayResponseDecision,
         lease_invalid_header: bool,
         no_retry_header: bool,
-        shared_error_code: Arc<Mutex<Option<String>>>,
+        shared_body_state: Arc<Mutex<Shared403BodyState>>,
         mut recovery_purge_guard: RecoveryPurgeGuard,
     ) -> (
         self::session_end::RecordGatewayResponseOutput,
@@ -2645,7 +2749,21 @@ impl TransitionCommitContext {
         bool,
         bool,
     ) {
+        #[cfg(test)]
+        let mut transition_guard = {
+            struct WaiterGuard(Arc<AtomicUsize>);
+            impl Drop for WaiterGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            self.reacquire_waiters.fetch_add(1, Ordering::SeqCst);
+            let _waiter = WaiterGuard(Arc::clone(&self.reacquire_waiters));
+            Arc::clone(&self.reacquire_lock).lock_owned().await
+        };
+        #[cfg(not(test))]
         let mut transition_guard = Arc::clone(&self.reacquire_lock).lock_owned().await;
+
         let mut ran_invalidation_cb = false;
         let mut scanner_invalidated = false;
         let mut reacquire_succeeded = false;
@@ -2661,7 +2779,7 @@ impl TransitionCommitContext {
                         Some(Rotation403Finalize {
                             lease_invalid_header,
                             no_retry_header,
-                            shared_error_code: Arc::clone(&shared_error_code),
+                            shared_body_state: Arc::clone(&shared_body_state),
                         }),
                     )
                     .await;
@@ -2680,17 +2798,18 @@ impl TransitionCommitContext {
             scanner_invalidated = true;
         }
 
-        let outcome = if let Some(outcome) = precomputed_outcome {
+        let mut outcome = if let Some(outcome) = precomputed_outcome {
             // `run_cancellation_safe_rotation` already evaluated `record_gateway_response` and
             // committed all latch/purge/heartbeat/invalidation side effects inside the
             // un-cancellable blocking task while holding `transition_guard`.
             outcome
         } else {
-            // Re-read `shared_error_code` while holding `transition_guard` so any body drained
+            // Re-read `shared_body_state` while holding `transition_guard` so any body drained
             // concurrently while waiting on `reacquire_lock` commits before unlocking.
-            let latest_error_code = shared_error_code
+            let latest_error_code = shared_body_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
+                .error_code
                 .clone();
             let outcome = {
                 let route_guard = self
@@ -2767,10 +2886,95 @@ impl TransitionCommitContext {
             outcome
         };
 
-        // Release `reacquire_lock` and complete disk invalidation BEFORE emitting the stderr
-        // notice on a decoupled writer thread so a blocked stderr pipe can never stall
+        // Linearize body publication and transition unlock through `shared_body_state`:
+        // atomically check whether the pump published a definitive error code AFTER our initial
+        // snapshot while we STILL hold `transition_guard`. Only release `transition_guard` inside
+        // the `shared_body_state` critical section once no uncommitted definitive code exists,
+        // preventing any queued rotation from sneaking in ahead of a completed revocation body.
+        let mut transition_guard = Some(transition_guard);
+        let mut committed_late = false;
+        loop {
+            let late_code = {
+                let mut state = shared_body_state
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                let late = if !committed_late && !reacquire_succeeded && !outcome.session_ended {
+                    state
+                        .error_code
+                        .clone()
+                        .filter(|c| canonical_definitive_code(Some(c.as_str())).is_some())
+                } else {
+                    None
+                };
+                if late.is_none() {
+                    state.transition_unlocked = true;
+                    // Release `reacquire_lock` atomically with `transition_unlocked = true`
+                    // (pure atomic wake on Tokio's semaphore; zero nested locks).
+                    drop(transition_guard.take());
+                    None
+                } else {
+                    committed_late = true;
+                    late
+                }
+            };
+            let Some(late_code) = late_code else {
+                break;
+            };
+            outcome = {
+                let route_guard = self
+                    .lease_route
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner());
+                let mut end_guard = self
+                    .session_end
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                let out = record_gateway_response(
+                    &mut end_guard,
+                    &RecordGatewayResponseInput {
+                        is_gateway_route: true,
+                        lease_id: Some(&current.lease_id),
+                        active_lease_id: Some(&route_guard.lease_id),
+                        status: Some(StatusCode::FORBIDDEN.as_u16()),
+                        network_error: false,
+                        lease_invalid_header,
+                        no_retry_header,
+                        error_code: Some(late_code.as_str()),
+                        reacquire_succeeded: false,
+                    },
+                );
+                if out.purge_dedupe_cache {
+                    self.dedupe.purge(if lease_invalid_header {
+                        PurgeReason::LeaseInvalidHeader
+                    } else {
+                        PurgeReason::LeaseInvalidated
+                    });
+                }
+                out
+            };
+            if outcome.purge_dedupe_cache {
+                recovery_purge_guard.disarm();
+            }
+            if outcome.stop_heartbeat {
+                if let Some(stopper) = &self.stop_heartbeat {
+                    stopper(&current.lease_id);
+                }
+            }
+            if outcome.invalidate_lease {
+                if !ran_invalidation_cb {
+                    ran_invalidation_cb = Router::run_invalidation_callback(
+                        self.invalidate_ended_lease.clone(),
+                        &current.lease_id,
+                    )
+                    .await;
+                }
+                scanner_invalidated = true;
+            }
+        }
+
+        // Emit the stderr notice on a decoupled writer thread AFTER `transition_guard` is dropped
+        // and disk invalidation has completed so a blocked stderr pipe can never stall
         // invalidation, concurrent transitions, response completion, or proxy shutdown.
-        drop(transition_guard);
         if outcome.emit_stderr_notice {
             if let Some(notice) = outcome.stderr_notice {
                 emit_notice_decoupled(self.notice_sink.clone(), notice).await;
@@ -2915,9 +3119,10 @@ impl TransitionCommitContext {
                 // `transition_guard`) so any definitive body drained concurrently during recovery
                 // commits immediately before unlocking and before any queued rotation can run.
                 let latest_error_code = finalize
-                    .shared_error_code
+                    .shared_body_state
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
+                    .error_code
                     .clone();
                 let outcome = {
                     let route_guard = lease_route.read().unwrap_or_else(|err| err.into_inner());
