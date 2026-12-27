@@ -769,7 +769,8 @@ fn route(
     ]
     .iter()
     .any(|s| has(s))
-        || (!check_blockers_only && has("--live-local"))
+        || (!check_blockers_only
+            && (has("--live-local") || has("--host-mode") || has("--surfaces")))
         || surface == "mcp"
             && opts
                 .env
@@ -2692,7 +2693,12 @@ pub(crate) fn real_code_handoff(
     is_check: bool,
 ) -> Option<pdd_runtime::RealCodeHandoff> {
     let has = |s: &str| plan.options.contains_key(s);
-    if has("--no-jit") || has("--interpreter-only") || has("--live-local") {
+    if has("--no-jit")
+        || has("--interpreter-only")
+        || has("--live-local")
+        || has("--host-mode")
+        || has("--surfaces")
+    {
         return None;
     }
     if plan
