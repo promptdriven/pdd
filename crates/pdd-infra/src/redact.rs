@@ -766,7 +766,7 @@ fn collect_token_pattern_spans(
     }
 
     let auth_re = AUTH_LINE_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(authorization)["']?[ \t]*[:=][ \t]*[^\r\n]+"#).expect("valid regex")
+        Regex::new(r#"(?i)\b(authorization)["']?\s*[:=]\s*[^\r\n]+"#).expect("valid regex")
     });
     let mut auth_pos = 0usize;
     while auth_pos < value.len() {
@@ -821,7 +821,7 @@ fn collect_token_pattern_spans(
     }
 
     let bearer_re = BEARER_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:Bearer|Basic)[ \t]+(?:\\"((?:\\[^"\r\n]|[^"\\\r\n])+)(?:\\")?|"([^"\r\n]+)"?|'([^'\r\n]+)'?|([^\s"',;})<>]+))"#)
+        Regex::new(r#"(?i)\b(?:Bearer|Basic)\s+(?:\\"((?:\\[^"\r\n]|[^"\\\r\n])+)(?:\\")?|"([^"\r\n]+)"?|'([^'\r\n]+)'?|([^\s"',;})<>]+))"#)
             .expect("valid regex")
     });
     for caps in bearer_re.captures_iter(value) {
@@ -850,7 +850,7 @@ fn collect_token_pattern_spans(
     }
 
     let kv_re = KV_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:token|password|secret|authorization|cookie|credential)|(?:[A-Za-z0-9_-]*[_-])?(?:api|access|secret|private|auth|signing)[_-]?key|key|api[_-]?key)(?:\\"|["'])?[ \t]*[:=][ \t]*(?:\\"(?:\\[^"\r\n]|[^"\\\r\n])*(?:\\")?|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
+        Regex::new(r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:token|password|secret|authorization|cookie|credential)|(?:[A-Za-z0-9_-]*[_-])?(?:api|access|secret|private|auth|signing)[_-]?key|key|api[_-]?key)(?:\\"|["'])?\s*[:=]\s*(?:\\"(?:\\[^"\r\n]|[^"\\\r\n])*(?:\\")?|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
             .expect("valid regex")
     });
     let mut search_pos = 0usize;
@@ -960,39 +960,66 @@ fn collect_token_pattern_spans(
             }
         }
 
-        // If an empty assignment is followed on the same line by another credential key=value
-        // (e.g. `access_token: password: opaque_demo` or `access_token: "password": "opaque"`),
-        // do not let the outer key consume the inner key and skip past its secret value.
+        // If this match's value contains the start of another `KV_RE` key=value assignment
+        // (e.g. blank multiline/same-line fields like `access_token:\npassword: opaque_demo`
+        // or nested JSON objects/arrays like `{"access_token": {"token": "opaque_demo"}}`),
+        // hand off to the inner key instead of advancing past it and exposing its secret value.
         if end > val_start {
-            let next_key_start = if after_sep_full.starts_with("\\\"") {
-                val_start + 2
-            } else if after_sep_full.starts_with(['"', '\'']) {
-                val_start + 1
+            let open_quote = if after_sep_full.starts_with("\\\"") {
+                "\\\""
+            } else if after_sep_full.starts_with('"') {
+                "\""
+            } else if after_sep_full.starts_with('\'') {
+                "'"
             } else {
-                val_start
+                ""
             };
-            if next_key_start <= end && next_key_start < value.len() {
-                let open_quote = &value[val_start..next_key_start];
-                let is_closed_quoted_val = is_quoted_val
-                    && !open_quote.is_empty()
-                    && end - val_start >= 2 * open_quote.len()
-                    && value[val_start..end].ends_with(open_quote);
-                if kv_re
-                    .captures_at(value, next_key_start)
-                    .and_then(|c| c.get(0))
-                    .is_some_and(|m| {
-                        m.start() == next_key_start
-                            && (m.end() > end
-                                || (m.end() == end
-                                    && !is_closed_quoted_val
-                                    && value[key.end()..val_start]
-                                        .chars()
-                                        .any(char::is_whitespace)))
-                    })
-                {
-                    search_pos = next_key_start;
-                    continue;
+            let is_closed_quoted_val = is_quoted_val
+                && !open_quote.is_empty()
+                && end - val_start >= 2 * open_quote.len()
+                && value[val_start..end].ends_with(open_quote);
+            let mut inner_pos = val_start;
+            let mut handoff_start: Option<(usize, bool)> = None;
+            while inner_pos < end {
+                let Some(m) = kv_re.find_at(value, inner_pos) else {
+                    break;
+                };
+                if m.start() >= end {
+                    break;
                 }
+                let prefix = &value[val_start..m.start()];
+                let structural_prefix = prefix
+                    .chars()
+                    .all(|c| c.is_whitespace() || matches!(c, '{' | '[' | '(' | '"' | '\'' | '\\'));
+                if m.end() > end {
+                    handoff_start = Some((m.start(), structural_prefix));
+                    break;
+                }
+                if m.end() == end
+                    && !is_closed_quoted_val
+                    && structural_prefix
+                    && (value[key.end()..val_start].chars().any(char::is_whitespace)
+                        || prefix.contains(['{', '[']))
+                {
+                    handoff_start = Some((m.start(), true));
+                    break;
+                }
+                inner_pos = m
+                    .end()
+                    .max(m.start() + value[m.start()..].chars().next().map_or(1, char::len_utf8));
+            }
+            if let Some((next_pos, skip_outer)) = handoff_start {
+                if !skip_outer {
+                    let final_after_sep = &value[val_start..end];
+                    let val_part = final_after_sep
+                        .strip_prefix("\\\"")
+                        .unwrap_or_else(|| final_after_sep.trim_start_matches(['"', '\'']));
+                    if !val_part.is_empty() && !is_placeholder_with_trailing_punct(val_part) {
+                        spans.push((key.end(), end, RedactReplacement::EqualsPlaceholder));
+                    }
+                }
+                search_pos = next_pos;
+                continue;
             }
         }
 

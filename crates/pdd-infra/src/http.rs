@@ -2487,11 +2487,37 @@ mod tests {
             ),
             (
                 "authorization:\npassword: opaque_demo_4388",
-                "authorization:\npassword=[redacted]",
+                "authorization=[redacted]",
+            ),
+            ("Bearer\npassword: opaque_demo_4388", "[redacted]"),
+            (
+                "credential: Bearer\n  opaque_demo_4388",
+                "credential=[redacted]",
+            ),
+            ("token:\n  opaque_demo_4388", "token=[redacted]"),
+            (
+                r#"{"access_token": {"token": "opaque_demo_4388"}}"#,
+                r#"{"access_token": {"token=[redacted]}}"#,
             ),
             (
-                "Bearer\npassword: opaque_demo_4388",
-                "Bearer\npassword=[redacted]",
+                r#"{"access_token":{"token": "opaque_demo_4388"}}"#,
+                r#"{"access_token":{"token=[redacted]}}"#,
+            ),
+            (
+                r#"{"credential": [{"password": "opaque_demo_4388"}]}"#,
+                r#"{"credential": [{"password=[redacted]}]}"#,
+            ),
+            (
+                r#"{"access_token": {"token": {"secret": "opaque_demo_4388"}}}"#,
+                r#"{"access_token": {"token": {"secret=[redacted]}}}"#,
+            ),
+            (
+                r#"{"access_token": {"nested":{"token": "opaque_demo_4388"}}}"#,
+                r#"{"access_token=[redacted]}}}"#,
+            ),
+            (
+                r#"secret: RAWSECRET{"token": "opaque_demo_4388"}"#,
+                "secret=[redacted]}",
             ),
             (
                 "access_token: password: opaque_demo_4388",
@@ -2548,5 +2574,20 @@ mod tests {
             blank_diag.message
         );
         assert!(blank_diag.message.contains("password=[redacted]"));
+
+        let multiline_bearer_diag = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai",
+            &["credential: Bearer\n  opaque_demo_4388".to_string()],
+            false,
+            &[],
+        );
+        assert!(
+            !multiline_bearer_diag.message.contains("opaque_demo_4388"),
+            "multiline Bearer credential leaked in transport diagnosis: {}",
+            multiline_bearer_diag.message
+        );
+        assert!(multiline_bearer_diag
+            .message
+            .contains("credential=[redacted]"));
     }
 }
