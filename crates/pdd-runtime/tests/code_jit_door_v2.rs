@@ -73,6 +73,22 @@ impl DoorProject {
         }
     }
 
+    fn rebind(&mut self, b: Binding) {
+        let bytes = serde_json::to_vec(&b).unwrap();
+        fs::write(self._root.path().join("pdd.json"), bytes).unwrap();
+        let bindings = BTreeMap::from([("unit".into(), b)]);
+        self.ws = Workspace::at(self._root.path(), self._state.path(), bindings).unwrap();
+        self.required.snapshot = self
+            .required
+            .snapshot
+            .unit()
+            .capture(self._root.path())
+            .unwrap();
+        self.ws
+            .record_pass("unit", &self.required.snapshot, Origin::LocalPddBuild)
+            .unwrap();
+    }
+
     fn exec(&self) -> Executor {
         Executor::verified(self.ws.clone(), vec![self.required.clone()]).unwrap()
     }
@@ -182,6 +198,7 @@ export async function checkout(input, ports) {
         fixed_time: None, // inherits from DoorConfig
         record: false,
         declared_errors: Vec::new(),
+        ..Default::default()
     };
 
     let proj = js_door_tree(tmp.path(), "src/cart.mjs");
@@ -268,7 +285,9 @@ print(json.dumps({"id": call["id"], "result": "ok"}), flush=True)
         },
     );
     let mut pool3 = DoorPool::new(cfg3, "").unwrap();
-    pool3.bind("cart".into(), ready_py.exec()).unwrap();
+    pool3
+        .bind_with_setup("cart".into(), ready_py.exec(), DoorSetup::default())
+        .unwrap();
     assert_eq!(
         pool3
             .run(
@@ -299,7 +318,9 @@ print(json.dumps({"id": call["id"], "result": "ok"}), flush=True)
         },
     );
     let mut pool4 = DoorPool::new(cfg4, "").unwrap();
-    pool4.bind("cart".into(), bad_ack_py.exec()).unwrap();
+    pool4
+        .bind_with_setup("cart".into(), bad_ack_py.exec(), DoorSetup::default())
+        .unwrap();
     assert_eq!(
         pool4
             .run(
@@ -441,7 +462,7 @@ export async function buy(input, ports) {
         .unwrap();
     assert_eq!(
         res.result["stock"],
-        json!({"rows": [{"qty": 5}], "rowCount": 1, "affectedRows": 0})
+        json!({"columns": ["qty"], "rows": [[5]], "rowCount": 1, "affectedRows": 0, "lastInsertId": null})
     );
     assert_eq!(
         res.result["listed"],
@@ -717,7 +738,8 @@ export async function reserve(input, ports) {
     assert_eq!(rec.calls[0].error.as_ref().unwrap().code, "OUT_OF_STOCK");
     assert!(rec.calls[0].error.as_ref().unwrap().declared);
     assert_eq!(rec.db_calls.len(), 3);
-    // before_tables had empty orders and qty=3 espresso; after_tables has backordered order and STILL qty=3!
+    // before_tables had empty orders and qty=3 espresso; after_tables has backordered order and qty=2
+    // (declared error keeps earlier writes made before the error).
     assert_eq!(rec.before_tables["orders"]["orders"], Vec::<Value>::new());
     assert_eq!(
         rec.after_tables["orders"]["orders"],
@@ -729,7 +751,7 @@ export async function reserve(input, ports) {
     );
     assert_eq!(
         rec.after_tables["inventory"]["stock"],
-        vec![json!({"sku": "espresso", "qty": 3})]
+        vec![json!({"sku": "espresso", "qty": 2})]
     );
 
     // 2) Default record=false produces lightweight report (recording == None)
@@ -797,7 +819,7 @@ export async function step(input, ports) {
     jsIso: new Date().toISOString(),
     jsMs: Date.now(),
     hostNow,
-    dbTime: dbTime.rows[0],
+    dbTime: Object.fromEntries(dbTime.columns.map((name, i) => [name, dbTime.rows[0][i]])),
     logRows: rows.rows,
   };
 }
@@ -902,8 +924,6 @@ export async function step(input, ports) {
         "-c",
         r#"
 import sys, json, time
-next(sys.stdin)
-print(json.dumps({"setup_ok": True}), flush=True)
 call = json.loads(next(sys.stdin))
 print(json.dumps({"id": call["id"], "port": {"op": "sql.local_query", "args": {"resource": "events", "sql": "SELECT COUNT(*) AS n FROM log", "params": []}}}), flush=True)
 next(sys.stdin)
@@ -968,8 +988,6 @@ time.sleep(5)
         "-c",
         r#"
 import sys, json, time
-next(sys.stdin)
-print(json.dumps({"setup_ok": True}), flush=True)
 call = json.loads(next(sys.stdin))
 # Perform a write then hang past timeout -> uncertain-effect reconciliation signal!
 print(json.dumps({"id": call["id"], "port": {"op": "sql.local_query", "args": {"resource": "events", "sql": "INSERT INTO log (seq, note, ts) VALUES (?, ?, ?)", "params": [99, "hang", "t"]}}}), flush=True)
@@ -1026,7 +1044,9 @@ time.sleep(5)
         },
     );
     let mut spool = DoorPool::new(scfg, "").unwrap();
-    spool.bind("slow".into(), slow_setup.exec()).unwrap();
+    spool
+        .bind_with_setup("slow".into(), slow_setup.exec(), DoorSetup::default())
+        .unwrap();
     assert_eq!(
         spool
             .run(
@@ -1180,14 +1200,11 @@ export async function check(_input, ports) {
         .unwrap();
     assert_eq!(
         res.result["upper"],
-        json!([
-            {"id": 1, "label": "from-Orders"},
-            {"id": 2, "label": "written-Orders"}
-        ])
+        json!([[1, "from-Orders"], [2, "written-Orders"]])
     );
     assert_eq!(
         res.result["lower"],
-        json!([{"id": 1, "label": "from-orders"}]),
+        json!([[1, "from-orders"]]),
         "lower-case 'orders' DB must not be overwritten by 'Orders'"
     );
     // Neither source file was mutated.
@@ -1624,8 +1641,6 @@ with open({:?}, "w") as f:
     f.write(str(p.pid))
     f.flush()
 next(sys.stdin)
-print(json.dumps({{"setup_ok": True}}), flush=True)
-next(sys.stdin)
 time.sleep(30)
 "#,
         gc_pid_file.to_str().unwrap()
@@ -1817,10 +1832,7 @@ export async function read_db1(_input, ports) {
             false,
         )
         .unwrap();
-    assert_eq!(
-        committed.result["rows"],
-        json!([{"id": 2, "note": "valid"}])
-    );
+    assert_eq!(committed.result["rows"], json!([[2, "valid"]]));
 
     // 2. run_case(): deferred FK failure on commit rolls back db1 AND shuts down child processes!
     let mut case_pool = make_pool();
@@ -1900,7 +1912,7 @@ export async function probe(_input, ports) {
   return {
     jsIso: new Date().toISOString(),
     hostNow,
-    dbClocks: dbClocks.rows[0],
+    dbClocks: Object.fromEntries(dbClocks.columns.map((name, i) => [name, dbClocks.rows[0][i]])),
     setupRecord: ports.setup?.record,
     setupFixedTime: ports.setup?.fixed_time,
   };
@@ -2088,7 +2100,7 @@ export async function fast_sql(_input, ports) {
                 false,
             )
             .unwrap();
-        assert_eq!(warm.result["rows"], json!([{"n": 1}]));
+        assert_eq!(warm.result["rows"], json!([[1]]));
         // Step 2 runs on the already-set-up process and must be interrupted by the SQL watchdog.
         let started = std::time::Instant::now();
         assert_eq!(
@@ -2174,7 +2186,8 @@ export async function test_schema_and_subsec(_input, ports) {
     sql: 'SELECT id, ts FROM seeded ORDER BY id',
     params: [],
   });
-  return { events: events.rows, audits: audits.rows, subsec: subsec.rows[0], seeded: seeded.rows };
+  const toObjs = q => q.rows.map(r => Object.fromEntries(q.columns.map((c, i) => [c, r[i]])));
+  return { events: toObjs(events), audits: toObjs(audits), subsec: toObjs(subsec)[0], seeded: toObjs(seeded) };
 }
 export async function fill_db(_input, ports) {
   return ports.call('sql.local_query', {
@@ -2330,7 +2343,9 @@ export async function fill_db(_input, ports) {
             },
         );
         let mut spool = DoorPool::new(scfg, "").unwrap();
-        spool.bind("ack".into(), bad_py.exec()).unwrap();
+        spool
+            .bind_with_setup("ack".into(), bad_py.exec(), DoorSetup::default())
+            .unwrap();
         assert_eq!(
             spool
                 .run(
@@ -2369,7 +2384,7 @@ export async function ping(input, ports) {
     sql: "SELECT CURRENT_TIMESTAMP, timediff('now', '2026-01-14 12:00:00') AS td, :CURRENT_TIMESTAMP AS param_val",
     params: { CURRENT_TIMESTAMP: 'param-ok' },
   });
-  return { input, row: row.rows[0] };
+  return { input, row: Object.fromEntries(row.columns.map((name, i) => [name, row.rows[0][i]])) };
 }
 "#,
         )
@@ -2562,10 +2577,7 @@ export async function list(_input, ports) {
                 false,
             )
             .unwrap();
-        assert_eq!(
-            listed.result["rows"],
-            json!([{"id": 1, "text": "retained"}])
-        );
+        assert_eq!(listed.result["rows"], json!([[1, "retained"]]));
     }
 
     // 3. Nested invoke SQL write timeout preserves `door-timeout` (never masked by rollback error).
@@ -2799,7 +2811,7 @@ export async function check(_input, ports) {
     sql: "SELECT datetime(x'6e6f77') AS hex_now, datetime(char(110,111,119,0)) AS nul_now, datetime(CAST(? AS BLOB)) AS cast_blob_now",
     params: ['now'],
   });
-  return r.rows[0];
+  return Object.fromEntries(r.columns.map((name, i) => [name, r.rows[0][i]]));
 }
 "#,
     )
@@ -2867,7 +2879,9 @@ export async function check(_input, ports) {
             },
         );
         let mut spool = DoorPool::new(scfg, "").unwrap();
-        spool.bind("ack".into(), bad_py.exec()).unwrap();
+        spool
+            .bind_with_setup("ack".into(), bad_py.exec(), DoorSetup::default())
+            .unwrap();
         assert_eq!(
             spool
                 .run(
@@ -3411,7 +3425,7 @@ export async function checkout(input) {
         .unwrap();
     assert_eq!(out.transaction, "retain");
     assert_eq!(out.result["total"], json!(550));
-    assert_eq!(out.result["rows"], json!([{"id": 7, "total": 550}]));
+    assert_eq!(out.result["rows"], json!([[7, 550]]));
 
     // 2. Cumulative per-turn recording byte budget trips `door-result-limit` and rolls back!
     let flood_mod = tmp.path().join("flood_rec.mjs");
@@ -3440,7 +3454,7 @@ export async function countMarker(_input, ports) {
     sql: 'SELECT COUNT(*) AS c FROM marker',
     params: [],
   });
-  return res.rows[0].c;
+  return res.rows[0][0];
 }
 "#,
     )
@@ -4138,5 +4152,538 @@ for line in sys.stdin:
             .unwrap_err()
             .to_string(),
         "door-db-operation-failed"
+    );
+}
+
+// Shop code calls the pricing prompt, which calls back into the same program. The program remembers its coupon.
+#[test]
+fn a_waiting_program_takes_another_call() {
+    let tmp = tempdir().unwrap();
+    let (shop, prompt) = (tmp.path().join("shop.mjs"), tmp.path().join("prompt.mjs"));
+    fs::write(
+        &shop,
+        "let coupons = [3];
+export const redeem = () => coupons.pop() ?? 0;
+export const total = async (price, ports) => await ports.invoke('pricing.prompt.md', 'quote', price) - redeem();",
+    )
+    .unwrap();
+    fs::write(
+        &prompt,
+        "export const quote = async (price, ports) => price - await ports.invoke('coupon.prompt.md', 'redeem', null);",
+    )
+    .unwrap();
+    let mut cfg = DoorConfig::default();
+    for (prompt, op, door, invokes) in [
+        (
+            "checkout.prompt.md",
+            "total",
+            "shop",
+            Some(("pricing.prompt.md", "quote")),
+        ),
+        (
+            "pricing.prompt.md",
+            "quote",
+            "prompt",
+            Some(("coupon.prompt.md", "redeem")),
+        ),
+        ("coupon.prompt.md", "redeem", "shop", None),
+    ] {
+        cfg.routes.insert(
+            (prompt.into(), op.into()),
+            DoorRoute {
+                door: door.into(),
+                invokes: invokes
+                    .map(|(p, o)| (p.into(), o.into()))
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+    }
+    let (shop, prompt) = (js_door(&shop), js_door(&prompt));
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind("shop".into(), shop.exec()).unwrap();
+    pool.bind("prompt".into(), prompt.exec()).unwrap();
+    let total = || Call {
+        prompt: "checkout.prompt.md".into(),
+        op: "total".into(),
+        input: json!(14),
+    };
+    let case = pool.run_case(vec![total(), total()], false).unwrap();
+    assert_eq!(case.steps[0].result, 11, "one coupon, redeemed once");
+    assert_eq!(case.steps[0].invoked.len(), 2);
+    assert_eq!(
+        case.steps[1].result, 14,
+        "the program still knows the coupon is used"
+    );
+}
+
+// Rust swaps modules when it builds. This build writes the module names it was told to swap into the program.
+#[test]
+fn a_build_reads_the_setup_and_runs_again_when_it_changes() {
+    let mut project = DoorProject::new(&["python3", "door.py"]);
+    let root = project._root.path().to_owned();
+    fs::write(
+        root.join("build.py"),
+        r#"
+import json, os
+setup = json.load(open(os.environ["PDD_DOOR_SETUP"]))
+swapped = [m["file"] for m in setup["modules"].values() if "swap" in m]
+open("builds.log", "a").write("built\n")
+open("door.py", "w").write(f"""
+import json, os, sys
+assert json.loads(next(sys.stdin))["setup"]["modules"] == json.load(open(os.environ["PDD_DOOR_SETUP"]))["modules"]
+print(json.dumps(dict(setup_ok=True)), flush=True)
+for line in sys.stdin: print(json.dumps(dict(id=json.loads(line)["id"], result={swapped!r})), flush=True)
+""")
+"#,
+    )
+    .unwrap();
+    let mut b = binding("door", &["python3", "door.py"]);
+    b.build = words(&["python3", "build.py"]);
+    project.rebind(b);
+    let setup = |pricing_is_a_prompt: bool, time: Option<&str>| DoorSetup {
+        modules: BTreeMap::from([(
+            "prompts/pricing.prompt.md".into(),
+            DoorModule {
+                file: "src/pricing.rs".into(),
+                operations: BTreeMap::from([("quote".into(), vec!["lines".into()])]),
+                swap: pricing_is_a_prompt.then(|| Substitution {
+                    kind: "prompt".into(),
+                    prompt: Some("prompts/pricing.prompt.md".into()),
+                    resource: None,
+                }),
+                ..Default::default()
+            },
+        )]),
+        fixed_time: time.map(String::from),
+        ..Default::default()
+    };
+    let swapped = |setup: DoorSetup| {
+        let mut cfg = DoorConfig {
+            fixed_time: setup.fixed_time.clone(),
+            ..Default::default()
+        };
+        cfg.routes.insert(
+            ("checkout.prompt.md".into(), "total".into()),
+            DoorRoute {
+                door: "shop".into(),
+                ..Default::default()
+            },
+        );
+        let program =
+            Executor::verified((project.ws.clone(), setup), vec![project.required.clone()])
+                .unwrap();
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind("shop".into(), program).unwrap();
+        let call = Call {
+            prompt: "checkout.prompt.md".into(),
+            op: "total".into(),
+            input: Value::Null,
+        };
+        let builds = fs::read_to_string(root.join("builds.log")).unwrap();
+        (
+            pool.run(call, false).unwrap().result,
+            builds.lines().count(),
+        )
+    };
+    assert_eq!(swapped(setup(false, None)), (json!([]), 1));
+    // Nothing in the project changed, so the proof hash is the same. Only pricing's answer moved.
+    assert_eq!(swapped(setup(true, None)), (json!(["src/pricing.rs"]), 2));
+    let another_time = setup(true, Some("2026-01-15T12:00:00Z"));
+    assert_eq!(swapped(another_time), (json!(["src/pricing.rs"]), 2));
+}
+
+// The cart takes two teas, then finds no milk. On its own, this code leaves one tea.
+#[test]
+fn an_expected_error_keeps_earlier_writes_and_the_case_goes_on() {
+    let tmp = tempdir().unwrap();
+    let shop = tmp.path().join("shop.mjs");
+    fs::write(
+        &shop,
+        r#"
+export async function reserve(lines, ports) {
+  for (const [sku, qty] of lines) {
+    const sql = (text, params) => ports.call('sql.local_query', { resource: 'shop', sql: text, params });
+    const taken = await sql('UPDATE items SET stock = stock - ? WHERE sku = ? AND stock >= ?', [qty, sku, qty]);
+    if (!taken.affectedRows) throw Object.assign(new Error(`no ${sku}`), { code: 'OUT_OF_STOCK' });
+  }
+  return 'reserved';
+}
+"#,
+    )
+    .unwrap();
+    let grants = DbGrants {
+        read: true,
+        write: true,
+    };
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        record: true,
+        ..Default::default()
+    };
+    cfg.databases.insert(
+        "shop".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE items (sku TEXT PRIMARY KEY, stock INTEGER);
+                   INSERT INTO items VALUES ('tea', 3), ('milk', 0);"
+                .into(),
+            grants,
+            ..Default::default()
+        },
+    );
+    cfg.routes.insert(
+        ("inventory.prompt.md".into(), "reserve".into()),
+        DoorRoute {
+            door: "shop".into(),
+            actions: BTreeSet::from(["sql.local_query".into()]),
+            errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
+            db_grants: BTreeMap::from([("shop".into(), grants)]),
+            ..Default::default()
+        },
+    );
+    let shop = js_door(&shop);
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind("shop".into(), shop.exec()).unwrap();
+    let reserve = |lines: Value| Call {
+        prompt: "inventory.prompt.md".into(),
+        op: "reserve".into(),
+        input: lines,
+    };
+    let case = pool
+        .run_case(
+            vec![
+                reserve(json!([["tea", 2], ["milk", 1]])),
+                reserve(json!([["tea", 1]])),
+            ],
+            false,
+        )
+        .unwrap();
+    let refused = &case.steps[0];
+    let error = refused.error.as_ref().unwrap();
+    assert_eq!(
+        (error.code.as_str(), error.message.as_deref()),
+        ("OUT_OF_STOCK", Some("no milk"))
+    );
+    let record = refused.recording.as_ref().unwrap();
+    assert_eq!(record.db_calls.len(), 2);
+    let teas = |tables: &TableSnapshots| tables["shop"]["items"][0]["stock"].clone();
+    assert_eq!(
+        (teas(&record.before_tables), teas(&record.after_tables)),
+        (json!(3), json!(1))
+    );
+    let last = &case.steps[1];
+    assert_eq!(
+        (&last.result, last.error.is_none()),
+        (&json!("reserved"), true)
+    );
+    assert_eq!(teas(&last.recording.as_ref().unwrap().after_tables), 0);
+    // A caller that only takes answers gets an error, never an empty answer.
+    pool.bind("shop".into(), shop.exec()).unwrap();
+    let refused = pool.run(reserve(json!([["tea", 1]])), false).unwrap_err();
+    assert_eq!(refused.to_string(), "OUT_OF_STOCK");
+}
+
+// The table brings its own `default current_timestamp`, and its latest row is still in the -wal file.
+#[test]
+fn a_copied_database_keeps_the_fixed_time_and_its_latest_rows() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("shop.sqlite");
+    let live = Connection::open(&source).unwrap();
+    live.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, state TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+         INSERT INTO orders (state, created_at) VALUES ('old', '2026-01-01 00:00:00');",
+    )
+    .unwrap();
+    let module = tmp.path().join("sql.mjs");
+    fs::write(
+        &module,
+        "export const sql = ([text, params], ports) => ports.call('sql.local_query', { resource: 'shop', sql: text, params });",
+    )
+    .unwrap();
+    let grants = DbGrants {
+        read: true,
+        write: true,
+    };
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        fixed_time: Some("2026-01-15T12:00:00Z".into()),
+        ..Default::default()
+    };
+    cfg.databases.insert(
+        "shop".into(),
+        DatabaseResource {
+            source_path: Some(source),
+            grants,
+            ..Default::default()
+        },
+    );
+    cfg.routes.insert(
+        ("shop.prompt.md".into(), "sql".into()),
+        DoorRoute {
+            door: "shop".into(),
+            actions: BTreeSet::from(["sql.local_query".into()]),
+            db_grants: BTreeMap::from([("shop".into(), grants)]),
+            ..Default::default()
+        },
+    );
+    let shop = js_door(&module);
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind("shop".into(), shop.exec()).unwrap();
+    let mut sql = |text: &str, params: Value| {
+        let call = Call {
+            prompt: "shop.prompt.md".into(),
+            op: "sql".into(),
+            input: json!([text, params]),
+        };
+        pool.run(call, false).unwrap().result
+    };
+    sql("INSERT INTO orders (state) VALUES ('new')", json!([]));
+    let orders = sql(
+        "SELECT state, created_at FROM orders ORDER BY id",
+        json!([]),
+    );
+    assert_eq!(
+        orders["rows"],
+        json!([
+            ["old", "2026-01-01 00:00:00"],
+            ["new", "2026-01-15 12:00:00"]
+        ])
+    );
+    let clocks = sql(
+        "SELECT datetime(?) AS bound, date('now', '+1 day') AS tomorrow, strftime('%Y') AS year, unixepoch() AS seconds,
+                julianday('now') - julianday('2026-01-14 12:00:00') AS days, (unixepoch('2026-01-03') - unixepoch('2026-01-01')) / 86400 AS whole_days",
+        json!(["now"]),
+    );
+    assert_eq!(
+        clocks["rows"][0],
+        json!([
+            "2026-01-15 12:00:00",
+            "2026-01-16",
+            "2026",
+            1768478400,
+            1,
+            2
+        ])
+    );
+    drop(live);
+    // Both columns are named id. A driver that reads by position needs the two values.
+    let pair = sql(
+        "SELECT a.id, b.id FROM orders a JOIN orders b ON b.id = a.id + 1",
+        json!([]),
+    );
+    assert_eq!(
+        (&pair["columns"], &pair["rows"]),
+        (&json!(["id", "id"]), &json!([[1, 2]]))
+    );
+    for text in [
+        "INSERT INTO orders (state) VALUES ('a')",
+        "INSERT INTO orders (state) VALUES ('b') RETURNING state",
+    ] {
+        let added = sql(text, json!([]));
+        assert_eq!(added["affectedRows"], 1, "{text}");
+        assert_eq!(
+            added["lastInsertId"],
+            if text.contains("'a'") { 3 } else { 4 },
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
+    // 1. Wrapper commands cannot bypass the indirect-launcher ban.
+    for bad in [
+        vec!["env", "cargo", "run"],
+        vec!["/usr/bin/env", "FOO=1", "npm", "run", "dev"],
+        vec!["env", "-S", "cargo run"],
+        vec!["env", "-vS", "cargo run"],
+        vec!["env", "-Scargo run"],
+        vec!["env", "-uSSH_AUTH_SOCK", "cargo", "run"],
+        vec!["env", "-iu", "FOO", "cargo", "run"],
+        vec!["time", "-o", "log", "cargo", "run"],
+        vec!["command", "go", "run", "."],
+        vec!["sh", "-c", "cargo run --quiet"],
+        vec!["sh", "-c", "--", "cargo run"],
+        vec!["bash", "-euo", "pipefail", "-c", "cargo run"],
+    ] {
+        let b = Binding {
+            kind: "door".into(),
+            build: vec![],
+            start: bad.into_iter().map(String::from).collect(),
+            env: vec![],
+        };
+        assert_eq!(
+            validate_binding(&b).unwrap_err().to_string(),
+            "indirect-start"
+        );
+    }
+    for good in [
+        vec!["env", "python3", "door.py"],
+        vec!["./exec.sh"],
+        vec!["./bin/time"],
+    ] {
+        let ok_b = Binding {
+            kind: "door".into(),
+            build: vec![],
+            start: good.into_iter().map(String::from).collect(),
+            env: vec![],
+        };
+        validate_binding(&ok_b).unwrap();
+    }
+    // Malformed module error mapping missing `file#name` is rejected fail-closed!
+    let bad_err_setup = DoorSetup {
+        modules: BTreeMap::from([(
+            "prompts/shop.prompt.md".into(),
+            DoorModule {
+                file: "src/shop.mjs".into(),
+                errors: BTreeMap::from([("OUT_OF_STOCK".into(), "OutOfStock".into())]),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_door_setup(&bad_err_setup, None)
+            .unwrap_err()
+            .to_string(),
+        "door-invalid-setup"
+    );
+
+    // 2. bind_with_setup rejects build-relevant setup mismatch against Executor::setup()
+    //    AND rejects supplying swaps on a built executor whose build ran without setup.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    assert!(std::process::Command::new("git")
+        .current_dir(root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    fs::write(root.join("prompts/shop.prompt.md"), "# Shop\n").unwrap();
+    fs::write(
+        root.join("build.sh"),
+        "#!/bin/sh\ntail -n +2 door_src.py > door.py\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("door_src.py"),
+        "# Prompt: prompts/shop.prompt.md\nimport json, os, sys\nfor line in sys.stdin:\n  req = json.loads(line)\n  if 'setup' in req:\n    print(json.dumps({'v':'pdd.door.v2','setup_ok':True}), flush=True)\n  else:\n    with open(os.environ['PDD_DOOR_SETUP']) as f:\n      disk = json.load(f)\n    print(json.dumps({'id':req['id'],'result':{'fixed_time': disk.get('fixed_time'), 'record': disk.get('record')}}), flush=True)\n",
+    )
+    .unwrap();
+    let mut bindings = BTreeMap::new();
+    bindings.insert(
+        "prompts/shop.prompt.md".into(),
+        Binding {
+            kind: "door".into(),
+            build: vec!["sh".into(), "build.sh".into()],
+            start: vec!["python3".into(), "-u".into(), "door.py".into()],
+            env: vec![],
+        },
+    );
+    let ws = Workspace::open(root, bindings).unwrap();
+    ws.approve().unwrap();
+    let found = pdd_core::discovery::discover_project(root, false).unwrap();
+    let unit = Unit::discover(
+        &found,
+        "prompts/shop.prompt.md",
+        vec!["build.sh".into()],
+        "pdd-test".into(),
+    );
+    let snap = unit.capture(root).unwrap();
+    ws.record_pass("prompts/shop.prompt.md", &snap, Origin::LocalPddBuild)
+        .unwrap();
+    let req = Required {
+        stem: "prompts/shop.prompt.md".into(),
+        snapshot: snap,
+        policy: Policy::default(),
+    };
+
+    let setup_a = DoorSetup {
+        declared_errors: vec!["OUT_OF_STOCK".into()],
+        ..Default::default()
+    };
+    let setup_b = DoorSetup {
+        declared_errors: vec!["DIFFERENT_ERROR".into()],
+        ..Default::default()
+    };
+    let exec_a = Executor::verified((ws.clone(), setup_a.clone()), vec![req.clone()]).unwrap();
+    let mut pool = DoorPool::new(DoorConfig::default(), "").unwrap();
+    assert_eq!(
+        pool.bind_with_setup("shop".into(), exec_a, setup_b)
+            .unwrap_err()
+            .to_string(),
+        "door-invalid-setup",
+        "mismatched build-relevant setup must be rejected"
+    );
+
+    // Same build-relevant setup with runtime-only fixed_time/record refinement succeeds
+    // AND updates PDD_DOOR_SETUP on disk before spawning so the child sees matching setup!
+    let mut timed_cfg = DoorConfig::default();
+    timed_cfg.routes.insert(
+        ("prompts/shop.prompt.md".into(), "check_setup".into()),
+        DoorRoute {
+            door: "shop".into(),
+            ..Default::default()
+        },
+    );
+    let mut pool_timed = DoorPool::new(timed_cfg, "").unwrap();
+    let exec_a2 = Executor::verified((ws.clone(), setup_a.clone()), vec![req.clone()]).unwrap();
+    let mut setup_a_timed = setup_a;
+    setup_a_timed.fixed_time = Some("2026-01-15T12:00:00Z".into());
+    setup_a_timed.record = true;
+    pool_timed
+        .bind_with_setup("shop".into(), exec_a2, setup_a_timed)
+        .unwrap();
+    let check_disk = pool_timed
+        .run(
+            Call {
+                prompt: "prompts/shop.prompt.md".into(),
+                op: "check_setup".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(check_disk.result["fixed_time"], "2026-01-15T12:00:00Z");
+    assert_eq!(check_disk.result["record"], true);
+
+    // Built executor opened WITHOUT setup cannot be given build-relevant swaps at bind time!
+    let exec_no_setup = Executor::verified(ws.clone(), vec![req.clone()]).unwrap();
+    let mut pool2 = DoorPool::new(DoorConfig::default(), "").unwrap();
+    let swap_setup = DoorSetup {
+        substitutions: BTreeMap::from([(
+            "./pricing.mjs".into(),
+            Substitution {
+                kind: "prompt".into(),
+                prompt: Some("prompts/pricing.prompt.md".into()),
+                resource: None,
+            },
+        )]),
+        ..Default::default()
+    };
+    assert_eq!(
+        pool2
+            .bind_with_setup("shop".into(), exec_no_setup, swap_setup.clone())
+            .unwrap_err()
+            .to_string(),
+        "door-invalid-setup",
+        "built executor opened without setup must reject bind-time swaps"
+    );
+
+    // DoorConfig.setups MUST go through the exact same build-consistency check on `bind()`!
+    let mut cfg_with_swap = DoorConfig::default();
+    cfg_with_swap.setups.insert("shop".into(), swap_setup);
+    let mut pool3 = DoorPool::new(cfg_with_swap, "").unwrap();
+    let exec_no_setup2 = Executor::verified(ws, vec![req]).unwrap();
+    assert_eq!(
+        pool3
+            .bind("shop".into(), exec_no_setup2)
+            .unwrap_err()
+            .to_string(),
+        "door-invalid-setup",
+        "DoorConfig.setups swap on built executor opened without setup must fail closed"
     );
 }

@@ -3416,3 +3416,194 @@ test('MCP snapshot reload keeps upload scoping and bindings guards active when p
   assert.equal(existsSync(workspaceVirtualPath), false);
   assert.equal(readFileSync(scenarioA, 'utf8'), '{"authored":1}\n');
 });
+
+
+test('sanitizeRealCodeHandoff and runtime-runner forward validated realCode to runCheck and runTry', async t => {
+  const { sanitizeRealCodeHandoff } = await import('../runtime-jit/runtime-runner.mjs');
+  const tmp = mkdtempSync(join(tmpdir(), 'pdd-real-code-handoff-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const worktree = realpathSync(tmp);
+  mkdirSync(join(worktree, 'shop'), { recursive: true });
+  const basketBytes = '# basket\n';
+  const doorBytes = '# door\n';
+  writeFileSync(join(worktree, 'shop/basket.py'), basketBytes);
+  writeFileSync(join(worktree, 'shop/door.py'), doorBytes);
+  writeFileSync(join(worktree, 'exec.sh'), '#!/bin/sh\nexit 0\n');
+  const basketHash = createHash('sha256').update(basketBytes).digest('hex');
+  const doorHash = createHash('sha256').update(doorBytes).digest('hex');
+  const execHash = createHash('sha256').update('#!/bin/sh\nexit 0\n').digest('hex');
+  const validHandoff = {
+    schema_version: 'pdd.real-code-handoff.v1',
+    commit: '0123456789abcdef0123456789abcdef01234567',
+    worktree,
+    units: {
+      'prompts/basket.prompt.md': {
+        prompt: 'prompts/basket.prompt.md',
+        state: 'ready',
+        kind: 'door',
+        program: ['python3', 'shop/door.py'],
+        cwd: worktree,
+        env: { SHOP_MODE: 'test' },
+        operations: ['fill'],
+        files: ['shop/basket.py', 'shop/door.py'],
+        file_hashes: { 'shop/basket.py': basketHash, 'shop/door.py': doorHash },
+        setup: {
+          declared_errors: ['OUT_OF_STOCK'],
+          file_hashes: { 'shop/basket.py': basketHash },
+        },
+      },
+    },
+  };
+
+  assert.deepEqual(sanitizeRealCodeHandoff(validHandoff, { allowUnverified: false }), validHandoff);
+  assert.equal(sanitizeRealCodeHandoff(undefined), undefined);
+  assert.equal(sanitizeRealCodeHandoff({ ...validHandoff, schema_version: 'bad' }), undefined);
+  for (const badCommit of [
+    'main',
+    'x'.repeat(161),
+    'dirty:short',
+    'dirty:0123456789ABCDEF0123456789ABCDEF',
+    '0123456789ABCDEF0123456789ABCDEF01234567',
+  ]) {
+    assert.equal(sanitizeRealCodeHandoff({ ...validHandoff, commit: badCommit }), undefined, `reject ${badCommit}`);
+  }
+  assert.ok(sanitizeRealCodeHandoff({ ...validHandoff, commit: 'dirty:' + 'b'.repeat(32) }));
+  assert.equal(sanitizeRealCodeHandoff({ ...validHandoff, units: {} }), undefined);
+  const unverifiedHandoff = structuredClone(validHandoff);
+  unverifiedHandoff.units['prompts/basket.prompt.md'].state = 'unverified';
+  assert.equal(sanitizeRealCodeHandoff(unverifiedHandoff, { allowUnverified: false }), undefined);
+  assert.deepEqual(sanitizeRealCodeHandoff(unverifiedHandoff, { allowUnverified: true }), unverifiedHandoff);
+  const escapedCwd = structuredClone(validHandoff);
+  escapedCwd.units['prompts/basket.prompt.md'].cwd = resolve(worktree, '..');
+  assert.equal(sanitizeRealCodeHandoff(escapedCwd, { allowUnverified: true }), undefined);
+  for (const badProg of [
+    ['cargo', 'run'],
+    ['env', 'cargo', 'run'],
+    ['/usr/bin/env', 'FOO=1', 'npm', 'run', 'start'],
+    ['env', '-S', 'cargo run'],
+    ['env', '-vS', 'cargo run'],
+    ['env', '-Scargo run'],
+    ['env', '-uSSH_AUTH_SOCK', 'cargo', 'run'],
+    ['env', '-iu', 'FOO', 'cargo', 'run'],
+    ['time', '-o', 'log', 'cargo', 'run'],
+    ['command', 'go', 'run', '.'],
+    ['sh', '-c', 'cargo run'],
+    ['sh', '-c', '--', 'cargo run'],
+    ['bash', '-euo', 'pipefail', '-c', 'cargo run'],
+  ]) {
+    const indirect = structuredClone(validHandoff);
+    indirect.units['prompts/basket.prompt.md'].program = badProg;
+    assert.equal(sanitizeRealCodeHandoff(indirect, { allowUnverified: true }), undefined, `should reject ${JSON.stringify(badProg)}`);
+  }
+
+  // Local workspace scripts named like wrappers (`./exec.sh`) are allowed when pinned.
+  const localExec = structuredClone(validHandoff);
+  localExec.units['prompts/basket.prompt.md'].program = ['./exec.sh'];
+  localExec.units['prompts/basket.prompt.md'].files = ['exec.sh', 'shop/basket.py'];
+  localExec.units['prompts/basket.prompt.md'].file_hashes = { 'exec.sh': execHash, 'shop/basket.py': basketHash };
+  assert.ok(sanitizeRealCodeHandoff(localExec, { allowUnverified: false }));
+
+  // Unpinned launch script, unsorted lists, tampered hash, and malformed module error fail closed.
+  const unpinnedLaunch = structuredClone(validHandoff);
+  unpinnedLaunch.units['prompts/basket.prompt.md'].files = ['shop/basket.py'];
+  unpinnedLaunch.units['prompts/basket.prompt.md'].file_hashes = { 'shop/basket.py': basketHash };
+  assert.equal(sanitizeRealCodeHandoff(unpinnedLaunch, { allowUnverified: true }), undefined);
+
+  const unsortedOps = structuredClone(validHandoff);
+  unsortedOps.units['prompts/basket.prompt.md'].operations = ['z', 'a'];
+  assert.equal(sanitizeRealCodeHandoff(unsortedOps, { allowUnverified: true }), undefined);
+
+  const unsortedFiles = structuredClone(validHandoff);
+  unsortedFiles.units['prompts/basket.prompt.md'].files = ['shop/door.py', 'shop/basket.py'];
+  assert.equal(sanitizeRealCodeHandoff(unsortedFiles, { allowUnverified: true }), undefined);
+
+  const badModErr = structuredClone(validHandoff);
+  badModErr.units['prompts/basket.prompt.md'].setup = {
+    modules: {
+      'prompts/basket.prompt.md': {
+        file: 'shop/basket.py',
+        errors: { OUT_OF_STOCK: 'OutOfStock' },
+      },
+    },
+  };
+  assert.equal(sanitizeRealCodeHandoff(badModErr, { allowUnverified: true }), undefined);
+
+  // Symlink cwd escape inside worktree must be rejected via canonical containment.
+  const outsideDir = mkdtempSync(join(tmpdir(), 'pdd-real-code-outside-'));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  const symlinkCwd = join(worktree, 'escape-link');
+  symlinkSync(outsideDir, symlinkCwd);
+  const symHandoff = structuredClone(validHandoff);
+  symHandoff.units['prompts/basket.prompt.md'].cwd = symlinkCwd;
+  assert.equal(sanitizeRealCodeHandoff(symHandoff, { allowUnverified: true }), undefined);
+
+  // Malformed DoorSetup (escaping file, nested __proto__ key) and files/file_hashes mismatch fail closed.
+  const badSetupFile = structuredClone(validHandoff);
+  badSetupFile.units['prompts/basket.prompt.md'].setup = { file: '../outside.mjs' };
+  assert.equal(sanitizeRealCodeHandoff(badSetupFile, { allowUnverified: true }), undefined);
+
+  const protoSetup = structuredClone(validHandoff);
+  protoSetup.units['prompts/basket.prompt.md'].setup = JSON.parse('{"imports":{"__proto__":"evil"}}');
+  assert.equal(sanitizeRealCodeHandoff(protoSetup, { allowUnverified: true }), undefined);
+
+  const mismatchFiles = structuredClone(validHandoff);
+  mismatchFiles.units['prompts/basket.prompt.md'].files.push('shop/unhashed.py');
+  assert.equal(sanitizeRealCodeHandoff(mismatchFiles, { allowUnverified: true }), undefined);
+
+  // End-to-end forwarding through runtime-runner.mjs into fake client runCheck & runTry!
+  const fakeClientDir = join(tmp, 'fake-client');
+  writeFakeClient(fakeClientDir, '2.6.0');
+  const recordFile = join(tmp, 'recorded.json');
+  writeFileSync(join(fakeClientDir, 'src', 'runtime', 'index.mjs'), `
+import { writeFileSync } from 'node:fs';
+export async function runCheck(input) {
+  writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify({ kind: 'check', realCode: input.realCode ?? null }));
+  return 0;
+}
+export async function runTry(input) {
+  writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify({ kind: 'try', realCode: input.realCode ?? null }));
+  return 0;
+}
+`);
+
+  const runnerPath = fileURLToPath(new URL('../runtime-jit/runtime-runner.mjs', import.meta.url));
+  const runBridge = (cmd, realCodePayload, { realCodeDev = false, ciEnv = undefined } = {}) => {
+    const payload = {
+      cwd: worktree,
+      words: [],
+      options: {},
+      client_version: '0.2.11',
+      ...(realCodePayload !== undefined ? { real_code: realCodePayload } : {}),
+      ...(realCodeDev ? { real_code_dev: true } : {}),
+    };
+    const env = {
+      ...process.env,
+      PDD_RUNTIME_CLIENT_PATH: fakeClientDir,
+      PDD_RUNTIME_PAYLOAD: JSON.stringify(payload),
+      PDD_NO_BACKGROUND_REFRESH: '1',
+    };
+    if (ciEnv === undefined) {
+      delete env.CI;
+    } else {
+      env.CI = ciEnv;
+    }
+    const res = spawnSync(process.execPath, [runnerPath, cmd], {
+      cwd: worktree,
+      encoding: 'utf8',
+      timeout: 15000,
+      env,
+    });
+    assert.equal(res.status, 0, `cmd=${cmd} stderr=${res.stderr}`);
+    return JSON.parse(readFileSync(recordFile, 'utf8'));
+  };
+
+  assert.deepEqual(runBridge('check', validHandoff), { kind: 'check', realCode: validHandoff });
+  assert.deepEqual(runBridge('try', validHandoff), { kind: 'try', realCode: validHandoff });
+  assert.deepEqual(runBridge('check', unverifiedHandoff), { kind: 'check', realCode: null });
+  // Unverified Try requires explicit host real_code_dev authorization and non-CI environment!
+  assert.deepEqual(runBridge('try', unverifiedHandoff), { kind: 'try', realCode: null });
+  assert.deepEqual(runBridge('try', unverifiedHandoff, { realCodeDev: true, ciEnv: '1' }), { kind: 'try', realCode: null });
+  assert.deepEqual(runBridge('try', unverifiedHandoff, { realCodeDev: true }), { kind: 'try', realCode: unverifiedHandoff });
+  assert.deepEqual(runBridge('check', { ...validHandoff, units: {} }), { kind: 'check', realCode: null });
+  assert.deepEqual(runBridge('try', undefined), { kind: 'try', realCode: null });
+});

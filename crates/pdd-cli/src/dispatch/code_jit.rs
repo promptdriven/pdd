@@ -7,7 +7,9 @@ use pdd_core::{
         reverse_sync::{Edit, History, Phase},
         *,
     },
-    discovery::{discover_project, select_tests, MatchedTest},
+    discovery::{
+        discover_project, extract_prose_operations, select_tests, DiscoveredProject, MatchedTest,
+    },
     project_entry::resolve_project_entry_in_dir,
     verification_records::scenario_prompts,
 };
@@ -778,17 +780,7 @@ fn route(
     }
     let requested = plan.options.get("--target").and_then(|t| t.as_str());
     let is_door_check = has("--door-check") || plan.command_id == "door.check";
-    let hosted_selector = check_blockers_only
-        || (test
-            && (has("--lf")
-                || has("--step")
-                || has("--journeys")
-                || has("--scenario-only")
-                || (has("--single-request") && !has("--jit"))
-                || ((has("--cache-clear") || has("--fresh"))
-                    && !has("--jit")
-                    && requested.is_none())))
-        || (!test && has("--fresh") && !has("--jit") && !is_door_check);
+    let hosted_selector = check_blockers_only || is_hosted_only_selector(plan, test);
     let hosted = || {
         if (test && !has("--target") && !has("--jit") && !hosted_selector) || forced {
             eprintln!("Interpreter");
@@ -1024,11 +1016,7 @@ fn route(
         }
         workspace.approve()?;
     }
-    let ci = has("--ci")
-        || opts
-            .env
-            .get("CI")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let ci = has("--ci") || is_ci_env(opts.env);
     let dev = has("--dev") && !ci && !test;
     // Enforce stored freshness/conflict/lost-baseline guards for selected prompts whose
     // `start` binding was removed from `pdd.json`, so deleting a target cannot bypass CI guards.
@@ -1210,12 +1198,8 @@ fn route(
         }
         let paths: Vec<String> =
             serde_json::from_value(target.get("inputs").cloned().unwrap_or(json!([])))?;
-        let mut unit = Unit::discover(
-            &found,
-            &owner,
-            paths,
-            format!("pdd-{}", env!("CARGO_PKG_VERSION")),
-        );
+        let toolchain = unit_toolchain_id(target)?;
+        let mut unit = Unit::discover(&found, &owner, paths, toolchain);
         let unowned = unit.owned().is_empty() && target["unowned"] == true;
         if unowned {
             unit = unit.with_unowned_sources(serde_json::from_value(target["sources"].clone())?);
@@ -1660,12 +1644,13 @@ fn route(
                     .get(owner)
                     .ok_or_else(|| io::Error::other("missing-binding"))?
                     .clone();
+                let opening = open_executor_with_setup(&workspace, &targets[owner])?;
                 if cold.contains(owner) {
-                    Executor::stories(workspace.clone(), unit)
+                    Executor::stories(opening, unit)
                 } else if unit.policy.declared_unowned {
-                    Executor::unowned(workspace.clone(), unit)
+                    Executor::unowned(opening, unit)
                 } else {
-                    Executor::verified(workspace.clone(), vec![unit])
+                    Executor::verified(opening, vec![unit])
                 }
             },
             |owner| {
@@ -1845,12 +1830,13 @@ fn route(
                 .get(unit_owner)
                 .ok_or_else(|| io::Error::other("missing-binding"))?
                 .clone();
+            let opening = open_executor_with_setup(&workspace, &targets[unit_owner])?;
             if let Some(outcome) = dev_outcomes.get(unit_owner) {
-                Executor::development(workspace.clone(), unit, outcome)
+                Executor::development(opening, unit, outcome)
             } else if unit.policy.declared_unowned {
-                Executor::unowned(workspace.clone(), unit)
+                Executor::unowned(opening, unit)
             } else {
-                Executor::verified(workspace.clone(), vec![unit])
+                Executor::verified(opening, vec![unit])
             }
         };
         return match workspace.binding(owner)?.kind.as_str() {
@@ -2094,6 +2080,7 @@ fn route(
         }
         let ext = pdd_runtime::CheckOptionsExt {
             base,
+            real_code: real_code_handoff(plan, opts, true),
             ..Default::default()
         };
         if has("--json") && (summary.local_turns > 0 || summary.hosted_turns > 0) {
@@ -2248,4 +2235,783 @@ fn route(
 
 fn unit_missing(now: &Snapshot) -> bool {
     now.unit().owned().is_empty()
+}
+
+fn strip_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                if !stripped.starts_with(r"UNC\") {
+                    return PathBuf::from(stripped);
+                }
+            }
+        }
+    }
+    path
+}
+
+fn is_safe_handoff_rel_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 1024
+        || path.contains('\0')
+        || Path::new(path).is_absolute()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+    {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    !path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn sha256_file_contained(canon_root: &Path, rel: &str) -> Option<String> {
+    const MAX_HANDOFF_HASH_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    if !is_safe_handoff_rel_path(rel) {
+        return None;
+    }
+    let target = fs::canonicalize(canon_root.join(rel)).ok()?;
+    let target = strip_windows_verbatim_path(target);
+    if !target.starts_with(canon_root) || target == canon_root {
+        return None;
+    }
+    let meta = fs::metadata(&target).ok()?;
+    if !meta.is_file() || meta.len() > MAX_HANDOFF_HASH_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&target).ok()?;
+    if bytes.len() as u64 > MAX_HANDOFF_HASH_FILE_BYTES {
+        return None;
+    }
+    Some(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn collect_unit_operations(
+    canon_root: &Path,
+    owner: &str,
+    target: &Value,
+    found: &DiscoveredProject,
+) -> Vec<String> {
+    let mut ops = BTreeSet::new();
+    if let Some(arr) = target.get("operations").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(op) = v.as_str().filter(|s| !s.is_empty() && !s.contains('\0')) {
+                ops.insert(op.to_owned());
+            }
+        }
+    }
+    if let Some(mod_ops) = target
+        .pointer("/setup/modules")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(owner))
+        .and_then(|entry| entry.get("operations"))
+        .and_then(Value::as_object)
+    {
+        for op in mod_ops.keys() {
+            if !op.is_empty() && !op.contains('\0') {
+                ops.insert(op.clone());
+            }
+        }
+    }
+    if ops.is_empty() {
+        if let Ok(prompt_src) = fs::read_to_string(canon_root.join(owner)) {
+            for op in extract_prose_operations(&prompt_src) {
+                if !op.is_empty() && !op.contains('\0') {
+                    ops.insert(op);
+                }
+            }
+        }
+        for test in found.tests() {
+            if let Some(doc) = test.doc() {
+                if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
+                    let default_entry = doc.get("entry_path").and_then(Value::as_str);
+                    for step in steps {
+                        let step_entry = step
+                            .get("entry_path")
+                            .and_then(Value::as_str)
+                            .or(default_entry);
+                        if step_entry == Some(owner) {
+                            if let Some(op) = step
+                                .get("operation")
+                                .or_else(|| step.get("op"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                            {
+                                ops.insert(op.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ops.into_iter().collect()
+}
+
+pub(crate) fn is_ci_env(env: &BTreeMap<String, String>) -> bool {
+    env.get("CI")
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+fn is_hosted_only_selector(plan: &ParsedPlan, is_check: bool) -> bool {
+    let has = |s: &str| plan.options.contains_key(s);
+    let requested = plan.options.get("--target").and_then(|t| t.as_str());
+    let is_door_check = has("--door-check") || plan.command_id == "door.check";
+    let check_blockers_only = is_check
+        && [
+            "--lint",
+            "--local",
+            "--files",
+            "--read",
+            "--retry",
+            "--explain-bindings",
+            "--reconcile",
+            "--reconcile-stale",
+        ]
+        .iter()
+        .any(|s| has(s));
+    check_blockers_only
+        || (is_check
+            && (has("--lf")
+                || has("--step")
+                || has("--journeys")
+                || has("--scenario-only")
+                || (has("--single-request") && !has("--jit"))
+                || ((has("--cache-clear") || has("--fresh"))
+                    && !has("--jit")
+                    && requested.is_none())))
+        || (!is_check && has("--fresh") && !has("--jit") && !is_door_check)
+}
+
+fn parse_target_door_setup(target: &Value) -> io::Result<Option<DoorSetup>> {
+    if target["kind"].as_str() != Some("door") {
+        if target.get("setup").is_some() {
+            return Err(io::Error::other("wrong-boundary"));
+        }
+        return Ok(None);
+    }
+    let has_explicit_setup = target.get("setup").is_some();
+    let has_fixed_time = target.get("fixed_time").and_then(Value::as_str).is_some();
+    if !has_explicit_setup && !has_fixed_time {
+        return Ok(None);
+    }
+    let mut setup: DoorSetup = match target.get("setup") {
+        Some(raw) => serde_json::from_value(raw.clone())
+            .map_err(|_| io::Error::other("door-invalid-setup"))?,
+        None => DoorSetup::default(),
+    };
+    if setup.declared_errors.is_empty() {
+        if let Some(arr) = target.get("errors").and_then(Value::as_array) {
+            let mut errs = BTreeSet::new();
+            for code in arr.iter().filter_map(Value::as_str) {
+                if !code.is_empty() && !code.starts_with("door-") {
+                    errs.insert(code.to_owned());
+                }
+            }
+            setup.declared_errors = errs.into_iter().collect();
+        }
+    }
+    if setup.fixed_time.is_none() {
+        setup.fixed_time = target
+            .get("fixed_time")
+            .and_then(Value::as_str)
+            .map(String::from);
+    }
+    validate_door_setup(&setup, None)?;
+    // Preserve explicit `"setup": {}` so adapters awaiting a setup frame still receive it.
+    if has_explicit_setup || setup != DoorSetup::default() {
+        Ok(Some(setup))
+    } else {
+        Ok(None)
+    }
+}
+
+fn unit_toolchain_id(target: &Value) -> io::Result<String> {
+    let base = format!("pdd-{}", env!("CARGO_PKG_VERSION"));
+    if let Some(setup) = parse_target_door_setup(target)? {
+        let bytes = serde_json::to_vec(&setup).map_err(io::Error::other)?;
+        let digest = hex::encode(Sha256::digest(&bytes));
+        return Ok(format!("{base}#setup:{}", &digest[..16]));
+    }
+    Ok(base)
+}
+
+fn open_executor_with_setup(workspace: &Workspace, target: &Value) -> io::Result<Opening> {
+    match parse_target_door_setup(target)? {
+        Some(setup) => Ok(Opening::from((workspace.clone(), setup))),
+        None => Ok(Opening::from(workspace.clone())),
+    }
+}
+
+fn hash_dirty_dir_recursive(hasher: &mut Sha256, dir: &Path, depth: usize) -> io::Result<()> {
+    if depth > 32 {
+        return Err(io::Error::other("dirty-dir-depth"));
+    }
+    hasher.update(b"dir-begin\0");
+    // Never spawn `git` inside an untrusted nested repository (its `.git/config` could run
+    // hooks/fsmonitor/clean filters). Hash `.git/HEAD` bytes as a plain file read if present,
+    // then hash all non-`.git` files and subdirectories directly.
+    let nested_git_head = dir.join(".git").join("HEAD");
+    if let Ok(meta) = fs::symlink_metadata(&nested_git_head) {
+        if meta.is_file() && meta.len() <= 4096 {
+            hasher.update(b"nested-head\0");
+            let mut file = fs::File::open(&nested_git_head)?;
+            io::copy(&mut file, hasher)?;
+            hasher.update(b"\0");
+        }
+    }
+    let mut children: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        children.push((name, entry.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, child) in children {
+        hasher.update(b"child\0");
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        let meta = fs::symlink_metadata(&child)?;
+        if meta.file_type().is_symlink() {
+            hasher.update(b"symlink\0");
+            let target = fs::read_link(&child)?;
+            hasher.update(target.to_string_lossy().as_bytes());
+            hasher.update(b"\0");
+        } else if meta.is_file() {
+            hasher.update(b"file\0");
+            hasher.update(meta.len().to_le_bytes());
+            let mut file = fs::File::open(&child)?;
+            io::copy(&mut file, hasher)?;
+            hasher.update(b"\0");
+        } else if meta.is_dir() {
+            hash_dirty_dir_recursive(hasher, &child, depth + 1)?;
+        } else {
+            return Err(io::Error::other("dirty-special-file"));
+        }
+    }
+    hasher.update(b"dir-end\0");
+    Ok(())
+}
+
+fn hash_dirty_workspace_path(
+    hasher: &mut Sha256,
+    base_dir: &Path,
+    rel: &[u8],
+    depth: usize,
+) -> io::Result<()> {
+    hasher.update(b"path\0");
+    hasher.update(rel);
+    hasher.update(b"\0");
+    let rel_str = std::str::from_utf8(rel).map_err(|_| io::Error::other("dirty-nonutf8"))?;
+    let trimmed = rel_str.trim_end_matches('/');
+    if !is_safe_handoff_rel_path(trimmed) {
+        return Err(io::Error::other("dirty-unsafe-path"));
+    }
+    // Walk relative path components from base_dir without crossing symlinked parent dirs.
+    let mut cur = base_dir.to_path_buf();
+    let comps: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for parent_seg in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(parent_seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(pm) if pm.file_type().is_symlink() => {
+                hasher.update(b"symlink-parent\0");
+                let target = fs::read_link(&cur)?;
+                hasher.update(target.to_string_lossy().as_bytes());
+                hasher.update(b"\0");
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                hasher.update(b"missing\0");
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let full = base_dir.join(trimmed);
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            hasher.update(b"missing\0");
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() {
+        hasher.update(b"symlink\0");
+        let target = fs::read_link(&full)?;
+        hasher.update(target.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+    } else if meta.is_file() {
+        hasher.update(b"file\0");
+        hasher.update(meta.len().to_le_bytes());
+        let mut file = fs::File::open(&full)?;
+        io::copy(&mut file, hasher)?;
+        hasher.update(b"\0");
+    } else if meta.is_dir() {
+        hash_dirty_dir_recursive(hasher, &full, depth + 1)?;
+    } else {
+        return Err(io::Error::other("dirty-special-file"));
+    }
+    Ok(())
+}
+
+fn resolve_handoff_commit(
+    canon_root: &Path,
+    found: &DiscoveredProject,
+    units: &BTreeMap<String, pdd_runtime::RealCodeUnit>,
+    unit_digests: &BTreeMap<String, (String, String)>,
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let is_git_repo = canon_root.join(".git").exists();
+    let mut git_head = std::process::Command::new("git");
+    git_head
+        .current_dir(canon_root)
+        .args(["rev-parse", "--verify", "HEAD"]);
+    if let Some(path) = env.get("PATH") {
+        git_head.env("PATH", path);
+    }
+    let head = git_head
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let mut git_status = std::process::Command::new("git");
+    git_status.current_dir(canon_root).args([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=all",
+    ]);
+    if let Some(path) = env.get("PATH") {
+        git_status.env("PATH", path);
+    }
+    let status_bytes = git_status
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout);
+
+    // Fail closed if Git status failed inside a Git repository (never emit a partial dirty hash).
+    if (is_git_repo || head.is_some()) && status_bytes.is_none() {
+        return None;
+    }
+
+    if let (Some(ref sha), Some(ref st)) = (&head, &status_bytes) {
+        if st.is_empty() {
+            return Some(sha.to_ascii_lowercase());
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"dirty-v4\0");
+    hasher.update(head.as_deref().unwrap_or("no-head").as_bytes());
+    hasher.update(b"\0");
+    if let Some(st) = status_bytes.as_deref() {
+        hasher.update(st);
+        hasher.update(b"\0");
+        let mut entries = st.split(|&b| b == 0);
+        while let Some(entry) = entries.next() {
+            if entry.len() < 4 {
+                continue;
+            }
+            let x = entry[0];
+            let y = entry[1];
+            let path_bytes = &entry[3..];
+            hash_dirty_workspace_path(&mut hasher, canon_root, path_bytes, 0).ok()?;
+            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+                if let Some(orig) = entries.next() {
+                    hasher.update(b"orig\0");
+                    hasher.update(orig);
+                    hasher.update(b"\0");
+                }
+            }
+        }
+    } else {
+        // Non-Git workspace: hash all visible project files (prompts, stories, tests, code, config).
+        let mut project_files: BTreeSet<String> = found.visible().iter().cloned().collect();
+        if canon_root.join("pdd.json").exists() {
+            project_files.insert("pdd.json".to_owned());
+        }
+        for rel in project_files {
+            hash_dirty_workspace_path(&mut hasher, canon_root, rel.as_bytes(), 0).ok()?;
+        }
+    }
+    hasher.update(b"units\0");
+    for (prompt, unit) in units {
+        hasher.update(prompt.as_bytes());
+        hasher.update(b"\0");
+        if let Some((prompt_hash, proof_hash)) = unit_digests.get(prompt) {
+            hasher.update(prompt_hash.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(proof_hash.as_bytes());
+            hasher.update(b"\0");
+        }
+        hasher.update(unit.kind.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(unit.cwd.as_bytes());
+        hasher.update(b"\0");
+        for arg in &unit.program {
+            hasher.update(arg.as_bytes());
+            hasher.update(b"\0");
+        }
+        for (file, hash) in &unit.file_hashes {
+            hasher.update(file.as_bytes());
+            hasher.update(b"=");
+            hasher.update(hash.as_bytes());
+            hasher.update(b"\0");
+        }
+        if let Some(setup) = &unit.setup {
+            let setup_bytes = serde_json::to_vec(setup).ok()?;
+            hasher.update(&setup_bytes);
+            hasher.update(b"\0");
+        }
+    }
+    let digest = hex::encode(hasher.finalize());
+    Some(format!("dirty:{}", &digest[..32]))
+}
+
+/// Builds the host-to-client `RealCodeHandoff` payload for a mixed Check or Try run.
+/// Fails closed (returns `None`) whenever opt-out flags apply, workspace trust is missing,
+/// or zero units are currently authorized for local execution by the unified tracker.
+pub(crate) fn real_code_handoff(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    is_check: bool,
+) -> Option<pdd_runtime::RealCodeHandoff> {
+    let has = |s: &str| plan.options.contains_key(s);
+    if has("--no-jit") || has("--interpreter-only") || has("--live-local") {
+        return None;
+    }
+    if plan
+        .options
+        .get("--target")
+        .and_then(|v| v.as_str())
+        .is_some()
+    {
+        return None;
+    }
+    if is_hosted_only_selector(plan, is_check) {
+        return None;
+    }
+    if !is_check && (has("--stop") || has("--save-last")) {
+        return None;
+    }
+
+    let root = git_root(opts.cwd).unwrap_or_else(|| opts.cwd.to_path_buf());
+    let canon_root = strip_windows_verbatim_path(fs::canonicalize(&root).ok()?);
+    let worktree = canon_root.to_str()?.to_owned();
+    if worktree.is_empty() || worktree.len() > 1024 || worktree.contains('\0') {
+        return None;
+    }
+
+    let config = load_code_config(&root, None);
+    if !config.present || !config.valid {
+        return None;
+    }
+    let mut targets = serde_json::Map::new();
+    for (k, v) in config.entries {
+        if is_jit_target(&v) {
+            targets.insert(k, v);
+        }
+    }
+    for (k, v) in config.targets {
+        if is_jit_target(&v) {
+            targets.insert(k, v);
+        }
+    }
+    if targets.is_empty() || !Workspace::has_stored_state(&root) {
+        return None;
+    }
+
+    let mut bindings = BTreeMap::new();
+    for (owner, target) in &targets {
+        if is_interpret_only(target) {
+            continue;
+        }
+        let Ok(b) = binding(target) else {
+            return None;
+        };
+        bindings.insert(owner.clone(), b);
+    }
+    if bindings.is_empty() {
+        return None;
+    }
+    let workspace = Workspace::open(&root, bindings).ok()?;
+    let found = discover_project(&root, false).ok()?;
+    let ci = has("--ci") || is_ci_env(opts.env);
+    // Mixed/hosted Try fallback must never authorize `unverified` units (reserved strictly for
+    // local code-only `--dev` Try handled directly by `code_jit::dispatch`).
+    let dev = false;
+    let surf = if is_check { "test" } else { "prompt" };
+
+    let mut units = BTreeMap::new();
+    let mut unit_digests = BTreeMap::new();
+    for (owner, target) in &targets {
+        if is_interpret_only(target) || !is_safe_handoff_rel_path(owner) {
+            continue;
+        }
+        let Ok(b) = workspace.binding(owner) else {
+            continue;
+        };
+        if validate_binding(b).is_err() {
+            continue;
+        }
+        let Ok(paths) = serde_json::from_value::<Vec<String>>(
+            target.get("inputs").cloned().unwrap_or(json!([])),
+        ) else {
+            continue;
+        };
+        let Ok(toolchain) = unit_toolchain_id(target) else {
+            continue;
+        };
+        let mut unit = Unit::discover(&found, owner, paths, toolchain);
+        let unowned = unit.owned().is_empty() && target["unowned"] == true;
+        if unowned {
+            let Ok(sources) = serde_json::from_value::<BTreeSet<String>>(target["sources"].clone())
+            else {
+                continue;
+            };
+            unit = unit.with_unowned_sources(sources);
+        }
+        let Ok(snapshot) = unit.capture(&root) else {
+            continue;
+        };
+        let policy = Policy {
+            declared_unowned: unowned,
+            ..Default::default()
+        };
+        let Ok(trust) = workspace.workspace_trust(owner, &snapshot) else {
+            continue;
+        };
+        let Ok(history) = workspace.history(owner) else {
+            continue;
+        };
+        let receipt = trust.receipt.as_ref();
+        if trust.failed_contract
+            || trust.lost_baseline
+            || receipt.is_some_and(|r| r.failed(&snapshot))
+            || matches!(trust.route, Route::Interpreter | Route::Blocked)
+        {
+            continue;
+        }
+        if let Some(h) = history.as_ref() {
+            if matches!(h.phase, Phase::Blocked | Phase::Conflict | Phase::Held)
+                || h.failure.is_some()
+            {
+                continue;
+            }
+        }
+        let baseline = receipt
+            .map(Receipt::baseline)
+            .or(trust.prior_baseline.as_ref());
+        let decision = classify_code_unit_freshness(baseline, Ok(&snapshot), receipt, policy);
+        let state = decision.state;
+        let state_label = match state {
+            State::Ready if trust.route == Route::Local => "ready",
+            State::DeclaredUnowned => "declared-unowned",
+            State::Unverified if dev => {
+                let code_rev = snapshot.code_revision();
+                let allowed = history.as_ref().is_some_and(|h| {
+                    h.unit == *owner
+                        && h.code == code_rev
+                        && h.prompt == snapshot.prompt_hash
+                        && h.state == State::Unverified
+                        && !matches!(h.phase, Phase::Blocked | Phase::Conflict | Phase::Held)
+                });
+                if !allowed {
+                    continue;
+                }
+                "unverified"
+            }
+            _ => continue,
+        };
+        let turn = Turn {
+            surface: surf.into(),
+            boundary: Some(b.kind.clone()),
+            ci,
+            dev,
+            all_ready: state == State::Ready,
+            ..Default::default()
+        };
+        if route_session_turn(state, &turn).route != "local code" {
+            continue;
+        }
+
+        let Ok(setup) = parse_target_door_setup(target) else {
+            continue;
+        };
+        let required = Required {
+            stem: owner.clone(),
+            snapshot: snapshot.clone(),
+            policy,
+        };
+        if !is_build_warm(&workspace, &required, setup.as_ref()) {
+            continue;
+        }
+
+        let (unit_cwd_path, unit_cwd) =
+            if let Some(rel_cwd) = target.get("cwd").and_then(Value::as_str) {
+                if !is_safe_handoff_rel_path(rel_cwd) {
+                    continue;
+                }
+                let Ok(canon_cwd) = fs::canonicalize(canon_root.join(rel_cwd)) else {
+                    continue;
+                };
+                let canon_cwd = strip_windows_verbatim_path(canon_cwd);
+                if !canon_cwd.starts_with(&canon_root) || !canon_cwd.is_dir() {
+                    continue;
+                }
+                let Some(cwd_str) = canon_cwd.to_str() else {
+                    continue;
+                };
+                (canon_cwd.clone(), cwd_str.to_owned())
+            } else {
+                (canon_root.clone(), worktree.clone())
+            };
+
+        let Ok((program, start_files)) = resolve_handoff_program(&canon_root, &unit_cwd_path, b)
+        else {
+            continue;
+        };
+
+        let unit_env: BTreeMap<String, String> = b
+            .env
+            .iter()
+            .filter_map(|k| opts.env.get(k).map(|v| (k.clone(), v.clone())))
+            .collect();
+
+        let mut file_set: BTreeSet<String> = snapshot
+            .unit()
+            .owned()
+            .iter()
+            .map(|f| f.replace('\\', "/"))
+            .collect();
+        if let Some(target_file) = target
+            .get("file")
+            .and_then(Value::as_str)
+            .filter(|s| is_safe_handoff_rel_path(s))
+        {
+            file_set.insert(target_file.replace('\\', "/"));
+        }
+        for start_file in start_files {
+            file_set.insert(start_file);
+        }
+        let mut setup_pin_mismatch = false;
+        if let Some(s) = &setup {
+            if let Some(sf) = s.file.as_deref() {
+                if !is_safe_handoff_rel_path(sf) {
+                    continue;
+                }
+                file_set.insert(sf.replace('\\', "/"));
+            }
+            for m in s.modules.values() {
+                if m.swap.is_none() {
+                    if !is_safe_handoff_rel_path(&m.file) {
+                        setup_pin_mismatch = true;
+                        break;
+                    }
+                    file_set.insert(m.file.replace('\\', "/"));
+                }
+                for target_type in m.errors.values() {
+                    if let Some((err_file, _)) = target_type.split_once('#') {
+                        if !is_safe_handoff_rel_path(err_file) {
+                            setup_pin_mismatch = true;
+                            break;
+                        }
+                        file_set.insert(err_file.replace('\\', "/"));
+                    }
+                }
+                if setup_pin_mismatch {
+                    break;
+                }
+            }
+            if let Some(explicit_hashes) = &s.file_hashes {
+                for fp in explicit_hashes.keys() {
+                    if !is_safe_handoff_rel_path(fp) {
+                        setup_pin_mismatch = true;
+                        break;
+                    }
+                    file_set.insert(fp.replace('\\', "/"));
+                }
+            }
+        }
+        if setup_pin_mismatch {
+            continue;
+        }
+
+        let files: Vec<String> = file_set.into_iter().collect();
+        let mut file_hashes = BTreeMap::new();
+        let mut hash_failed = false;
+        for f in &files {
+            match sha256_file_contained(&canon_root, f) {
+                Some(h) => {
+                    file_hashes.insert(f.clone(), h);
+                }
+                None => {
+                    hash_failed = true;
+                    break;
+                }
+            }
+        }
+        if hash_failed {
+            continue;
+        }
+        if let Some(explicit_hashes) = setup.as_ref().and_then(|s| s.file_hashes.as_ref()) {
+            let pins_match = explicit_hashes.iter().all(|(fp, expected)| {
+                let norm = fp.replace('\\', "/");
+                file_hashes
+                    .get(&norm)
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+            });
+            if !pins_match {
+                continue;
+            }
+        }
+        let operations = collect_unit_operations(&canon_root, owner, target, &found);
+
+        unit_digests.insert(
+            owner.clone(),
+            (snapshot.prompt_hash.clone(), snapshot.proof_hash.clone()),
+        );
+        units.insert(
+            owner.clone(),
+            pdd_runtime::RealCodeUnit {
+                prompt: owner.clone(),
+                state: state_label.to_owned(),
+                kind: b.kind.clone(),
+                program,
+                cwd: unit_cwd,
+                env: unit_env,
+                operations,
+                files,
+                file_hashes,
+                setup,
+            },
+        );
+    }
+
+    if units.is_empty() {
+        return None;
+    }
+    let commit = resolve_handoff_commit(&canon_root, &found, &units, &unit_digests, opts.env)?;
+    let handoff = pdd_runtime::RealCodeHandoff {
+        schema_version: pdd_runtime::REAL_CODE_HANDOFF_SCHEMA_VERSION.to_owned(),
+        commit,
+        worktree,
+        units,
+    };
+    handoff.is_valid(dev).then_some(handoff)
 }

@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
+use super::door::{build_relevant_setup, validate_setup, DoorSetup};
 use pdd_core::code_jit::{reverse_sync::Outcome, *};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
@@ -42,32 +43,520 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     }
     path
 }
+pub fn validate_binding(binding: &Binding) -> io::Result<()> {
+    validate(binding)
+}
+
+fn program_stem(arg: &str) -> String {
+    Path::new(arg)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+fn wrapper_command_name(arg: &str) -> Option<String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+    if has_sep {
+        let is_system_path = trimmed.starts_with("/usr/")
+            || trimmed.starts_with("/bin/")
+            || trimmed.starts_with("/sbin/")
+            || trimmed.starts_with("/opt/");
+        if !is_system_path {
+            return None;
+        }
+    }
+    let fname = Path::new(trimmed)
+        .file_name()?
+        .to_string_lossy()
+        .to_lowercase();
+    let base = fname.strip_suffix(".exe").unwrap_or(&fname);
+    if matches!(
+        base,
+        "env" | "command" | "exec" | "nohup" | "time" | "nice" | "stdbuf" | "timeout"
+    ) {
+        Some(base.to_owned())
+    } else {
+        None
+    }
+}
+
+fn is_shell_executable(arg: &str) -> bool {
+    let fname = Path::new(arg.trim())
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    let base = fname.strip_suffix(".exe").unwrap_or(&fname);
+    matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh")
+}
+
+fn shell_script_has_indirect_launcher(script: &str) -> bool {
+    let tokens: Vec<String> = script
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .filter(|t| !t.is_empty())
+        .map(|t| t.trim_matches(|c| c == '\'' || c == '"').to_owned())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for i in 0..tokens.len() {
+        let stem = program_stem(&tokens[i]);
+        if matches!(stem.as_str(), "cargo" | "go" | "npm" | "gradle" | "gradlew")
+            && tokens
+                .get(i + 1..)
+                .is_some_and(|rest| rest.iter().any(|s| s == "run" || s == "run-script"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_indirect_launcher_slice(slice: &[String]) -> bool {
+    let Some(first) = slice.first().filter(|s| !s.trim().is_empty()) else {
+        return true;
+    };
+    let name = program_stem(first);
+    if matches!(name.as_str(), "cargo" | "go" | "npm" | "gradle" | "gradlew")
+        && slice
+            .iter()
+            .skip(1)
+            .any(|s| s == "run" || s == "run-script")
+    {
+        return true;
+    }
+    if is_shell_executable(first) {
+        let mut idx = 1;
+        let mut saw_c = false;
+        while idx < slice.len() {
+            let arg = &slice[idx];
+            if arg == "--" {
+                idx += 1;
+                break;
+            }
+            let is_short_opts = (arg.starts_with('-') || arg.starts_with('+'))
+                && !arg.starts_with("--")
+                && arg.len() > 1
+                && arg[1..].chars().all(|c| c.is_ascii_alphabetic());
+            if is_short_opts {
+                let flags = &arg[1..];
+                if arg.starts_with('-') && flags.contains('c') {
+                    saw_c = true;
+                }
+                let takes_opt_arg = flags.contains('o') || flags.contains('O');
+                idx += if takes_opt_arg { 2 } else { 1 };
+                continue;
+            }
+            if arg.starts_with("--") {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        if saw_c {
+            if let Some(script) = slice.get(idx) {
+                if shell_script_has_indirect_launcher(script) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn parse_env_split_string(args: &[String], idx: usize) -> io::Result<Option<(String, usize)>> {
+    let arg = &args[idx];
+    if arg == "--split-string" {
+        let Some(val) = args.get(idx + 1) else {
+            return Err(error("indirect-start"));
+        };
+        return Ok(Some((val.clone(), idx + 2)));
+    }
+    if let Some(val) = arg.strip_prefix("--split-string=") {
+        return Ok(Some((val.to_owned(), idx + 1)));
+    }
+    Ok(None)
+}
+
+fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
+    let mut idx = 0usize;
+    let mut steps = 0usize;
+    while idx < args.len() && steps <= args.len() {
+        steps += 1;
+        let first = args[idx].trim();
+        if first.is_empty() {
+            return Err(error("indirect-start"));
+        }
+        let Some(wrapper) = wrapper_command_name(first) else {
+            return Ok(idx);
+        };
+        match wrapper.as_str() {
+            "env" => {
+                idx += 1;
+                while idx < args.len() {
+                    let arg = &args[idx];
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if let Some((split_val, rest_start)) = parse_env_split_string(args, idx)? {
+                        let mut expanded: Vec<String> = split_val
+                            .split_ascii_whitespace()
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        expanded.extend_from_slice(&args[rest_start..]);
+                        validate_start_tokens(&expanded)?;
+                        return Ok(idx);
+                    }
+                    if arg.starts_with("--") {
+                        if matches!(arg.as_str(), "--unset" | "--chdir" | "--argv0") {
+                            if idx + 1 >= args.len() {
+                                return Err(error("indirect-start"));
+                            }
+                            idx += 2;
+                            continue;
+                        }
+                        if matches!(
+                            arg.as_str(),
+                            "--ignore-environment"
+                                | "--null"
+                                | "--debug"
+                                | "--list-signal-handling"
+                        ) || arg.starts_with("--unset=")
+                            || arg.starts_with("--chdir=")
+                            || arg.starts_with("--argv0=")
+                            || arg.starts_with("--block-signal")
+                            || arg.starts_with("--default-signal")
+                            || arg.starts_with("--ignore-signal")
+                        {
+                            idx += 1;
+                            continue;
+                        }
+                        return Err(error("indirect-start"));
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        let mut consumed_next = false;
+                        let chars: Vec<char> = short.chars().collect();
+                        let mut ci = 0;
+                        while ci < chars.len() {
+                            match chars[ci] {
+                                'i' | '0' | 'v' => ci += 1,
+                                'u' | 'C' | 'P' | 'a' => {
+                                    // Remaining chars in the cluster are the flag's argument;
+                                    // otherwise consume the next argv token.
+                                    if ci + 1 == chars.len() {
+                                        if idx + 1 >= args.len() {
+                                            return Err(error("indirect-start"));
+                                        }
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                'S' => {
+                                    let attached: String = chars[ci + 1..].iter().collect();
+                                    let (split_val, rest_start) = if !attached.is_empty() {
+                                        (attached, idx + 1)
+                                    } else {
+                                        let Some(next_val) = args.get(idx + 1) else {
+                                            return Err(error("indirect-start"));
+                                        };
+                                        (next_val.clone(), idx + 2)
+                                    };
+                                    let mut expanded: Vec<String> = split_val
+                                        .split_ascii_whitespace()
+                                        .map(ToOwned::to_owned)
+                                        .collect();
+                                    expanded.extend_from_slice(&args[rest_start..]);
+                                    validate_start_tokens(&expanded)?;
+                                    return Ok(idx);
+                                }
+                                _ => return Err(error("indirect-start")),
+                            }
+                        }
+                        idx += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
+                    if let Some((k, _)) = arg.split_once('=') {
+                        if !k.is_empty() {
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+            "command" => {
+                idx += 1;
+                while idx < args.len() {
+                    let arg = &args[idx];
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        if short.chars().all(|c| matches!(c, 'p' | 'v' | 'V')) {
+                            idx += 1;
+                            continue;
+                        }
+                        return Err(error("indirect-start"));
+                    }
+                    break;
+                }
+            }
+            "exec" => {
+                idx += 1;
+                while idx < args.len() {
+                    let arg = &args[idx];
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        let chars: Vec<char> = short.chars().collect();
+                        let mut consumed_next = false;
+                        for (ci, &ch) in chars.iter().enumerate() {
+                            match ch {
+                                'c' | 'l' => {}
+                                'a' => {
+                                    if ci + 1 == chars.len() {
+                                        if idx + 1 >= args.len() {
+                                            return Err(error("indirect-start"));
+                                        }
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => return Err(error("indirect-start")),
+                            }
+                        }
+                        idx += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "nohup" => {
+                idx += 1;
+                if args.get(idx).map(String::as_str) == Some("--") {
+                    idx += 1;
+                } else if args.get(idx).is_some_and(|a| a.starts_with('-')) {
+                    return Err(error("indirect-start"));
+                }
+            }
+            "time" => {
+                idx += 1;
+                while idx < args.len() {
+                    let arg = &args[idx];
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg.starts_with("--") {
+                        if matches!(arg.as_str(), "--format" | "--output") {
+                            if idx + 1 >= args.len() {
+                                return Err(error("indirect-start"));
+                            }
+                            idx += 2;
+                            continue;
+                        }
+                        if matches!(
+                            arg.as_str(),
+                            "--portability" | "--verbose" | "--append" | "--quiet"
+                        ) || arg.starts_with("--format=")
+                            || arg.starts_with("--output=")
+                        {
+                            idx += 1;
+                            continue;
+                        }
+                        return Err(error("indirect-start"));
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        let chars: Vec<char> = short.chars().collect();
+                        let mut consumed_next = false;
+                        for (ci, &ch) in chars.iter().enumerate() {
+                            match ch {
+                                'p' | 'v' | 'a' | 'q' => {}
+                                'f' | 'o' => {
+                                    if ci + 1 == chars.len() {
+                                        if idx + 1 >= args.len() {
+                                            return Err(error("indirect-start"));
+                                        }
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => return Err(error("indirect-start")),
+                            }
+                        }
+                        idx += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "nice" => {
+                idx += 1;
+                while idx < args.len() {
+                    let arg = &args[idx];
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "--adjustment" {
+                        if idx + 1 >= args.len() {
+                            return Err(error("indirect-start"));
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with("--adjustment=") {
+                        idx += 1;
+                        continue;
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        if short == "n" {
+                            if idx + 1 >= args.len() {
+                                return Err(error("indirect-start"));
+                            }
+                            idx += 2;
+                            continue;
+                        }
+                        if short.starts_with('n')
+                            || short.chars().all(|c| c.is_ascii_digit())
+                            || (short.starts_with('+')
+                                && short[1..].chars().all(|c| c.is_ascii_digit()))
+                        {
+                            idx += 1;
+                            continue;
+                        }
+                        return Err(error("indirect-start"));
+                    }
+                    break;
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                while idx < args.len() {
+                    let arg = &args[idx];
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg.as_str(), "--input" | "--output" | "--error") {
+                        if idx + 1 >= args.len() {
+                            return Err(error("indirect-start"));
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with("--input=")
+                        || arg.starts_with("--output=")
+                        || arg.starts_with("--error=")
+                    {
+                        idx += 1;
+                        continue;
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        let chars: Vec<char> = short.chars().collect();
+                        if matches!(chars[0], 'i' | 'o' | 'e') {
+                            if chars.len() == 1 {
+                                if idx + 1 >= args.len() {
+                                    return Err(error("indirect-start"));
+                                }
+                                idx += 2;
+                            } else {
+                                idx += 1;
+                            }
+                            continue;
+                        }
+                        return Err(error("indirect-start"));
+                    }
+                    break;
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < args.len() {
+                    let arg = &args[idx];
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg.as_str(), "--kill-after" | "--signal") {
+                        if idx + 1 >= args.len() {
+                            return Err(error("indirect-start"));
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if matches!(
+                        arg.as_str(),
+                        "--preserve-status" | "--foreground" | "--verbose"
+                    ) || arg.starts_with("--kill-after=")
+                        || arg.starts_with("--signal=")
+                    {
+                        idx += 1;
+                        continue;
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        let chars: Vec<char> = short.chars().collect();
+                        let mut consumed_next = false;
+                        for (ci, &ch) in chars.iter().enumerate() {
+                            match ch {
+                                'v' => {}
+                                'k' | 's' => {
+                                    if ci + 1 == chars.len() {
+                                        if idx + 1 >= args.len() {
+                                            return Err(error("indirect-start"));
+                                        }
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => return Err(error("indirect-start")),
+                            }
+                        }
+                        idx += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
+                    break;
+                }
+                // Skip duration argument
+                if idx >= args.len() {
+                    return Err(error("indirect-start"));
+                }
+                idx += 1;
+            }
+            _ => return Ok(idx),
+        }
+    }
+    Err(error("indirect-start"))
+}
+
+fn validate_start_tokens(args: &[String]) -> io::Result<()> {
+    if args.first().is_none_or(|s| s.trim().is_empty()) {
+        return Err(error("missing-binding"));
+    }
+    let effective_idx = unwrap_command_wrappers(args)?;
+    if effective_idx >= args.len() {
+        return Err(error("indirect-start"));
+    }
+    if is_indirect_launcher_slice(&args[effective_idx..]) {
+        return Err(error("indirect-start"));
+    }
+    Ok(())
+}
+
 fn validate(binding: &Binding) -> io::Result<()> {
     match binding.kind.as_str() {
         "cli" | "http" | "door" | "mcp" => {}
         "page" => return Err(error("reserved-page")),
         _ => return Err(error("unsupported-boundary")),
     }
-    let first = binding
-        .start
-        .first()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| error("missing-binding"))?;
-    let name = Path::new(first)
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    if matches!(name.as_str(), "cargo" | "go" | "npm" | "gradle" | "gradlew")
-        && binding
-            .start
-            .iter()
-            .skip(1)
-            .any(|s| s == "run" || s == "run-script")
-    {
-        return Err(error("indirect-start"));
-    }
-    Ok(())
+    validate_start_tokens(&binding.start)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -162,8 +651,31 @@ pub enum Use {
     Unowned,
     Development,
 }
+/// A workspace, with a door's setup if it has one. The build needs the setup too, because a
+/// compiled language can only swap modules there.
+pub struct Opening {
+    workspace: Workspace,
+    setup: Option<DoorSetup>,
+}
+impl From<Workspace> for Opening {
+    fn from(workspace: Workspace) -> Self {
+        Self {
+            workspace,
+            setup: None,
+        }
+    }
+}
+impl From<(Workspace, DoorSetup)> for Opening {
+    fn from((workspace, setup): (Workspace, DoorSetup)) -> Self {
+        Self {
+            workspace,
+            setup: Some(setup),
+        }
+    }
+}
 pub struct Executor {
     workspace: Workspace,
+    setup: Option<DoorSetup>,
     units: Vec<Required>,
     usage: Use,
     env: BTreeMap<String, String>,
@@ -171,57 +683,72 @@ pub struct Executor {
     artifact: Option<String>,
 }
 impl Executor {
-    pub fn verified(workspace: Workspace, units: Vec<Required>) -> io::Result<Self> {
-        Self::open_with_timeout(workspace, units, Use::Verified, DEFAULT_BUILD_TIMEOUT)
+    pub fn verified(opening: impl Into<Opening>, units: Vec<Required>) -> io::Result<Self> {
+        Self::open_with_timeout(opening.into(), units, Use::Verified, DEFAULT_BUILD_TIMEOUT)
     }
     pub fn verified_with_build_timeout(
-        workspace: Workspace,
+        opening: impl Into<Opening>,
         units: Vec<Required>,
         build_timeout: Duration,
     ) -> io::Result<Self> {
-        Self::open_with_timeout(workspace, units, Use::Verified, build_timeout)
+        Self::open_with_timeout(opening.into(), units, Use::Verified, build_timeout)
     }
-    pub fn stories(workspace: Workspace, unit: Required) -> io::Result<Self> {
-        Self::open(workspace, vec![unit], Use::Stories)
+    pub fn stories(opening: impl Into<Opening>, unit: Required) -> io::Result<Self> {
+        Self::open(opening.into(), vec![unit], Use::Stories)
     }
-    pub fn unowned(workspace: Workspace, unit: Required) -> io::Result<Self> {
-        Self::open(workspace, vec![unit], Use::Unowned)
+    pub fn unowned(opening: impl Into<Opening>, unit: Required) -> io::Result<Self> {
+        Self::open(opening.into(), vec![unit], Use::Unowned)
     }
     pub fn development(
-        workspace: Workspace,
+        opening: impl Into<Opening>,
         unit: Required,
         outcome: &Outcome,
     ) -> io::Result<Self> {
+        let opening = opening.into();
+        let workspace = &opening.workspace;
         if workspace.history(&unit.stem)?.as_ref() != Some(&outcome.snapshot)
             || outcome.snapshot.unit != unit.stem
             || !outcome.development_allowed(&unit.snapshot.code_revision())
         {
             return Err(error("permission"));
         }
-        Self::open(workspace, vec![unit], Use::Development)
+        Self::open(opening, vec![unit], Use::Development)
     }
-    fn open(workspace: Workspace, units: Vec<Required>, usage: Use) -> io::Result<Self> {
-        Self::open_with_timeout(workspace, units, usage, DEFAULT_BUILD_TIMEOUT)
+    fn open(opening: Opening, units: Vec<Required>, usage: Use) -> io::Result<Self> {
+        Self::open_with_timeout(opening, units, usage, DEFAULT_BUILD_TIMEOUT)
     }
     fn open_with_timeout(
-        workspace: Workspace,
+        opening: Opening,
         units: Vec<Required>,
         usage: Use,
         build_timeout: Duration,
     ) -> io::Result<Self> {
+        let Opening { workspace, setup } = opening;
         let first = units.first().ok_or_else(|| error("missing-binding"))?;
         let binding = workspace.binding(&first.stem)?;
         validate(binding)?;
+        if let Some(setup) = &setup {
+            if binding.kind != "door" {
+                return Err(error("wrong-boundary"));
+            }
+            validate_setup(setup, None)?;
+        }
         let scratch = tempfile::tempdir()?;
         let ambient = binding
             .env
             .iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
             .collect();
-        let env = try_environment(&binding.env, &ambient, scratch.path());
+        let mut env = try_environment(&binding.env, &ambient, scratch.path());
+        if let Some(setup) = &setup {
+            let path = scratch.path().join("door-setup.json");
+            fs::write(&path, serde_json::to_vec(setup)?)?;
+            env.insert("PDD_DOOR_SETUP".into(), path.to_string_lossy().into_owned());
+        }
         let mut host = Self {
             artifact: None,
             workspace,
+            setup,
             units,
             usage,
             env,
@@ -231,6 +758,23 @@ impl Executor {
         host.artifact = host.build_with_timeout(build_timeout)?;
         host.check()?;
         Ok(host)
+    }
+    pub fn setup(&self) -> Option<&DoorSetup> {
+        self.setup.as_ref()
+    }
+    pub(super) fn update_runtime_setup(&mut self, setup: &DoorSetup) -> io::Result<()> {
+        let path = self.scratch.path().join("door-setup.json");
+        fs::write(&path, serde_json::to_vec(setup)?)?;
+        self.env
+            .insert("PDD_DOOR_SETUP".into(), path.to_string_lossy().into_owned());
+        self.setup = Some(setup.clone());
+        Ok(())
+    }
+    pub(super) fn has_build(&self) -> bool {
+        !self.binding().build.is_empty()
+    }
+    pub(super) fn is_js_door(&self) -> bool {
+        self.js_door_script_index().is_some()
     }
     pub fn usage(&self) -> Use {
         self.usage
@@ -284,56 +828,16 @@ impl Executor {
     }
     // Resolve the script or jar against the checkout before switching to scratch.
     fn artifact_index(&self) -> Option<usize> {
-        let args = &self.binding().start;
-        let program = Path::new(&args[0]);
-        let name = program.file_stem()?.to_str()?;
-        match name {
-            "java" => args
-                .iter()
-                .position(|arg| arg == "-jar")
-                .and_then(|i| args.get(i + 1).map(|_| i + 1)),
-            "node" | "python" | "python3" | "deno" | "ruby" | "bash" | "sh" => {
-                let mut options = args.iter().enumerate().skip(1);
-                while let Some((i, arg)) = options.next() {
-                    match arg.as_str() {
-                        "-c" | "-e" | "--eval" | "-m" | "-" => return None,
-                        "-r" | "--require" | "--import" | "--loader" | "-W" | "-X" => {
-                            options.next()?;
-                        }
-                        "--" => return options.next().map(|(i, _)| i),
-                        "run" if name == "deno" => continue,
-                        _ if arg.starts_with('-') => continue,
-                        _ => return Some(i),
-                    }
-                }
-                None
-            }
-            _ if program.components().count() > 1 => Some(0),
-            _ => None,
-        }
+        artifact_index_for(&self.binding().start)
     }
     fn js_door_script_index(&self) -> Option<usize> {
-        let binding = self.binding();
-        if binding.kind != "door" {
-            return None;
-        }
-        let script_idx = self.artifact_index()?;
-        let script_name = Path::new(&binding.start[script_idx])
-            .file_name()
-            .and_then(|s| s.to_str())?;
-        (script_name == "door-v2-js.mjs").then_some(script_idx)
+        js_door_script_index_for(&self.binding().kind, &self.binding().start)
     }
     /// For `door` bindings invoking `door-v2-js.mjs <target>`, locate the target module arg
     /// (relative or absolute) so `start()` enforces canonical workspace containment and
     /// `command()` always passes the authoritative `--root <canonical_workspace_root>`.
     fn door_target_index(&self) -> Option<usize> {
-        let script_idx = self.js_door_script_index()?;
-        let target_idx = script_idx + 1;
-        let target = self.binding().start.get(target_idx)?;
-        if target.starts_with('-') {
-            return None;
-        }
-        Some(target_idx)
+        door_target_index_for(&self.binding().kind, &self.binding().start)
     }
     fn artifact_path(&self) -> Option<PathBuf> {
         self.artifact_index()
@@ -343,20 +847,7 @@ impl Executor {
         let Some(path) = self.artifact_path() else {
             return Ok(None);
         };
-        let meta = fs::metadata(&path)?;
-        if !meta.is_file() || meta.len() > MAX_ARTIFACT_BYTES {
-            return Err(error("artifact-invalid"));
-        }
-        let file = File::open(&path)?;
-        if !file.metadata()?.is_file() {
-            return Err(error("artifact-invalid"));
-        }
-        let mut hash = Sha256::new();
-        let copied = io::copy(&mut file.take(MAX_ARTIFACT_BYTES + 1), &mut hash)?;
-        if copied > MAX_ARTIFACT_BYTES {
-            return Err(error("artifact-invalid"));
-        }
-        Ok(Some(hex::encode(hash.finalize())))
+        artifact_digest_for_path(&path).map(Some)
     }
     fn command(&self, args: &[String], build: bool) -> Command {
         let path = Path::new(&args[0]);
@@ -428,10 +919,12 @@ impl Executor {
             .iter()
             .map(|unit| (&unit.stem, &unit.snapshot.proof_hash))
             .collect();
+        // The proof hash does not cover the setup. The time and the record change nothing in a build.
+        let build_setup = self.setup.as_ref().map(build_relevant_setup);
         let marker = dir.join("build.json");
         if let Ok(bytes) = fs::read(&marker) {
             if let Ok(artifact) = self.artifact_digest() {
-                if serde_json::to_vec(&(&proofs, &artifact))? == bytes {
+                if serde_json::to_vec(&(&proofs, &build_setup, &artifact))? == bytes {
                     return Ok(artifact);
                 }
             }
@@ -460,7 +953,10 @@ impl Executor {
         }
         self.check()?;
         let artifact = self.artifact_digest()?;
-        fs::write(marker, serde_json::to_vec(&(&proofs, &artifact))?)?;
+        fs::write(
+            marker,
+            serde_json::to_vec(&(&proofs, &build_setup, &artifact))?,
+        )?;
         Ok(artifact)
     }
     fn start(&self, kind: &str) -> io::Result<Command> {
@@ -695,6 +1191,460 @@ impl Executor {
         }
         Err(error("http-not-ready"))
     }
+}
+
+fn artifact_index_for(args: &[String]) -> Option<usize> {
+    let base = unwrap_command_wrappers(args).ok()?;
+    let first = args.get(base)?;
+    let program = Path::new(first);
+    let name = program.file_stem()?.to_str()?;
+    match name {
+        "java" => args[base..]
+            .iter()
+            .position(|arg| arg == "-jar")
+            .and_then(|rel| args.get(base + rel + 1).map(|_| base + rel + 1)),
+        "node" | "python" | "python3" | "deno" | "ruby" | "bash" | "sh" => {
+            let mut options = args.iter().enumerate().skip(base + 1);
+            while let Some((i, arg)) = options.next() {
+                match arg.as_str() {
+                    "-c" | "-e" | "--eval" | "-m" | "-" => return None,
+                    "-r" | "--require" | "--import" | "--loader" | "-W" | "-X" => {
+                        options.next()?;
+                    }
+                    "--" => return options.next().map(|(i, _)| i),
+                    "run" if name == "deno" => continue,
+                    _ if arg.starts_with('-') => continue,
+                    _ => return Some(i),
+                }
+            }
+            None
+        }
+        _ if program.components().count() > 1 => Some(base),
+        _ => None,
+    }
+}
+
+fn js_door_script_index_for(kind: &str, args: &[String]) -> Option<usize> {
+    if kind != "door" {
+        return None;
+    }
+    let script_idx = artifact_index_for(args)?;
+    let script_name = Path::new(&args[script_idx])
+        .file_name()
+        .and_then(|s| s.to_str())?;
+    (script_name == "door-v2-js.mjs").then_some(script_idx)
+}
+
+fn door_target_index_for(kind: &str, args: &[String]) -> Option<usize> {
+    let script_idx = js_door_script_index_for(kind, args)?;
+    let target_idx = script_idx + 1;
+    let target = args.get(target_idx)?;
+    if target.starts_with('-') {
+        return None;
+    }
+    Some(target_idx)
+}
+
+fn artifact_digest_for_path(path: &Path) -> io::Result<String> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_ARTIFACT_BYTES {
+        return Err(error("artifact-invalid"));
+    }
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(error("artifact-invalid"));
+    }
+    let mut hash = Sha256::new();
+    let copied = io::copy(&mut file.take(MAX_ARTIFACT_BYTES + 1), &mut hash)?;
+    if copied > MAX_ARTIFACT_BYTES {
+        return Err(error("artifact-invalid"));
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+/// Checks whether a unit's build output on disk matches the recorded `build.json`
+/// marker for the current proof hash, build-relevant DoorSetup, and artifact digest.
+/// Returns `true` immediately when the binding has no `build` command.
+pub fn is_build_warm(workspace: &Workspace, unit: &Required, setup: Option<&DoorSetup>) -> bool {
+    let Ok(binding) = workspace.binding(&unit.stem) else {
+        return false;
+    };
+    if binding.build.is_empty() {
+        return true;
+    }
+    let marker = workspace.build_dir(&unit.stem).join("build.json");
+    let Ok(bytes) = fs::read(&marker) else {
+        return false;
+    };
+    let Some(idx) = artifact_index_for(&binding.start) else {
+        return false;
+    };
+    let Ok(digest) = artifact_digest_for_path(&workspace.root().join(&binding.start[idx])) else {
+        return false;
+    };
+    let artifact = Some(digest);
+    let proofs = vec![(&unit.stem, &unit.snapshot.proof_hash)];
+    let build_setup = setup.map(build_relevant_setup);
+    serde_json::to_vec(&(&proofs, &build_setup, &artifact)).is_ok_and(|expected| expected == bytes)
+}
+
+/// Resolves and validates a binding's launch program for a `RealCodeHandoff` unit.
+/// Enforces workspace containment against `unit_cwd`, rejects `..` or symlink escapes
+/// fail-closed, pins every launched workspace file relative to `canon_root`, and
+/// injects `--root <canon_root>` for bundled `door-v2-js.mjs` doors.
+fn env_uses_split_string(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let Some(wrapper) = wrapper_command_name(&args[idx]) else {
+            return false;
+        };
+        if wrapper != "env" {
+            return false;
+        }
+        idx += 1;
+        while idx < args.len() {
+            let arg = &args[idx];
+            if arg == "--" {
+                return false;
+            }
+            if arg == "--split-string" || arg.starts_with("--split-string=") {
+                return true;
+            }
+            if arg.starts_with("--") {
+                idx += if matches!(arg.as_str(), "--unset" | "--chdir" | "--argv0") {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                let chars: Vec<char> = short.chars().collect();
+                let mut consumed_next = false;
+                for (ci, &ch) in chars.iter().enumerate() {
+                    match ch {
+                        'i' | '0' | 'v' => {}
+                        'u' | 'C' | 'P' | 'a' => {
+                            if ci + 1 == chars.len() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'S' => return true,
+                        _ => return true,
+                    }
+                }
+                idx += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            if arg.contains('=') {
+                idx += 1;
+                continue;
+            }
+            return false;
+        }
+    }
+    false
+}
+
+/// Computes the expected worktree-relative launch file(s) from a `RealCodeUnit`'s
+/// `(worktree, cwd, kind, program)` for structural validation in `RealCodeHandoff::is_valid`.
+pub(crate) fn expected_handoff_launch_files(
+    worktree: &Path,
+    cwd: &Path,
+    kind: &str,
+    program: &[String],
+) -> io::Result<Vec<String>> {
+    if env_uses_split_string(program) {
+        return Err(error("permission"));
+    }
+    let cmd_idx = unwrap_command_wrappers(program)?;
+    let artifact_idx = artifact_index_for(program);
+    let js_door_script_idx = js_door_script_index_for(kind, program);
+    let door_target_idx = if let Some(script_idx) = js_door_script_idx {
+        // Require exactly one canonical `--root <worktree>` immediately following `door-v2-js.mjs`.
+        let idx = script_idx + 1;
+        let (root_val, target_idx) = if program.get(idx).map(String::as_str) == Some("--root") {
+            (program.get(idx + 1).map(String::as_str), idx + 2)
+        } else if let Some(val) = program.get(idx).and_then(|a| a.strip_prefix("--root=")) {
+            (Some(val), idx + 1)
+        } else {
+            return Err(error("permission"));
+        };
+        if root_val.is_none_or(|r| Path::new(r) != worktree) {
+            return Err(error("permission"));
+        }
+        if program[target_idx..]
+            .iter()
+            .any(|a| a == "--root" || a.starts_with("--root="))
+        {
+            return Err(error("permission"));
+        }
+        program
+            .get(target_idx)
+            .filter(|a| !a.starts_with('-'))
+            .map(|_| target_idx)
+    } else {
+        None
+    };
+
+    let mut out = std::collections::BTreeSet::new();
+    let resolve_rel = |raw: &str, must_be_in_worktree: bool| -> io::Result<Option<String>> {
+        if raw.contains('\0') || raw.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(error("permission"));
+        }
+        let p = Path::new(raw);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        let mut norm = PathBuf::new();
+        for comp in full.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => return Err(error("permission")),
+                other => norm.push(other.as_os_str()),
+            }
+        }
+        if let Ok(rel) = norm.strip_prefix(worktree) {
+            let s = rel
+                .to_str()
+                .ok_or_else(|| error("permission"))?
+                .replace('\\', "/");
+            if s.is_empty() {
+                return Err(error("permission"));
+            }
+            return Ok(Some(s));
+        }
+        if must_be_in_worktree {
+            return Err(error("permission"));
+        }
+        Ok(None)
+    };
+
+    if Path::new(&program[cmd_idx]).components().count() > 1 {
+        let is_rel = !Path::new(&program[cmd_idx]).is_absolute();
+        if let Some(rel) = resolve_rel(&program[cmd_idx], is_rel)? {
+            out.insert(rel);
+        }
+    }
+    if let Some(idx) = js_door_script_idx {
+        let is_rel = !Path::new(&program[idx]).is_absolute();
+        if let Some(rel) = resolve_rel(&program[idx], is_rel)? {
+            out.insert(rel);
+        }
+        let Some(t_idx) = door_target_idx else {
+            return Err(error("permission"));
+        };
+        if let Some(rel) = resolve_rel(&program[t_idx], true)? {
+            out.insert(rel);
+        }
+    } else if let Some(idx) = artifact_idx {
+        if idx != cmd_idx {
+            if let Some(rel) = resolve_rel(&program[idx], true)? {
+                out.insert(rel);
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+pub fn resolve_handoff_program(
+    canon_root: &Path,
+    unit_cwd: &Path,
+    binding: &Binding,
+) -> io::Result<(Vec<String>, Vec<String>)> {
+    validate(binding)?;
+    if env_uses_split_string(&binding.start) {
+        return Err(error("permission"));
+    }
+    let cmd_idx = unwrap_command_wrappers(&binding.start)?;
+    let artifact_idx = artifact_index_for(&binding.start);
+    let js_door_script_idx = js_door_script_index_for(&binding.kind, &binding.start);
+    let door_target_idx = door_target_index_for(&binding.kind, &binding.start);
+
+    if let Some(script_idx) = js_door_script_idx {
+        if binding.start[script_idx + 1..]
+            .iter()
+            .any(|arg| arg == "--root" || arg.starts_with("--root="))
+        {
+            return Err(error("permission"));
+        }
+        if door_target_idx.is_none() {
+            return Err(error("permission"));
+        }
+    }
+
+    let mut pinned = std::collections::BTreeSet::new();
+    let pin_contained =
+        |canon: &Path, pinned: &mut std::collections::BTreeSet<String>| -> io::Result<()> {
+            let rel = canon
+                .strip_prefix(canon_root)
+                .map_err(|_| error("permission"))?;
+            let rel_str = rel
+                .to_str()
+                .ok_or_else(|| error("permission"))?
+                .replace('\\', "/");
+            if rel_str.is_empty() || rel_str.contains('\0') {
+                return Err(error("permission"));
+            }
+            pinned.insert(rel_str);
+            Ok(())
+        };
+
+    let mut rewritten_args: BTreeMap<usize, String> = BTreeMap::new();
+    let cwd_differs_from_root = unit_cwd != canon_root;
+
+    for check_idx in [0usize, cmd_idx] {
+        let exe = &binding.start[check_idx];
+        if exe.contains('\0') {
+            return Err(error("permission"));
+        }
+        let exe_path = Path::new(exe);
+        if exe_path.components().count() > 1 {
+            if exe.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(error("permission"));
+            }
+            let lexical = if exe_path.is_absolute() {
+                exe_path.to_path_buf()
+            } else {
+                canon_root.join(exe_path)
+            };
+            let canon = strip_windows_verbatim(fs::canonicalize(&lexical)?);
+            if !canon.is_file() {
+                return Err(error("permission"));
+            }
+            if !exe_path.is_absolute() || lexical.starts_with(canon_root) {
+                if !canon.starts_with(canon_root) || canon == canon_root {
+                    return Err(error("permission"));
+                }
+                pin_contained(&canon, &mut pinned)?;
+                if !exe_path.is_absolute() && (cwd_differs_from_root || canon != lexical) {
+                    rewritten_args.insert(
+                        check_idx,
+                        canon
+                            .to_str()
+                            .ok_or_else(|| error("permission"))?
+                            .to_owned(),
+                    );
+                }
+            } else if canon.starts_with(canon_root) && canon != canon_root {
+                pin_contained(&canon, &mut pinned)?;
+            }
+        }
+    }
+
+    for (idx, arg) in binding.start.iter().enumerate().skip(1) {
+        if idx == cmd_idx {
+            continue;
+        }
+        if arg.contains('\0') {
+            return Err(error("permission"));
+        }
+        if js_door_script_idx == Some(idx) {
+            if arg.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(error("permission"));
+            }
+            let p = Path::new(arg);
+            let lexical = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                canon_root.join(p)
+            };
+            let canon = strip_windows_verbatim(fs::canonicalize(&lexical)?);
+            if !canon.is_file()
+                || canon.file_name().and_then(|s| s.to_str()) != Some("door-v2-js.mjs")
+            {
+                return Err(error("permission"));
+            }
+            if !p.is_absolute() || lexical.starts_with(canon_root) {
+                if !canon.starts_with(canon_root) || canon == canon_root {
+                    return Err(error("permission"));
+                }
+                pin_contained(&canon, &mut pinned)?;
+                if !p.is_absolute() && (cwd_differs_from_root || canon != lexical) {
+                    rewritten_args.insert(
+                        idx,
+                        canon
+                            .to_str()
+                            .ok_or_else(|| error("permission"))?
+                            .to_owned(),
+                    );
+                }
+            } else if canon.starts_with(canon_root) && canon != canon_root {
+                pin_contained(&canon, &mut pinned)?;
+            }
+            continue;
+        }
+        if artifact_idx == Some(idx) || door_target_idx == Some(idx) {
+            if arg.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(error("permission"));
+            }
+            let p = Path::new(arg);
+            let lexical = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                canon_root.join(p)
+            };
+            let canon = strip_windows_verbatim(fs::canonicalize(&lexical)?);
+            if !canon.is_file() || !canon.starts_with(canon_root) || canon == canon_root {
+                return Err(error("permission"));
+            }
+            pin_contained(&canon, &mut pinned)?;
+            if !p.is_absolute() && (cwd_differs_from_root || canon != lexical) {
+                rewritten_args.insert(
+                    idx,
+                    canon
+                        .to_str()
+                        .ok_or_else(|| error("permission"))?
+                        .to_owned(),
+                );
+            }
+            continue;
+        }
+        if !arg.starts_with('-') {
+            if arg.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(error("permission"));
+            }
+            let p = Path::new(arg);
+            if p.is_absolute() {
+                let canon = strip_windows_verbatim(fs::canonicalize(p)?);
+                if !canon.starts_with(canon_root) {
+                    return Err(error("permission"));
+                }
+                if canon.is_file() && canon != canon_root {
+                    pin_contained(&canon, &mut pinned)?;
+                }
+            } else {
+                let candidate = unit_cwd.join(p);
+                if fs::symlink_metadata(&candidate).is_ok() {
+                    let canon = strip_windows_verbatim(fs::canonicalize(&candidate)?);
+                    if !canon.starts_with(canon_root) {
+                        return Err(error("permission"));
+                    }
+                    if canon.is_file() && canon != canon_root {
+                        pin_contained(&canon, &mut pinned)?;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut program = Vec::with_capacity(binding.start.len() + 2);
+    let root_str = canon_root
+        .to_str()
+        .ok_or_else(|| error("permission"))?
+        .to_owned();
+    for (idx, arg) in binding.start.iter().enumerate() {
+        program.push(rewritten_args.remove(&idx).unwrap_or_else(|| arg.clone()));
+        if js_door_script_idx == Some(idx) {
+            program.push("--root".into());
+            program.push(root_str.clone());
+        }
+    }
+
+    Ok((program, pinned.into_iter().collect()))
 }
 
 fn read_bounded_with_code<R: Read>(
@@ -1367,6 +2317,9 @@ impl Wire {
     }
     pub fn pid(&self) -> u32 {
         self.process.id()
+    }
+    pub fn requires_setup(&self) -> bool {
+        self.host.is_js_door()
     }
     pub fn is_setup_done(&self) -> bool {
         self.setup_done

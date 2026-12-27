@@ -383,9 +383,6 @@ export async function all(_,p){
             "-c",
             r#"
 import sys,json
-setup=json.loads(next(sys.stdin))
-assert setup["v"]=="pdd.door.v2" and "setup" in setup
-print(json.dumps(dict(v="pdd.door.v2",setup_ok=True)),flush=True)
 for n,line in enumerate(sys.stdin,1):
     frame=json.loads(line)
     print("python noise",file=sys.stderr)
@@ -477,7 +474,7 @@ fn hostile_door_frames() {
             &[
                 "python3",
                 "-c",
-                "import sys;input();print('{\"setup_ok\":true}',flush=True);input();print(sys.argv[1])",
+                "import sys;input();print(sys.argv[1])",
                 &frame.to_string(),
             ],
         ));
@@ -642,7 +639,7 @@ fn duplicate_id_and_undeclared_action_are_refused() {
             &[
                 "python3",
                 "-c",
-                "import sys;input();print('{\"setup_ok\":true}',flush=True);input();print(sys.argv[1])",
+                "import sys;input();print(sys.argv[1])",
                 raw,
             ],
         ));
@@ -672,9 +669,6 @@ fn lost_sql_reply_halts_the_pool_at_the_last_committed_revision() {
             "-c",
             r#"
 import json,sys
-setup=json.loads(next(sys.stdin))
-assert setup["v"]=="pdd.door.v2" and "setup" in setup
-print(json.dumps(dict(v="pdd.door.v2",setup_ok=True)),flush=True)
 for line in sys.stdin:
     req=json.loads(line)
     i=req["id"]
@@ -732,9 +726,6 @@ fn timeout_after_write_returns_uncertain_effect_on_run_step_and_halts_pool() {
             "-c",
             r#"
 import json, sys, time
-setup = json.loads(next(sys.stdin))
-assert setup["v"] == "pdd.door.v2" and "setup" in setup
-print(json.dumps(dict(v="pdd.door.v2", setup_ok=True)), flush=True)
 req = json.loads(next(sys.stdin))
 i = req["id"]
 print(json.dumps(dict(id=i, port={"op":"sql.execute","args":{"statement":"insert","params":{"amount":9}}})), flush=True)
