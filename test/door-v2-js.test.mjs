@@ -646,3 +646,169 @@ test('bounded JSON serializer rejects oversized output frames and drops oversize
   });
   assert.equal(resultRes.status, 1);
 });
+
+test('multibyte UTF-8 characters split across pipe chunk boundaries never corrupt', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-utf8-split-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const appPath = join(cwd, 'echo.mjs');
+  writeFileSync(appPath, `export function echo(input) { return input; }\n`);
+
+  const child = spawn(process.execPath, [host, appPath], {
+    cwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  t.after(() => {
+    if (!child.killed) child.kill('SIGKILL');
+  });
+
+  const payloadText = 'café € 🔥 '.repeat(1200);
+  const fullBytes = Buffer.from(
+    JSON.stringify({ v: 'pdd.door.v2', setup: {} }) + '\n'
+    + JSON.stringify({ v: 'pdd.door.v2', id: 1, call: { prompt: 'e.prompt.md', op: 'echo', input: payloadText } }) + '\n',
+    'utf8',
+  );
+
+  let out = '';
+  child.stdout.on('data', chunk => { out += chunk.toString('utf8'); });
+  // Drip 1-byte and 3-byte slices across multibyte boundaries (splitting 2-, 3-, and 4-byte UTF-8 chars!).
+  for (let i = 0; i < fullBytes.length; ) {
+    const step = (i % 2 === 0) ? 1 : 3;
+    child.stdin.write(fullBytes.subarray(i, Math.min(i + step, fullBytes.length)));
+    i += step;
+  }
+  child.stdin.end();
+  const code = await new Promise(r => child.on('exit', r));
+  assert.equal(code, 0);
+  const lines = out.trim().split('\n').map(x => JSON.parse(x));
+  assert.deepEqual(lines[0], { v: 'pdd.door.v2', setup_ok: true });
+  assert.equal(lines[1].id, 1);
+  assert.equal(lines[1].result, payloadText);
+  assert.equal(lines[1].result.includes('\uFFFD'), false);
+});
+
+test('undefined handler returns serialize as null, undefined object props are omitted, and invalid fixed_time fails closed', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-undef-clock-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const appPath = join(cwd, 'app.mjs');
+  writeFileSync(appPath, `
+    export function noop() {}
+    export function sparse() { return { a: 1, b: undefined, nested: { ok: true, omit: undefined } }; }
+  `);
+
+  const res = spawnSync(process.execPath, [host, appPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: {} },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'a.prompt.md', op: 'noop', input: {} } },
+      { v: 'pdd.door.v2', id: 2, call: { prompt: 'a.prompt.md', op: 'sparse', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(res.stdout.trim().split('\n').map(x => JSON.parse(x)), [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, result: null },
+    { id: 2, result: { a: 1, nested: { ok: true } } },
+  ]);
+
+  // Reject non-RFC3339, date-only, nonzero-offset, leap-second, and impossible calendar dates in JS too.
+  for (const badTs of [
+    '2026-01-15',
+    '2026-01-15 12:00:00Z',
+    '2026-01-15T12:00:00+02:00',
+    '2026-02-30T00:00:00Z',
+    '2026-01-15T23:59:60Z',
+  ]) {
+    const bad = spawnSync(process.execPath, [host, appPath], {
+      cwd,
+      encoding: 'utf8',
+      timeout: 5000,
+      input: JSON.stringify({ v: 'pdd.door.v2', setup: { fixed_time: badTs } }) + '\n',
+    });
+    assert.equal(bad.status, 1, `expected fixed_time=${badTs} to be rejected`);
+  }
+
+  // Empty file_hashes: {} fails closed with door-hash-mismatch.
+  const emptyHashes = spawnSync(process.execPath, [host, appPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: JSON.stringify({ v: 'pdd.door.v2', setup: { file_hashes: {} } }) + '\n',
+  });
+  assert.equal(emptyHashes.status, 0, emptyHashes.stderr);
+  assert.deepEqual(JSON.parse(emptyHashes.stdout.trim()), {
+    v: 'pdd.door.v2',
+    error: { code: 'door-hash-mismatch' },
+  });
+});
+
+test('module substitutions replace prompt and database imports live and pinned TypeScript modules load', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-sub-ts-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+
+  // 1. Module substitutions for nonexistent ./tax (prompt) and ./db (database)
+  const appPath = join(cwd, 'checkout.mjs');
+  writeFileSync(appPath, `
+    import tax from './tax';
+    import db from './db';
+    export async function buy(input) {
+      const taxCents = await tax.compute({ amount: input.amount });
+      const saved = await db.execute('save_order', [input.amount + taxCents]);
+      return { total: input.amount + taxCents, saved };
+    }
+  `);
+  const appHash = createHash('sha256').update(readFileSync(appPath)).digest('hex');
+  const subRes = spawnSync(process.execPath, [host, '--root', cwd, appPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      {
+        v: 'pdd.door.v2',
+        setup: {
+          file: 'checkout.mjs',
+          file_hashes: { 'checkout.mjs': appHash },
+          substitutions: {
+            './tax': { kind: 'prompt', prompt: 'tax.prompt.md' },
+            './db': { kind: 'database', resource: 'orders' },
+          },
+        },
+      },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'checkout.prompt.md', op: 'buy', input: { amount: 1000 } } },
+      { id: 1, invoke_result: 85 },
+      { id: 1, reply: { affectedRows: 1 } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(subRes.status, 0, subRes.stderr);
+  assert.deepEqual(subRes.stdout.trim().split('\n').map(x => JSON.parse(x)), [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, invoke: { prompt: 'tax.prompt.md', op: 'compute', input: { amount: 1000 } } },
+    { id: 1, port: { op: 'sql.execute', args: { resource: 'orders', statement: 'save_order', params: [1085] } } },
+    { id: 1, result: { total: 1085, saved: { affectedRows: 1 } } },
+  ]);
+
+  // 2. Hash-pinned TypeScript (.ts) module preserves module-typescript format under Node 22 type stripping.
+  const tsPath = join(cwd, 'typed.ts');
+  writeFileSync(tsPath, `
+    interface OrderInput { qty: number; price: number; }
+    export function total(input: OrderInput): number {
+      return input.qty * input.price;
+    }
+  `);
+  const tsHash = createHash('sha256').update(readFileSync(tsPath)).digest('hex');
+  const tsRes = spawnSync(process.execPath, [host, '--root', cwd, tsPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: { file: 'typed.ts', file_hashes: { 'typed.ts': tsHash } } },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'typed.prompt.md', op: 'total', input: { qty: 3, price: 250 } } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(tsRes.status, 0, tsRes.stderr);
+  assert.deepEqual(tsRes.stdout.trim().split('\n').map(x => JSON.parse(x)), [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, result: 750 },
+  ]);
+});

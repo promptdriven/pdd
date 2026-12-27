@@ -290,13 +290,14 @@ impl Executor {
             .and_then(|s| s.to_str())?;
         (script_name == "door-v2-js.mjs").then_some(script_idx)
     }
-    /// For `door` bindings invoking `door-v2-js.mjs <relative-target>`, resolve the target
-    /// module path against the workspace root before switching the child cwd to scratch.
+    /// For `door` bindings invoking `door-v2-js.mjs <target>`, locate the target module arg
+    /// (relative or absolute) so `start()` enforces canonical workspace containment and
+    /// `command()` always passes the authoritative `--root <canonical_workspace_root>`.
     fn door_target_index(&self) -> Option<usize> {
         let script_idx = self.js_door_script_index()?;
         let target_idx = script_idx + 1;
         let target = self.binding().start.get(target_idx)?;
-        if target.starts_with('-') || Path::new(target).is_absolute() {
+        if target.starts_with('-') {
             return None;
         }
         Some(target_idx)
@@ -323,19 +324,10 @@ impl Executor {
         let artifact_idx = self.artifact_index();
         let js_door_script_idx = self.js_door_script_index();
         let door_target_idx = self.door_target_index();
-        let authoritative_root = if !build {
-            js_door_script_idx.and_then(|script_idx| {
-                let target_arg = args.get(script_idx + 1)?;
-                let canon_root = fs::canonicalize(self.workspace.root()).ok()?;
-                let resolved_target = if Path::new(target_arg).is_absolute() {
-                    PathBuf::from(target_arg)
-                } else {
-                    self.workspace.root().join(target_arg)
-                };
-                let canon_target = fs::canonicalize(resolved_target).ok()?;
-                (canon_target.starts_with(&canon_root) && canon_target != canon_root)
-                    .then_some(canon_root)
-            })
+        let authoritative_root = if !build && js_door_script_idx.is_some() {
+            fs::canonicalize(self.workspace.root())
+                .ok()
+                .or_else(|| Some(self.workspace.root().to_path_buf()))
         } else {
             None
         };
@@ -418,14 +410,15 @@ impl Executor {
             {
                 return Err(error("permission"));
             }
-        }
-        if let Some(idx) = self.door_target_index() {
-            let rel = &self.binding().start[idx];
-            if rel.contains('\0') || rel.split(['/', '\\']).any(|seg| seg == "..") {
+            let Some(target_idx) = self.door_target_index() else {
+                return Err(error("permission"));
+            };
+            let raw_target = &self.binding().start[target_idx];
+            if raw_target.contains('\0') || raw_target.split(['/', '\\']).any(|seg| seg == "..") {
                 return Err(error("permission"));
             }
             let root = fs::canonicalize(self.workspace.root())?;
-            let target = fs::canonicalize(self.workspace.root().join(rel))?;
+            let target = fs::canonicalize(self.workspace.root().join(raw_target))?;
             if !target.starts_with(&root) || target == root {
                 return Err(error("permission"));
             }
@@ -628,10 +621,119 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>>
     }
 }
 
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    type Handle = *mut c_void;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    pub(super) struct WindowsJob(Handle);
+    unsafe impl Send for WindowsJob {}
+
+    impl WindowsJob {
+        pub(super) fn create_and_assign(child: &Child) -> io::Result<Self> {
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = Self(handle);
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) };
+            if assigned == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+
+        pub(super) fn terminate(&self) {
+            unsafe {
+                let _ = TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for WindowsJob {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 struct Process {
     child: Option<Child>,
     exit_status: Option<std::process::ExitStatus>,
     reaped: bool,
+    #[cfg(windows)]
+    job: Option<win_job::WindowsJob>,
 }
 impl Process {
     fn spawn(cmd: &mut Command) -> io::Result<Self> {
@@ -649,17 +751,40 @@ impl Process {
                 });
             }
         }
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
+        #[cfg(windows)]
+        let job = match win_job::WindowsJob::create_and_assign(&child) {
+            Ok(job) => Some(job),
+            Err(err) => {
+                // If the process already exited cleanly before assignment, keep going; otherwise
+                // terminate the unmanaged child and fail closed.
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+                None
+            }
+        };
+        #[cfg(not(windows))]
+        let _ = &mut child;
         Ok(Self {
             child: Some(child),
             exit_status: None,
             reaped: false,
+            #[cfg(windows)]
+            job,
         })
     }
     fn id(&self) -> u32 {
         self.child.as_ref().map_or(0, Child::id)
     }
     fn kill_process_group(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            // Works reliably even after `has_exited()` reaped the direct child handle.
+            job.terminate();
+        }
         if self.reaped {
             return;
         }
@@ -733,6 +858,10 @@ impl Process {
         Ok(status)
     }
     fn terminate_until(&mut self, deadline: Instant) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
         if self.reaped {
             return;
         }

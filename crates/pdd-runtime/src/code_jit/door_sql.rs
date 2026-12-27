@@ -35,7 +35,12 @@ const MAX_SNAPSHOT_TABLES: usize = 256;
 const MAX_CLOCK_FN_ARGS: usize = 64;
 const MAX_EXTRA_DB_PAGES: i64 = 4_096; // ~16 MiB growth budget at 4 KiB page size
 const MAX_TEMP_DB_PAGES: i64 = 1_024; // ~4 MiB cap on temp B-tree materialization
+const MAX_SQL_WORKING_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RETURNING_WORKING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FK_CHECK_ROWS: usize = 10_000;
 const CLOCK_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
+
+type FkViolation = (String, Option<i64>, String, i64);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,17 +75,22 @@ pub(super) struct MountedDb {
     pub path: PathBuf,
     pub grants: DbGrants,
     pub active_deadline: Arc<Mutex<Option<Instant>>>,
+    pub preexisting_fk_clean: bool,
 }
 
 pub(super) struct DbPool {
-    scratch: TempDir,
     pub dbs: BTreeMap<String, MountedDb>,
     timeout: Duration,
     savepoint_depth: usize,
     dirty_dbs: BTreeSet<String>,
+    pre_tx_fk_violations: BTreeMap<String, BTreeMap<FkViolation, usize>>,
     poisoned: bool,
+    // Declare TempDir LAST so Rust drops all SQLite connections before removing scratch files
+    // (critical on Windows where open file handles block directory cleanup).
+    scratch: TempDir,
 }
 
+#[derive(Debug)]
 pub(super) struct SqlExecution {
     pub rows: Vec<Value>,
     pub affected_rows: Option<usize>,
@@ -94,30 +104,62 @@ pub fn scratch_db_filename(slot_idx: usize, resource_name: &str) -> String {
     format!("db-{slot_idx:04}-{}.sqlite", &digest[..16])
 }
 
+struct BusyTimeoutGuard<'a>(&'a Connection);
+impl Drop for BusyTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.busy_timeout(Duration::from_secs(5));
+    }
+}
+
 fn backup_connection(src: &Connection, dst: &mut Connection, deadline: Instant) -> io::Result<()> {
     if Instant::now() >= deadline {
         return Err(error("door-timeout"));
     }
-    let backup = Backup::new(src, dst).map_err(|_| error("door-db-operation-failed"))?;
-    loop {
-        if Instant::now() >= deadline {
-            return Err(error("door-timeout"));
-        }
-        match backup.step(100) {
-            Ok(StepResult::Done) => {
-                if Instant::now() >= deadline {
-                    return Err(error("door-timeout"));
+    // Clear SQLite's default 5s busy timeout on both ends so `backup.step()` returns
+    // `Busy`/`Locked` immediately and our retry loop enforces the exact remaining deadline.
+    let _ = src.busy_timeout(Duration::ZERO);
+    let _src_guard = BusyTimeoutGuard(src);
+    let _ = dst.busy_timeout(Duration::ZERO);
+    let res = (|| -> io::Result<()> {
+        let backup = Backup::new(src, dst).map_err(|_| {
+            if Instant::now() >= deadline {
+                error("door-timeout")
+            } else {
+                error("door-db-operation-failed")
+            }
+        })?;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(error("door-timeout"));
+            }
+            match backup.step(100) {
+                Ok(StepResult::Done) => {
+                    if Instant::now() >= deadline {
+                        return Err(error("door-timeout"));
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                Ok(StepResult::More) => {}
+                Ok(StepResult::Busy | StepResult::Locked) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(error("door-timeout"));
+                    }
+                    thread::sleep(Duration::from_millis(5).min(rem));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if Instant::now() >= deadline {
+                        return Err(error("door-timeout"));
+                    }
+                    return Err(error("door-db-operation-failed"));
+                }
             }
-            Ok(StepResult::More) => {}
-            Ok(StepResult::Busy | StepResult::Locked) => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Ok(_) => {}
-            Err(_) => return Err(error("door-db-operation-failed")),
         }
-    }
+    })();
+    let _ = dst.busy_timeout(Duration::from_secs(5));
+    res
 }
 
 fn deferred_fk_count(conn: &Connection) -> io::Result<i32> {
@@ -138,6 +180,71 @@ fn deferred_fk_count(conn: &Connection) -> io::Result<i32> {
     Ok(current)
 }
 
+fn db_status_raw(raw: *mut rusqlite::ffi::sqlite3, op: c_int, reset: c_int) -> usize {
+    let mut current: c_int = 0;
+    let mut highwater: c_int = 0;
+    let rc =
+        unsafe { rusqlite::ffi::sqlite3_db_status(raw, op, &mut current, &mut highwater, reset) };
+    if rc == rusqlite::ffi::SQLITE_OK && current > 0 {
+        current as usize
+    } else {
+        0
+    }
+}
+
+fn has_any_fk_violation(conn: &Connection, deadline: Instant) -> io::Result<bool> {
+    let guard = SqlDeadlineGuard::start(conn, deadline)?;
+    let timed_out = guard.timed_out_flag();
+    let mut stmt = conn
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
+    let found = rows
+        .next()
+        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?
+        .is_some();
+    if guard.is_timed_out() {
+        return Err(error("door-timeout"));
+    }
+    Ok(found)
+}
+
+fn collect_fk_violations(
+    conn: &Connection,
+    deadline: Instant,
+) -> io::Result<BTreeMap<FkViolation, usize>> {
+    let guard = SqlDeadlineGuard::start(conn, deadline)?;
+    let timed_out = guard.timed_out_flag();
+    let mut stmt = conn
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
+    let mut out: BTreeMap<FkViolation, usize> = BTreeMap::new();
+    let mut count = 0usize;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?
+    {
+        count += 1;
+        if count > MAX_FK_CHECK_ROWS {
+            return Err(error("door-db-operation-failed"));
+        }
+        let table: String = row.get(0).map_err(|_| error("door-db-operation-failed"))?;
+        let rowid: Option<i64> = row.get(1).map_err(|_| error("door-db-operation-failed"))?;
+        let parent: String = row.get(2).map_err(|_| error("door-db-operation-failed"))?;
+        let fkid: i64 = row.get(3).map_err(|_| error("door-db-operation-failed"))?;
+        *out.entry((table, rowid, parent, fkid)).or_insert(0) += 1;
+    }
+    if guard.is_timed_out() {
+        return Err(error("door-timeout"));
+    }
+    Ok(out)
+}
+
 fn remove_sqlite_files(base: &Path) {
     let _ = fs::remove_file(base);
     let mut wal = base.as_os_str().to_os_string();
@@ -152,28 +259,73 @@ struct SqlDeadlineGuard<'a> {
     conn: &'a Connection,
     done: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
+    mem_limit_hit: Arc<AtomicBool>,
     deadline: Instant,
     watchdog: Option<thread::JoinHandle<()>>,
 }
 
 impl<'a> SqlDeadlineGuard<'a> {
     fn start(conn: &'a Connection, deadline: Instant) -> io::Result<Self> {
+        Self::start_with_mem_budget(conn, deadline, None)
+    }
+
+    fn start_with_mem_budget(
+        conn: &'a Connection,
+        deadline: Instant,
+        mem_budget: Option<(Arc<AtomicUsize>, usize)>,
+    ) -> io::Result<Self> {
         if Instant::now() >= deadline {
             return Err(error("door-timeout"));
         }
         let timed_out = Arc::new(AtomicBool::new(false));
+        let mem_limit_hit = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
 
+        let raw_db_addr = unsafe { conn.handle() as usize };
+        let page_size = mem_budget
+            .as_ref()
+            .map_or(4096, |(_, ps)| if *ps > 0 { *ps } else { 4096 });
+        let mem_budget = mem_budget.map(|(b, _)| b);
+        let baseline_cache = if mem_budget.is_some() {
+            let raw = raw_db_addr as *mut rusqlite::ffi::sqlite3;
+            let _ = db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE, 1);
+            let _ = db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_SPILL, 1);
+            db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED, 0)
+        } else {
+            0
+        };
+
         let prog_timed_out = Arc::clone(&timed_out);
+        let prog_mem_hit = Arc::clone(&mem_limit_hit);
+        let prog_budget = mem_budget;
         conn.progress_handler(
-            1000,
+            200,
             Some(move || {
                 if Instant::now() >= deadline {
                     prog_timed_out.store(true, Ordering::Release);
-                    true
-                } else {
-                    false
+                    return true;
                 }
+                if let Some(budget_slot) = &prog_budget {
+                    let budget = budget_slot.load(Ordering::Acquire);
+                    if budget > 0 {
+                        let raw = raw_db_addr as *mut rusqlite::ffi::sqlite3;
+                        let cache_used =
+                            db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED, 0);
+                        let cache_writes =
+                            db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE, 0);
+                        let cache_spills =
+                            db_status_raw(raw, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_SPILL, 0);
+                        let working_bytes = cache_used
+                            .saturating_sub(baseline_cache)
+                            .saturating_add(cache_writes.saturating_mul(page_size))
+                            .saturating_add(cache_spills.saturating_mul(page_size));
+                        if working_bytes > budget {
+                            prog_mem_hit.store(true, Ordering::Release);
+                            return true;
+                        }
+                    }
+                }
+                false
             }),
         );
 
@@ -198,6 +350,7 @@ impl<'a> SqlDeadlineGuard<'a> {
             conn,
             done,
             timed_out,
+            mem_limit_hit,
             deadline,
             watchdog: Some(watchdog),
         })
@@ -209,6 +362,10 @@ impl<'a> SqlDeadlineGuard<'a> {
 
     fn timed_out_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.timed_out)
+    }
+
+    fn mem_limit_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.mem_limit_hit)
     }
 }
 
@@ -299,12 +456,13 @@ impl DbPool {
             dbs.insert("default".into(), mounted);
         }
         Ok(Self {
-            scratch,
             dbs,
             timeout,
             savepoint_depth: 0,
             dirty_dbs: BTreeSet::new(),
+            pre_tx_fk_violations: BTreeMap::new(),
             poisoned: false,
+            scratch,
         })
     }
 
@@ -326,6 +484,14 @@ impl DbPool {
         self.ensure_healthy()?;
         if self.savepoint_depth == 0 {
             self.dirty_dbs.clear();
+            self.pre_tx_fk_violations.clear();
+            let check_deadline = Instant::now() + self.timeout;
+            for (res_name, mounted) in &self.dbs {
+                if !mounted.preexisting_fk_clean {
+                    let baseline = collect_fk_violations(&mounted.conn, check_deadline)?;
+                    self.pre_tx_fk_violations.insert(res_name.clone(), baseline);
+                }
+            }
         }
         let begin_sql = format!("SAVEPOINT {name}");
         let rollback_sql = format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}");
@@ -365,10 +531,12 @@ impl DbPool {
         let depth = self.savepoint_depth;
         let deadline = Instant::now() + self.timeout;
 
-        // O(1) per-connection check for unresolved deferred foreign-key violations added by THIS
-        // transaction (never triggers false positives on pre-existing orphan rows in seeded DBs).
+        // Validate deferred foreign-key constraints across all DBs before releasing ANY
+        // outermost savepoint. Combine O(1) SQLITE_DBSTATUS_DEFERRED_FKS with exact bounded
+        // `PRAGMA foreign_key_check` on every dirty DB so even transactions that repair one
+        // pre-existing orphan while introducing a new violation are caught reliably.
         if depth == 1 {
-            for mounted in self.dbs.values() {
+            for (res_name, mounted) in &self.dbs {
                 let count = match deferred_fk_count(&mounted.conn) {
                     Ok(c) => c,
                     Err(err) => {
@@ -383,6 +551,35 @@ impl DbPool {
                         self.poisoned = true;
                     }
                     return Err(error("door-db-operation-failed"));
+                }
+                if self.dirty_dbs.contains(res_name) {
+                    let fk_violation = if mounted.preexisting_fk_clean {
+                        has_any_fk_violation(&mounted.conn, deadline)
+                    } else {
+                        collect_fk_violations(&mounted.conn, deadline).map(|current| {
+                            let baseline = self.pre_tx_fk_violations.get(res_name);
+                            current.iter().any(|(key, &cur_count)| {
+                                let base_count =
+                                    baseline.and_then(|b| b.get(key)).copied().unwrap_or(0);
+                                cur_count > base_count
+                            })
+                        })
+                    };
+                    match fk_violation {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            if self.savepoint_rollback(name).is_err() {
+                                self.poisoned = true;
+                            }
+                            return Err(error("door-db-operation-failed"));
+                        }
+                        Err(err) => {
+                            if self.savepoint_rollback(name).is_err() {
+                                self.poisoned = true;
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
             }
         }
@@ -866,12 +1063,15 @@ fn open_isolated_db(
     if fk_enabled != 1 || trusted_schema != 0 || !conn.is_autocommit() {
         return Err(error("door-db-operation-failed"));
     }
+    let fk_check_deadline = Instant::now() + timeout;
+    let preexisting_fk_clean = !has_any_fk_violation(&conn, fk_check_deadline)?;
 
     Ok(MountedDb {
         conn,
         path: dest,
         grants: res.grants,
         active_deadline,
+        preexisting_fk_clean,
     })
 }
 
@@ -1275,6 +1475,14 @@ pub(super) fn execute_sql(
         (None, false)
     };
 
+    // Read page_size BEFORE installing the authorizer (which blocks PRAGMA).
+    let page_size: usize = db
+        .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(4096);
+
     let denied_admin = Arc::new(AtomicBool::new(false));
     let denied_grant = Arc::new(AtomicBool::new(false));
     {
@@ -1364,12 +1572,18 @@ pub(super) fn execute_sql(
     let _active_dl_guard = active_deadline
         .as_ref()
         .map(|slot| ActiveDeadlineGuard::set(slot, deadline));
-    let deadline_guard = SqlDeadlineGuard::start(db, deadline)?;
+    let mem_budget = Arc::new(AtomicUsize::new(MAX_SQL_WORKING_BYTES));
+    let deadline_guard = SqlDeadlineGuard::start_with_mem_budget(
+        db,
+        deadline,
+        Some((Arc::clone(&mem_budget), page_size)),
+    )?;
     let timed_out = deadline_guard.timed_out_flag();
+    let mem_limit_hit = deadline_guard.mem_limit_flag();
     let returning_limit_hit = Arc::new(AtomicBool::new(false));
 
     let map_sql_err = |err: rusqlite::Error| {
-        if returning_limit_hit.load(Ordering::Acquire) {
+        if returning_limit_hit.load(Ordering::Acquire) || mem_limit_hit.load(Ordering::Acquire) {
             error("door-result-limit")
         } else if timed_out.load(Ordering::Acquire)
             || Instant::now() >= deadline
@@ -1425,6 +1639,9 @@ pub(super) fn execute_sql(
     // A write-only grant must not return columns/rows (e.g. INSERT/UPDATE/DELETE ... RETURNING).
     if returns_rows && !grants.read {
         return Err(error("door-sql-grant-denied"));
+    }
+    if is_write && returns_rows {
+        mem_budget.store(MAX_RETURNING_WORKING_BYTES, Ordering::Release);
     }
 
     let count = stmt.parameter_count();
@@ -2034,5 +2251,111 @@ mod tests {
             vec![json!({"id": 1, "name": "real"})],
             "sqlitefoo must be snapshotted from main schema, not excluded by LIKE wildcard or shadowed by TEMP"
         );
+    }
+
+    #[test]
+    fn without_rowid_returning_materialization_aborts_under_working_memory_cap() {
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            "mem".into(),
+            DatabaseResource {
+                seed: "CREATE TABLE items (id INTEGER PRIMARY KEY, payload BLOB) WITHOUT ROWID;"
+                    .into(),
+                source_path: None,
+                grants: DbGrants {
+                    read: true,
+                    write: true,
+                },
+            },
+        );
+        let pool = DbPool::open(&resources, "", None, None, Duration::from_secs(5)).unwrap();
+        let mounted = &pool.dbs["mem"];
+        // Seed 150 rows with 50 KiB payloads (~7.5 MiB total > 4 MiB RETURNING budget).
+        mounted.conn.execute_batch("BEGIN").unwrap();
+        for i in 0..150i64 {
+            mounted
+                .conn
+                .execute(
+                    "INSERT INTO items (id, payload) VALUES (?1, zeroblob(50000))",
+                    [i],
+                )
+                .unwrap();
+        }
+        mounted.conn.execute_batch("COMMIT").unwrap();
+
+        let err = execute_sql(
+            &mounted.conn,
+            "UPDATE items SET payload = zeroblob(50000) RETURNING id, payload",
+            &json!([]),
+            SqlExecOptions {
+                grants: DbGrants {
+                    read: true,
+                    write: true,
+                },
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+                active_deadline: Some(Arc::clone(&mounted.active_deadline)),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "door-result-limit");
+    }
+
+    #[test]
+    fn deferred_fk_repair_plus_new_orphan_cancellation_is_caught_and_rolled_back() {
+        // Seed a DB with ONE pre-existing orphan row (child id=1 -> missing parent 999).
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            "app".into(),
+            DatabaseResource {
+                seed: "PRAGMA foreign_keys = OFF;
+                       CREATE TABLE parents (id INTEGER PRIMARY KEY);
+                       INSERT INTO parents VALUES (1);
+                       CREATE TABLE children (
+                         id INTEGER PRIMARY KEY,
+                         parent_id INTEGER NOT NULL REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+                       );
+                       INSERT INTO children VALUES (1, 999);
+                       PRAGMA foreign_keys = ON;"
+                    .into(),
+                source_path: None,
+                grants: DbGrants {
+                    read: true,
+                    write: true,
+                },
+            },
+        );
+        let mut pool = DbPool::open(&resources, "", None, None, Duration::from_secs(5)).unwrap();
+        assert!(!pool.dbs["app"].preexisting_fk_clean);
+
+        // Transaction deletes the pre-existing orphan (id=1) AND inserts a NEW orphan (id=2 -> 888).
+        // SQLite's deferred FK counter alone can cancel these out, so bounded foreign_key_check
+        // multiset comparison MUST catch the newly introduced violation and roll back!
+        pool.savepoint_begin("tx_cancel").unwrap();
+        pool.dbs["app"]
+            .conn
+            .execute("DELETE FROM children WHERE id = 1", [])
+            .unwrap();
+        pool.dbs["app"]
+            .conn
+            .execute("INSERT INTO children VALUES (2, 888)", [])
+            .unwrap();
+        pool.mark_dirty("app");
+        let err = pool.savepoint_release("tx_cancel").unwrap_err();
+        assert_eq!(err.to_string(), "door-db-operation-failed");
+
+        // Confirm rollback restored the pre-tx state (id=1 present, id=2 absent).
+        let ids: Vec<i64> = {
+            let mut stmt = pool.dbs["app"]
+                .conn
+                .prepare("SELECT id FROM children ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(ids, vec![1]);
     }
 }

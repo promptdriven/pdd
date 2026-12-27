@@ -1,6 +1,7 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
-import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import * as nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
@@ -15,6 +16,18 @@ const MAX_ERROR_DETAILS_BYTES = 32 * 1024;
 const MAX_HASHED_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_JSON_DEPTH = 64;
 const MAX_DECLARED_ERRORS = 256;
+const MAX_SUBSTITUTIONS = 256;
+
+const RFC3339_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|[+-]00:00)$/;
+const IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+const RESERVED_IDENTIFIERS = new Set(['constructor', 'prototype', '__proto__']);
+const SUPPORTED_MODULE_FORMATS = new Set([
+  'module',
+  'commonjs',
+  'json',
+  'module-typescript',
+  'commonjs-typescript',
+]);
 
 const POSIX_ERRNO_CODES = new Set([
   'E2BIG', 'EACCES', 'EADDRINUSE', 'EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EAGAIN',
@@ -44,6 +57,10 @@ function shape(value, ...keys) {
 
 function isValidErrorCode(code) {
   return typeof code === 'string' && /^[\w.-]{1,128}$/.test(code);
+}
+
+function isValidIdentifier(name) {
+  return typeof name === 'string' && IDENTIFIER_RE.test(name) && !RESERVED_IDENTIFIERS.has(name);
 }
 
 function isSafeErrorObject(err) {
@@ -227,10 +244,29 @@ function sanitizeApplicationError(error, declaredErrors) {
   return errPayload;
 }
 
+function parseStrictUtcRfc3339(isoString, RealDate) {
+  if (typeof isoString !== 'string') return NaN;
+  const match = RFC3339_UTC_RE.exec(isoString);
+  if (!match) return NaN;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  // Reject out-of-range fields and leap seconds (:60), matching Rust parse_fixed_time.
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return NaN;
+  const daysInMonth = new RealDate(RealDate.UTC(year, month, 0)).getUTCDate();
+  if (day < 1 || day > daysInMonth) return NaN;
+  const millis = match[7] ? Number(match[7].slice(0, 3).padEnd(3, '0')) : 0;
+  const ms = RealDate.UTC(year, month - 1, day, hour, minute, second, millis);
+  return Number.isFinite(ms) ? ms : NaN;
+}
+
 function installFixedClock(isoString) {
-  const fixedMs = Date.parse(isoString);
-  requireFrame(Number.isFinite(fixedMs));
   const RealDate = globalThis.Date;
+  const fixedMs = parseStrictUtcRfc3339(isoString, RealDate);
+  requireFrame(Number.isFinite(fixedMs));
   const fixedNow = () => fixedMs;
   const FixedDate = new Proxy(RealDate, {
     apply() {
@@ -358,6 +394,34 @@ function validateDeclaredErrors(setup) {
   return declared;
 }
 
+function validateSubstitutions(setup) {
+  const subs = new Map();
+  if (setup.substitutions === undefined) return subs;
+  requireFrame(setup.substitutions && typeof setup.substitutions === 'object' && !Array.isArray(setup.substitutions));
+  const entries = Object.entries(setup.substitutions);
+  requireFrame(entries.length <= MAX_SUBSTITUTIONS);
+  for (const [specifier, sub] of entries) {
+    requireFrame(typeof specifier === 'string' && specifier.length > 0 && specifier.length <= 512 && !specifier.includes('\0'));
+    requireFrame(sub && typeof sub === 'object' && !Array.isArray(sub));
+    const allowedKeys = new Set(['kind', 'prompt', 'resource']);
+    for (const k of Object.keys(sub)) {
+      requireFrame(allowedKeys.has(k));
+    }
+    if (sub.kind === 'prompt') {
+      requireFrame(typeof sub.prompt === 'string' && sub.prompt.length > 0 && sub.prompt.length <= 512 && !sub.prompt.includes('\0'));
+      requireFrame(sub.resource === undefined || sub.resource === null);
+      subs.set(specifier, { kind: 'prompt', prompt: sub.prompt });
+    } else if (sub.kind === 'database') {
+      requireFrame(isValidIdentifier(sub.resource));
+      requireFrame(sub.prompt === undefined || sub.prompt === null);
+      subs.set(specifier, { kind: 'database', resource: sub.resource });
+    } else {
+      throw new ProtocolError('door-invalid-frame');
+    }
+  }
+  return subs;
+}
+
 function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonicalModulePath, explicitBaseDir) {
   if (setup.file !== undefined) {
     requireFrame(typeof setup.file === 'string' && setup.file.length > 0 && !setup.file.includes('\0'));
@@ -456,8 +520,9 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
       verifiedCanonical.add(realTarget);
       pinnedSources.set(pathToFileURL(realTarget).href, bytes);
     }
-    // Fail closed if file_hashes was provided but did not verify the exact canonical module being imported.
-    if (canonicalModulePath && hashEntries.length > 0 && !verifiedCanonical.has(canonicalModulePath)) {
+    // Fail closed if file_hashes was supplied (even empty `{}`) without verifying the exact
+    // canonical entry module being imported.
+    if (canonicalModulePath && !verifiedCanonical.has(canonicalModulePath)) {
       return { ok: false, pinnedSources: null };
     }
   }
@@ -466,38 +531,100 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
 }
 
 function formatForPinnedUrl(cleanUrl, hintedFormat) {
-  if (hintedFormat === 'module' || hintedFormat === 'commonjs' || hintedFormat === 'json') {
+  if (SUPPORTED_MODULE_FORMATS.has(hintedFormat)) {
     return hintedFormat;
   }
+  if (cleanUrl.endsWith('.cts')) return 'commonjs-typescript';
+  if (cleanUrl.endsWith('.ts') || cleanUrl.endsWith('.mts')) return 'module-typescript';
   if (cleanUrl.endsWith('.cjs')) return 'commonjs';
   if (cleanUrl.endsWith('.json')) return 'json';
   return 'module';
 }
 
-function installPinnedModuleHook(pinnedSources) {
-  if (!pinnedSources || pinnedSources.size === 0 || typeof nodeModule.registerHooks !== 'function') {
-    return null;
+function buildSubstitutionModuleSource(sub, bridgeKeyName) {
+  const keyExpr = JSON.stringify(bridgeKeyName);
+  if (sub.kind === 'prompt') {
+    const promptExpr = JSON.stringify(sub.prompt);
+    return [
+      `const getPorts = () => globalThis[Symbol.for(${keyExpr})]();`,
+      `const promptName = ${promptExpr};`,
+      `export function invoke(op, input) { return getPorts().invoke(promptName, op, input); }`,
+      `const target = new Proxy({}, {`,
+      `  get(_t, prop) {`,
+      `    if (prop === 'then' || typeof prop !== 'string') return undefined;`,
+      `    if (prop === 'invoke') return invoke;`,
+      `    return input => getPorts().invoke(promptName, prop, input);`,
+      `  },`,
+      `});`,
+      `export default target;`,
+    ].join('\n') + '\n';
   }
-  return nodeModule.registerHooks({
-    load(url, context, nextLoad) {
-      let lookupUrl = url.split(/[?#]/)[0];
-      if (!pinnedSources.has(lookupUrl) && lookupUrl.startsWith('file://')) {
-        try {
-          lookupUrl = pathToFileURL(realpathSync(fileURLToPath(lookupUrl))).href;
-        } catch {
-          // fall through to nextLoad
-        }
-      }
-      if (pinnedSources.has(lookupUrl)) {
+  const resourceExpr = JSON.stringify(sub.resource);
+  return [
+    `const getPorts = () => globalThis[Symbol.for(${keyExpr})]();`,
+    `export const resource = ${resourceExpr};`,
+    `export function execute(statement, params = []) {`,
+    `  return getPorts().call('sql.execute', { resource, statement, params });`,
+    `}`,
+    `export function localQuery(sql, params = []) {`,
+    `  return getPorts().call('sql.local_query', { resource, sql, params });`,
+    `}`,
+    `export const query = localQuery;`,
+    `export default { resource, execute, localQuery, query };`,
+  ].join('\n') + '\n';
+}
+
+function installModuleHooks(pinnedSources, substitutions, bridgeKeyName) {
+  const needsHooks = (pinnedSources && pinnedSources.size > 0) || (substitutions && substitutions.size > 0);
+  if (!needsHooks) return { ok: true, hook: null };
+  if (typeof nodeModule.registerHooks !== 'function') {
+    return { ok: false, hook: null };
+  }
+  const subPrefix = 'pdd-sub:///';
+  const hook = nodeModule.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (substitutions && substitutions.has(specifier)) {
         return {
-          format: formatForPinnedUrl(lookupUrl, context.format),
-          source: pinnedSources.get(lookupUrl),
+          url: subPrefix + encodeURIComponent(specifier),
+          format: 'module',
           shortCircuit: true,
         };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url.startsWith(subPrefix)) {
+        const specifier = decodeURIComponent(url.slice(subPrefix.length));
+        const sub = substitutions?.get(specifier);
+        if (sub) {
+          return {
+            format: 'module',
+            source: buildSubstitutionModuleSource(sub, bridgeKeyName),
+            shortCircuit: true,
+          };
+        }
+      }
+      if (pinnedSources && pinnedSources.size > 0) {
+        let lookupUrl = url.split(/[?#]/)[0];
+        if (!pinnedSources.has(lookupUrl) && lookupUrl.startsWith('file://')) {
+          try {
+            lookupUrl = pathToFileURL(realpathSync(fileURLToPath(lookupUrl))).href;
+          } catch {
+            // fall through to nextLoad
+          }
+        }
+        if (pinnedSources.has(lookupUrl)) {
+          return {
+            format: formatForPinnedUrl(lookupUrl, context.format),
+            source: pinnedSources.get(lookupUrl),
+            shortCircuit: true,
+          };
+        }
       }
       return nextLoad(url, context);
     },
   });
+  return { ok: true, hook };
 }
 
 function parseFrameJson(line) {
@@ -510,21 +637,74 @@ function parseFrameJson(line) {
   return parsed;
 }
 
+function decodeUtf8Strict(decoder, buf) {
+  try {
+    return decoder.decode(buf);
+  } catch {
+    throw new ProtocolError('door-invalid-frame');
+  }
+}
+
+// Byte-buffered NDJSON reader: scans raw 0x0A newlines before UTF-8 decoding so multibyte
+// sequences split across arbitrary pipe chunk boundaries never corrupt into U+FFFD.
 async function* frames(input) {
-  let buffer = '';
-  for await (const chunk of input) {
-    buffer += chunk.toString('utf8');
-    requireFrame(Buffer.byteLength(buffer) <= limit || buffer.includes('\n'));
-    for (let cut = buffer.indexOf('\n'); cut >= 0; cut = buffer.indexOf('\n')) {
-      const line = buffer.slice(0, cut).replace(/\r$/, '');
-      buffer = buffer.slice(cut + 1);
-      requireFrame(Buffer.byteLength(line) <= limit);
-      if (line) yield parseFrameJson(line);
+  const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+  let pending = [];
+  let pendingBytes = 0;
+
+  function takeLine(tailSlice) {
+    const total = pendingBytes + tailSlice.length;
+    let combined;
+    if (pending.length === 0) {
+      combined = tailSlice;
+    } else if (tailSlice.length === 0 && pending.length === 1) {
+      combined = pending[0];
+    } else {
+      pending.push(tailSlice);
+      combined = Buffer.concat(pending, total);
+    }
+    pending = [];
+    pendingBytes = 0;
+    if (combined.length > 0 && combined[combined.length - 1] === 0x0d) {
+      combined = combined.subarray(0, combined.length - 1);
+    }
+    requireFrame(combined.length <= limit);
+    return combined;
+  }
+
+  for await (const rawChunk of input) {
+    const chunk = Buffer.isBuffer(rawChunk)
+      ? rawChunk
+      : rawChunk instanceof Uint8Array
+        ? Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength)
+        : Buffer.from(String(rawChunk), 'utf8');
+    let offset = 0;
+    while (offset < chunk.length) {
+      const nl = chunk.indexOf(0x0a, offset);
+      if (nl === -1) {
+        const rest = chunk.subarray(offset);
+        // Allow 1 extra byte for a trailing CR that may sit right before the next chunk's LF.
+        requireFrame(pendingBytes + rest.length <= limit + 1);
+        pending.push(rest);
+        pendingBytes += rest.length;
+        break;
+      }
+      const lineSlice = chunk.subarray(offset, nl);
+      requireFrame(pendingBytes + lineSlice.length <= limit + 1);
+      const lineBuf = takeLine(lineSlice);
+      offset = nl + 1;
+      if (lineBuf.length > 0) {
+        yield parseFrameJson(decodeUtf8Strict(utf8Decoder, lineBuf));
+      }
     }
   }
-  requireFrame(Buffer.byteLength(buffer) <= limit);
-  const tail = buffer.replace(/\r$/, '');
-  if (tail) yield parseFrameJson(tail);
+
+  if (pendingBytes > 0) {
+    const tailBuf = takeLine(Buffer.alloc(0));
+    if (tailBuf.length > 0) {
+      yield parseFrameJson(decodeUtf8Strict(utf8Decoder, tailBuf));
+    }
+  }
 }
 
 export async function serveDoor(moduleOrLoader, input, write, options = {}) {
@@ -534,13 +714,26 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   let seenCall = false;
   let activeSetup = null;
   let declaredErrors = new Set();
-  let pinnedHook = null;
+  let moduleHook = null;
   let loadedModule = typeof moduleOrLoader === 'function' ? null : moduleOrLoader;
   const rawModulePath = options.rawModulePath ?? null;
   const canonicalModulePath = options.canonicalModulePath ?? null;
   const explicitBaseDir = options.baseDir ?? null;
   const defaultBaseDir = explicitBaseDir
     ?? (rawModulePath ? dirname(rawModulePath) : process.cwd());
+  const portsStore = new AsyncLocalStorage();
+  const bridgeKeyName = `pdd.door.v2.bridge.${randomBytes(16).toString('hex')}`;
+  const bridgeSym = Symbol.for(bridgeKeyName);
+  Object.defineProperty(globalThis, bridgeSym, {
+    value: () => {
+      const p = portsStore.getStore();
+      requireFrame(Boolean(p));
+      return p;
+    },
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  });
 
   async function ensureModule() {
     if (!loadedModule) {
@@ -550,7 +743,9 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   }
 
   async function send(frame) {
-    const serialized = boundedJsonStringify(frame, limit - 1);
+    const serialized = boundedJsonStringify(frame, limit - 1, {
+      allowUndefinedObjectProp: true,
+    });
     requireFrame(serialized !== null);
     await write(serialized + '\n');
   }
@@ -562,6 +757,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
         const setup = frame.setup;
         requireFrame(setup && typeof setup === 'object' && !Array.isArray(setup));
         declaredErrors = validateDeclaredErrors(setup);
+        const substitutions = validateSubstitutions(setup);
         seenSetup = true;
         const verified = verifySetupPathsAndHashes(
           setup,
@@ -579,7 +775,12 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
           installFixedClock(setup.fixed_time);
         }
         activeSetup = setup;
-        pinnedHook = installPinnedModuleHook(verified.pinnedSources);
+        const hookRes = installModuleHooks(verified.pinnedSources, substitutions, bridgeKeyName);
+        if (!hookRes.ok) {
+          await send({ v: version, error: { code: 'door-hash-mismatch' } });
+          return;
+        }
+        moduleHook = hookRes.hook;
         await ensureModule();
         await send({ v: version, setup_ok: true });
         continue;
@@ -627,10 +828,12 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
       let reply;
       try {
         const handler = Object.hasOwn(module, call.op) ? module[call.op] : module.execute;
-        const result = typeof module.dispatch === 'function'
-          ? await module.dispatch(call.prompt, call.op, call.input, ports)
-          : await handler(call.input, ports);
-        reply = { result };
+        const result = await portsStore.run(ports, () => (
+          typeof module.dispatch === 'function'
+            ? module.dispatch(call.prompt, call.op, call.input, ports)
+            : handler(call.input, ports)
+        ));
+        reply = { result: result === undefined ? null : result };
       } catch (error) {
         if (error instanceof ProtocolError) throw error;
         reply = { error: sanitizeApplicationError(error, declaredErrors) };
@@ -642,8 +845,9 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
       await send({ id, ...reply });
     }
   } finally {
-    if (pinnedHook && typeof pinnedHook.deregister === 'function') {
-      pinnedHook.deregister();
+    delete globalThis[bridgeSym];
+    if (moduleHook && typeof moduleHook.deregister === 'function') {
+      moduleHook.deregister();
     }
   }
 }

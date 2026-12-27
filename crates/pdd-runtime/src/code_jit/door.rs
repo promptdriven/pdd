@@ -17,6 +17,8 @@ use std::{
 };
 
 const MAX_SESSION_STATE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TURN_RECORDING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CASE_RECORDING_BYTES: usize = 16 * 1024 * 1024;
 
 pub type Target = (String, String);
 
@@ -51,7 +53,7 @@ pub struct DoorSetup {
     pub imports: BTreeMap<String, String>,
     #[serde(default)]
     pub substitutions: BTreeMap<String, Substitution>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub file_hashes: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_time: Option<String>,
@@ -372,8 +374,13 @@ impl DoorPool {
         self.dbs.ensure_healthy()?;
         self.has_executed = true;
         let record_enabled = self.record_enabled();
+        let mut recording_bytes = 0usize;
         let before_tables = if record_enabled {
-            Some(self.dbs.snapshot_tables()?)
+            let bt = self.dbs.snapshot_tables()?;
+            let bt_bytes = estimate_snapshots_bytes(&bt, MAX_TURN_RECORDING_BYTES)
+                .ok_or_else(|| error("door-result-limit"))?;
+            recording_bytes = recording_bytes.saturating_add(bt_bytes);
+            Some(bt)
         } else {
             None
         };
@@ -398,13 +405,20 @@ impl DoorPool {
                 failed: None,
                 report: Check::default(),
                 recording,
+                recording_bytes,
                 nested_counter: 0,
             };
             let result = turn.invoke(call);
-            (result, turn.failed, turn.report, turn.recording)
+            (
+                result,
+                turn.failed,
+                turn.report,
+                turn.recording,
+                turn.recording_bytes,
+            )
         };
 
-        let (result, failed, mut report, mut recording) = outcome;
+        let (result, failed, mut report, mut recording, mut recording_bytes) = outcome;
         let value = match result {
             Ok(Ok(val)) => val,
             Ok(Err(door_err)) => {
@@ -422,13 +436,21 @@ impl DoorPool {
         }
 
         if let Some(rec) = recording.as_mut() {
-            rec.after_tables = match self.dbs.snapshot_tables() {
+            let after_tables = match self.dbs.snapshot_tables() {
                 Ok(tables) => tables,
                 Err(err) => {
                     let _ = self.dbs.savepoint_rollback("pdd_turn");
                     return Err(err);
                 }
             };
+            let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(recording_bytes);
+            let Some(after_bytes) = estimate_snapshots_bytes(&after_tables, rem) else {
+                let _ = self.dbs.savepoint_rollback("pdd_turn");
+                return Err(error("door-result-limit"));
+            };
+            recording_bytes = recording_bytes.saturating_add(after_bytes);
+            let _ = recording_bytes;
+            rec.after_tables = after_tables;
         }
         report.result = value;
         report.recording = recording;
@@ -464,9 +486,21 @@ impl DoorPool {
         let initial_state = self.state.clone();
         self.dbs.savepoint_begin("pdd_case")?;
         let mut reports = Vec::with_capacity(steps.len());
+        let mut case_recording_bytes = 0usize;
         for step in steps {
             match self.run(step, false) {
-                Ok(check) => reports.push(check),
+                Ok(check) => {
+                    if let Some(rec) = &check.recording {
+                        let rem = MAX_CASE_RECORDING_BYTES.saturating_sub(case_recording_bytes);
+                        let Some(step_bytes) = estimate_recording_bytes(rec, rem) else {
+                            let _ = self.dbs.savepoint_rollback("pdd_case");
+                            self.state = initial_state;
+                            return Err(error("door-result-limit"));
+                        };
+                        case_recording_bytes = case_recording_bytes.saturating_add(step_bytes);
+                    }
+                    reports.push(check);
+                }
                 Err(err) => {
                     let _ = self.dbs.savepoint_rollback("pdd_case");
                     self.state = initial_state;
@@ -508,10 +542,19 @@ struct Turn<'a> {
     frames: usize,
     report: Check,
     recording: Option<ExecutionRecording>,
+    recording_bytes: usize,
     nested_counter: u64,
 }
 
 impl Turn<'_> {
+    fn charge_recording(&mut self, bytes: usize) -> io::Result<()> {
+        let next = self.recording_bytes.saturating_add(bytes);
+        if next > MAX_TURN_RECORDING_BYTES {
+            return Err(error("door-result-limit"));
+        }
+        self.recording_bytes = next;
+        Ok(())
+    }
     fn ensure_setup(&self, door_name: &str, wire: &mut Wire) -> io::Result<()> {
         if wire.is_setup_done() {
             return Ok(());
@@ -629,14 +672,27 @@ impl Turn<'_> {
                 match self.invoke(nested) {
                     Ok(Ok(result)) => {
                         self.dbs.savepoint_release(&sp)?;
-                        if let Some(rec) = self.recording.as_mut() {
-                            rec.calls.push(RecordedCall {
-                                prompt: nested_prompt,
-                                op: nested_op,
-                                input: nested_input,
-                                output: Some(result.clone()),
-                                error: None,
-                            });
+                        if self.recording.is_some() {
+                            let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
+                            let cost = estimate_recorded_call_bytes(
+                                &nested_prompt,
+                                &nested_op,
+                                &nested_input,
+                                Some(&result),
+                                None,
+                                rem,
+                            )
+                            .ok_or_else(|| error("door-result-limit"))?;
+                            self.charge_recording(cost)?;
+                            if let Some(rec) = self.recording.as_mut() {
+                                rec.calls.push(RecordedCall {
+                                    prompt: nested_prompt,
+                                    op: nested_op,
+                                    input: nested_input,
+                                    output: Some(result.clone()),
+                                    error: None,
+                                });
+                            }
                         }
                         deadline = Instant::now() + wire.timeout();
                         wire.send_until(json!({"id": id, "invoke_result": result}), deadline)?;
@@ -644,14 +700,27 @@ impl Turn<'_> {
                     Ok(Err(door_err)) => {
                         self.dbs.savepoint_rollback(&sp)?;
                         *self.state = saved_state;
-                        if let Some(rec) = self.recording.as_mut() {
-                            rec.calls.push(RecordedCall {
-                                prompt: nested_prompt,
-                                op: nested_op,
-                                input: nested_input,
-                                output: None,
-                                error: Some(door_err.clone()),
-                            });
+                        if self.recording.is_some() {
+                            let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
+                            let cost = estimate_recorded_call_bytes(
+                                &nested_prompt,
+                                &nested_op,
+                                &nested_input,
+                                None,
+                                Some(&door_err),
+                                rem,
+                            )
+                            .ok_or_else(|| error("door-result-limit"))?;
+                            self.charge_recording(cost)?;
+                            if let Some(rec) = self.recording.as_mut() {
+                                rec.calls.push(RecordedCall {
+                                    prompt: nested_prompt,
+                                    op: nested_op,
+                                    input: nested_input,
+                                    output: None,
+                                    error: Some(door_err.clone()),
+                                });
+                            }
                         }
                         deadline = Instant::now() + wire.timeout();
                         if door_err.declared {
@@ -847,17 +916,31 @@ impl Turn<'_> {
                 if exec.did_write {
                     self.dbs.mark_dirty(resource);
                 }
-                if let Some(rec) = self.recording.as_mut() {
-                    rec.db_calls.push(RecordedDbCall {
-                        resource: resource.to_owned(),
-                        action: "sql.execute".into(),
-                        statement: Some(name.to_owned()),
-                        sql,
-                        params: params.clone(),
-                        row_count: exec.rows.len(),
-                        rows: exec.rows,
-                        affected_rows: exec.affected_rows,
-                    });
+                if self.recording.is_some() {
+                    let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
+                    let cost = estimate_recorded_db_call_bytes(
+                        resource,
+                        "sql.execute",
+                        Some(name),
+                        &sql,
+                        params,
+                        &exec.rows,
+                        rem,
+                    )
+                    .ok_or_else(|| error("door-result-limit"))?;
+                    self.charge_recording(cost)?;
+                    if let Some(rec) = self.recording.as_mut() {
+                        rec.db_calls.push(RecordedDbCall {
+                            resource: resource.to_owned(),
+                            action: "sql.execute".into(),
+                            statement: Some(name.to_owned()),
+                            sql,
+                            params: params.clone(),
+                            row_count: exec.rows.len(),
+                            rows: exec.rows,
+                            affected_rows: exec.affected_rows,
+                        });
+                    }
                 }
                 exec.wire_value
             }
@@ -890,17 +973,31 @@ impl Turn<'_> {
                 if exec.did_write {
                     self.dbs.mark_dirty(resource);
                 }
-                if let Some(rec) = self.recording.as_mut() {
-                    rec.db_calls.push(RecordedDbCall {
-                        resource: resource.to_owned(),
-                        action: "sql.local_query".into(),
-                        statement: None,
-                        sql: sql.to_owned(),
-                        params: params.clone(),
-                        row_count: exec.rows.len(),
-                        rows: exec.rows,
-                        affected_rows: exec.affected_rows,
-                    });
+                if self.recording.is_some() {
+                    let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
+                    let cost = estimate_recorded_db_call_bytes(
+                        resource,
+                        "sql.local_query",
+                        None,
+                        sql,
+                        params,
+                        &exec.rows,
+                        rem,
+                    )
+                    .ok_or_else(|| error("door-result-limit"))?;
+                    self.charge_recording(cost)?;
+                    if let Some(rec) = self.recording.as_mut() {
+                        rec.db_calls.push(RecordedDbCall {
+                            resource: resource.to_owned(),
+                            action: "sql.local_query".into(),
+                            statement: None,
+                            sql: sql.to_owned(),
+                            params: params.clone(),
+                            row_count: exec.rows.len(),
+                            rows: exec.rows,
+                            affected_rows: exec.affected_rows,
+                        });
+                    }
                 }
                 exec.wire_value
             }
@@ -909,6 +1006,168 @@ impl Turn<'_> {
         self.report.actions.push(op.into());
         Ok(result)
     }
+}
+
+fn bounded_json_bytes(val: &Value, max_remaining: usize) -> Option<usize> {
+    fn walk(val: &Value, rem: &mut usize) -> Option<()> {
+        let charge = |n: usize, rem: &mut usize| -> Option<()> {
+            if n > *rem {
+                None
+            } else {
+                *rem -= n;
+                Some(())
+            }
+        };
+        match val {
+            Value::Null => charge(4, rem),
+            Value::Bool(b) => charge(if *b { 4 } else { 5 }, rem),
+            Value::Number(_) => charge(24, rem),
+            Value::String(s) => charge(s.len().saturating_add(2), rem),
+            Value::Array(items) => {
+                charge(2, rem)?;
+                for item in items {
+                    charge(1, rem)?;
+                    walk(item, rem)?;
+                }
+                Some(())
+            }
+            Value::Object(map) => {
+                charge(2, rem)?;
+                for (k, v) in map {
+                    charge(k.len().saturating_add(4), rem)?;
+                    walk(v, rem)?;
+                }
+                Some(())
+            }
+        }
+    }
+    let mut rem = max_remaining;
+    walk(val, &mut rem)?;
+    Some(max_remaining - rem)
+}
+
+fn estimate_snapshots_bytes(snaps: &TableSnapshots, max_remaining: usize) -> Option<usize> {
+    let mut used = 2usize;
+    if used > max_remaining {
+        return None;
+    }
+    for (res, tables) in snaps {
+        used = used.checked_add(res.len().saturating_add(6))?;
+        if used > max_remaining {
+            return None;
+        }
+        for (table, rows) in tables {
+            used = used.checked_add(table.len().saturating_add(6))?;
+            if used > max_remaining {
+                return None;
+            }
+            for row in rows {
+                let row_bytes = bounded_json_bytes(row, max_remaining.saturating_sub(used))?;
+                used = used.checked_add(row_bytes.saturating_add(1))?;
+                if used > max_remaining {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(used)
+}
+
+fn estimate_recorded_call_bytes(
+    prompt: &str,
+    op: &str,
+    input: &Value,
+    output: Option<&Value>,
+    err: Option<&DoorError>,
+    max_remaining: usize,
+) -> Option<usize> {
+    let mut used = prompt.len().saturating_add(op.len()).saturating_add(64);
+    if used > max_remaining {
+        return None;
+    }
+    used = used.checked_add(bounded_json_bytes(input, max_remaining - used)?)?;
+    if let Some(out) = output {
+        used = used.checked_add(bounded_json_bytes(out, max_remaining.saturating_sub(used))?)?;
+    }
+    if let Some(e) = err {
+        let meta = e
+            .code
+            .len()
+            .saturating_add(e.message.as_ref().map_or(0, String::len))
+            .saturating_add(32);
+        used = used.checked_add(meta)?;
+        if used > max_remaining {
+            return None;
+        }
+        if let Some(details) = &e.details {
+            used = used.checked_add(bounded_json_bytes(
+                details,
+                max_remaining.saturating_sub(used),
+            )?)?;
+        }
+    }
+    (used <= max_remaining).then_some(used)
+}
+
+fn estimate_recorded_db_call_bytes(
+    resource: &str,
+    action: &str,
+    statement: Option<&str>,
+    sql: &str,
+    params: &Value,
+    rows: &[Value],
+    max_remaining: usize,
+) -> Option<usize> {
+    let mut used = resource
+        .len()
+        .saturating_add(action.len())
+        .saturating_add(statement.map_or(0, str::len))
+        .saturating_add(sql.len())
+        .saturating_add(96);
+    if used > max_remaining {
+        return None;
+    }
+    used = used.checked_add(bounded_json_bytes(params, max_remaining - used)?)?;
+    for row in rows {
+        let rb = bounded_json_bytes(row, max_remaining.saturating_sub(used))?;
+        used = used.checked_add(rb.saturating_add(1))?;
+        if used > max_remaining {
+            return None;
+        }
+    }
+    (used <= max_remaining).then_some(used)
+}
+
+fn estimate_recording_bytes(rec: &ExecutionRecording, max_remaining: usize) -> Option<usize> {
+    let mut used = estimate_snapshots_bytes(&rec.before_tables, max_remaining)?;
+    used = used.checked_add(estimate_snapshots_bytes(
+        &rec.after_tables,
+        max_remaining.saturating_sub(used),
+    )?)?;
+    for call in &rec.calls {
+        let cb = estimate_recorded_call_bytes(
+            &call.prompt,
+            &call.op,
+            &call.input,
+            call.output.as_ref(),
+            call.error.as_ref(),
+            max_remaining.saturating_sub(used),
+        )?;
+        used = used.checked_add(cb)?;
+    }
+    for db_call in &rec.db_calls {
+        let db = estimate_recorded_db_call_bytes(
+            &db_call.resource,
+            &db_call.action,
+            db_call.statement.as_deref(),
+            &db_call.sql,
+            &db_call.params,
+            &db_call.rows,
+            max_remaining.saturating_sub(used),
+        )?;
+        used = used.checked_add(db)?;
+    }
+    (used <= max_remaining).then_some(used)
 }
 
 fn exact_keys(map: &serde_json::Map<String, Value>, expected: &[&str]) -> bool {

@@ -80,7 +80,31 @@ impl DoorProject {
 
 fn js_door(module: &Path) -> DoorProject {
     let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
-    DoorProject::new(&["node", runner.to_str().unwrap(), module.to_str().unwrap()])
+    let file_name = module.file_name().unwrap().to_str().unwrap().to_owned();
+    let proj = DoorProject::new(&["node", runner.to_str().unwrap(), &file_name]);
+    fs::copy(module, proj._root.path().join(&file_name)).unwrap();
+    proj
+}
+
+fn copy_tree(src: &Path, dst: &Path) {
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            fs::create_dir_all(&target).unwrap();
+            copy_tree(&path, &target);
+        } else {
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+fn js_door_tree(tree_root: &Path, rel_entry: &str) -> DoorProject {
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
+    let proj = DoorProject::new(&["node", runner.to_str().unwrap(), rel_entry]);
+    copy_tree(tree_root, proj._root.path());
+    proj
 }
 
 fn sha256_file(path: &Path) -> String {
@@ -160,7 +184,7 @@ export async function checkout(input, ports) {
         declared_errors: Vec::new(),
     };
 
-    let proj = js_door(&cart_path);
+    let proj = js_door_tree(tmp.path(), "src/cart.mjs");
     let mut pool = DoorPool::new(cfg, "").unwrap();
     pool.bind_with_setup("cart".into(), proj.exec(), setup.clone())
         .unwrap();
@@ -3197,6 +3221,234 @@ export async function execNamed(input, ports) {
     let mut fpool = DoorPool::new(fcfg, "").unwrap();
     assert_eq!(
         fpool.bind("app".into(), exec).unwrap_err().to_string(),
+        "permission"
+    );
+}
+
+#[test]
+fn round5_live_module_substitutions_cumulative_recording_budget_and_absolute_target_containment() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Live end-to-end module substitutions (prompt + database) through DoorPool!
+    let cart_mod = tmp.path().join("cart_sub.mjs");
+    fs::write(
+        &cart_mod,
+        r#"
+import tax from './tax';
+import ordersDb from './orders-db';
+export async function checkout(input) {
+  const taxCents = await tax.compute({ amount: input.amount });
+  const total = input.amount + taxCents;
+  await ordersDb.execute('insert_order', [input.id, total]);
+  const rows = await ordersDb.localQuery('SELECT id, total FROM orders ORDER BY id', []);
+  return { total, rows: rows.rows };
+}
+"#,
+    )
+    .unwrap();
+    let tax_mod = tmp.path().join("tax_sub.mjs");
+    fs::write(
+        &tax_mod,
+        "export function compute(input) { return Math.round(input.amount * 0.1); }\n",
+    )
+    .unwrap();
+
+    let cart_proj = js_door(&cart_mod);
+    let tax_proj = js_door(&tax_mod);
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        ..Default::default()
+    };
+    let rw = DbGrants {
+        read: true,
+        write: true,
+    };
+    cfg.databases.insert(
+        "orders".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER NOT NULL);".into(),
+            source_path: None,
+            grants: rw,
+        },
+    );
+    cfg.statements.insert(
+        "insert_order".into(),
+        "INSERT INTO orders (id, total) VALUES (?, ?)".into(),
+    );
+    cfg.routes.insert(
+        ("cart.prompt.md".into(), "checkout".into()),
+        DoorRoute {
+            door: "cart".into(),
+            invokes: BTreeSet::from([("tax.prompt.md".into(), "compute".into())]),
+            actions: BTreeSet::from(["sql.execute".into(), "sql.local_query".into()]),
+            db_grants: BTreeMap::from([("orders".into(), rw)]),
+            ..Default::default()
+        },
+    );
+    cfg.routes.insert(
+        ("tax.prompt.md".into(), "compute".into()),
+        DoorRoute {
+            door: "tax".into(),
+            ..Default::default()
+        },
+    );
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind_with_setup(
+        "cart".into(),
+        cart_proj.exec(),
+        DoorSetup {
+            file: Some("cart_sub.mjs".into()),
+            file_hashes: BTreeMap::from([("cart_sub.mjs".into(), sha256_file(&cart_mod))]),
+            substitutions: BTreeMap::from([
+                (
+                    "./tax".into(),
+                    Substitution {
+                        kind: "prompt".into(),
+                        prompt: Some("tax.prompt.md".into()),
+                        resource: None,
+                    },
+                ),
+                (
+                    "./orders-db".into(),
+                    Substitution {
+                        kind: "database".into(),
+                        prompt: None,
+                        resource: Some("orders".into()),
+                    },
+                ),
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    pool.bind("tax".into(), tax_proj.exec()).unwrap();
+
+    let out = pool
+        .run(
+            Call {
+                prompt: "cart.prompt.md".into(),
+                op: "checkout".into(),
+                input: json!({"id": 7, "amount": 500}),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(out.transaction, "retain");
+    assert_eq!(out.result["total"], json!(550));
+    assert_eq!(out.result["rows"], json!([{"id": 7, "total": 550}]));
+
+    // 2. Cumulative per-turn recording byte budget trips `door-result-limit` and rolls back!
+    let flood_mod = tmp.path().join("flood_rec.mjs");
+    fs::write(
+        &flood_mod,
+        r#"
+export async function flood(_input, ports) {
+  await ports.call('sql.local_query', {
+    resource: 'db',
+    sql: 'INSERT INTO marker VALUES (1)',
+    params: [],
+  });
+  // ~35 queries returning ~150 KiB each (~5.25 MiB > 4 MiB per-turn recording budget).
+  for (let i = 0; i < 35; i += 1) {
+    await ports.call('sql.local_query', {
+      resource: 'db',
+      sql: 'SELECT payload FROM blob_row',
+      params: [],
+    });
+  }
+  return 'done';
+}
+export async function countMarker(_input, ports) {
+  const res = await ports.call('sql.local_query', {
+    resource: 'db',
+    sql: 'SELECT COUNT(*) AS c FROM marker',
+    params: [],
+  });
+  return res.rows[0].c;
+}
+"#,
+    )
+    .unwrap();
+    let flood_proj = js_door(&flood_mod);
+    let mut fcfg = DoorConfig {
+        local_test_mode: true,
+        record: true,
+        ..Default::default()
+    };
+    fcfg.databases.insert(
+        "db".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE marker (id INTEGER PRIMARY KEY);
+                   CREATE TABLE blob_row (payload TEXT);
+                   INSERT INTO blob_row VALUES (printf('%.*c', 150000, 'a'));"
+                .into(),
+            source_path: None,
+            grants: rw,
+        },
+    );
+    for op in ["flood", "countMarker"] {
+        fcfg.routes.insert(
+            ("flood.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "flood".into(),
+                actions: BTreeSet::from(["sql.local_query".into()]),
+                db_grants: BTreeMap::from([("db".into(), rw)]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut fpool = DoorPool::new(fcfg, "").unwrap();
+    fpool.bind("flood".into(), flood_proj.exec()).unwrap();
+    let rec_err = fpool
+        .run(
+            Call {
+                prompt: "flood.prompt.md".into(),
+                op: "flood".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(rec_err.to_string(), "door-result-limit");
+
+    // Rebind and confirm the speculative INSERT into `marker` was rolled back!
+    fpool.bind("flood".into(), flood_proj.exec()).unwrap();
+    let count = fpool
+        .run(
+            Call {
+                prompt: "flood.prompt.md".into(),
+                op: "countMarker".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(count.result, json!(0));
+
+    // 3. Absolute door-v2-js.mjs target outside workspace root is rejected unconditionally!
+    let outside_dir = tempdir().unwrap();
+    let outside_mod = outside_dir.path().join("outside.mjs");
+    fs::write(&outside_mod, "export function hi() { return 1; }\n").unwrap();
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
+    let bad_proj = DoorProject::new(&[
+        "node",
+        runner.to_str().unwrap(),
+        outside_mod.to_str().unwrap(),
+    ]);
+    let mut bcfg = DoorConfig::default();
+    bcfg.routes.insert(
+        ("out.prompt.md".into(), "hi".into()),
+        DoorRoute {
+            door: "out".into(),
+            ..Default::default()
+        },
+    );
+    let mut bpool = DoorPool::new(bcfg, "").unwrap();
+    assert_eq!(
+        bpool
+            .bind("out".into(), bad_proj.exec())
+            .unwrap_err()
+            .to_string(),
         "permission"
     );
 }
