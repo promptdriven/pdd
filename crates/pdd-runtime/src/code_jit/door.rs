@@ -469,40 +469,44 @@ impl DoorPool {
         if self.uncertain {
             return Err(error("uncertain-effect"));
         }
+        let mut staged_state: Option<State> = None;
         if let Some(Value::Object(map)) = world {
+            let mut next = State {
+                next: self.state.next,
+                ..Default::default()
+            };
             if let Some(Value::Object(vals)) = map.get("values") {
-                let mut next = State {
-                    next: self.state.next,
-                    collections: self.state.collections.clone(),
-                    ..Default::default()
-                };
                 for (k, v) in vals {
                     next.set_kv(k, v.clone())?;
                 }
-                self.state.values = next.values;
+            } else {
+                for (k, v) in &self.state.values {
+                    next.set_kv(k, v.clone())?;
+                }
             }
             if let Some(Value::Object(colls)) = map
                 .get("collection_entries")
                 .or_else(|| map.get("collections"))
             {
-                self.state.collections.clear();
                 for (cname, cval) in colls {
                     match cval {
                         Value::Object(entries) => {
                             for (k, v) in entries {
-                                self.state.put_collection(cname, k.clone(), v.clone())?;
+                                next.put_collection(cname, k.clone(), v.clone())?;
                             }
                         }
                         Value::Array(items) => {
                             for (idx, v) in items.iter().enumerate() {
-                                self.state.put_collection(
-                                    cname,
-                                    format!("{idx:020}"),
-                                    v.clone(),
-                                )?;
+                                next.put_collection(cname, format!("{idx:020}"), v.clone())?;
                             }
                         }
                         _ => {}
+                    }
+                }
+            } else {
+                for (cname, entries) in &self.state.collections {
+                    for (k, v) in entries {
+                        next.put_collection(cname, k.clone(), v.clone())?;
                     }
                 }
             }
@@ -551,6 +555,10 @@ impl DoorPool {
             if !snapshots.is_empty() {
                 self.ensure_dbs()?.apply_table_snapshots(&snapshots)?;
             }
+            staged_state = Some(next);
+        }
+        if let Some(next) = staged_state {
+            self.state = next;
         }
         self.revision = revision;
         Ok(())

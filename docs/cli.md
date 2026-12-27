@@ -16,7 +16,7 @@ To see the same list in your terminal, run `pdd --help` or `pdd <command> --help
 | `pdd prove` | Check that the real code does what the prompts say. |
 | `pdd update` | Update pdd and the skill. |
 
-`pdd <PROMPT.md|STORY|.>` and `pdd test` run on the Prompt Interpreter, so they need a [sign-in](USAGE.md#2-sign-in-for-live-previews-optional). The other five need no account.
+`pdd <PROMPT.md|STORY|.>` and `pdd test` use approved ready local code offline when available, and run on the Prompt Interpreter with a [sign-in](USAGE.md#2-sign-in-for-live-previews-optional) otherwise. The other five need no account.
 
 ## All commands
 
@@ -90,7 +90,7 @@ The forms that people use most:
 | `pdd prove --base origin/main` | Prove the code against `main` |
 | `pdd prove contrast --base origin/main --test CMD --expect TEXT` | Prove a regression on base and its fix on head |
 
-`pdd lint` and `pdd prove` run on your machine. `pdd test` and `pdd <PROMPT.md|STORY|.>` (or bare `pdd` when root `pdd.json` sets `"entry"`) run on the Prompt Interpreter with your `gh` sign-in. A preview link ends after 24 hours. Keep the link private: anyone who has it can use it.
+`pdd lint` and `pdd prove` run on your machine. `pdd test` and `pdd <PROMPT.md|STORY|.>` (or bare `pdd` when root `pdd.json` sets `"entry"`) use approved ready local code offline when available and fall back to the Prompt Interpreter with your `gh` sign-in. A preview link ends after 24 hours. Keep the link private: anyone who has it can use it.
 
 `pdd prove` uses merge-base verification config by default. Use `--trust-worktree` to try local changes. `pdd prove` prints a reminder when the repository has a `.pdd/live-test.md` runbook. [Live testing](workflows.md#live-testing)
 

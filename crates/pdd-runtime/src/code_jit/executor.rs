@@ -1481,16 +1481,16 @@ impl Mcp {
             .send(json!({"jsonrpc":"2.0","method":method,"params":params}))
     }
     pub fn request(&mut self, method: &str, params: Value) -> io::Result<Value> {
-        self.request_with_events(method, params, |_| Ok(()))
+        self.request_with_events(method, params, |_, _| Ok(()))
     }
     pub fn request_with_events(
         &mut self,
         method: &str,
         params: Value,
-        mut on_event: impl FnMut(&Value) -> io::Result<()>,
+        mut on_event: impl FnMut(&Value, &mut dyn FnMut(Value) -> io::Result<()>) -> io::Result<()>,
     ) -> io::Result<Value> {
         self.id += 1;
-        let deadline = Instant::now() + self.wire.timeout();
+        let mut deadline = Instant::now() + self.wire.timeout();
         self.wire.send_until(
             json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}),
             deadline,
@@ -1501,7 +1501,13 @@ impl Mcp {
                 break;
             }
             if reply["method"].is_string() {
-                on_event(&reply)?;
+                let wire = &mut self.wire;
+                let mut send_back = |msg: Value| -> io::Result<()> {
+                    let dl = Instant::now() + wire.timeout();
+                    wire.send_until(msg, dl)
+                };
+                on_event(&reply, &mut send_back)?;
+                deadline = Instant::now() + self.wire.timeout();
                 continue;
             }
             if reply["id"] == self.id

@@ -999,17 +999,52 @@ impl DbPool {
                         existing_tables.insert(name);
                     }
                 }
-                for (table, row_values) in table_map {
-                    if !existing_tables.contains(table) {
-                        continue;
-                    }
-                    if current_tables
-                        .get(resource)
-                        .and_then(|res_map| res_map.get(table))
-                        == Some(row_values)
+                let changed_tables: Vec<(&String, &Vec<Value>)> = table_map
+                    .iter()
+                    .filter(|(table, row_values)| {
+                        existing_tables.contains(*table)
+                            && current_tables
+                                .get(resource)
+                                .and_then(|res_map| res_map.get(*table))
+                                != Some(*row_values)
+                    })
+                    .collect();
+                if changed_tables.is_empty() {
+                    continue;
+                }
+                // Suspend user triggers while bulk-loading an authoritative hosted world
+                // snapshot so re-inserting existing rows never re-fires AFTER INSERT/DELETE
+                // triggers and duplicates side-effect log rows. The surrounding savepoint
+                // restores triggers and rows atomically if any error occurs.
+                let mut saved_triggers: Vec<(String, String)> = Vec::new();
+                {
+                    let mut stmt = mounted
+                        .conn
+                        .prepare(
+                            "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL ORDER BY name",
+                        )
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                    let mut rows = stmt
+                        .query([])
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                    while let Some(row) =
+                        rows.next().map_err(|_| error("door-db-operation-failed"))?
                     {
-                        continue;
+                        let name: String =
+                            row.get(0).map_err(|_| error("door-db-operation-failed"))?;
+                        let sql: String =
+                            row.get(1).map_err(|_| error("door-db-operation-failed"))?;
+                        saved_triggers.push((name, sql));
                     }
+                }
+                for (tname, _) in &saved_triggers {
+                    let esc = tname.replace('"', "\"\"");
+                    mounted
+                        .conn
+                        .execute(&format!("DROP TRIGGER \"{esc}\""), [])
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                }
+                for (table, row_values) in changed_tables {
                     let escaped_table = table.replace('"', "\"\"");
                     let mut table_cols = BTreeSet::new();
                     {
@@ -1087,6 +1122,12 @@ impl DbPool {
                             .map_err(|_| error("door-db-operation-failed"))?;
                     }
                     dirty_resources.push(resource.clone());
+                }
+                for (_, sql) in &saved_triggers {
+                    mounted
+                        .conn
+                        .execute_batch(sql)
+                        .map_err(|_| error("door-db-operation-failed"))?;
                 }
             }
             Ok(())

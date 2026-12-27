@@ -100,6 +100,7 @@ pub struct Trust {
     pub ask: bool,
     pub route: Route,
     pub receipt: Option<Receipt>,
+    pub prior_baseline: Option<Snapshot>,
     pub lost_baseline: bool,
 }
 #[derive(Clone, Debug)]
@@ -270,11 +271,21 @@ impl Workspace {
         self.binding(stem)?;
         let _lock = self.lock()?;
         let (grant, ask) = self.grant(false)?;
+        let stored_record =
+            load::<Record>(&self.path(stem))?.filter(|r| r.workspace == self.id && r.stem == stem);
+        let prior_baseline = stored_record.as_ref().and_then(|r| {
+            if r.passed {
+                Some(r.baseline.clone())
+            } else {
+                r.prior_passed_baseline.clone()
+            }
+        });
         if !grant.approved {
             return Ok(Trust {
                 ask,
                 route: Route::Interpreter,
                 receipt: None,
+                prior_baseline,
                 lost_baseline: false,
             });
         }
@@ -290,15 +301,14 @@ impl Workspace {
                     ask: false,
                     route: Route::Blocked,
                     receipt: None,
+                    prior_baseline,
                     lost_baseline: false,
                 });
             }
         }
-        let receipt = load::<Record>(&self.path(stem))?
+        let receipt = stored_record
             .filter(|r| {
                 (r.passed || r.baseline == *now || r.prior_passed_baseline.is_some())
-                    && r.workspace == self.id
-                    && r.stem == stem
                     && r.commands == self.commands
                     && r.generation == grant.generation
             })
@@ -316,6 +326,7 @@ impl Workspace {
                 Route::LocalStories
             },
             receipt,
+            prior_baseline,
             lost_baseline,
         })
     }

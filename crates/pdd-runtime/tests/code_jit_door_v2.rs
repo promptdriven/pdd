@@ -913,7 +913,7 @@ time.sleep(5)
     let make_timeout_cfg = || {
         let mut tcfg = DoorConfig {
             local_test_mode: true,
-            timeout: Some(Duration::from_millis(150)),
+            timeout: Some(Duration::from_millis(400)),
             ..Default::default()
         };
         tcfg.databases.insert(

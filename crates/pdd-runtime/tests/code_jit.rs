@@ -778,3 +778,107 @@ time.sleep(5)
     );
     assert_eq!(doors.revision(), 0);
 }
+
+#[test]
+fn hosted_sync_preserves_triggers_and_rolls_back_atomically_on_sql_error() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "init":
+        print(json.dumps({"id": i, "port": {"op": "key-value.set", "args": {"key": "k", "value": "v1"}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "check":
+        print(json.dumps({"id": i, "port": {"op": "key-value.get", "args": {"key": "k"}}}), flush=True)
+        kv = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "counts", "params": {}}}}), flush=True)
+        row = json.loads(next(sys.stdin))["reply"][0]
+        print(json.dumps({"id": i, "result": {"kv": kv, "blobs": row["b"], "logs": row["l"]}}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements.insert(
+        "ins".into(),
+        "INSERT INTO blobs (id, raw) VALUES (:id, X'AA')".into(),
+    );
+    cfg.statements.insert(
+        "counts".into(),
+        "SELECT (SELECT COUNT(*) FROM blobs) AS b, (SELECT COUNT(*) FROM trig_log) AS l".into(),
+    );
+    for op in ["init", "check"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from([
+                    "key-value.set".into(),
+                    "key-value.get".into(),
+                    "sql.execute".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(
+        cfg,
+        "CREATE TABLE blobs (id INTEGER PRIMARY KEY, raw BLOB NOT NULL); CREATE TABLE trig_log (n INTEGER NOT NULL); CREATE TRIGGER tr_ins AFTER INSERT ON blobs BEGIN INSERT INTO trig_log (n) VALUES (1); END;",
+    )
+    .unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+
+    pool.run_step_at(call("init", Value::Null), false, 0)
+        .unwrap();
+    assert_eq!(pool.revision(), 1);
+
+    // R3 P1 #3: Failed SQL sync (duplicate PK) must NOT mutate in-memory KV or revision!
+    let bad_world = json!({
+        "values": {"k": "corrupted"},
+        "blobs": [
+            {"id": 1, "raw": [170]},
+            {"id": 1, "raw": [187]}
+        ]
+    });
+    assert!(pool.sync_hosted_state(Some(&bad_world), 2).is_err());
+    assert_eq!(pool.revision(), 1);
+    let after_fail = pool.current_world().unwrap();
+    assert_eq!(after_fail["values"]["k"], "v1");
+
+    // R3 P1 #2: Valid hosted sync adding row 2 while keeping 1 trig_log row must NOT re-fire `tr_ins`!
+    let good_world = json!({
+        "values": {"k": "v2"},
+        "blobs": [
+            {"id": 1, "raw": [170]},
+            {"id": 2, "raw": [187]}
+        ],
+        "trig_log": [{"n": 1}]
+    });
+    pool.sync_hosted_state(Some(&good_world), 2).unwrap();
+    assert_eq!(pool.revision(), 2);
+    let res = pool
+        .run_step_at(call("check", Value::Null), false, 2)
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(res["kv"], "v2");
+    assert_eq!(res["blobs"], 2);
+    assert_eq!(
+        res["logs"], 1,
+        "triggers must not re-fire during hosted world import"
+    );
+}

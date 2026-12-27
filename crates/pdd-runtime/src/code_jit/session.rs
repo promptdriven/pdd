@@ -110,18 +110,41 @@ fn launch_browser(url: &str, env: Option<&BTreeMap<String, String>>) -> io::Resu
 
 pub fn relay_mcp(host: Executor) -> io::Result<i32> {
     let mut client = host.mcp()?;
-    for line in io::stdin().lock().lines() {
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    while let Some(line) = lines.next() {
         let frame: Value = serde_json::from_str(&line?)?;
         if frame["jsonrpc"] != "2.0" {
             return Err(error("invalid-json-rpc"));
         }
         if let Some(method) = frame["method"].as_str() {
             if let Some(id) = frame.get("id") {
-                let mut reply =
-                    client.request_with_events(method, frame["params"].clone(), |event| {
+                let mut reply = client.request_with_events(
+                    method,
+                    frame["params"].clone(),
+                    |event, send_back| {
                         println!("{event}");
-                        io::stdout().flush()
-                    })?;
+                        io::stdout().flush()?;
+                        // If the server sent a JSON-RPC request expecting a client response,
+                        // read from stdin immediately and forward the response back so neither
+                        // side deadlocks waiting for the other.
+                        if let Some(req_id) = event.get("id") {
+                            for next_line in lines.by_ref() {
+                                let resp: Value = serde_json::from_str(&next_line?)?;
+                                if resp["jsonrpc"] != "2.0" {
+                                    return Err(error("invalid-json-rpc"));
+                                }
+                                let is_matching_reply = resp.get("id") == Some(req_id)
+                                    && (resp.get("result").is_some() ^ resp.get("error").is_some());
+                                send_back(resp)?;
+                                if is_matching_reply {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
                 reply["id"] = id.clone();
                 println!("{reply}");
                 io::stdout().flush()?;

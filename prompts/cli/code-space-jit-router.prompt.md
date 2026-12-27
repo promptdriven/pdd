@@ -32,7 +32,7 @@ A warm session should work without a network connection. A change on disk can ma
 
 ## One board across two engines
 
-Maya starts `hanoi` with `--cli --shell`. Her first move runs locally at revision `0`. She edits the hint prompt without committing it. The Interpreter sees her board at revision `1` and gives a hint. Her next move runs locally at revision `2`. **Changing engines keeps the same session world.**
+Maya starts a turn-routed `hanoi` session across the hosted/door session bridge (#4719, #387, #386). Her first move runs locally at revision `0`. She edits the hint prompt without committing it. The Interpreter sees her board at revision `1` and gives a hint. Her next move runs locally at revision `2`. **Changing engines keeps the same session world.** (A standalone local `cli` `--shell` launches the built binary directly in a real terminal and halts with `stale-session` if its pinned inputs change on disk.)
 
 ### `route_session_turn`
 

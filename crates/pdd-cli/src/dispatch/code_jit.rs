@@ -303,6 +303,12 @@ fn json_contains_secret(val: &Value, secrets: &[String]) -> bool {
     }
     match val {
         Value::String(s) => secrets.iter().any(|sec| !sec.is_empty() && s.contains(sec)),
+        Value::Number(n) => {
+            let rendered = n.to_string();
+            secrets.iter().any(|sec| {
+                !sec.is_empty() && (rendered == *sec || (sec.len() >= 4 && rendered.contains(sec)))
+            })
+        }
         Value::Array(arr) => arr.iter().any(|item| json_contains_secret(item, secrets)),
         Value::Object(map) => map.iter().any(|(k, v)| {
             secrets.iter().any(|sec| !sec.is_empty() && k.contains(sec))
@@ -933,7 +939,9 @@ fn route(
         let trust = workspace.workspace_trust(&owner, now)?;
         let history = workspace.history(&owner)?;
         let receipt = trust.receipt.as_ref();
-        let baseline = receipt.map(Receipt::baseline);
+        let baseline = receipt
+            .map(Receipt::baseline)
+            .or(trust.prior_baseline.as_ref());
         let decision = classify_code_unit_freshness(baseline, Ok(now), receipt, policy);
         let mut state = decision.state;
         let mut development = None;
@@ -941,7 +949,11 @@ fn route(
             turn.failed = true;
         } else if trust.route == Route::Interpreter {
             turn.trust = Some("new".into());
-            state = State::Unverified;
+            // Preserve `Stale` and `Conflict` derived from the prior baseline so
+            // changing `pdd.json` commands cannot mask CI stale-code or conflict guards.
+            if !matches!(state, State::Stale | State::Conflict) {
+                state = State::Unverified;
+            }
             if !hosted_selector {
                 eprintln!(
                     "approval-required: review pdd.json and use pdd test --approve-workspace"
@@ -986,7 +998,13 @@ fn route(
             state = State::MissingOrUnknown;
         } else if trust.route == Route::Blocked {
             return Err(io::Error::other("intent-required"));
-        } else if decision.reason == "unknown-baseline" && !unit_missing(now) && !forced {
+        } else if (decision.reason == "unknown-baseline"
+            || (decision.reason == "proof-changed"
+                && receipt.is_none()
+                && trust.prior_baseline.is_some()))
+            && !unit_missing(now)
+            && !forced
+        {
             if hosted_selector {
                 // Hosted-only selectors only enforce freshness/safety blockers
                 // and never run cold verification.
@@ -1049,7 +1067,13 @@ fn route(
             }
             local.insert(owner, required);
             continue;
-        } else if decision.reason == "unknown-baseline" && forced && !trust.lost_baseline {
+        } else if (decision.reason == "unknown-baseline"
+            || (decision.reason == "proof-changed"
+                && receipt.is_none()
+                && trust.prior_baseline.is_some()))
+            && forced
+            && !trust.lost_baseline
+        {
             state = State::Unverified;
         }
         turn.all_ready = state == State::Ready;
@@ -1084,6 +1108,36 @@ fn route(
                 }
                 local.insert(owner, required);
             }
+        }
+    }
+
+    // Resolve Door callee dependencies before starting any local Door caller:
+    // if a declared callee is routed to the Interpreter (e.g. stale outside CI),
+    // demote the caller rather than failing at runtime with `door-invoke-denied`
+    // and recording a spurious contract failure against the unchanged caller.
+    loop {
+        let demote: Vec<String> = local
+            .keys()
+            .filter(|owner| {
+                targets.get(*owner).is_some_and(|t| {
+                    t["kind"].as_str() == Some("door")
+                        && target_invokes(t).iter().any(|(callee, _)| {
+                            targets.contains_key(callee) && !local.contains_key(callee)
+                        })
+                })
+            })
+            .cloned()
+            .collect();
+        if demote.is_empty() {
+            break;
+        }
+        if !hosted_selector && (requested.is_some() || has("--offline")) {
+            return Err(io::Error::other("callee-unavailable"));
+        }
+        for owner in demote {
+            local.remove(&owner);
+            cold.remove(&owner);
+            hosted_reasons.insert(owner, "callee-interpreter");
         }
     }
 
@@ -1339,17 +1393,6 @@ fn route(
             };
             eprintln!("{owner}: local code ({reason}, 0 AI calls)");
         }
-    } else if !test {
-        for owner in local.keys() {
-            let reason = if dev_outcomes.contains_key(owner) {
-                "unverified"
-            } else if local[owner].policy.declared_unowned {
-                "declared-unowned"
-            } else {
-                "ready"
-            };
-            eprintln!("{owner}: local code ({reason}, 0 AI calls)");
-        }
     }
     for owner in &executed_hosted {
         let reason = hosted_reasons.get(owner).copied().unwrap_or("prompt-only");
@@ -1363,6 +1406,18 @@ fn route(
             .clone();
         let owner = &required.stem;
         let target = &targets[owner];
+        let emit_direct_labels = || {
+            for unit_owner in local.keys() {
+                let reason = if dev_outcomes.contains_key(unit_owner) {
+                    "unverified"
+                } else if local[unit_owner].policy.declared_unowned {
+                    "declared-unowned"
+                } else {
+                    "ready"
+                };
+                eprintln!("{unit_owner}: local code ({reason}, 0 AI calls)");
+            }
+        };
         let open_direct_executor = |unit_owner: &str| -> io::Result<Executor> {
             let unit = local
                 .get(unit_owner)
@@ -1378,11 +1433,18 @@ fn route(
         };
         return match workspace.binding(owner)?.kind.as_str() {
             "cli" => {
-                let host = open_direct_executor(owner)?;
                 let args = plan.operands.get(1..).unwrap_or_default();
                 if has("--shell") {
+                    use std::io::IsTerminal;
+                    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                        return Err(io::Error::other("tty-required"));
+                    }
+                    let host = open_direct_executor(owner)?;
+                    emit_direct_labels();
                     return Ok(Some(host.shell(args)?.code().unwrap_or(1)));
                 }
+                let host = open_direct_executor(owner)?;
+                emit_direct_labels();
                 let mut input = vec![];
                 if !opts.stdin_is_tty {
                     io::stdin().read_to_end(&mut input)?;
@@ -1394,10 +1456,10 @@ fn route(
             }
             "mcp" => {
                 let host = open_direct_executor(owner)?;
+                emit_direct_labels();
                 relay_mcp(host).map(Some)
             }
             "http" => {
-                let host = open_direct_executor(owner)?;
                 let port = match plan.options.get("--serve") {
                     Some(v) => match v.as_str() {
                         Some(s) => s
@@ -1407,6 +1469,8 @@ fn route(
                     },
                     None => 0,
                 };
+                let host = open_direct_executor(owner)?;
+                emit_direct_labels();
                 let open_browser =
                     has("--page") && should_open_browser(has("--no-open"), Some(opts.env));
                 serve_http_with_options(
@@ -1422,13 +1486,35 @@ fn route(
                 let req = call.ok_or_else(|| io::Error::other("use --call OP"))?;
                 let mut pool =
                     open_door_graph(owner, &req.operation, &targets, open_direct_executor)?;
+                emit_direct_labels();
                 let invocation = Call {
                     prompt: owner.clone(),
                     op: req.operation.clone(),
                     input: req.input.clone(),
                 };
                 let comparison_only = has("--door-check") || plan.command_id == "door.check";
-                let step = pool.run_step(invocation, comparison_only)?;
+                let step = match pool.run_step(invocation, comparison_only) {
+                    Ok(step) => step,
+                    Err(err) => {
+                        if req.json {
+                            println!(
+                                "{}",
+                                json!({
+                                    "ok": false,
+                                    "error": {
+                                        "code": "local_door_error",
+                                        "message": err.to_string(),
+                                    },
+                                    "engine": "local code",
+                                    "prompt_proven": false,
+                                })
+                            );
+                        } else {
+                            eprintln!("error: {err}");
+                        }
+                        return Ok(Some(1));
+                    }
+                };
                 if let Some(door_err) = step.error {
                     if req.json {
                         println!(
@@ -1497,6 +1583,41 @@ fn route(
             base,
             ..Default::default()
         };
+        if has("--json") && (summary.local_turns > 0 || summary.hosted_turns > 0) {
+            let (code, captured) =
+                pdd_runtime::run_check_ext_captured(opts.cwd, &hosted_only_tests, &ext, opts.env);
+            let hosted_json: Option<Value> = captured
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw.trim()).ok());
+            summary.hosted_turns += hosted_only_tests.len() as u64;
+            let batch_calls = hosted_json.as_ref().and_then(|v| {
+                v.get("ai_calls")
+                    .and_then(Value::as_u64)
+                    .or_else(|| v.pointer("/usage/calls").and_then(Value::as_u64))
+                    .or_else(|| v.pointer("/usage/ai_calls").and_then(Value::as_u64))
+            });
+            match (summary.hosted_ai_calls, batch_calls) {
+                (Some(prev), Some(n)) => summary.hosted_ai_calls = Some(prev + n),
+                (_, None) => summary.hosted_ai_calls = None,
+                (None, _) => {}
+            }
+            println!(
+                "{}",
+                json!({
+                    "engine": "mixed",
+                    "accounting": summarize_session_accounting(
+                        summary.local_turns,
+                        summary.hosted_turns,
+                        summary.hosted_ai_calls
+                    ),
+                    "ai_calls": summary.hosted_ai_calls,
+                    "prompt_proven": false,
+                    "hosted": hosted_json,
+                    "exit_code": code
+                })
+            );
+            return Ok(Some(code));
+        }
         return Ok(Some(pdd_runtime::run_check_ext(
             opts.cwd,
             &hosted_only_tests,

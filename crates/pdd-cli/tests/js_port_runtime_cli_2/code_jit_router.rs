@@ -3833,3 +3833,264 @@ if (mode === 'pure') {{
         assert_eq!(f_calls[0]["cmd"], "check", "{flag}: {f_calls:?}");
     }
 }
+
+#[test]
+fn round4_command_change_freshness_stale_callee_demotion_numeric_secret_and_honest_labels() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+
+    let caller = "prompts/caller.prompt.md";
+    let callee = "prompts/callee.prompt.md";
+    let hosted = "prompts/hosted.prompt.md";
+    fs::write(repo.join(caller), "# Caller v1\n").unwrap();
+    fs::write(repo.join(callee), "# Callee v1\n").unwrap();
+    fs::write(repo.join(hosted), "# Hosted\n").unwrap();
+    fs::write(
+        repo.join("caller.py"),
+        format!(
+            r#"# Prompt: prompts/caller.prompt.md
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "store_pin":
+        pin = int(os.environ.get("SECRET_PIN", "0"))
+        print(json.dumps({{"id": i, "result": {{"pin": pin}}}}), flush=True)
+        continue
+    print(json.dumps({{"id": i, "invoke": {{"prompt": {callee}, "op": "double", "input": {{"n": req["call"]["input"]["n"]}}}}}}), flush=True)
+    nested = json.loads(next(sys.stdin))
+    print(json.dumps({{"id": i, "result": {{"total": nested["invoke_result"]["val"]}}}}), flush=True)
+"#,
+            callee = serde_json::to_string(callee).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("callee.py"),
+        r#"# Prompt: prompts/callee.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": req["id"], "result": {"val": req["call"]["input"]["n"] * 2}}), flush=True)
+"#,
+    )
+    .unwrap();
+    let write_cfg = |extra_env: Option<&str>| {
+        let mut envs = vec!["SECRET_PIN"];
+        if let Some(e) = extra_env {
+            envs.push(e);
+        }
+        fs::write(
+            repo.join("pdd.json"),
+            json!({
+                "code": {
+                    "targets": {
+                        (caller): {
+                            "kind": "door",
+                            "start": ["python3", "-u", "caller.py"],
+                            "env": envs,
+                            "invokes": [[callee, "double"]]
+                        },
+                        (callee): {
+                            "kind": "door",
+                            "start": ["python3", "-u", "callee.py"]
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_cfg(None);
+
+    fs::write(
+        repo.join("user_stories/caller.md"),
+        "# Caller\n\n## Acceptance criteria\n\n1. **c1** Doubles.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/caller.json"),
+        json!({"entry_path": caller, "steps": [{"id": "s1", "op": "run", "input": {"n": 4}, "checks": {"c1": [["result", "/total", "=", 8]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/callee.md"),
+        "# Callee\n\n## Acceptance criteria\n\n1. **c1** Doubles.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/callee.json"),
+        json!({"entry_path": callee, "steps": [{"id": "s1", "op": "double", "input": {"n": 4}, "checks": {"c1": [["result", "/val", "=", 8]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/num_secret.md"),
+        "# Num secret\n\n## Acceptance criteria\n\n1. **c1** Stores pin.\n2. **c2** Hosted.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/num_secret.json"),
+        json!({
+            "entry_path": caller,
+            "steps": [
+                {"id": "s1", "entry_path": caller, "op": "store_pin", "input": {}, "checks": {"c1": [["result", "/pin", ">=", 0]]}},
+                {"id": "s2", "entry_path": hosted, "op": "echo", "input": {"p": {"$step_result": {"step_id": "s1", "path": "/pin"}}}, "checks": {"c2": [["result", "/ok", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let hosted_log = home.path().join("r4_hosted.log");
+    let runner = home.path().join("r4_runner.mjs");
+    fs::write(
+        &runner,
+        format!(
+            r#"
+import fs from 'node:fs';
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+fs.appendFileSync({log}, JSON.stringify({{cmd: process.argv[2], op: payload.operation}}) + '\n');
+if (process.argv[2] === 'call') {{
+  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, usage: {{ calls: 1 }} }}));
+}} else {{
+  console.log(JSON.stringify({{ exit_code: 0 }}));
+}}
+"#,
+            log = serde_json::to_string(&hosted_log.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let run = |pin: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .args(args);
+        if let Some(p) = pin {
+            cmd.env("SECRET_PIN", p);
+        }
+        cmd.output().unwrap()
+    };
+
+    passed(&run(None, &["test", "--approve-workspace"]));
+
+    // 1. R3 P1 #5: Numeric secret PIN (`482913`) in JSON number step_result is blocked before hosted runner!
+    let _ = fs::remove_file(&hosted_log);
+    let num_leak = run(Some("482913"), &["test", "num_secret"]);
+    assert_eq!(num_leak.status.code(), Some(1), "{}", stderr(&num_leak));
+    assert!(
+        stderr(&num_leak).contains("local-secret-leak-blocked"),
+        "{}",
+        stderr(&num_leak)
+    );
+    assert!(
+        !hosted_log.exists(),
+        "numeric secret must never reach hosted runner"
+    );
+
+    // 2. R3 P1 #4: Edit ONLY callee prompt -> outside CI, `pdd test caller` demotes caller to
+    //    Interpreter (`callee-interpreter`) instead of failing with `door-invoke-denied` and
+    //    falsely poisoning caller's receipt!
+    let _ = fs::remove_file(&hosted_log);
+    fs::write(repo.join(callee), "# Callee v2 stale\n").unwrap();
+    let demoted = run(None, &["test", "caller"]);
+    passed(&demoted);
+    assert!(
+        stderr(&demoted).contains("callee-interpreter"),
+        "{}",
+        stderr(&demoted)
+    );
+    assert!(
+        hosted_log.exists(),
+        "demoted caller must delegate to hosted runner"
+    );
+
+    // Add a standalone hosted-only Story to verify R3 P2 #2 (local + separate hosted batch `--json`).
+    fs::write(
+        repo.join("user_stories/hosted_only.md"),
+        "# Hosted only\n\n## Acceptance criteria\n\n1. **c1** Hosted ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/hosted_only.json"),
+        json!({"entry_path": hosted, "steps": [{"id": "s1", "op": "echo", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}}]}).to_string(),
+    )
+    .unwrap();
+    // Restore callee prompt -> caller's receipt must STILL be valid and ready (not poisoned!).
+    fs::write(repo.join(callee), "# Callee v1\n").unwrap();
+    let combined_json_out = run(None, &["test", "--json", "callee", "hosted_only"]);
+    passed(&combined_json_out);
+    let combined_json: serde_json::Value =
+        serde_json::from_slice(&combined_json_out.stdout).expect("combined mixed JSON");
+    assert_eq!(combined_json["engine"], "mixed");
+    assert_eq!(combined_json["prompt_proven"], false);
+    assert_eq!(combined_json["accounting"]["total_turns"], 2);
+    assert!(combined_json["hosted"].is_object());
+    let _ = fs::remove_file(&hosted_log);
+    let still_warm = run(None, &["test", "caller"]);
+    passed(&still_warm);
+    assert!(
+        !hosted_log.exists(),
+        "unchanged caller must retain passing local receipt"
+    );
+
+    // 3. R3 P1 #1: Edit callee prompt AND change pdd.json commands ->
+    //    BEFORE approval, `pdd test --ci --no-jit callee` MUST STILL block with `ci-stale`!
+    fs::write(repo.join(callee), "# Callee v3 stale\n").unwrap();
+    write_cfg(Some("LANG"));
+    let ci_before_approve = run(None, &["test", "--ci", "--no-jit", "callee"]);
+    assert_eq!(
+        ci_before_approve.status.code(),
+        Some(1),
+        "{}",
+        stderr(&ci_before_approve)
+    );
+    assert!(
+        stderr(&ci_before_approve).contains("ci-stale"),
+        "command change must not hide ci-stale before approval: {}",
+        stderr(&ci_before_approve)
+    );
+
+    // Also edit owned callee code -> BOTH before and after `--approve-workspace`, must block `conflict`!
+    let callee_src = fs::read_to_string(repo.join("callee.py")).unwrap();
+    fs::write(repo.join("callee.py"), format!("{callee_src}\n# edited\n")).unwrap();
+    for args in [
+        &["test", "callee"][..],
+        &["test", "callee", "--approve-workspace"][..],
+    ] {
+        let conflict = run(None, args);
+        assert_eq!(
+            conflict.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr(&conflict)
+        );
+        assert!(
+            stderr(&conflict).contains("conflict"),
+            "command change must not hide two-sided conflict for {args:?}: {}",
+            stderr(&conflict)
+        );
+    }
+}

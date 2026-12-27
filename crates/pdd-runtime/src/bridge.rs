@@ -1044,13 +1044,73 @@ pub fn run_check_ext(
     code
 }
 
+/// Run a hosted `pdd test --json` batch while capturing its JSON stdout instead
+/// of writing it directly, so mixed local+hosted runs can emit one combined JSON envelope.
+pub fn run_check_ext_captured(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    let verification = if is_verification(ext) {
+        git_root(cwd).and_then(|root| {
+            let exclude_fixture_projects = words.is_empty();
+            let runtime_policy = load_runtime_upload_policy(&root).ok()?;
+            let found = discover_project_with_runtime_policy(
+                &root,
+                exclude_fixture_projects,
+                &runtime_policy,
+            )
+            .ok()?;
+            Some(VerificationRun::capture(
+                &found,
+                found.tests(),
+                false,
+                exclude_fixture_projects,
+            ))
+        })
+    } else {
+        None
+    };
+    let receipt = verification.as_ref().and_then(|_| {
+        let path =
+            std::env::temp_dir().join(format!("pdd-verification-{}.json", uuid::Uuid::new_v4()));
+        write_private_payload_file(&path, b"").ok()?;
+        Some(PayloadTempFile(path))
+    });
+    let mut silent = ext.clone();
+    silent.suppress_stdout = true;
+    let output = CheckOutput::default();
+    let code = run_check_command(
+        cwd,
+        words,
+        &silent,
+        env,
+        receipt.as_ref(),
+        Some((output.clone(), None)),
+    );
+    if code == 0 {
+        if let (Some(verification), Some(receipt)) = (verification, receipt) {
+            let tests: BTreeSet<String> = fs::read(&receipt.0)
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            verification.save_passed(VerificationScope::Prompt, &tests);
+        }
+    }
+    let captured = Arc::into_inner(output)
+        .and_then(|slot| slot.into_inner().ok())
+        .flatten();
+    (code, captured)
+}
+
 fn run_check_command(
     cwd: &Path,
     words: &[String],
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
     receipt: Option<&PayloadTempFile>,
-    check_output: Option<(CheckOutput, CheckOutput)>,
+    check_output: Option<(CheckOutput, Option<CheckOutput>)>,
 ) -> i32 {
     if ext.retry_unresolved.is_some() {
         write_err(RETRY_UNRESOLVED_UNSUPPORTED);
@@ -1148,7 +1208,7 @@ fn run_check_command(
     };
     if let Some((summary, measured)) = check_output {
         bridge.check_output = Some(summary);
-        bridge.measured_output = Some(measured);
+        bridge.measured_output = measured;
     }
     let (options_map, extra_word) = build_check_options_json(ext);
     let mut final_words = words.to_vec();
