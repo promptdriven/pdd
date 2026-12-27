@@ -5,7 +5,7 @@ use hyper::header::{HeaderValue, CONNECTION, CONTENT_ENCODING};
 use hyper::HeaderMap;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -717,10 +717,10 @@ struct LiveDedupeInner {
     waiters: HashMap<(u64, DedupeCacheKey), watch::Sender<FlightOutcome>>,
 }
 
-pub(super) enum LiveLookup<'a> {
+pub(super) enum LiveLookup {
     CacheHit(CachedResponse),
     JoinSingleflight(SingleflightWaiter),
-    FetchLeader(LeaderGuard<'a>),
+    FetchLeader(LeaderGuard),
     BypassInFlightFull,
 }
 
@@ -753,15 +753,15 @@ impl SingleflightWaiter {
     }
 }
 
-pub(super) struct LeaderGuard<'a> {
-    cache: &'a DedupeCache,
+pub(super) struct LeaderGuard {
+    cache: Arc<DedupeCache>,
     cache_key: DedupeCacheKey,
     generation: u64,
     ttl_seconds: u64,
     completed: bool,
 }
 
-impl<'a> LeaderGuard<'a> {
+impl LeaderGuard {
     pub(super) fn generation(&self) -> u64 {
         self.generation
     }
@@ -824,7 +824,7 @@ impl<'a> LeaderGuard<'a> {
     }
 }
 
-impl Drop for LeaderGuard<'_> {
+impl Drop for LeaderGuard {
     fn drop(&mut self) {
         if !self.completed {
             self.cache
@@ -870,22 +870,49 @@ impl DedupeCache {
             .entry_count()
     }
 
-    pub(super) fn lookup_or_begin<'a>(
-        &'a self,
+    #[cfg(test)]
+    pub(super) fn singleflight_waiter_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .waiters
+            .values()
+            .map(watch::Sender::receiver_count)
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_flight_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .state
+            .in_flight
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_inner_lock_for_test(&self) -> impl Drop + '_ {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub(super) fn lookup_or_begin(
+        self: &Arc<Self>,
         cache_key: DedupeCacheKey,
         ttl_seconds: u64,
-    ) -> LiveLookup<'a> {
+    ) -> (LiveLookup, u64) {
         let now_ms = self.now_ms();
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let lookup = guard
             .state
             .lookup_or_begin_flight(cache_key.clone(), ttl_seconds, now_ms);
-        match lookup.decision {
+        let generation = lookup.generation;
+        let decision = match lookup.decision {
             LookupDecision::CacheHit => {
                 LiveLookup::CacheHit(lookup.cached_response.expect("cache hit carries response"))
             }
             LookupDecision::JoinSingleflight => {
-                if let Some(tx) = guard.waiters.get(&(lookup.generation, cache_key)) {
+                if let Some(tx) = guard.waiters.get(&(generation, cache_key)) {
                     LiveLookup::JoinSingleflight(SingleflightWaiter { rx: tx.subscribe() })
                 } else {
                     LiveLookup::BypassInFlightFull
@@ -893,19 +920,18 @@ impl DedupeCache {
             }
             LookupDecision::FetchLeader => {
                 let (tx, _rx) = watch::channel(FlightOutcome::Pending);
-                guard
-                    .waiters
-                    .insert((lookup.generation, cache_key.clone()), tx);
+                guard.waiters.insert((generation, cache_key.clone()), tx);
                 LiveLookup::FetchLeader(LeaderGuard {
-                    cache: self,
+                    cache: Arc::clone(self),
                     cache_key,
-                    generation: lookup.generation,
+                    generation,
                     ttl_seconds,
                     completed: false,
                 })
             }
             LookupDecision::BypassInFlightFull => LiveLookup::BypassInFlightFull,
-        }
+        };
+        (decision, generation)
     }
 
     fn complete_live_flight(&self, input: CompleteFlightInput) -> CompleteFlightResult {
@@ -943,6 +969,22 @@ impl DedupeCache {
         {
             let _ = tx.send(FlightOutcome::FallbackToUpstream);
         }
+    }
+
+    /// Evicts cached entries, clears in-flight slots, and advances the generation fence
+    /// immediately so concurrent requests cannot consume cached entries from an invalidated
+    /// lease while body inspection or mid-session recovery runs, without prematurely releasing
+    /// existing waiters before recovery finishes or the session latches.
+    ///
+    /// Callers must verify under `lease_route` that the invalidated lease is still active before
+    /// invoking this method; the returned generation fences any subsequent fallback purge.
+    pub(super) fn evict_cached_entries_for_recovery(&self) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard.state.entries.clear();
+        guard.state.total_bytes = 0;
+        guard.state.in_flight.clear();
+        guard.state.generation += 1;
+        guard.state.generation
     }
 
     pub(in crate::wrappers) fn purge(&self, reason: PurgeReason) -> PurgeResult {

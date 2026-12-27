@@ -1,0 +1,631 @@
+{
+  "entry_path": "prompts/cli/agy-proxy-session-end.prompt.md",
+  "steps": [
+    {
+      "id": "latch-on-terminal-headers-without-body-code",
+      "op": "record_gateway_response",
+      "input": {
+        "state": null,
+        "is_gateway_route": true,
+        "lease_id": "ls-9-secret-sentinel",
+        "active_lease_id": "ls-9-secret-sentinel",
+        "status": 403,
+        "network_error": false,
+        "lease_invalid_header": true,
+        "no_retry_header": true,
+        "error_code": null,
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "latch-once-on-definitive-revocation": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/invalidate_lease",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/purge_dedupe_cache",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/stop_heartbeat",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            "pdd agy: this session has ended on the server. Start a new pdd agy session."
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "not_contains",
+            "ls-9-secret-sentinel"
+          ],
+          [
+            "result",
+            "/reason_code",
+            "=",
+            "gateway_grant_revoked"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "rotatable-lease-invalid-without-no-retry-stays-healthy",
+      "op": "record_gateway_response",
+      "input": {
+        "state": null,
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "active_lease_id": "ls-1",
+        "status": 403,
+        "network_error": false,
+        "lease_invalid_header": true,
+        "no_retry_header": false,
+        "error_code": null,
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "preserve-healthy-session-on-transient-errors": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/invalidate_lease",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/state/ended",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "transient-403-without-revocation-code-stays-healthy",
+      "op": "record_gateway_response",
+      "input": {
+        "state": {
+          "$step": "rotatable-lease-invalid-without-no-retry-stays-healthy#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "active_lease_id": "ls-1",
+        "status": 403,
+        "network_error": false,
+        "lease_invalid_header": false,
+        "no_retry_header": false,
+        "error_code": "permission_denied",
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "preserve-healthy-session-on-transient-errors": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/invalidate_lease",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "policy-403-no-retry-stays-healthy",
+      "op": "record_gateway_response",
+      "input": {
+        "state": {
+          "$step": "transient-403-without-revocation-code-stays-healthy#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "active_lease_id": "ls-1",
+        "status": 403,
+        "network_error": false,
+        "lease_invalid_header": false,
+        "no_retry_header": true,
+        "error_code": "gateway_request_rejected",
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "preserve-healthy-session-on-transient-errors": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/invalidate_lease",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "network-error-stays-healthy",
+      "op": "record_gateway_response",
+      "input": {
+        "state": {
+          "$step": "policy-403-no-retry-stays-healthy#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "active_lease_id": "ls-1",
+        "status": null,
+        "network_error": true,
+        "lease_invalid_header": true,
+        "no_retry_header": true,
+        "error_code": "gateway_grant_revoked",
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "preserve-healthy-session-on-transient-errors": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "http-429-does-not-latch-ended",
+      "op": "record_gateway_response",
+      "input": {
+        "state": {
+          "$step": "network-error-stays-healthy#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "active_lease_id": "ls-1",
+        "status": 429,
+        "network_error": false,
+        "lease_invalid_header": true,
+        "no_retry_header": true,
+        "error_code": "gateway_grant_revoked",
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "preserve-healthy-session-on-transient-errors": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "http-200-never-latches-even-with-revoked-code",
+      "op": "record_gateway_response",
+      "input": {
+        "state": {
+          "$step": "http-429-does-not-latch-ended#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "active_lease_id": "ls-1",
+        "status": 200,
+        "network_error": false,
+        "lease_invalid_header": true,
+        "no_retry_header": true,
+        "error_code": "gateway_grant_revoked",
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "preserve-healthy-session-on-transient-errors": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "healthy-gate-forwards-after-transient-errors",
+      "op": "check_session_gate",
+      "input": {
+        "state": {
+          "$step": "http-200-never-latches-even-with-revoked-code#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:listExperiments"
+      },
+      "checks": {
+        "preserve-healthy-session-on-transient-errors": [
+          [
+            "result",
+            "/action",
+            "=",
+            "forward_upstream"
+          ],
+          [
+            "result",
+            "/forward_upstream",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/local_response",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/state/ended",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "stale-retired-lease-403-ignored-after-rotation",
+      "op": "record_gateway_response",
+      "input": {
+        "state": null,
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "active_lease_id": "ls-2",
+        "status": 403,
+        "network_error": false,
+        "lease_invalid_header": true,
+        "no_retry_header": true,
+        "error_code": "lease_expired",
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "preserve-direct-passthrough-and-mid-session-rotation": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/invalidate_lease",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stop_heartbeat",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "direct-passthrough-403-never-latches",
+      "op": "record_gateway_response",
+      "input": {
+        "state": null,
+        "is_gateway_route": false,
+        "lease_id": "ls-1",
+        "active_lease_id": "ls-1",
+        "status": 403,
+        "network_error": false,
+        "lease_invalid_header": true,
+        "no_retry_header": true,
+        "error_code": "gateway_grant_revoked",
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "preserve-direct-passthrough-and-mid-session-rotation": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/invalidate_lease",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "direct-passthrough-not-blocked-when-ended",
+      "op": "check_session_gate",
+      "input": {
+        "state": {
+          "$step": "latch-on-terminal-headers-without-body-code#/state"
+        },
+        "is_gateway_route": false,
+        "lease_id": "ls-9-secret-sentinel",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:loadCodeAssist"
+      },
+      "checks": {
+        "preserve-direct-passthrough-and-mid-session-rotation": [
+          [
+            "result",
+            "/action",
+            "=",
+            "forward_upstream"
+          ],
+          [
+            "result",
+            "/forward_upstream",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/local_response",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/state/ended",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/state/blocked_request_count",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reacquire-succeeded-does-not-latch",
+      "op": "record_gateway_response",
+      "input": {
+        "state": {
+          "$step": "latch-on-terminal-headers-without-body-code#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-9-secret-sentinel",
+        "active_lease_id": "ls-9-secret-sentinel",
+        "status": 403,
+        "network_error": false,
+        "lease_invalid_header": true,
+        "no_retry_header": false,
+        "error_code": "gateway_grant_revoked",
+        "reacquire_succeeded": true
+      },
+      "checks": {
+        "preserve-direct-passthrough-and-mid-session-rotation": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/invalidate_lease",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/state/ended",
+            "=",
+            false
+          ]
+        ]
+      }
+    }
+  ]
+}
