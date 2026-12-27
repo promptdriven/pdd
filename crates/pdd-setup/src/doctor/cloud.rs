@@ -529,9 +529,9 @@ fn drain_queued_hosts_events_on_timeout(
     display_host: &str,
     mut entries: Vec<DoctorHostsOverrideEntry>,
 ) -> HostsScanOutcome {
-    // Non-blocking drain after deadline expiration so an entry pushed between an empty check
-    // and deadline check/timeout is never dropped, bounded so a busy worker cannot stall return.
-    for _ in 0..1024 {
+    // Non-blocking drain after deadline expiration so every entry already queued before
+    // cancellation is preserved (cancel is already set before calling this helper).
+    loop {
         match rx.try_recv() {
             Ok(HostsScanEvent::Entry(entry)) => entries.push(entry),
             Ok(HostsScanEvent::Done) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -1441,11 +1441,13 @@ mod tests {
     #[test]
     fn timeout_drain_preserves_entry_queued_between_empty_check_and_timeout() {
         let (tx, rx) = mpsc::channel::<HostsScanEvent>();
-        tx.send(HostsScanEvent::Entry(DoctorHostsOverrideEntry {
-            line: 7,
-            address: "203.0.113.77".to_string(),
-        }))
-        .unwrap();
+        for i in 1..=1200 {
+            tx.send(HostsScanEvent::Entry(DoctorHostsOverrideEntry {
+                line: i,
+                address: "203.0.113.77".to_string(),
+            }))
+            .unwrap();
+        }
         match drain_queued_hosts_events_on_timeout(
             &rx,
             "/etc/hosts",
@@ -1453,11 +1455,14 @@ mod tests {
             Vec::new(),
         ) {
             HostsScanOutcome::TimedOut(Some(ov)) => {
-                assert_eq!(ov.entries.len(), 1);
-                assert_eq!(ov.entries[0].line, 7);
+                assert_eq!(ov.entries.len(), 1200);
+                assert_eq!(ov.entries[0].line, 1);
+                assert_eq!(ov.entries[1199].line, 1200);
                 assert_eq!(ov.entries[0].address, "203.0.113.77");
             }
-            other => panic!("expected post-timeout drain to retain entry, got {other:?}"),
+            other => {
+                panic!("expected post-timeout drain to retain all 1200 entries, got {other:?}")
+            }
         }
         drop(tx);
     }

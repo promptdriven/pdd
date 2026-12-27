@@ -65,6 +65,7 @@ pub struct CloudAccountsError {
     // Boxed: keeps the error small (clippy::result_large_err).
     payload: Option<Box<Value>>,
     exit_code: i32,
+    pre_redacted: bool,
 }
 
 impl CloudAccountsError {
@@ -75,6 +76,29 @@ impl CloudAccountsError {
             code: code.into(),
             payload: None,
             exit_code: 1,
+            pre_redacted: false,
+        }
+    }
+
+    /// Construct from an already-redacted `CloudTransportDiagnosis` whose variable host and
+    /// detail fields were redacted individually so fixed remediation prose (such as
+    /// `Check /etc/hosts`) is never mangled by short ambient environment secrets.
+    pub fn from_transport_diagnosis(diag: pdd_infra::http::CloudTransportDiagnosis) -> Self {
+        Self {
+            message: diag.message,
+            status: 0,
+            code: diag.code.to_string(),
+            payload: None,
+            exit_code: 1,
+            pre_redacted: true,
+        }
+    }
+
+    pub fn redacted_message(&self) -> String {
+        if self.pre_redacted {
+            self.message.clone()
+        } else {
+            redact_secrets(&self.message, &[])
         }
     }
 

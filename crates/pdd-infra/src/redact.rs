@@ -382,7 +382,11 @@ fn find_url_spans(value: &str) -> Vec<(usize, usize)> {
     out
 }
 
-fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactReplacement)>) {
+fn collect_url_secret_spans(
+    value: &str,
+    url_spans: &[(usize, usize)],
+    spans: &mut Vec<(usize, usize, RedactReplacement)>,
+) {
     static URL_KEY_RE: OnceLock<Regex> = OnceLock::new();
     let url_key_re = URL_KEY_RE.get_or_init(|| {
         Regex::new(
@@ -391,7 +395,7 @@ fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactRe
         .expect("valid regex")
     });
 
-    for (url_start, url_end) in find_url_spans(value) {
+    for &(url_start, url_end) in url_spans {
         let raw = &value[url_start..url_end];
         let parsed = Url::parse(raw).ok();
         let valid_url = parsed.is_some();
@@ -515,7 +519,11 @@ fn is_placeholder_with_trailing_punct(s: &str) -> bool {
     })
 }
 
-fn collect_token_pattern_spans(value: &str, spans: &mut Vec<(usize, usize, RedactReplacement)>) {
+fn collect_token_pattern_spans(
+    value: &str,
+    url_spans: &[(usize, usize)],
+    spans: &mut Vec<(usize, usize, RedactReplacement)>,
+) {
     static PEM_RE: OnceLock<Regex> = OnceLock::new();
     static AUTH_LINE_RE: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
@@ -561,29 +569,61 @@ fn collect_token_pattern_spans(value: &str, spans: &mut Vec<(usize, usize, Redac
         Regex::new(r#"(?i)\b(key|token|password|secret|api[_-]?key|authorization|cookie|credential)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
             .expect("valid regex")
     });
-    for caps in kv_re.captures_iter(value) {
-        if let (Some(full), Some(key)) = (caps.get(0), caps.get(1)) {
-            let tail = &value[key.end()..full.end()];
-            let after_sep = tail
-                .trim_start_matches(['"', '\''])
-                .trim_start()
-                .trim_start_matches([':', '='])
-                .trim_start();
-            let val_part = after_sep.trim_start_matches(['"', '\'']);
-            if is_placeholder_with_trailing_punct(val_part) {
-                continue;
+    let mut search_pos = 0usize;
+    while search_pos < value.len() {
+        let Some(caps) = kv_re.captures_at(value, search_pos) else {
+            break;
+        };
+        let (Some(full), Some(key)) = (caps.get(0), caps.get(1)) else {
+            break;
+        };
+        let mut end = full.end();
+        let in_url_end = url_spans
+            .iter()
+            .find(|&&(us, ue)| key.start() >= us && key.start() < ue)
+            .map(|&(_, ue)| ue);
+        if let Some(ue) = in_url_end {
+            end = end.min(ue);
+        }
+        let raw_tail = &value[key.end()..end];
+        let trimmed_key_quote = raw_tail.trim_start_matches(['"', '\'']);
+        let after_ws1 = trimmed_key_quote.trim_start();
+        let after_sep_char = after_ws1.trim_start_matches([':', '=']);
+        let after_sep = after_sep_char.trim_start();
+        let val_start = end - after_sep.len();
+
+        // Inside a URL span, keep URL query/fragment boundaries (`&`, `#`) intact so unrelated
+        // parameters survive and repeated passes remain strictly idempotent.
+        if in_url_end.is_some() {
+            if let Some(rel) = value[val_start..end].find(['&', '#']) {
+                end = val_start + rel;
             }
-            let mut end = full.end();
-            // When an unquoted value sits inside a surrounding single-quoted string
-            // (e.g. `'https://host/v1?token=s1','...'`), preserve the closing quote.
-            if !after_sep.starts_with('\'')
-                && !after_sep.starts_with('"')
-                && value[..end].ends_with('\'')
-                && value[..key.start()].contains('\'')
-            {
-                end -= 1;
-            }
+        }
+
+        let bounded_after_sep = &value[val_start..end];
+        // When an unquoted value sits inside a surrounding single-quoted string
+        // (e.g. `'https://host/v1?token=s1','...'`), preserve the closing quote.
+        if !bounded_after_sep.starts_with('\'')
+            && !bounded_after_sep.starts_with('"')
+            && value[..end].ends_with('\'')
+            && value[..key.start()].contains('\'')
+        {
+            end -= 1;
+        }
+
+        let final_after_sep = &value[val_start..end];
+        let val_part = final_after_sep.trim_start_matches(['"', '\'']);
+        if !val_part.is_empty() && !is_placeholder_with_trailing_punct(val_part) {
             spans.push((key.end(), end, RedactReplacement::EqualsPlaceholder));
+        }
+
+        search_pos = end.max(key.end());
+        if search_pos <= full.start() {
+            search_pos = full.start()
+                + value[full.start()..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
         }
     }
 }
@@ -656,10 +696,11 @@ fn redact_with_known_secrets(value: &str, known: &[String]) -> String {
     // substitutions so short known credentials (e.g. `"er"` matching `"Bearer"` or `"ht"`
     // matching `"https://"`) cannot disrupt URL, Bearer, or Authorization pattern matching,
     // and existing `[redacted]` placeholders remain idempotent across repeated calls.
+    let url_spans = find_url_spans(value);
     let mut spans = Vec::new();
     collect_known_secret_spans(value, known, &mut spans);
-    collect_url_secret_spans(value, &mut spans);
-    collect_token_pattern_spans(value, &mut spans);
+    collect_url_secret_spans(value, &url_spans, &mut spans);
+    collect_token_pattern_spans(value, &url_spans, &mut spans);
     let out = apply_merged_redaction_spans(value, spans);
     strip_disallowed_control_chars(&out)
 }

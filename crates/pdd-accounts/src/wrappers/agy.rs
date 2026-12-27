@@ -1917,7 +1917,7 @@ Enroll an Antigravity account with: pdd accounts add --provider agy
     match result {
         Ok(code) => code,
         Err(error) => {
-            let _ = writeln!(stderr, "pdd-agy: {}", redact_secrets(error.message(), &[]));
+            let _ = writeln!(stderr, "pdd-agy: {}", error.redacted_message());
             error.exit_code()
         }
     }

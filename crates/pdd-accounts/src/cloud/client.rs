@@ -717,7 +717,7 @@ pub(crate) fn cloud_accounts_request_with_status(
     let token_budget = effective_deadline - now_epoch_ms();
     if token_budget <= 0 {
         let diag = diagnose_cloud_transport_error(&base_url, &[], true, &env_secrets);
-        return Err(CloudAccountsError::new(diag.message, diag.code));
+        return Err(CloudAccountsError::from_transport_diagnosis(diag));
     }
     let mut resolved_token =
         resolve_cloud_accounts_token(opts.cwd, opts.env, (token_budget as u64).min(10_000), None)?;
@@ -760,7 +760,7 @@ pub(crate) fn cloud_accounts_request_with_status(
         let remaining_ms = effective_deadline - now_epoch_ms();
         if remaining_ms <= 0 {
             let diag = diagnose_cloud_transport_error(&full_url, &[], true, &req_secrets);
-            return Err(CloudAccountsError::new(diag.message, diag.code));
+            return Err(CloudAccountsError::from_transport_diagnosis(diag));
         }
         const MIN_RETRY_REMAINING_MS: i64 = 1_000;
         // Reserve time for a second attempt only when a timeout would be retried (GET) AND
@@ -829,11 +829,12 @@ pub(crate) fn cloud_accounts_request_with_status(
                     }
                     Err(CloudBodyReadError::Transport(io_err)) => {
                         let diag = diagnose_io_error(&full_url, &io_err, &req_secrets);
-                        let error = CloudAccountsError::new(diag.message, diag.code);
-                        if !diag.retryable {
+                        let retryable = diag.retryable;
+                        let error = CloudAccountsError::from_transport_diagnosis(diag);
+                        if !retryable {
                             return Err(error);
                         }
-                        let failure = if diag.code == "timeout" {
+                        let failure = if error.code() == "timeout" {
                             "timeout"
                         } else {
                             "network"
@@ -921,11 +922,12 @@ pub(crate) fn cloud_accounts_request_with_status(
             }
             Err(err) => {
                 let diag = diagnose_reqwest_error(&full_url, &err, &req_secrets);
-                let error = CloudAccountsError::new(diag.message, diag.code);
-                if !diag.retryable {
+                let retryable = diag.retryable;
+                let error = CloudAccountsError::from_transport_diagnosis(diag);
+                if !retryable {
                     return Err(error);
                 }
-                let failure = if diag.code == "timeout" {
+                let failure = if error.code() == "timeout" {
                     "timeout"
                 } else {
                     "network"
@@ -959,7 +961,7 @@ pub(crate) fn cloud_accounts_request_with_status(
         final_secrets.push(resolved_token.token);
     }
     let diag = diagnose_cloud_transport_error(&full_url, &[], true, &final_secrets);
-    Err(CloudAccountsError::new(diag.message, diag.code))
+    Err(CloudAccountsError::from_transport_diagnosis(diag))
 }
 
 pub fn encode_path_segment(value: &str) -> String {

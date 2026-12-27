@@ -303,7 +303,11 @@ impl OutputFileSnapshot {
 
 pub fn format_codex_lease_error(err: &CloudAccountsError) -> String {
     let code = normalize_structured_code(err.code());
-    redact_secrets(&format!("pdd-codex: [{code}] {}", err.message()), &[])
+    format!(
+        "pdd-codex: [{}] {}",
+        redact_secrets(code, &[]),
+        err.redacted_message()
+    )
 }
 
 fn normalize_structured_code(raw: &str) -> &str {

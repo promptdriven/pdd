@@ -2032,7 +2032,32 @@ mod tests {
             "err('https://a:p1@ex.invalid/v1?token=s1','https://b:p2@ex.invalid/v2')",
             &[],
         );
-        assert!(!adj_q.contains("p1") && !adj_q.contains("s1") && !adj_q.contains("p2"));
+        assert_eq!(
+            adj_q,
+            "err('https://ex.invalid/v1?token=[redacted]','https://ex.invalid/v2')"
+        );
         assert_eq!(redact_secrets(&adj_q, &[]), adj_q);
+
+        // Quoted query param followed by `&ok=1`, closing `')`, and multi-param fragments must
+        // preserve unrelated parameters & closing punctuation and stay strictly idempotent.
+        for (input, expected) in [
+            (
+                "https://ex.invalid/v1?token='demo'&ok=1",
+                "https://ex.invalid/v1?token=[redacted]&ok=1",
+            ),
+            (
+                "err('https://ex.invalid/v1?token=s1')",
+                "err('https://ex.invalid/v1?token=[redacted]')",
+            ),
+            (
+                "https://ex.invalid/v1#token=s1&secret=s2&ok=1",
+                "https://ex.invalid/v1#token=[redacted]&secret=[redacted]&ok=1",
+            ),
+        ] {
+            let pass1 = redact_secrets(input, &[]);
+            assert_eq!(pass1, expected, "pass1 mismatch for {input}");
+            let pass2 = redact_secrets(&pass1, &[]);
+            assert_eq!(pass2, expected, "pass2 must be idempotent for {input}");
+        }
     }
 }

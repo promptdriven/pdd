@@ -941,7 +941,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
                     let lacc = leased.get("account");
                     if st == Some("leased") && !lacc.is_some_and(is_reauth_required_account) {
                         if let Err(err) = apply_materialized_lease(&leased, input.env, None) {
-                            let reason = redact_secrets(err.message(), &[]);
+                            let reason = err.redacted_message();
                             let hint = accepted_acc
                                 .and_then(|a| a.get("label").and_then(Value::as_str))
                                 .map(|l| format!("pdd accounts use {l}"))
@@ -997,7 +997,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
                     }
                 }
                 Err(err) => {
-                    let reason = redact_secrets(err.message(), &[]);
+                    let reason = err.redacted_message();
                     let hint = accepted_acc
                         .and_then(|a| a.get("label").and_then(Value::as_str))
                         .map(|l| format!("pdd accounts use {l}"))
@@ -2000,13 +2000,31 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
     }
     match dispatch_accounts_inner(sub, input) {
         Ok(res) => res,
-        Err(err) => AccountsCliResult::new(err.exit_code(), redact_secrets(err.message(), &[])),
+        Err(err) => AccountsCliResult::new(err.exit_code(), err.redacted_message()),
     }
 }
 
 #[cfg(test)]
 mod saved_list_fallback_tests {
     use super::*;
+
+    #[test]
+    fn transport_diagnosis_error_preserves_remediation_prose_against_short_known_secret() {
+        let diag = pdd_infra::http::diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai",
+            &["certificate not valid for name".to_string()],
+            false,
+            &["etc".to_string()],
+        );
+        let err = CloudAccountsError::from_transport_diagnosis(diag);
+        // Simulate a short ambient secret remembered globally; `redacted_message()` must still
+        // preserve the fixed `Check /etc/hosts` remediation prose intact.
+        assert!(
+            err.redacted_message().contains("Check /etc/hosts"),
+            "fixed remediation prose must stay intact: {}",
+            err.redacted_message()
+        );
+    }
 
     #[test]
     fn saved_list_fallback_preserves_tls_error_over_prior_transient_error() {
