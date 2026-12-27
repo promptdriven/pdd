@@ -2198,5 +2198,43 @@ mod tests {
         let kw_user = redact_secrets("https://token:demo@proxy.example.invalid/v1", &[]);
         assert_eq!(kw_user, "https://proxy.example.invalid/v1");
         assert_eq!(redact_secrets(&kw_user, &[]), kw_user);
+
+        // Multibyte whitespace (NBSP U+00A0) before a URL must never panic on UTF-8 boundary slicing.
+        let nbsp = redact_secrets("GET\u{00A0}https://ex.invalid/v1?token=demo", &[]);
+        assert_eq!(nbsp, "GET\u{00A0}https://ex.invalid/v1?token=[redacted]");
+        assert_eq!(redact_secrets(&nbsp, &[]), nbsp);
+
+        // Whitespace inside a quoted query value must not cut off subsequent percent-encoded or `sig` params.
+        let quoted_ws = redact_secrets(
+            r#"https://ex.invalid/v1?token="demo value"&%74oken=s1&sig=s2&ok=1 failed"#,
+            &[],
+        );
+        assert_eq!(
+            quoted_ws,
+            "https://ex.invalid/v1?token=[redacted]&%74oken=[redacted]&sig=[redacted]&ok=1 failed"
+        );
+        assert_eq!(redact_secrets(&quoted_ws, &[]), quoted_ws);
+
+        // Angle-bracketed URL with obscured scheme followed by `:ECONNREFUSED` must stay idempotent.
+        let angle_err1 = redact_secrets(
+            "GET <https://ex.invalid/v1?token=demo>:ECONNREFUSED",
+            &short_ht,
+        );
+        assert_eq!(
+            angle_err1,
+            "GET <[redacted]tps://ex.invalid/v1?token=[redacted]>:ECONNREFUSED"
+        );
+        assert_eq!(redact_secrets(&angle_err1, &short_ht), angle_err1);
+
+        // `authorization:demo@host` userinfo must strip credentials while keeping host, path, and diagnostic.
+        let auth_user = redact_secrets(
+            "https://authorization:demo@proxy.example.invalid/v1 connection refused",
+            &[],
+        );
+        assert_eq!(
+            auth_user,
+            "https://proxy.example.invalid/v1 connection refused"
+        );
+        assert_eq!(redact_secrets(&auth_user, &[]), auth_user);
     }
 }

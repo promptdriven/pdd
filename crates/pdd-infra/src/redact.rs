@@ -337,48 +337,60 @@ fn find_url_spans(value: &str) -> Vec<(usize, usize)> {
         let single_quoted = value[..url_start].ends_with('\'');
         let double_quoted = value[..url_start].ends_with('"');
 
-        let hard_end = value[scheme_end..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
+        // Line/tag boundary used to check for closed interior quoted query values like
+        // `?token="demo value"&%74oken=s1`; outside such quotes, any whitespace ends the URL.
+        let line_end = value[scheme_end..]
+            .find(['\r', '\n', '<', '>'])
             .map_or(value.len(), |r| scheme_end + r);
+        let first_ws_end = value[scheme_end..line_end]
+            .find(char::is_whitespace)
+            .map_or(line_end, |r| scheme_end + r);
 
         // Compute where the authority section ends (after any redundant leading `/` or `\`).
-        let extra_seps = value[scheme_end..hard_end]
+        let extra_seps = value[scheme_end..first_ws_end]
             .bytes()
             .take_while(|&b| b == b'/' || b == b'\\')
             .count();
         let auth_start = scheme_end + extra_seps;
-        let auth_end = value[auth_start..hard_end]
+        let auth_end = value[auth_start..first_ws_end]
             .find(['/', '\\', '?', '#', '"'])
-            .map_or(hard_end, |r| auth_start + r);
+            .map_or(first_ws_end, |r| auth_start + r);
         let last_auth_at = value[auth_start..auth_end]
             .rfind('@')
             .map(|r| auth_start + r);
 
-        let mut url_end = hard_end;
+        let mut url_end = line_end;
         let mut in_interior_dquote = false;
-        for (rel, ch) in value[scheme_end..hard_end].char_indices() {
+        for (rel, ch) in value[scheme_end..line_end].char_indices() {
             let pos = scheme_end + rel;
+            if ch.is_whitespace() {
+                if in_interior_dquote {
+                    continue;
+                }
+                url_end = pos;
+                break;
+            }
             if ch == '"' {
                 if double_quoted {
                     url_end = pos;
                     break;
                 }
                 if in_interior_dquote {
-                    // Closing quote of an interior quoted value like `?token="demo"&ok=1`:
+                    // Closing quote of an interior quoted value like `?token="demo value"&ok=1`:
                     // keep it inside the URL span so subsequent query params remain covered.
                     in_interior_dquote = false;
                     continue;
                 }
                 let prev_ch = value[scheme_end..pos].chars().next_back();
-                let next_ch = value[pos + 1..hard_end].chars().next();
-                if prev_ch == Some('=') && next_ch.is_some() {
+                let has_closing_quote = value[pos + 1..line_end].contains('"');
+                if prev_ch == Some('=') && has_closing_quote {
                     in_interior_dquote = true;
                     continue;
                 }
                 url_end = pos;
                 break;
             }
-            if ch != '\'' {
+            if in_interior_dquote || ch != '\'' {
                 continue;
             }
             // RFC 3986 allows apostrophes in userinfo (e.g. `https://o'connor:pw@host`).
@@ -386,10 +398,12 @@ fn find_url_spans(value: &str) -> Vec<(usize, usize)> {
             if last_auth_at.is_some_and(|at| pos < at) {
                 continue;
             }
-            let next_ch = value[pos + 1..hard_end].chars().next();
+            let next_ch = value[pos + 1..line_end].chars().next();
             let looks_closing = single_quoted
                 || next_ch.is_none()
-                || next_ch.is_some_and(|n| matches!(n, ')' | ']' | '}' | ',' | ';' | '.' | ':'));
+                || next_ch.is_some_and(|n| {
+                    n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | '.' | ':')
+                });
             if looks_closing {
                 url_end = pos;
                 break;
@@ -565,9 +579,42 @@ fn prev_is_url_param_delim(value: &str, key_start: usize) -> bool {
         return false;
     }
     let token_start = prefix
-        .rfind(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || matches!(c, '<' | '>'))
+        .map_or(0, |(i, c)| i + c.len_utf8());
     prefix[token_start..].contains("://")
+}
+
+/// If `pos` sits inside the userinfo section (before `@`) of any detected URL authority,
+/// returns the byte offset of that `@`.
+fn url_userinfo_at_pos(value: &str, url_spans: &[(usize, usize)], pos: usize) -> Option<usize> {
+    for &(us, ue) in url_spans {
+        if pos < us || pos >= ue {
+            continue;
+        }
+        let raw = &value[us..ue];
+        if let Some(scheme_rel) = raw.find("://") {
+            let after_scheme = scheme_rel + 3;
+            let extra_seps = raw[after_scheme..]
+                .bytes()
+                .take_while(|&b| b == b'/' || b == b'\\')
+                .count();
+            let auth_start = us + after_scheme + extra_seps;
+            let auth_end = value[auth_start..ue]
+                .find(['/', '\\', '?', '#'])
+                .map_or(ue, |r| auth_start + r);
+            if pos >= auth_start && pos < auth_end {
+                if let Some(at_rel) = value[auth_start..auth_end].rfind('@') {
+                    let at_pos = auth_start + at_rel;
+                    if pos < at_pos {
+                        return Some(at_pos);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn collect_token_pattern_spans(
@@ -610,7 +657,13 @@ fn collect_token_pattern_spans(
         // known secret broke the outer URL span) are handled cleanly with `&`/`#` boundaries
         // by the URL and KV matchers; advance only past `key.end()` so a subsequent
         // `Authorization: ...` header on the same line is still redacted in full.
-        if trimmed_key_quote.starts_with('=') && (in_url || prev_is_url_delim) {
+        // Skip URL query/fragment `authorization=...` params AND URL userinfo
+        // (`https://authorization:demo@host/v1`), advancing only past `key.end()` so any
+        // subsequent `Authorization: ...` header on the same line is still redacted in full.
+        if (trimmed_key_quote.starts_with('=') && (in_url || prev_is_url_delim))
+            || (trimmed_key_quote.starts_with(':')
+                && url_userinfo_at_pos(value, url_spans, key.start()).is_some())
+        {
             auth_pos = key.end();
             continue;
         }
@@ -622,8 +675,9 @@ fn collect_token_pattern_spans(
         if trimmed_key_quote.starts_with('=')
             && after_sep.strip_prefix(PLACEHOLDER).is_some_and(|rest| {
                 rest.is_empty()
-                    || rest
-                        .starts_with(['&', '#', '\'', '"', ')', ']', '}', ',', ';', '.', '!', '?'])
+                    || rest.starts_with([
+                        '&', '#', '\'', '"', ')', ']', '}', '>', ',', ';', '.', '!', '?',
+                    ])
             })
         {
             auth_pos = key.end();
@@ -698,12 +752,10 @@ fn collect_token_pattern_spans(
                 // Inside URL userinfo (`https://token:demo@host/v1`), stop before `@` so the
                 // destination hostname/path is not swallowed while the URL matcher strips userinfo.
                 if full_tail.trim_start().starts_with(':') {
-                    let auth_slice = &value[val_start..end];
-                    let auth_limit = auth_slice
-                        .find(['/', '\\', '?', '#'])
-                        .unwrap_or(auth_slice.len());
-                    if let Some(at_rel) = auth_slice[..auth_limit].rfind('@') {
-                        end = val_start + at_rel;
+                    if let Some(at_pos) = url_userinfo_at_pos(value, url_spans, key.start()) {
+                        if at_pos >= val_start && at_pos < end {
+                            end = at_pos;
+                        }
                     }
                 }
             }
@@ -713,9 +765,9 @@ fn collect_token_pattern_spans(
                 }
             }
             if let Some(rest) = value[val_start..end].strip_prefix(PLACEHOLDER) {
-                // Keep `[redacted]&ok=1`, `[redacted]":ECONNREFUSED`, `[redacted])`, etc.
-                // idempotent across passes even if a short known secret obscured `https://`.
-                if rest.starts_with(['&', '#', '"', '\'', ')', ']', '}', ':']) {
+                // Keep `[redacted]&ok=1`, `[redacted]":ECONNREFUSED`, `[redacted]>:ECONNREFUSED`,
+                // etc. idempotent across passes even if a short known secret obscured `https://`.
+                if rest.starts_with(['&', '#', '"', '\'', ')', ']', '}', '>', ':']) {
                     end = val_start + PLACEHOLDER.len();
                 }
             }
