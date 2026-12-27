@@ -20,12 +20,27 @@ use tempfile::TempDir;
 const MAX_WIRE_FRAME_BYTES: usize = 262_144;
 const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_BUILD_TIMEOUT: Duration = Duration::from_secs(120);
 const TEARDOWN_WAIT_BUDGET: Duration = Duration::from_millis(250);
 
 pub(super) fn error(reason: &str) -> io::Error {
     io::Error::other(reason.to_owned())
+}
+
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                if !stripped.starts_with(r"UNC\") {
+                    return PathBuf::from(stripped);
+                }
+            }
+        }
+    }
+    path
 }
 fn validate(binding: &Binding) -> io::Result<()> {
     match binding.kind.as_str() {
@@ -328,8 +343,19 @@ impl Executor {
         let Some(path) = self.artifact_path() else {
             return Ok(None);
         };
+        let meta = fs::metadata(&path)?;
+        if !meta.is_file() || meta.len() > MAX_ARTIFACT_BYTES {
+            return Err(error("artifact-invalid"));
+        }
+        let file = File::open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(error("artifact-invalid"));
+        }
         let mut hash = Sha256::new();
-        io::copy(&mut File::open(path)?, &mut hash)?;
+        let copied = io::copy(&mut file.take(MAX_ARTIFACT_BYTES + 1), &mut hash)?;
+        if copied > MAX_ARTIFACT_BYTES {
+            return Err(error("artifact-invalid"));
+        }
         Ok(Some(hex::encode(hash.finalize())))
     }
     fn command(&self, args: &[String], build: bool) -> Command {
@@ -345,6 +371,7 @@ impl Executor {
         let authoritative_root = if !build && js_door_script_idx.is_some() {
             fs::canonicalize(self.workspace.root())
                 .ok()
+                .map(strip_windows_verbatim)
                 .or_else(|| Some(self.workspace.root().to_path_buf()))
         } else {
             None
@@ -417,6 +444,9 @@ impl Executor {
         let mut proc = Process::spawn(&mut cmd)?;
         let status = loop {
             if proc.has_exited()? {
+                // Terminate any stray background descendants in the build process group
+                // BEFORE reaping the group leader so no helper survives build completion.
+                proc.kill_process_group();
                 break proc.reap_exited()?;
             }
             if Instant::now() >= deadline {

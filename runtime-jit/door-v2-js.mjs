@@ -129,7 +129,7 @@ function truncateUtf8Bytes(text, maxBytes) {
   return out;
 }
 
-function boundedJsonStringify(root, maxBytes, { allowUndefinedObjectProp = false } = {}) {
+function boundedJsonStringify(root, maxBytes, { allowUndefinedObjectProp = false, coerceNonFinite = false } = {}) {
   const parts = [];
   let bytes = 0;
   const active = new Set();
@@ -154,7 +154,7 @@ function boundedJsonStringify(root, maxBytes, { allowUndefinedObjectProp = false
     const t = typeof val;
     if (t === 'boolean') return append(val ? 'true' : 'false');
     if (t === 'number') {
-      if (!Number.isFinite(val)) return false;
+      if (!Number.isFinite(val)) return coerceNonFinite ? append('null') : false;
       return append(String(val));
     }
     if (t === 'string') return encodeString(val);
@@ -196,7 +196,12 @@ function boundedJsonStringify(root, maxBytes, { allowUndefinedObjectProp = false
         if (!append('[')) return false;
         for (let i = 0; i < val.length; i += 1) {
           if (i > 0 && !append(',')) return false;
-          if (!walk(val[i], depth + 1)) return false;
+          const el = val[i];
+          if (el === undefined || typeof el === 'function' || typeof el === 'symbol') {
+            if (!coerceNonFinite || !append('null')) return false;
+          } else if (!walk(el, depth + 1)) {
+            return false;
+          }
         }
         return append(']');
       }
@@ -205,7 +210,7 @@ function boundedJsonStringify(root, maxBytes, { allowUndefinedObjectProp = false
       for (const key in val) {
         if (!Object.hasOwn(val, key)) continue;
         const propVal = val[key];
-        if (propVal === undefined) {
+        if (propVal === undefined || typeof propVal === 'function' || typeof propVal === 'symbol') {
           if (allowUndefinedObjectProp) continue;
           return false;
         }
@@ -742,7 +747,7 @@ function installModuleHooks(
   onHashMismatch,
 ) {
   const hasPins = Boolean(pinnedSources && pinnedSources.size > 0);
-  const needsHooks = hasPins || Boolean(substitutions && substitutions.size > 0);
+  const needsHooks = hasPins || Boolean(realRoot) || Boolean(substitutions && substitutions.size > 0);
   if (!needsHooks) return { ok: true, hook: null };
   if (typeof nodeModule.registerHooks !== 'function') {
     return { ok: false, hook: null };
@@ -834,6 +839,19 @@ function installModuleHooks(
         // Fail closed: when file_hashes pinning is active, never load an unpinned file: module
         // (prevents symlink-swap escapes or unverified transitive disk reads).
         failHash();
+      }
+      // Enforce workspace containment for all loaded file: modules even when file_hashes is omitted.
+      if (realRoot && url.startsWith('file://')) {
+        const cleanUrl = url.split(/[?#]/)[0];
+        let realTarget = null;
+        try {
+          realTarget = realpathSync(fileURLToPath(cleanUrl));
+        } catch {
+          failHash();
+        }
+        if (!realTarget || !isContainedIn(realRoot, realTarget)) {
+          failHash();
+        }
       }
       return nextLoad(url, context);
     },
@@ -1037,6 +1055,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   async function send(frame) {
     const serialized = boundedJsonStringify(frame, limit - 1, {
       allowUndefinedObjectProp: true,
+      coerceNonFinite: true,
     });
     requireFrame(serialized !== null);
     await write(serialized + '\n');

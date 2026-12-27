@@ -185,7 +185,21 @@ struct State {
 
 impl State {
     fn value_bytes(val: &Value) -> usize {
-        serde_json::to_vec(val).map_or(0, |b| b.len())
+        fn walk(v: &Value) -> usize {
+            match v {
+                Value::Null | Value::Bool(_) | Value::Number(_) => 32,
+                Value::String(s) => 32usize.saturating_add(s.len()),
+                Value::Array(items) => items
+                    .iter()
+                    .fold(48usize, |acc, it| acc.saturating_add(walk(it))),
+                Value::Object(map) => map.iter().fold(64usize, |acc, (k, val)| {
+                    acc.saturating_add(48)
+                        .saturating_add(k.len())
+                        .saturating_add(walk(val))
+                }),
+            }
+        }
+        walk(val)
     }
 
     fn set_kv(&mut self, key: &str, value: Value) -> io::Result<()> {

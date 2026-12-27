@@ -260,6 +260,35 @@ fn fk_child_columns(
     Ok(ordered)
 }
 
+fn resolve_unshadowed_rowid_col(
+    conn: &Connection,
+    table: &str,
+    timed_out: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<Option<&'static str>> {
+    let sql = format!("PRAGMA main.table_xinfo({})", quote_sql_ident(table));
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| map_deadline_err(e, timed_out, deadline))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| map_deadline_err(e, timed_out, deadline))?;
+    let mut cols: BTreeSet<String> = BTreeSet::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| map_deadline_err(e, timed_out, deadline))?
+    {
+        let name: String = row.get(1).map_err(|_| error("door-db-operation-failed"))?;
+        cols.insert(name.to_ascii_lowercase());
+    }
+    for candidate in ["rowid", "_rowid_", "oid"] {
+        if !cols.contains(candidate) {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
 fn hash_fk_row_values(
     conn: &Connection,
     table: &str,
@@ -271,13 +300,17 @@ fn hash_fk_row_values(
     if cols.is_empty() {
         return Err(error("door-db-operation-failed"));
     }
+    let Some(rowid_col) = resolve_unshadowed_rowid_col(conn, table, timed_out, deadline)? else {
+        // Table shadows rowid/_rowid_/oid so row identity is ambiguous: fail closed.
+        return Err(error("door-db-operation-failed"));
+    };
     let select_list = cols
         .iter()
-        .map(|c| format!("quote({})", quote_sql_ident(c)))
+        .map(|c| quote_sql_ident(c))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT {select_list} FROM main.{} WHERE rowid = ?1",
+        "SELECT {select_list} FROM main.{} WHERE {rowid_col} = ?1",
         quote_sql_ident(table)
     );
     let mut stmt = conn
@@ -292,11 +325,33 @@ fn hash_fk_row_values(
     else {
         return Err(error("door-db-operation-failed"));
     };
+    // Hash exact typed, length-prefixed SQLite ValueRef bytes (never truncating at NUL).
     let mut hasher = Sha256::new();
     for i in 0..cols.len() {
-        let q: String = row.get(i).map_err(|_| error("door-db-operation-failed"))?;
-        hasher.update((q.len() as u64).to_le_bytes());
-        hasher.update(q.as_bytes());
+        let cell = row
+            .get_ref(i)
+            .map_err(|_| error("door-db-operation-failed"))?;
+        match cell {
+            ValueRef::Null => hasher.update([0u8]),
+            ValueRef::Integer(v) => {
+                hasher.update([1u8]);
+                hasher.update(v.to_le_bytes());
+            }
+            ValueRef::Real(v) => {
+                hasher.update([2u8]);
+                hasher.update(v.to_bits().to_le_bytes());
+            }
+            ValueRef::Text(bytes) => {
+                hasher.update([3u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            ValueRef::Blob(bytes) => {
+                hasher.update([4u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+        }
     }
     Ok(hasher.finalize().into())
 }
@@ -2078,8 +2133,17 @@ fn snapshot_connection(
     remaining_rows: &mut usize,
     used_bytes: &mut usize,
 ) -> io::Result<BTreeMap<String, Vec<Value>>> {
-    let guard = SqlDeadlineGuard::start(conn, deadline)?;
+    let page_size: usize = conn
+        .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(4096);
+    let mem_budget = Arc::new(AtomicUsize::new(MAX_RETURNING_WORKING_BYTES));
+    let guard =
+        SqlDeadlineGuard::start_with_mem_budget(conn, deadline, Some((mem_budget, page_size)))?;
     let timed_out = guard.timed_out_flag();
+    let mem_limit_hit = guard.mem_limit_flag();
     let mut tables = BTreeMap::new();
     // Use GLOB 'sqlite_*' (literal underscore) instead of LIKE 'sqlite_%' (wildcard underscore)
     // and query main.sqlite_master explicitly.
@@ -2124,14 +2188,32 @@ fn snapshot_connection(
         }
         let escaped = table.replace('"', "\"\"");
         let limit = remaining_rows.saturating_add(1);
-        // Schema-qualify with main."..." so temporary tables cannot shadow main tables.
-        let ordered_sql = format!(r#"SELECT * FROM main."{escaped}" ORDER BY rowid LIMIT {limit}"#);
+        // Schema-qualify with main."..." and only ORDER BY an unshadowed internal rowid
+        // alias so a user-defined unindexed `rowid` column cannot force a giant temp sort.
         let fallback_sql = format!(r#"SELECT * FROM main."{escaped}" LIMIT {limit}"#);
-        let mut stmt = match conn.prepare(&ordered_sql) {
-            Ok(s) => s,
-            Err(_) => conn
-                .prepare(&fallback_sql)
-                .map_err(|e| map_deadline_err(e, &timed_out, deadline))?,
+        let mut stmt = if let Some(rowid_col) =
+            resolve_unshadowed_rowid_col(conn, &table, &timed_out, deadline)?
+        {
+            let ordered_sql =
+                format!(r#"SELECT * FROM main."{escaped}" ORDER BY {rowid_col} LIMIT {limit}"#);
+            match conn.prepare(&ordered_sql) {
+                Ok(s) => s,
+                Err(_) => conn.prepare(&fallback_sql).map_err(|e| {
+                    if mem_limit_hit.load(Ordering::Acquire) {
+                        error("door-result-limit")
+                    } else {
+                        map_deadline_err(e, &timed_out, deadline)
+                    }
+                })?,
+            }
+        } else {
+            conn.prepare(&fallback_sql).map_err(|e| {
+                if mem_limit_hit.load(Ordering::Acquire) {
+                    error("door-result-limit")
+                } else {
+                    map_deadline_err(e, &timed_out, deadline)
+                }
+            })?
         };
         let col_names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
         let mut rows = stmt
