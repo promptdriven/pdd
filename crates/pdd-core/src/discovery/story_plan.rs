@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub const MIGRATION_WARNING: &str = "Run pdd migrate to switch to named criteria";
+pub const NAMED_CRITERIA_WARNING: &str = "Switch Story criteria and tests to named criteria";
 
 #[derive(Clone, Copy, Default)]
 pub struct PlanOptions {
@@ -43,6 +43,24 @@ impl PlannedFile<'_> {
 
     pub fn legacy(&self) -> bool {
         self.inspection.legacy
+    }
+
+    /// Authored criterion IDs such as `AC1`, by the ID the upload carries in their place.
+    /// The service only ever returns the uploaded one.
+    pub fn authored_ids(&self) -> BTreeMap<String, String> {
+        let Some((text, story)) = self.compiled.as_deref().zip(self.test.story_path()) else {
+            return BTreeMap::new();
+        };
+        let doc: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        doc["criteria"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let wire = crate::scenario::criterion_content_id(row["text"].as_str()?, story);
+                Some((wire, row["id"].as_str()?.to_string()))
+            })
+            .collect()
     }
 }
 
@@ -118,7 +136,7 @@ pub struct StoryPlan<'a> {
 }
 
 impl StoryPlan<'_> {
-    pub fn migration_warning(&self) -> bool {
+    pub fn named_criteria_warning(&self) -> bool {
         self.files
             .values()
             .any(|file| file.legacy() && file.inspection.refusals().is_empty())
@@ -143,14 +161,6 @@ impl StoryPlan<'_> {
             return None;
         }
         story_plan.coverage.as_ref()?.unchecked(story)
-    }
-
-    pub fn migration_coverage_problem(&self, story: &str) -> Option<PreflightProblem> {
-        self.stories
-            .get(story)?
-            .coverage
-            .as_ref()?
-            .missing_exact(story)
     }
 }
 

@@ -280,7 +280,7 @@ Title: `[Enhancement] Support a --quiet summary mode in pdd doctor`
 In CI logs and shell hooks, `pdd doctor` prints the full multi-line diagnostic table on every run, and `pdd doctor --help` currently exposes only `--json`. Goal: let scripts print only the final health summary line (or actionable issue lines when unhealthy) while keeping existing exit codes.
 
 ### PRD & scope alignment
-Aligns with `product/plan.md` (`## Product Decisions`): extends the existing offline `pdd doctor` command with zero new top-level verbs, changed defaults, or network calls. Proposes one new CLI flag (`--quiet`), so calling it out explicitly for a maintainer decision.
+Aligns with `product/plan.md` (`## Product Decisions`): extends the existing read-only `pdd doctor` command with zero new top-level verbs, changed defaults, or extra network calls. Proposes one new CLI flag (`--quiet`), so calling it out explicitly for a maintainer decision.
 
 ### Expected behavior & how to verify
 - `pdd doctor --quiet` prints only the existing final status line on exit `0` (for example `Healthy: no actionable issues found.` or `Setup incomplete: ...`), or prints only actionable issue lines and the final status line on exit `1`, leaving default `pdd doctor` and `pdd doctor --json` unchanged.

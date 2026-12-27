@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Default)]
 pub struct HeadlessCallPlanRequest<'a> {
@@ -198,9 +199,56 @@ fn emit_call_scope_error(err: &pdd_core::runtime_scope::RuntimeScopeError, as_js
 }
 
 pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -> i32 {
+    run_call_inner(cwd, req, None, None, env, false).0
+}
+
+/// Invoke one headless Interpreter call, capturing its JSON stdout envelope instead
+/// of writing it to the parent process stdout. Sets `interpreter_only: true` so the
+/// hosted runner never loops back into Client JIT.
+pub fn run_call_captured(
+    cwd: &Path,
+    req: &CallRequest,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    run_call_inner(cwd, req, None, None, env, true)
+}
+
+/// Invoke one headless Interpreter call with shared session world state and
+/// optimistic world revision continuity for mixed local/hosted Stories.
+pub fn run_call_captured_with_world(
+    cwd: &Path,
+    req: &CallRequest,
+    world: Option<&Value>,
+    expected_world_revision: Option<u64>,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    run_call_inner(cwd, req, world, expected_world_revision, env, true)
+}
+
+fn run_call_inner(
+    cwd: &Path,
+    req: &CallRequest,
+    world: Option<&Value>,
+    expected_world_revision: Option<u64>,
+    env: &BTreeMap<String, String>,
+    capture: bool,
+) -> (i32, Option<String>) {
+    let json_mode = req.json || capture;
     let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
         Ok(loaded) => loaded,
-        Err(err) => return emit_call_scope_error(&err, req.json),
+        Err(err) => {
+            if capture {
+                let envelope = json!({
+                    "ok": false,
+                    "error": {
+                        "code": err.code(),
+                        "message": redact_secrets(err.message(), &[]),
+                    }
+                });
+                return (err.exit_code(), Some(envelope.to_string()));
+            }
+            return (emit_call_scope_error(&err, req.json), None);
+        }
     };
     let mut explicit_words = vec![req.target.clone()];
     if let Some(ref prompt) = req.prompt {
@@ -212,13 +260,33 @@ pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -
         &explicit_words,
         &runtime_policy,
     ) {
-        return emit_call_scope_error(&err, req.json);
+        if capture {
+            let envelope = json!({
+                "ok": false,
+                "error": {
+                    "code": err.code(),
+                    "message": redact_secrets(err.message(), &[]),
+                }
+            });
+            return (err.exit_code(), Some(envelope.to_string()));
+        }
+        return (emit_call_scope_error(&err, req.json), None);
     }
 
-    let mut bridge = match prepare_bridge(cwd, env, true, true, req.quiet) {
+    let mut bridge = match prepare_bridge(cwd, env, true, true, req.quiet || capture) {
         Ok(b) => b,
         Err((code, msg)) => {
             let safe = redact_secrets(&msg, &[]);
+            if capture {
+                let envelope = json!({
+                    "ok": false,
+                    "error": {
+                        "code": "runtime_unavailable",
+                        "message": safe,
+                    }
+                });
+                return (code, Some(envelope.to_string()));
+            }
             if req.json {
                 let envelope = json!({
                     "ok": false,
@@ -231,17 +299,21 @@ pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -
             } else {
                 write_err(&format!("{safe}\n"));
             }
-            return code;
+            return (code, None);
         }
     };
-    if req.json {
+    if json_mode {
         bridge
             .child_env
             .insert("PDD_CALL_JSON_MODE".to_string(), "1".to_string());
     }
+    let slot = capture.then(|| Arc::new(Mutex::new(None)));
+    if let Some(ref s) = slot {
+        bridge.check_output = Some(Arc::clone(s));
+    }
     let overlay = collect_scenario_overlay(cwd);
     let repo_metadata = resolve_repo_metadata(cwd, env, req.no_repo_metadata);
-    let payload = json!({
+    let mut payload = json!({
         "cwd": cwd.to_string_lossy(),
         "target": req.target,
         "operation": req.operation,
@@ -250,15 +322,26 @@ pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -
         "fresh": req.fresh,
         "new_session": req.new_session,
         "max_calls": req.max_calls,
-        "json": req.json,
-        "quiet": req.quiet,
+        "json": json_mode,
+        "quiet": req.quiet || capture,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": overlay.compiled_scenarios,
         "authored_line_counts": overlay.authored_line_counts,
         "runtime_scope": runtime_policy.to_json(),
         "repo_metadata": repo_metadata,
     });
-    spawn_runner(&bridge, "call", cwd, &payload, req.json, false, false)
+    if capture {
+        payload["interpreter_only"] = Value::Bool(true);
+        if let Some(w) = world {
+            payload["world"] = w.clone();
+        }
+        if let Some(rev) = expected_world_revision {
+            payload["expected_world_revision"] = json!(rev);
+        }
+    }
+    let code = spawn_runner(&bridge, "call", cwd, &payload, json_mode, capture, false);
+    let captured = slot.and_then(|s| s.lock().ok().and_then(|mut g| g.take()));
+    (code, captured)
 }
 
 pub const CHECK_MAX_CALLS: u64 = 1000;

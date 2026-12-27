@@ -874,3 +874,1053 @@ fn accounts_why_ranks_with_scores_and_gracefully_handles_missing_rotation_score(
     assert_eq!(arr[1]["label"], "cx-low");
     assert_eq!(arr[2]["label"], "cx-cool-paid");
 }
+
+#[test]
+fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let (url, _recorded) = spawn_mock_cloud(|method, path, _body| {
+        if method == "GET" && path.starts_with("/v1/accounts/acc-reused") {
+            return (
+                200,
+                json!({
+                    "account": {
+                        "account_id": "acc-reused",
+                        "label": "maya-work",
+                        "provider": "codex",
+                        "state": "reauth_required",
+                        "is_owner": true,
+                        "provider_email": "maya@example.com",
+                        "interpreter_enabled": true,
+                        "reauth_reason": "refresh_token_reused",
+                        "reauth_at": "2026-12-14T10:30:00Z",
+                        "last_refresh_error": "refresh_token_reused"
+                    }
+                }),
+            );
+        }
+        if method == "GET" && path.starts_with("/v1/accounts/acc-borrowed") {
+            return (
+                200,
+                json!({
+                    "account": {
+                        "account_id": "acc-borrowed",
+                        "label": "team-seat",
+                        "provider": "codex",
+                        "state": "reauth_required",
+                        "is_owner": false,
+                        "owner_login": "owner-b",
+                        "interpreter_enabled": true,
+                        "reauth_reason": null,
+                        "reauth_at": null,
+                        "last_refresh_error": "secret_owner_detail"
+                    }
+                }),
+            );
+        }
+        if method == "GET" && path.starts_with("/v1/accounts") {
+            return (
+                200,
+                json!({
+                    "accounts": [
+                        {
+                            "account_id": "acc-reused",
+                            "label": "maya-work",
+                            "provider": "codex",
+                            "state": "reauth_required",
+                            "is_owner": true,
+                            "provider_email": "maya@example.com",
+                            "interpreter_enabled": true,
+                            "reauth_reason": "refresh_token_reused",
+                            "reauth_at": "2026-12-14T10:30:00Z",
+                            "last_refresh_error": "refresh_token_reused"
+                        },
+                        {
+                            "account_id": "acc-org",
+                            "label": "maya-org",
+                            "provider": "codex",
+                            "state": "reauth_required",
+                            "is_owner": true,
+                            "interpreter_enabled": true,
+                            "reauth_reason": "oauth_not_allowed_for_organization",
+                            "reauth_at": "2026-12-14T11:00:00Z"
+                        },
+                        {
+                            "account_id": "acc-legacy-owner",
+                            "label": "maya-legacy-err",
+                            "provider": "codex",
+                            "state": "reauth_required",
+                            "is_owner": true,
+                            "interpreter_enabled": true,
+                            "reauth_reason": null,
+                            "reauth_at": null,
+                            "last_refresh_error": "refresh_token_invalidated"
+                        },
+                        {
+                            "account_id": "acc-legacy-clean",
+                            "label": "maya-legacy",
+                            "provider": "codex",
+                            "state": "reauth_required",
+                            "is_owner": true,
+                            "interpreter_enabled": true,
+                            "reauth_reason": null,
+                            "reauth_at": null
+                        },
+                        {
+                            "account_id": "acc-hostile",
+                            "label": "maya-future",
+                            "provider": "codex",
+                            "state": "reauth_required",
+                            "is_owner": true,
+                            "interpreter_enabled": true,
+                            "reauth_reason": "\x1b[31mfuture_policy_block\x1b[0m\nAuthorization: Bearer ghp_SYNTHETIC_FIXTURE",
+                            "reauth_at": "2026-12-14T11:15:00Z"
+                        },
+                        {
+                            "account_id": "acc-borrowed",
+                            "label": "team-seat",
+                            "provider": "codex",
+                            "state": "reauth_required",
+                            "is_owner": false,
+                            "owner_login": "owner-b",
+                            "interpreter_enabled": true,
+                            "reauth_reason": null,
+                            "reauth_at": null,
+                            "last_refresh_error": "secret_owner_detail"
+                        },
+                        {
+                            "account_id": "acc-ready",
+                            "label": "maya-ready",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "weekly_used_percent": 15.0,
+                            "reauth_reason": "stale_should_clear",
+                            "reauth_at": "2026-12-14T08:00:00Z"
+                        }
+                    ],
+                    "pending_invites": []
+                }),
+            );
+        }
+        if method == "POST" && path == "/v1/accounts/verify" {
+            return (
+                200,
+                json!({
+                    "accounts": [
+                        {
+                            "account_id": "acc-reused",
+                            "label": "maya-work",
+                            "provider": "codex",
+                            "state": "reauth_required",
+                            "is_owner": true,
+                            "quota_checked_at": "2026-12-14T11:57:00Z",
+                            "signin_verified_at": "2026-12-14T11:57:00Z",
+                            "stale": true,
+                            "verify_status": "refused",
+                            "verify_error_code": "codex_invalid_grant",
+                            "verify_error_message": "Provider rejected sign-in. Sign in again.",
+                            "reauth_reason": "refresh_token_reused",
+                            "reauth_at": "2026-12-14T10:30:00Z"
+                        },
+                        {
+                            "account_id": "acc-legacy-clean",
+                            "label": "maya-legacy",
+                            "provider": "codex",
+                            "state": "reauth_required",
+                            "is_owner": true,
+                            "quota_checked_at": "2026-12-14T11:57:00Z",
+                            "signin_verified_at": "2026-12-14T11:57:00Z",
+                            "stale": true,
+                            "verify_status": "refused",
+                            "verify_error_code": "codex_invalid_grant",
+                            "verify_error_message": "Provider rejected sign-in. Sign in again.",
+                            "reauth_reason": null,
+                            "reauth_at": null
+                        },
+                        {
+                            "account_id": "acc-refused-raw-ready",
+                            "label": "maya-refused-ready",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "quota_checked_at": "2026-12-14T11:57:00Z",
+                            "signin_verified_at": "2026-12-14T11:57:00Z",
+                            "stale": false,
+                            "verify_status": "refused",
+                            "verify_error_code": "codex_invalid_grant",
+                            "verify_error_message": "Provider rejected sign-in. Sign in again.",
+                            "reauth_reason": "token_revoked",
+                            "reauth_at": "2026-12-14T11:55:00Z"
+                        }
+                    ]
+                }),
+            );
+        }
+        (404, json!({ "error": "not_found" }))
+    });
+
+    let env = base_env(&home, &url);
+
+    // 1. `pdd accounts` text
+    let list_text = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.list",
+        operands: &[],
+        options: &BTreeMap::new(),
+        cwd: &cwd,
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(list_text.exit_code(), 0, "{}", list_text.message());
+    let out = list_text.message();
+    assert!(out.contains("sign in"), "{out}");
+    assert!(
+        !out.contains("sign in ("),
+        "STATUS column stays clean: {out}"
+    );
+    assert!(out.contains("refresh token reused"), "{out}");
+    assert!(out.contains("org OAuth not allowed"), "{out}");
+    assert!(out.contains("refresh token invalidated"), "{out}");
+    assert!(out.contains("future policy block"), "{out}");
+    assert!(
+        out.contains(
+            "Check for older pdd versions or stock codex logins on machines sharing this seat."
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Check organization/workspace OAuth settings."),
+        "{out}"
+    );
+    assert!(!out.contains('\x1b'), "no ANSI escapes: {out}");
+    assert!(
+        !out.contains("SYNTHETIC_FIXTURE"),
+        "secrets redacted: {out}"
+    );
+    assert!(
+        !out.contains("secret_owner_detail"),
+        "borrowed last_refresh_error never leaks: {out}"
+    );
+    assert!(
+        !out.contains("stale_should_clear"),
+        "healthy seat never shows stale reason: {out}"
+    );
+
+    // 2. `pdd accounts list --json`
+    let list_json = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.list",
+        operands: &[],
+        options: &BTreeMap::from([("--json".to_string(), AccountsOptionValue::Flag(true))]),
+        cwd: &cwd,
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(list_json.exit_code(), 0);
+    let parsed: Value = serde_json::from_str(list_json.message()).unwrap();
+    let accs = parsed["accounts"].as_array().unwrap();
+    assert_eq!(accs[0]["reauth_reason"], "refresh_token_reused");
+    assert_eq!(accs[0]["reauth_at"], "2026-12-14T10:30:00Z");
+    assert_eq!(accs[0]["last_refresh_error"], "refresh_token_reused");
+    assert_eq!(accs[2]["reauth_reason"], Value::Null);
+    assert_eq!(accs[2]["last_refresh_error"], "refresh_token_invalidated");
+    assert_eq!(accs[3]["reauth_reason"], Value::Null);
+    assert_eq!(accs[3]["reauth_at"], Value::Null);
+    assert!(!accs[4]["reauth_reason"].as_str().unwrap().contains('\x1b'));
+    assert!(!accs[4]["reauth_reason"]
+        .as_str()
+        .unwrap()
+        .contains("SYNTHETIC_FIXTURE"));
+    assert!(
+        accs[5].get("last_refresh_error").is_none(),
+        "non-owner strips last_refresh_error"
+    );
+    assert_eq!(
+        accs[6]["reauth_reason"],
+        Value::Null,
+        "healthy seat clears reauth_reason"
+    );
+    assert_eq!(
+        accs[6]["reauth_at"],
+        Value::Null,
+        "healthy seat clears reauth_at"
+    );
+
+    // 3. `pdd accounts why --provider codex` (text + --json)
+    let why_text = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.why",
+        operands: &[],
+        options: &BTreeMap::from([(
+            "--provider".to_string(),
+            AccountsOptionValue::Text("codex".to_string()),
+        )]),
+        cwd: &cwd,
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(why_text.exit_code(), 0);
+    let wout = why_text.message();
+    assert!(
+        wout.contains("sign in required (refresh token reused)"),
+        "{wout}"
+    );
+    assert!(
+        wout.contains("sign in required (org OAuth not allowed)"),
+        "{wout}"
+    );
+    assert!(
+        wout.contains("sign in required (refresh token invalidated)"),
+        "{wout}"
+    );
+    assert!(
+        wout.contains(
+            "Check for older pdd versions or stock codex logins on machines sharing this seat."
+        ),
+        "{wout}"
+    );
+    assert!(
+        wout.contains("The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."),
+        "{wout}"
+    );
+    assert!(!wout.contains("secret_owner_detail"), "{wout}");
+    assert!(!wout.contains("SYNTHETIC_FIXTURE"), "{wout}");
+
+    let why_json = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.why",
+        operands: &[],
+        options: &BTreeMap::from([
+            (
+                "--provider".to_string(),
+                AccountsOptionValue::Text("codex".to_string()),
+            ),
+            ("--json".to_string(), AccountsOptionValue::Flag(true)),
+        ]),
+        cwd: &cwd,
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(why_json.exit_code(), 0);
+    let wparsed: Value = serde_json::from_str(why_json.message()).unwrap();
+    let waccs = wparsed["accounts"].as_array().unwrap();
+    let by_label = |lbl: &str| waccs.iter().find(|a| a["label"] == lbl).unwrap();
+    assert_eq!(by_label("maya-ready")["reauth_reason"], Value::Null);
+    assert_eq!(by_label("maya-ready")["reauth_at"], Value::Null);
+    assert_eq!(
+        by_label("maya-work")["reauth_reason"],
+        "refresh_token_reused"
+    );
+    assert_eq!(by_label("maya-work")["reauth_at"], "2026-12-14T10:30:00Z");
+    assert_eq!(
+        by_label("maya-work")["reasons"][0],
+        "sign in required (refresh token reused)"
+    );
+    assert_eq!(
+        by_label("maya-work")["reasons"][1],
+        "Check for older pdd versions or stock codex logins on machines sharing this seat."
+    );
+    assert_eq!(
+        by_label("maya-legacy-err")["reasons"][0],
+        "sign in required (refresh token invalidated)"
+    );
+    assert_eq!(
+        by_label("maya-legacy-err")["reasons"][1],
+        "The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."
+    );
+    assert_eq!(by_label("maya-legacy")["reauth_reason"], Value::Null);
+    assert_eq!(by_label("maya-legacy")["reauth_at"], Value::Null);
+    assert_eq!(by_label("maya-legacy")["reasons"][0], "sign in required");
+    assert_eq!(by_label("team-seat")["reasons"][0], "sign in required");
+
+    // 4. `pdd accounts show` (text + --json) for owned and borrowed seats
+    let show_owned = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.show",
+        operands: &["maya-work".to_string()],
+        options: &BTreeMap::new(),
+        cwd: &cwd,
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(show_owned.exit_code(), 0);
+    assert!(
+        show_owned
+            .message()
+            .contains("Re-auth:       refresh token reused (since 2026-12-14 10:30 UTC)"),
+        "{}",
+        show_owned.message()
+    );
+    assert!(
+        show_owned.message().contains(
+            "Hint:          Check for older pdd versions or stock codex logins on machines sharing this seat."
+        ),
+        "{}",
+        show_owned.message()
+    );
+
+    let show_borrowed_json = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.show",
+        operands: &["team-seat".to_string()],
+        options: &BTreeMap::from([("--json".to_string(), AccountsOptionValue::Flag(true))]),
+        cwd: &cwd,
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(show_borrowed_json.exit_code(), 0);
+    let sp: Value = serde_json::from_str(show_borrowed_json.message()).unwrap();
+    assert!(sp["account"].get("last_refresh_error").is_none());
+    assert_eq!(sp["account"]["reauth_reason"], Value::Null);
+
+    // 5. `pdd accounts status` (text + --json)
+    let status_text = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.status",
+        operands: &[],
+        options: &BTreeMap::new(),
+        cwd: &cwd,
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(status_text.exit_code(), 0);
+    assert!(
+        status_text
+            .message()
+            .contains("Reason: refresh token reused (since 2026-12-14 10:30 UTC)"),
+        "{}",
+        status_text.message()
+    );
+    assert!(
+        status_text.message().contains(
+            "Hint: Check for older pdd versions or stock codex logins on machines sharing this seat."
+        ),
+        "{}",
+        status_text.message()
+    );
+    assert!(
+        status_text.message().contains("Hint: The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."),
+        "{}",
+        status_text.message()
+    );
+    assert!(!status_text.message().contains("secret_owner_detail"));
+
+    let status_json = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.status",
+        operands: &[],
+        options: &BTreeMap::from([("--json".to_string(), AccountsOptionValue::Flag(true))]),
+        cwd: &cwd,
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(status_json.exit_code(), 0);
+    let stp: Value = serde_json::from_str(status_json.message()).unwrap();
+    assert_eq!(
+        stp["reauth_required"][0]["reauth_reason"],
+        "refresh_token_reused"
+    );
+    assert_eq!(
+        stp["reauth_required"][0]["reauth_at"],
+        "2026-12-14T10:30:00Z"
+    );
+    assert!(!status_json.message().contains("secret_owner_detail"));
+
+    // 6. `pdd accounts --verify` (text + --json)
+    let verify_text = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts",
+        operands: &[],
+        options: &BTreeMap::from([("--verify".to_string(), AccountsOptionValue::Flag(true))]),
+        cwd: &cwd,
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(verify_text.exit_code(), 0);
+    assert!(
+        verify_text
+            .message()
+            .contains("Provider rejected sign-in (refresh token reused). Sign in again."),
+        "{}",
+        verify_text.message()
+    );
+    assert!(
+        verify_text.message().contains("maya-legacy: sign in"),
+        "{}",
+        verify_text.message()
+    );
+    assert!(
+        verify_text
+            .message()
+            .contains("— Provider rejected sign-in. Sign in again."),
+        "{}",
+        verify_text.message()
+    );
+
+    let verify_json = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts",
+        operands: &[],
+        options: &BTreeMap::from([
+            ("--verify".to_string(), AccountsOptionValue::Flag(true)),
+            ("--json".to_string(), AccountsOptionValue::Flag(true)),
+        ]),
+        cwd: &cwd,
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(verify_json.exit_code(), 0);
+    let vp: Value = serde_json::from_str(verify_json.message()).unwrap();
+    assert_eq!(vp["accounts"][0]["reauth_reason"], "refresh_token_reused");
+    assert_eq!(vp["accounts"][0]["reauth_at"], "2026-12-14T10:30:00Z");
+    assert_eq!(vp["accounts"][1]["reauth_reason"], Value::Null);
+    assert_eq!(vp["accounts"][1]["reauth_at"], Value::Null);
+    // Refused outcome keeps reauth_reason/reauth_at even if raw state was not yet "reauth_required".
+    assert_eq!(vp["accounts"][2]["reauth_reason"], "token_revoked");
+    assert_eq!(vp["accounts"][2]["reauth_at"], "2026-12-14T11:55:00Z");
+}
+
+#[test]
+fn policy_omitted_reset_credits_mode_defaults_to_auto_and_preserves_explicit_values() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("cwd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let (url, _recorded) = spawn_mock_cloud(|method, path, body| {
+        if method == "GET" && path.starts_with("/v1/accounts") {
+            return (
+                200,
+                json!({
+                    "accounts": [
+                        {
+                            "account_id": "acc-default",
+                            "label": "maya-default",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true
+                        },
+                        {
+                            "account_id": "acc-null",
+                            "label": "maya-null",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "reset_credits_mode": null
+                        },
+                        {
+                            "account_id": "acc-manual",
+                            "label": "maya-manual",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "reset_credits_mode": "manual"
+                        },
+                        {
+                            "account_id": "acc-expiring",
+                            "label": "maya-expiring",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "reset_credits_mode": "expiring_only"
+                        }
+                    ]
+                }),
+            );
+        }
+        if method == "PATCH" && path == "/v1/accounts/acc-default/policy" {
+            return (
+                200,
+                json!({
+                    "account": {
+                        "account_id": "acc-default",
+                        "label": "maya-default",
+                        "provider": "codex",
+                        "paid_credits_policy": body.get("paid_credits_policy").cloned()
+                    }
+                }),
+            );
+        }
+        (404, json!({ "error": "not_found" }))
+    });
+
+    let env = base_env(&home, &url);
+
+    let run_policy = |label: &str, opts: BTreeMap<String, AccountsOptionValue>| {
+        run_accounts_cli(&AccountsCliInput {
+            command_id: "accounts.policy",
+            operands: &[label.to_string()],
+            options: &opts,
+            cwd: &cwd,
+            env: &env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stdin_text: None,
+        })
+    };
+
+    // Omitted reset_credits_mode defaults to "auto" in text and JSON.
+    for label in ["maya-default", "maya-null"] {
+        let text_res = run_policy(label, BTreeMap::new());
+        assert_eq!(text_res.exit_code(), 0, "msg={}", text_res.message());
+        assert!(
+            text_res.message().contains("Reset credits mode:    auto"),
+            "expected default auto for {label}, got: {}",
+            text_res.message()
+        );
+        assert!(!text_res.message().contains("manual"));
+
+        let mut json_opts = BTreeMap::new();
+        json_opts.insert("--json".to_string(), AccountsOptionValue::Flag(true));
+        let json_res = run_policy(label, json_opts);
+        assert_eq!(json_res.exit_code(), 0);
+        let parsed: Value = serde_json::from_str(json_res.message()).expect("valid json");
+        assert_eq!(parsed["reset_credits_mode"], "auto");
+        assert_eq!(parsed["policy"]["reset_credits_mode"], "auto");
+    }
+
+    // Explicit "manual" and "expiring_only" are preserved verbatim.
+    for (label, expected) in [
+        ("maya-manual", "manual"),
+        ("maya-expiring", "expiring_only"),
+    ] {
+        let text_res = run_policy(label, BTreeMap::new());
+        assert_eq!(text_res.exit_code(), 0);
+        assert!(
+            text_res
+                .message()
+                .contains(&format!("Reset credits mode:    {expected}")),
+            "expected {expected} for {label}, got: {}",
+            text_res.message()
+        );
+
+        let mut json_opts = BTreeMap::new();
+        json_opts.insert("--json".to_string(), AccountsOptionValue::Flag(true));
+        let json_res = run_policy(label, json_opts);
+        assert_eq!(json_res.exit_code(), 0);
+        let parsed: Value = serde_json::from_str(json_res.message()).expect("valid json");
+        assert_eq!(parsed["reset_credits_mode"], expected);
+        assert_eq!(parsed["policy"]["reset_credits_mode"], expected);
+    }
+
+    // Updating another field when server omits reset_credits_mode still renders "auto".
+    let mut upd_opts = BTreeMap::new();
+    upd_opts.insert(
+        "--extra-credits".to_string(),
+        AccountsOptionValue::Text("on".to_string()),
+    );
+    let upd_res = run_policy("maya-default", upd_opts);
+    assert_eq!(upd_res.exit_code(), 0, "msg={}", upd_res.message());
+    assert!(
+        upd_res.message().contains("Reset credits mode:    auto"),
+        "msg={}",
+        upd_res.message()
+    );
+    assert!(!upd_res.message().contains("manual"));
+}
+
+#[test]
+fn enroll_and_refresh_show_sanitized_email_across_providers() {
+    use base64::Engine;
+
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("cwd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let (url, _recorded) = spawn_mock_cloud(|method, path, body| {
+        if method == "GET" && path.starts_with("/v1/accounts") {
+            return (
+                200,
+                json!({
+                    "accounts": [
+                        {
+                            "account_id": "acc-cx-email",
+                            "label": "maya-work",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "interpreter_enabled": true
+                        },
+                        {
+                            "account_id": "acc-cx-plain",
+                            "label": "maya-plain",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "interpreter_enabled": true
+                        },
+                        {
+                            "account_id": "acc-cl-work",
+                            "label": "maya-claude",
+                            "provider": "claude",
+                            "state": "ready",
+                            "is_owner": true
+                        },
+                        {
+                            "account_id": "acc-cl-ansi",
+                            "label": "maya-ansi",
+                            "provider": "claude",
+                            "state": "ready",
+                            "is_owner": true
+                        },
+                        {
+                            "account_id": "acc-cl-secret",
+                            "label": "maya-secret",
+                            "provider": "claude",
+                            "state": "ready",
+                            "is_owner": true
+                        },
+                        {
+                            "account_id": "acc-agy-work",
+                            "label": "maya-agy",
+                            "provider": "agy",
+                            "state": "ready",
+                            "is_owner": true
+                        },
+                        {
+                            "account_id": "acc-agy-same",
+                            "label": "maya@example.com",
+                            "provider": "agy",
+                            "state": "ready",
+                            "is_owner": true
+                        }
+                    ]
+                }),
+            );
+        }
+        if method == "POST" && path == "/v1/accounts" {
+            let label = body["label"].as_str().unwrap_or("unnamed");
+            let provider = body["provider"].as_str().unwrap_or("codex");
+            let mut acc = json!({
+                "account_id": format!("acc-new-{label}"),
+                "label": label,
+                "provider": provider,
+                "state": "ready",
+                "is_owner": true
+            });
+            if label == "maya-srv" {
+                acc["provider_email"] = json!("maya-server@example.com");
+            } else if label == "maya-claude-new" {
+                acc["provider_email"] = json!("maya@example.com");
+            }
+            return (201, json!({ "account": acc }));
+        }
+        if method == "POST" && path.ends_with("/credentials") {
+            let id = path
+                .trim_start_matches("/v1/accounts/")
+                .trim_end_matches("/credentials");
+            let provider = body["provider"].as_str().unwrap_or("codex");
+            let (label, server_email) = match id {
+                "acc-cx-email" => ("maya-work", None),
+                "acc-cx-plain" => ("maya-plain", None),
+                "acc-cl-work" => ("maya-claude", Some("maya@example.com")),
+                "acc-cl-ansi" => ("maya-ansi", Some("\x1b[31mMaya@Example.com\x1b[0m")),
+                "acc-cl-secret" => ("maya-secret", Some("sk-ant-oat01-SECRET_TOKEN_99999")),
+                "acc-agy-work" => ("maya-agy", None),
+                "acc-agy-same" => ("maya@example.com", None),
+                _ => ("unknown", None),
+            };
+            let mut acc = json!({
+                "account_id": id,
+                "label": label,
+                "provider": provider,
+                "state": "ready",
+                "is_owner": true
+            });
+            if let Some(email) = server_email {
+                acc["provider_email"] = json!(email);
+            }
+            return (200, json!({ "account": acc, "replaced": true }));
+        }
+        (404, json!({ "error": "not_found" }))
+    });
+
+    let env = base_env(&home, &url);
+
+    let make_jwt = |email: Option<&str>| -> String {
+        let claims = match email {
+            Some(e) => {
+                json!({ "email": e, "https://api.openai.com/auth": { "chatgpt_plan_type": "pro" } })
+            }
+            None => json!({ "https://api.openai.com/auth": { "chatgpt_plan_type": "pro" } }),
+        };
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).unwrap());
+        format!("eyJhbGciOiJub25lIn0.{payload}.sig")
+    };
+
+    let write_codex = |name: &str, email: Option<&str>| -> String {
+        let p = tmp.path().join(name);
+        let auth = json!({
+            "tokens": {
+                "access_token": "tok-access-synthetic",
+                "refresh_token": "rt-synthetic-secret-value",
+                "id_token": make_jwt(email),
+                "account_id": "sub_1"
+            }
+        });
+        fs::write(&p, serde_json::to_string_pretty(&auth).unwrap()).unwrap();
+        p.display().to_string()
+    };
+
+    let write_agy = |name: &str, email: Option<&str>| -> String {
+        let p = tmp.path().join(name);
+        let mut bundle = json!({
+            "auth_method": "consumer",
+            "token": {
+                "access_token": "agy-access-synthetic",
+                "refresh_token": "agy-refresh-synthetic-secret",
+                "token_type": "Bearer",
+                "expiry": "2099-01-01T00:00:00Z"
+            }
+        });
+        if let Some(e) = email {
+            bundle["id_token_email"] = json!(e);
+        }
+        fs::write(&p, serde_json::to_string_pretty(&bundle).unwrap()).unwrap();
+        p.display().to_string()
+    };
+
+    let run_enroll = |cmd: &str, opts: &[(&str, AccountsOptionValue)], stdin_text: Option<&str>| {
+        let map: BTreeMap<String, AccountsOptionValue> = opts
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        run_accounts_cli(&AccountsCliInput {
+            command_id: cmd,
+            operands: &[],
+            options: &map,
+            cwd: &cwd,
+            env: &env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stdin_text,
+        })
+    };
+
+    // 1. Codex --replace WITH email shows (maya@example.com) and never leaks tokens.
+    let cx_with_email = write_codex("cx-email.json", Some("maya@example.com"));
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("maya-work".into())),
+            ("--from", AccountsOptionValue::Text(cx_with_email)),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-work (maya@example.com) — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("rt-synthetic-secret-value"));
+
+    // 2. Codex --replace WITHOUT email omits parens cleanly.
+    let cx_plain = write_codex("cx-plain.json", None);
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("maya-plain".into())),
+            ("--from", AccountsOptionValue::Text(cx_plain)),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-plain — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("()"));
+
+    // 3. Codex fresh enroll without local email falls back to server acc.provider_email.
+    let cx_srv = write_codex("cx-srv.json", None);
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("maya-srv".into())),
+            ("--from", AccountsOptionValue::Text(cx_srv)),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message()
+            .contains("Enrolled Codex account \"maya-srv\" in PDD Cloud (maya-server@example.com -> \"maya-srv\","),
+        "msg={}",
+        res.message()
+    );
+
+    // 4. Claude fresh & --replace show server provider_email and never print tokens.
+    let claude_stdin = Some("sk-ant-oat01-SYNTHETIC_CLAUDE_TOKEN_123456\n");
+    let res = run_enroll(
+        "accounts.add",
+        &[
+            ("--provider", AccountsOptionValue::Text("claude".into())),
+            (
+                "--label",
+                AccountsOptionValue::Text("maya-claude-new".into()),
+            ),
+        ],
+        claude_stdin,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Enrolled Claude account \"maya-claude-new\" (maya@example.com) in PDD Cloud."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("SYNTHETIC_CLAUDE_TOKEN_123456"));
+
+    let res = run_enroll(
+        "accounts.add",
+        &[
+            ("--provider", AccountsOptionValue::Text("claude".into())),
+            ("--label", AccountsOptionValue::Text("maya-claude".into())),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        claude_stdin,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-claude (maya@example.com) — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+
+    // 5. Claude ANSI sanitization & token rejection in email field.
+    let res = run_enroll(
+        "accounts.add",
+        &[
+            ("--provider", AccountsOptionValue::Text("claude".into())),
+            ("--label", AccountsOptionValue::Text("maya-ansi".into())),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        claude_stdin,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-ansi (maya@example.com) — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("\x1b["));
+
+    let res = run_enroll(
+        "accounts.add",
+        &[
+            ("--provider", AccountsOptionValue::Text("claude".into())),
+            ("--label", AccountsOptionValue::Text("maya-secret".into())),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        claude_stdin,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-secret — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("SECRET_TOKEN_99999"));
+    assert!(!res.message().contains("()"));
+
+    // 6. Antigravity fresh, --replace, and same-label deduplication.
+    let agy_file = write_agy("agy-email.json", Some("maya@example.com"));
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("agy".into())),
+            ("--label", AccountsOptionValue::Text("maya-agy-new".into())),
+            ("--from", AccountsOptionValue::Text(agy_file.clone())),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message()
+            .contains("Enrolled agy account \"maya-agy-new\" (maya@example.com) in PDD Cloud."),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("agy-refresh-synthetic-secret"));
+
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("agy".into())),
+            ("--label", AccountsOptionValue::Text("maya-agy".into())),
+            ("--from", AccountsOptionValue::Text(agy_file.clone())),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-agy (maya@example.com) — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+
+    // Without --label, agy derives the seat label from id_token_email ("maya@example.com")
+    // and must not duplicate "(maya@example.com)" next to an identical label.
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("agy".into())),
+            ("--from", AccountsOptionValue::Text(agy_file)),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya@example.com — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("(maya@example.com)"));
+}

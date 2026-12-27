@@ -7,7 +7,7 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 **In short**
 - Starts when a CLI command or agent wrapper calls PDD Cloud, leases or materializes a seat, prepares a disposable step overlay, classifies a rate limit, or selects a local pool login.
 - Limits: `4194304` bytes (`4 MiB`) max decoded Cloud response; `gh auth token` cached in process RAM only (cleared and re-fetched at most once on HTTP `401`); at most `1` retry with `250` ms base delay (`Retry-After` capped at `2000` ms, skipped with under `1000` ms left); `0700` managed dirs and `0600` credential files; automatic credit spend defaults to off.
-- When it says no: rejects unsafe endpoints (`invalid_endpoint`), missing auth (`missing_auth_token`), oversized or corrupt responses (`response_too_large`, `decode_error`), symlinks (`symlink_refused`), unusable seats (`invalid_lease`, `reauth_required`, `all_cooling`), and bad pool files (`invalid_pool`).
+- When it says no: rejects unsafe endpoints (`invalid_endpoint`), missing auth (`missing_auth_token`), bad TLS certificates (`tls_error`, failing closed with zero retries and naming the certificate cause plus a hosts/VPN/Wi-Fi next step), timeouts and network failures (`timeout`, `network_error`, naming the underlying cause and plain-English next step with zero secrets leaked), oversized or corrupt responses (`response_too_large`, `decode_error`), symlinks (`symlink_refused`), unusable seats (`invalid_lease`, `reauth_required`, `all_cooling`), and bad pool files (`invalid_pool`).
 
 ![Inputs, outputs and dependencies of cli/login-pool](../../.pdd/cards/cli/login-pool.prompt.svg)
 
@@ -18,7 +18,8 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `cloud_accounts_request` | `{ method, path, body?, timeout_ms?, max_retries?, env, cached_gh_token? }` | `{ status: int, data }` | `invalid_endpoint`, `missing_auth_token`, `http_error`, `timeout`, `response_too_large`, `decode_error` | `http.request`, `credentials.read_token`, `secret-redaction.rememberSecrets` |
+| `cloud_accounts_request` | `{ method, path, body?, timeout_ms?, max_retries?, env, cached_gh_token? }` | `{ status: int, data }` | `invalid_endpoint`, `missing_auth_token`, `http_error`, `tls_error`, `timeout`, `network_error`, `response_too_large`, `decode_error` | `http.request`, `credentials.read_token`, `secret-redaction.rememberSecrets`, `login-pool.diagnose_cloud_transport_error` |
+| `diagnose_cloud_transport_error` | `{ url, error_chain: text[], is_timeout?: bool, is_certificate?: bool, is_connection_refused?: bool, secrets?: text[] }` | `{ code: "tls_error" \| "timeout" \| "network_error", kind: "certificate" \| "dns" \| "timeout" \| "connection_refused" \| "network", retryable: bool, message: text, next_step: text }` | — | `secret-redaction.redactSecrets` |
 | `lease_cloud_account` | [LeaseRequest](../../contracts/accounts.md#leaserequest) | [LeaseResponse](../../contracts/accounts.md#leaseresponse) | `invalid_lease`, `reauth_required`, `all_cooling` | `http.request`, `secret-redaction.rememberSecrets` |
 | `materialize_local_codex_auth` | `{ lease, env }` | `{ codex_home, auth_path, config_path }` | `invalid_lease`, `symlink_refused` | `fs.write`, `process.spawn` |
 | `materialize_local_claude_auth` | `{ lease, env }` | `{ settings_path }` | `invalid_lease`, `symlink_refused` | `fs.write` |
@@ -35,7 +36,7 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 
 ## External ports
 
-- `http.request` takes the absolute request `url`, HTTP `method`, request `headers`, and optional `body`. It returns the HTTP `status` and response `body` (along with optional parsed `data`, `content_encoding`, `decoded_bytes`, `decode_error`, and `retry_after`).
+- `http.request` takes the absolute request `url`, HTTP `method`, request `headers`, and optional `body`. It returns either an HTTP reply (`status` and response `body`, along with optional parsed `data`, `content_encoding`, `decoded_bytes`, `decode_error`, and `retry_after`) or a pre-response transport failure (`transport_error: { chain: text[], is_timeout?: bool, is_certificate?: bool, is_connection_refused?: bool }` with no HTTP `status`).
 - `credentials.read_token` takes `{}` and returns `{ token: text? }`.
 - `fs.read`
 - `fs.write`
@@ -70,16 +71,16 @@ flowchart TD
   A["Cloud API call requested"] --> B{"Endpoint and token valid?"}
   B -- No --> N1["Refuse before sending"]
   B -- Yes --> C["Send gzip-capable request"]
-  C --> D{"Redirect or bad decoded body?"}
-  D -- Yes --> N2["Refuse immediately without retry"]
+  C --> D{"TLS error, redirect, or bad body?"}
+  D -- Yes --> N2["Fail closed immediately without retry"]
   D -- No --> E{"HTTP success?"}
   E -- Yes --> F["Register secrets and return JSON"]
   E -- No --> G{"Retryable within budget?"}
   G -- Yes --> C
-  G -- No --> N3["Return error"]
+  G -- No --> N3["Return diagnosed error"]
 ```
 
-Resolve the base URL from `PDD_ACCOUNTS_URL`, else `PDD_CLOUD_URL`, else `https://accounts.promptdriven.ai` (trimmed, without trailing `/`), never falling back to `PDD_RUNTIME_URL`. Require `https://` outside loopback (`127.0.0.1`, `localhost`, `[::1]`) and reject embedded URL credentials. Normalize `path` with a leading `/` and uppercase `method`.
+Resolve the base URL from the first non-blank trimmed value of `PDD_ACCOUNTS_URL`, else `PDD_CLOUD_URL`, else `https://accounts.promptdriven.ai` (without trailing `/`), never falling back to `PDD_RUNTIME_URL`. Require `https://` outside loopback (`127.0.0.1`, `localhost`, `[::1]`, `::1`) and reject embedded URL credentials, query strings, and fragments. Normalize `path` with a leading `/` and uppercase `method`.
 
 Authenticate using the first non-blank trimmed token from `PDD_TOKEN`, `PDD_ACCOUNTS_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, else the process-memory cached `gh` token (`cached_gh_token` when supplied and non-blank), else `credentials.read_token` called with `{}` — and call `secret-redaction.rememberSecrets` with `{ values: [<token>] }` before sending the request. When the token comes from `credentials.read_token` (no explicit environment token was set), cache that resolved token strictly in process memory keyed by the ambient `gh` environment (`PATH`, `HOME`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`, `GH_HOST`) so subsequent Cloud Accounts calls in the same process reuse it without invoking `credentials.read_token` again; never write the cached token to disk. If a request authenticated with a cached `gh` token receives HTTP `401`, clear that cached entry immediately, call `credentials.read_token` with `{}` once to fetch a refreshed token, register the refreshed token with `secret-redaction.rememberSecrets`, and retry the request once only if a different non-blank token is returned; if the refreshed token is blank, identical to the rejected token, or still receives HTTP `401`, stop with `http_error` without looping. Never re-fetch or retry on HTTP `401` when the token came from an explicit environment variable (and ignore `cached_gh_token` whenever an explicit environment token is set). Reuse a single process-wide pooled HTTP client (with HTTP/2 and TLS keep-alive, applying each attempt's timeout per request) across Cloud Accounts calls. Resolve `X-PDD-Machine-Id` from non-empty `PDD_MACHINE_ID` (else host name, else `local`).
 
@@ -95,32 +96,61 @@ This automatic gzip advertising and bounded transparent decompression applies to
 
 Handle every reply in this exact order:
 
-1. If `status` is `3xx` (`300` to `399`), stop immediately with `http_error` without following the redirect, decoding the body, or retrying.
-2. If `content_encoding` (trimmed, case-insensitive) is `gzip` or `x-gzip` and decompression fails (`decode_error` is `true` or the stream is corrupt or truncated), stop immediately with `decode_error` without retrying, without registering response secrets, and without falling back to `{}`.
-3. Bound the decoded body size (both after gzip decompression and for plain `identity` or omitted `content_encoding` replies) to at most `4194304` bytes (`4 MiB`). Check `decoded_bytes` when reported, or the UTF-8 byte length of decoded `body` otherwise. If the decoded size exceeds `4194304` bytes (`>= 4194305`), stop reading immediately with `response_too_large` without unbounded allocation, without registering response secrets, and without retrying. Exactly `4194304` bytes is allowed.
-4. Transparently decode `gzip` or `x-gzip` responses (and accept plain responses with omitted, `null`, blank, or `identity` `content_encoding`) into JSON `data` (using `data` when the port supplies parsed JSON directly, else parsing decoded `body`, or `{}` only when a valid `2xx` body is genuinely blank). If the decoded JSON carries lease credentials (`claude_oauth_token`, `codex_gateway_token`, `agy_gateway_token`, `gateway_bearer_token`, or `codex_auth_json.tokens`), call `secret-redaction.rememberSecrets` with `{ values: [...] }` containing those credential strings.
-5. On HTTP `2xx`, return `{ status, data }`.
-6. On HTTP `4xx` or `5xx` or transport failure, apply the retry rule below before returning `http_error` or `timeout`.
+1. If `http.request` fails before producing an HTTP `status` (`transport_error` is present, or response body reading hits a transport/timeout failure), walk the entire underlying error chain through `diagnose_cloud_transport_error` with `{ url, error_chain: transport_error.chain, is_timeout: transport_error.is_timeout, is_certificate: transport_error.is_certificate, is_connection_refused: transport_error.is_connection_refused, secrets: [<token>] }`. Never bypass or relax TLS verification. If the diagnosis returns `code: "tls_error"` (`retryable: false`), fail closed immediately with `tls_error` and its redacted plain-English `message` in `1` HTTP call without retrying — even on `GET`. Otherwise (`timeout` or `network_error`), apply the retry rule below before failing with that `code` and redacted plain-English `message`.
+2. If `status` is `3xx` (`300` to `399`), stop immediately with `http_error` without following the redirect, decoding the body, or retrying.
+3. If `content_encoding` (trimmed, case-insensitive) is `gzip` or `x-gzip` and decompression fails (`decode_error` is `true` or the stream is corrupt or truncated), stop immediately with `decode_error` without retrying, without registering response secrets, and without falling back to `{}`.
+4. Bound the decoded body size (both after gzip decompression and for plain `identity` or omitted `content_encoding` replies) to at most `4194304` bytes (`4 MiB`). Check `decoded_bytes` when reported, or the UTF-8 byte length of decoded `body` otherwise. If the decoded size exceeds `4194304` bytes (`>= 4194305`), stop reading immediately with `response_too_large` without unbounded allocation, without registering response secrets, and without retrying. Exactly `4194304` bytes is allowed.
+5. Transparently decode `gzip` or `x-gzip` responses (and accept plain responses with omitted, `null`, blank, or `identity` `content_encoding`) into JSON `data` (using `data` when the port supplies parsed JSON directly, else parsing decoded `body`, or `{}` only when a valid `2xx` body is genuinely blank). If the decoded JSON carries lease credentials (`claude_oauth_token`, `codex_gateway_token`, `agy_gateway_token`, `gateway_bearer_token`, or `codex_auth_json.tokens`), call `secret-redaction.rememberSecrets` with `{ values: [...] }` containing those credential strings.
+6. On HTTP `2xx`, return `{ status, data }`.
+7. On HTTP `4xx` or `5xx`, apply the retry rule below before returning `http_error`.
 
-Make at most `1` retry (or `0` when `max_retries` is `0`), waiting `Retry-After` seconds (capped at `2000` ms, default `250` ms) plus `0` to `250` ms jitter, and skip retrying when less than `1000` ms of the overall deadline remains:
+Make at most `1` transport/HTTP retry (or `0` when `max_retries` is `0`, capping any larger explicit `max_retries` at `1`; a single cached-`gh` HTTP `401` token refresh replay is tracked separately), waiting `Retry-After` seconds (capped at `2000` ms, default `250` ms) plus `0` to `250` ms jitter, and skip retrying when less than `1000` ms of the overall deadline remains:
 
 | Call | Retry on |
 |---|---|
-| `GET` (any path) | timeout or abort, network error, `502`, `503`, `504`, or `500` with `"retryable": true` |
-| `POST /v1/accounts/lease` | `503`, or `500` with `"retryable": true` only (never on timeout, `502`, or `504` because repeating a lease call can create a second lease) |
+| `GET` (any path) | timeout or abort, non-TLS network error (`dns`, `connection_refused`, `network`), `502`, `503`, `504`, or `500` with `"retryable": true` (never retry `tls_error`) |
+| `POST /v1/accounts/lease` | `503`, or `500` with `"retryable": true` only (never on `tls_error`, timeout, `network_error`, `502`, or `504` because repeating a lease call can create a second lease) |
 | Any other call (heartbeat, release, reset, policy patch) | Never |
 
 It says no when:
 
-- the configured URL is not valid HTTPS or loopback HTTP → `invalid_endpoint`
+- the configured URL is not valid HTTPS or exact loopback HTTP (`localhost`, `127.0.0.1`, `::1`, `[::1]`), or contains embedded credentials, query strings, fragments, double trailing dots (`..`), or control/non-UTF-8 characters → `invalid_endpoint`
 - no auth token is available → `missing_auth_token`
+- TLS or certificate verification fails (wrong hostname, untrusted issuer, expired or invalid certificate) → `tls_error`, failing closed immediately in `1` HTTP call with zero retries and naming the certificate problem plus a next step to check `/etc/hosts`, VPN, or Wi-Fi sign-in page
+- the request exceeds `timeout_ms` (after any eligible `GET` retry) → `timeout`, naming the timeout and next step to try again
+- DNS lookup, connection refusal, or another non-TLS transport failure occurs before an HTTP response (after any eligible `GET` retry) → `network_error`, naming the failure kind and plain-English next step with zero secrets leaked
 - the server returns a `3xx` redirect → `http_error`, with no request to the redirect destination and no retry
 - the decoded (or uncompressed) response exceeds `4194304` bytes (`4 MiB`) → `response_too_large`, with no retry
 - a `gzip` or `x-gzip` response fails decompression → `decode_error`, with no retry
 - the server returns a non-retryable or exhausted HTTP error → `http_error`
-- the request exceeds `timeout_ms` → `timeout`
 
-For example: `GET /v1/accounts` sends `Accept-Encoding: gzip` and decodes a `43579`-byte gzipped JSON reply into `{ status: 200, data }`, while a gzipped reply expanding to `4194305` bytes stops immediately with `response_too_large` in `1` HTTP call; and `POST /v1/accounts/lease` timing out after `15000` ms stops immediately with `timeout` without retrying.
+For example: `GET /v1/accounts` sends `Accept-Encoding: gzip` and decodes a `43579`-byte gzipped JSON reply into `{ status: 200, data }`, while a gzipped reply expanding to `4194305` bytes stops immediately with `response_too_large` in `1` HTTP call; a wrong TLS certificate stops immediately with `tls_error` in `1` HTTP call even when `max_retries` is `1`; and `POST /v1/accounts/lease` timing out after `15000` ms stops immediately with `timeout` without retrying.
+
+### `diagnose_cloud_transport_error`
+
+Inspects the full outer-and-inner `error_chain` of a pre-response Cloud Accounts transport failure and returns `{ code, kind, retryable, message, next_step }` so callers never hide the real reason behind a generic `error sending request for url (...)` wrapper. **Every transport failure names its underlying cause and one plain-English next step, fails closed on TLS errors with `retryable: false`, and redacts all credentials, URL userinfo, and secrets before returning.**
+
+Extract the lowercase target hostname `<host>` from `url` (stripping any userinfo, path, query string, or fragment; defaulting to `accounts.promptdriven.ai` when absent). Walk the entire underlying error chain without arbitrary depth truncation, stripping parenthesized URLs (`(https://...)`) from wrapper entries before scanning every entry ASCII case-insensitively so hostnames inside URL wrappers never trigger false markers while diagnostic text appended to a wrapper still participates in classification priority. Select the display `<detail>` as the innermost (last) non-blank string in `error_chain` that does not start with `error sending request for url` (falling back to the last non-blank entry with parenthesized URLs stripped when only wrapper strings exist, or blank when `error_chain` has no non-blank entries). Redact `<detail>` and `<host>` independently through `secret-redaction.redactSecrets` (forwarding `secrets` when provided and covering both raw and percent-decoded URL credentials and query secrets) before collapsing ASCII control characters and line breaks to single spaces, then cap `<detail>` at `300` characters after redaction so no bearer token, `PDD_TOKEN`, `GH_TOKEN`, URL password, or query secret ever appears and short credentials never expand `<detail>` past `300` characters or corrupt the fixed English template.
+
+Classify the failure in strict top-to-bottom priority (first matching rule wins):
+
+| Priority | Match in `error_chain` (case-insensitive), structured transport signal, or `is_timeout` | `kind` | `code` | `retryable` | `next_step` |
+|---|---|---|---|---|---|
+| 1 | `is_certificate` is `true` or any structured TLS certificate error (`InvalidCertificate` or certificate-related `AlertReceived` including `NoCertificate`, `BadCertificate`, `UnsupportedCertificate`, `CertificateRevoked`, `CertificateExpired`, `CertificateUnknown`, `UnknownCA`, `CertificateUnobtainable`, `UnrecognisedName`, `BadCertificateStatusResponse`, `BadCertificateHashValue`, `CertificateRequired`, inspecting `io::Error::get_ref()` as well as `source()`) or certificate-specific marker (`not valid for name`, `no alternative certificate subject name matches`, `certificate subject name`, `hostname mismatch`, `wrong host`, `notvalidforname`, `unknown issuer`, `unknownissuer`, `self-signed`, `self signed`, `unable to get local issuer`, `invalid peer certificate`, `certificate verify failed`, `certificate has expired`, `certificate expired`, `certificateexpired`, `cert expired`, `certificate is not yet valid`, `notvalidyet`, `invalid certificate`, `bad certificate`, `badcertificate`, `badcertificatestatusresponse`, `badcertificatehashvalue`, `certificate unknown`, `certificateunknown`, `certificate revoked`, `certificaterevoked`, `unsupported certificate`, `unsupportedcertificate`, `certificate required`, `certificaterequired`, `no certificate`, `nocertificate`, `certificate unobtainable`, `certificateunobtainable`, word-bounded `unknown ca`, `unknownca`, `unrecognized name`, `unrecognizedname`, `unrecognised name`, `unrecognisedname`, `x509:`, `ssl certificate problem`). Ordinary TLS connection drops such as `peer closed connection without sending TLS close_notify`, `tls handshake eof`, or diagnostic prose like `unknown cause` are **not** certificate errors and fall through to retryable `"network"`. | `"certificate"` | `"tls_error"` | `false` | `This computer reached the wrong server. Check /etc/hosts, your VPN, or your Wi-Fi sign-in page.` |
+| 2 | `is_timeout` is `true`, or any entry contains `timed out`, `timeout`, or `deadline has elapsed` | `"timeout"` | `"timeout"` | `true` | `The server did not answer in time. Try again.` |
+| 3 | Any entry contains `dns error`, `failed to lookup address information`, `name or service not known`, `nodename nor servname provided`, `no such host`, `nxdomain`, `temporary failure in name resolution`, `enotfound`, `eai_again`, `could not resolve host`, or `getaddrinfo` | `"dns"` | `"network_error"` | `true` | `This computer cannot find the server. Check your internet connection.` |
+| 4 | `is_connection_refused` is `true` (from structured `io::ErrorKind::ConnectionRefused`, regardless of OS locale) or any entry containing `connection refused`, `econnrefused`, or `actively refused` | `"connection_refused"` | `"network_error"` | `true` | `The server refused the connection. Check /etc/hosts, your VPN, or proxy settings and try again.` |
+| 5 | Any other transport failure (including empty `error_chain`, TLS EOF, or idle keep-alive close without `close_notify`) | `"network"` | `"network_error"` | `true` | `Check your internet connection, VPN, or firewall and try again.` |
+
+Format `message` for each `kind` (omitting `: <detail>` only when `<detail>` is empty):
+
+- `"certificate"`: `Cloud Accounts unreachable (wrong TLS certificate for <host>): <detail>. This computer reached the wrong server. Check /etc/hosts, your VPN, or your Wi-Fi sign-in page.`
+- `"timeout"`: `Cloud Accounts request timed out for <host>. The server did not answer in time. Try again.`
+- `"dns"`: `Cloud Accounts unreachable (DNS lookup failed for <host>): <detail>. This computer cannot find the server. Check your internet connection.`
+- `"connection_refused"`: `Cloud Accounts unreachable (connection refused for <host>): <detail>. The server refused the connection. Check /etc/hosts, your VPN, or proxy settings and try again.`
+- `"network"`: `Cloud Accounts unreachable (network error for <host>): <detail>. Check your internet connection, VPN, or firewall and try again.`
+
+For example: an `error_chain` of `["error sending request for url (https://accounts.promptdriven.ai/v1/accounts?refresh=true)", "invalid peer certificate: certificate not valid for name 'accounts.promptdriven.ai'"]` returns `kind: "certificate"`, `code: "tls_error"`, `retryable: false`, `next_step: "This computer reached the wrong server. Check /etc/hosts, your VPN, or your Wi-Fi sign-in page."`, and a redacted `message` naming `wrong TLS certificate for accounts.promptdriven.ai`, the inner certificate error, and `/etc/hosts` without printing the outer `error sending request for url` wrapper.
 
 ### `lease_cloud_account`
 
@@ -167,7 +197,7 @@ It says no when:
 
 ### `prepare_cloud_step_execution`
 
-Creates a disposable isolated overlay for one step and returns `{ env, extra_args, overlay_dir, cleanup }`. **Codex overlays live under `<stateDir>/codex-runtime` (never `/tmp`, avoiding `noexec` mounts), Claude uses a `0600` `--settings` JSON file, ambient vendor keys and gateway grants are stripped from child env, and `cleanup` deletes the overlay unconditionally on exit or signal.**
+Creates a disposable isolated overlay for one step and returns `{ env, extra_args, overlay_dir, cleanup }`. **Codex overlays live under `<stateDir>/codex-runtime` (never `/tmp`, avoiding `noexec` mounts), Claude uses a `0600` `--settings` JSON file, ambient vendor keys, gateway grants, and all five Herdr pane variables (`HERDR_PDD_WRAPPER`, `HERDR_PDD_WRAPPER_PID`, `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`, case-insensitively on Windows) are stripped from child env while unrelated environment values are preserved, and `cleanup` deletes the overlay unconditionally on exit or signal.**
 
 It says no when:
 

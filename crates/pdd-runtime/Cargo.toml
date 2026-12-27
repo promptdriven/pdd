@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 chrono.workspace = true
 dirs.workspace = true
+flate2.workspace = true
 hex.workspace = true
 libc.workspace = true
 pdd-core = { path = "../pdd-core" }
@@ -14,6 +15,7 @@ pdd-infra = { path = "../pdd-infra" }
 percent-encoding.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+rusqlite = { version = "0.32.1", features = ["bundled", "backup", "functions", "hooks", "limits"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

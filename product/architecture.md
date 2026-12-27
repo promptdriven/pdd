@@ -2,7 +2,7 @@
 
 ## System overview
 
-PDD pairs a headless 10-crate Rust CLI workspace (`crates/pdd-*`) and thin npm/PyPI launchers (`bin/`) with an opt-in local Client JIT host (`runtime-jit/` on `Node.js >= 22.16.0` + Python) and bundled skills (`skills/pdd/`, `skills/autopilot/`). Local checks (`pdd lint`, `pdd draw`, `pdd prove`, `pdd status`, `pdd doctor`, `pdd autopilot`) run offline with zero AI calls, while live previews, Checks, remote lint, and Cloud seat leases call the hosted Prompt Interpreter and PDD Cloud over HTTPS with the caller's `gh` token. Coding agents (Codex, Claude Code, Gemini, and Antigravity) read installed `/pdd` and `/autopilot` skills, call `pdd mcp` over stdio, and launch in isolated seat homes via `pdd codex`, `pdd claude`, and `pdd agy`. Autopilot defaults to native subagents and selects Herdr Mission-Control inside a live Herdr session.
+PDD pairs a headless 10-crate Rust CLI workspace (`crates/pdd-*`) and thin npm/PyPI launchers (`bin/`) with an opt-in local Client JIT host (`runtime-jit/` on `Node.js >= 22.16.0` + Python) and bundled skills (`skills/pdd/`, `skills/autopilot/`). Local checks (`pdd lint`, `pdd draw`, `pdd prove`, `pdd status`, `pdd autopilot`) run offline with zero AI calls; `pdd doctor` runs read-only host checks plus a bounded, unauthenticated strict-TLS Cloud Accounts probe with zero AI calls; and live previews, Checks, remote lint, and Cloud seat leases call the hosted Prompt Interpreter and PDD Cloud over HTTPS with the caller's `gh` token. Coding agents (Codex, Claude Code, Gemini, and Antigravity) read installed `/pdd` and `/autopilot` skills, call `pdd mcp` over stdio, and launch in isolated seat homes via `pdd codex`, `pdd claude`, and `pdd agy`. Autopilot defaults to native subagents and selects Herdr Mission-Control inside a live Herdr session.
 
 ```mermaid
 flowchart LR
@@ -68,7 +68,7 @@ sequenceDiagram
 - `pdd setup` installs `/pdd` and `/autopilot` into user skill roots carrying `.pdd-skill.json` markers, skips duplicate Claude Code plugin installs, and never copies skills into the target repository.
 - MCP registration previews per-agent TOML/JSON diffs (`--yes` answers every machine setup question, never the repository offer), while interactive Git worktrees offer a separate `[Y/n]` repository setup preview (`pdd init` runs it explicitly in scripts/CI).
 - Setup ends with a `Next` block of exact commands for the steps that need a person (`gh auth login --web --git-protocol https --hostname github.com`, `pdd request-access --accept-terms --use-case personal` only after the person agrees to the Terms of Service, `pdd setup --prompt-space`, plus the recommended Codex or Claude Code install and PDD Cloud accounts) and the last line `Setup complete.` or `Setup incomplete: N steps left.`; the block tells an AI agent to run each step with the person, and `pdd doctor` lists the same steps.
-- `pdd doctor` runs read-only host checks exiting `0` when healthy and `1` on actionable issues; `pdd install herdr` installs Herdr Mission-Control for `/autopilot` orchestration.
+- `pdd doctor` runs read-only host checks (including OS hosts-file overrides and a bounded unauthenticated strict-TLS Cloud Accounts reachability probe) exiting `0` when healthy and `1` on actionable issues; `pdd install herdr` installs Herdr Mission-Control for `/autopilot` orchestration.
 
 ### J2 — Author, lint, draw, Run preview, test, and prove (Built)
 
@@ -82,7 +82,7 @@ sequenceDiagram
 
     Dev->>CLI: pdd lint && pdd draw --check
     CLI->>Check: verify links, contract anchors, boundaries, SVG cards
-    Dev->>CLI: pdd run <STORY> (or MCP try_open/try_run)
+    Dev->>CLI: pdd <STORY> (or MCP try_open/try_run)
     CLI->>Runtime: bind workspace & open live Run session
     Runtime->>Interp: HTTPS Run / Check with gh token (or local --jit)
     Interp-->>Runtime: preview URL, step results & compile hints
@@ -92,7 +92,7 @@ sequenceDiagram
 ```
 
 - Prompt Space starts offline: `pdd lint` checks prompts, contract `#section` anchors, boundaries, and Story scenarios with zero AI calls, while `pdd draw` renders deterministic `<stem>.prompt.svg` cards.
-- `pdd run` and `pdd mcp` preview prompts live on the Prompt Interpreter; `pdd test` checks Story scenarios against the interpreter, declared code (`--target code`/`both`), fresh blind builds, or local Client JIT artifacts (`--jit [--offline]`).
+- `pdd .` and `pdd mcp` preview prompts live on the Prompt Interpreter; `pdd test` checks Story scenarios against the interpreter, declared code (`--target code`/`both`), fresh blind builds, or local Client JIT artifacts (`--jit [--offline]`).
 - After human approval and Code Space edits, `pdd prove` runs diff-scoped offline lint, matched `pdd.json` verification recipes, and isolated base-vs-head bug-contrast proofs returning a `pdd.prove.v2` receipt.
 
 ### J3 — Cloud account leasing and isolated agent wrappers (Built)
@@ -146,8 +146,8 @@ sequenceDiagram
 
 - **Prompts are the source:** Every production module belongs to one owning `.prompt.md` via top-of-file `// Prompt:` headers; shared data shapes live once in `contracts/<topic>.md` under 64 KiB total referenced closure per prompt.
 - **Single writer per world key:** Every persisted state key in [contracts/world.md](../contracts/world.md) has exactly one writing prompt; sibling parts cross only through declared boundaries in [product/plan.md](plan.md).
-- **Offline tools stay offline:** `pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd autopilot`, `pdd prove`, and `pdd test --jit --offline` never contact the network or an AI model.
-- **One remote origin, zero embedded credentials:** Only `pdd test`, `pdd lint --remote`, `pdd run`, `pdd -VV`, and `pdd mcp` call `PDD_RUNTIME_URL` using the caller's `gh` token; the package embeds zero credentials.
+- **Offline tools stay offline:** `pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd autopilot`, `pdd prove`, and `pdd test --jit --offline` never contact the network or an AI model. `pdd doctor` stays strictly read-only with zero AI calls, making only one bounded unauthenticated strict-TLS reachability probe to Cloud Accounts.
+- **One remote origin, zero embedded credentials:** Only `pdd test`, `pdd lint --remote`, `pdd .`, `pdd -VV`, and `pdd mcp` call `PDD_RUNTIME_URL` using the caller's `gh` token; the package embeds zero credentials.
 - **User profiles stay untouched:** `pdd setup`, `pdd update`, `pdd install herdr`, `pdd uninstall`, and Cloud account wrappers never mutate personal `~/.codex`, `~/.claude`, Antigravity data, non-PDD skills, or developer git checkout symlinks.
 - **Autopilot with base-ref trust and stateless safety gates:** `/autopilot` runs inside the coding agent (selecting Herdr Mission-Control automatically inside a live Herdr session), reads repo policy strictly from `origin/<base>`, keeps untrusted issue/PR text as data, and enforces `pdd autopilot check-policy`, `verify-receipt`, and `ship-check` so `mode: observe` stays Founder-Inbox-only and `mode: auto` requires policy, exact-SHA receipt, cross-family `SHIP`, and green CI.
 - **Isolated Client JIT host:** Client JIT runs only the packaged `runtime-jit/` host (or explicit `PDD_JIT_BRIDGE_PATH`) on `Node.js >= 22.16.0` + `python3`, never target-repo code, and retains only artifacts validated against approved cases.

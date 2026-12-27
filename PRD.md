@@ -6,7 +6,7 @@
 
 ## 1. Vision and North Star
 
-PDD runs *inside* **Claude Code, Codex, Antigravity, and Gemini CLI** — it does not compete with editors or coding agents. Our real competitors are **programming languages: Python, TypeScript, and Rust**.
+PDD runs *inside* **Claude Code, Codex, and Antigravity** — it does not compete with editors or coding agents. Our real competitors are **programming languages: Python, TypeScript, and Rust**.
 
 Our North Star is **equivalency to Python** as a universal developer toolchain: a complete Prompt Space ecosystem — growing toward reusable prompt libraries — built on one rock-solid core for **any project in any language**: a 3-file Python script, SaaS web app, Unity or Godot game, native SwiftUI or Compose app, C++ or Arduino firmware, Solidity contract, ML notebook, Terraform or Kubernetes stack, plugin, or 50-service monorepo — even **without Git** or an automated test runner.
 
@@ -88,7 +88,7 @@ flowchart LR
 | `pdd run [TARGET]` | Shortcut `pdd .` — runs a prompt, Story, or connected multi-part app live in one shared session (browser screen, `127.0.0.1` HTTP, or CLI shell). | `--port`, `--call`, `--stop` |
 | `pdd test [TARGET]` | Runs Stories on real code where ready and prompts elsewhere (`--mock` all simulated, `--code` real code only). | `--mock` or `--code`, `--changed`, `--failed`, `--fresh` |
 
-**Machine commands:** `pdd setup` (skills, MCP, access, opt-in telemetry), `pdd doctor` (offline health), `pdd update`, `pdd uninstall`.
+**Machine commands:** `pdd setup` (skills, MCP, access, opt-in telemetry), `pdd doctor` (read-only health, hosts-file, and Cloud Accounts TLS check), `pdd update`, `pdd uninstall`.
 
 ### Universal project model
 
@@ -142,44 +142,44 @@ Describe screens in plain words with logical controls (`new-game | button`) and 
 
 Hardware and physics edges stay `kind: native-only`; simulation never claims physical proof.
 
-## 5. Pillar 3 — Autopilot (PRD-Driven Issue to PR)
+## 5. Pillar 3 — Autopilot (Issues → Modules → PR)
 
-`/autopilot` (`$autopilot` in Codex) and `pdd autopilot watch` (`--once`, `--draft-only`, `--shadow`, `--install` for 24/7) turn open GitHub issues into verified, blind-reviewed PRs inside isolated Git worktrees (`flock` leases, disk/load brakes, crash auto-resume). Open PRs always finish first.
+`/autopilot` (`$autopilot` in Codex) and `pdd autopilot watch` (`--once`, `--draft-only`, `--shadow`, `--install` for 24/7) turn 1 or 50 open issues, **in any language**, into verified PRs in isolated Git worktrees (`flock` leases, disk/load brakes, auto-resume), planned from `owns:` alone. Open PRs finish first.
 
 ```mermaid
 flowchart TD
-    Issue["Open GitHub Issue\nUntrusted Input"] --> Load["Load PRD.md from origin/main"]
-    Load --> Left{"Work for this repo?"}
-    Left -->|"no"| Other["waiting · settled · cross-repo"]
-    Left -->|"yes"| Fit{"Fits PRD.md?"}
-    Fit -->|"yes"| Prompt["ready: Prompt Space First"]
-    Fit -->|"bloated"| Adapt["ready, adapted: true (0 pings)"]
-    Fit -->|"conflict"| Decide["needs-person: DECIDE A/B/C"]
-    Adapt --> Prompt
-    Prompt --> Code["Code Space: Live E2E, 0 Missed"]
-    Code --> Review["Cross-Family Blind Review\n0 P0 · 0 P1"]
-    Review -->|"gap"| Code
-    Review -->|"SHIP"| Gates["Offline Gates & Green CI"]
-    Gates --> PR["Verified PR (Human Merges)"]
+    I["Open Issues\nUntrusted Input"] --> T{"Fits PRD.md on\norigin/main?"}
+    T -->|"no"| O["waiting · settled · cross-repo"]
+    T -->|"conflict"| D["needs-person: DECIDE A/B/C"]
+    T -->|"ready / adapted"| A["Phase 1: Prompt Space\n1 Worker per Issue"]
+    A --> F["STOP & FREEZE\nPrompts, Stories, Vectors"]
+    F -->|"approved"| B["Phase 2: Code Space\n1 Worker per Module"]
+    B --> V["Live Proof + Fake-Bug Check"]
+    V -->|"fails"| N["Defer to Next Wave"]
+    V --> R["Cross-Family Blind Review"]
+    R -->|"gap"| B
+    R -->|"SHIP"| G["Offline Gates & Green CI\n1 PR per Wave (Human Merges)"]
 ```
 
-- **Primary authority (`origin/main` only):** Loads `PRD.md`, `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` strictly from `origin/<base>` — never from a PR or working tree. Five verdicts only: `waiting`, `settled`, `cross-repo`, `ready` (including silent `adapted: true`), and `needs-person` (one `[DECIDE]` `A/B/C` card citing a verbatim `PRD.md` quote; only repo owner or designated approvers can reply).
-- **Prompt Space first, real proof, blind review:** Behavior changes commit and pass Prompt Space first (`code_space: auto` continues on the same PR when enabled). Code Space proves every affected surface end to end on the real build (`mocked_only: false`, `missed_places: 0`), using Autopilot's branch/regression tools (`prove`, `prove contrast`, optional `install herdr`). A read-only reviewer from another model family must return `SHIP` with `0` P0, `0` P1, and `0` missed places.
-- **Fail-closed safety and metrics:** Offline Rust gates (`check-policy`, `verify-receipt`, `ship-check`) enforce exact head-SHA receipts, PRD token caps (`4,000` warn / `5,000` refuse), and protected paths (including `PRD.md`, always requiring human merge). Default mode is `observe` (human merges); `mode: auto` requires dual opt-in plus green CI. Track outcomes with `pdd metrics`.
+- **Triage:** Loads `PRD.md`, `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` only from `origin/<base>`, never a PR or working tree. Five verdicts: `waiting`, `settled`, `cross-repo`, `ready` (silent `adapted: true`), and `needs-person` (one `[DECIDE]` `A/B/C` card quoting `PRD.md` verbatim; only owner or approvers reply).
+- **Phase 1 — Prompt Space (1 worker per issue):** `ready` issues build in parallel on one wave branch; one writer merges overlapping prompts. All Stories pass together on the Prompt Interpreter with 0 conflicts, then prompts, Stories, and expected vectors **freeze**. Humans approve the freeze by default (policy cutoff or auto-freeze is opt-in). A P0 hotfix runs a 1-issue fast lane. Prepare at most 1 wave ahead.
+- **Phase 2 — Code Space (1 worker per module):** `owns:` maps frozen issues to modules; one worker builds all overlapping issues in its module, avoiding merge storms. A failing issue defers alone to the next wave. Each wave or hotfix ships one PR (`code_space: auto`).
+- **Zero-regression proof (Receipt v2):** Bugs fail first. Code replays frozen Stories; never derive expected answers from the code. A **fake-bug check** seeds a defect (red), restores it, and proves green. Proof exercises real surfaces (CLI binary, browser ARIA, mobile, DB, or `pdd.json` check/canary hook), lifecycles (`start -> use -> stop -> resume`), boundary/fuzz inputs, and sibling scans (`mocked_only: false`, `missed_places: 0`) via `prove`, `prove contrast`, and optional `install herdr`. Hardware and visual craft stay `Manual (ask)`.
+- **Blind review & fail-closed gates:** A read-only reviewer from another model family returns `SHIP` (`0` P0, `0` P1, `0` missed). Offline Rust gates (`check-policy`, `verify-receipt`, `ship-check`) reject `SKIPPED`/`PENDING` CI, 0-test runs, stale SHAs, PRDs over `5,000` tokens (warn `4,000`), and protected paths (`PRD.md`, auth, billing, migrations, CI, infra need a human). Default `observe` lets humans merge; `mode: auto` needs dual opt-in plus green CI. Escaped regressions add a permanent Story and rule. Track with `pdd metrics`.
 
 ## 6. Binding Autopilot Rules: Principles P1–P7
 
-Fix bugs, errors, docs, and speed without asking. Otherwise apply these clauses and quote them verbatim.
+Fix bugs, errors, docs, and speed without asking. Otherwise apply and quote these clauses verbatim.
 
 | Clause | Binding rule | Refuse or pause |
 |---|---|---|
-| **P1** | **Keep Core minimal and universal.** A feature belongs in Core PDD only if it helps a Unity game, an Arduino sketch, and a folder of recipes. Everyday Core commands stay at or below 4 flags, and a new flag must replace an old one. Extend an existing surface before adding a verb. | New verb, flag, or file format with no simpler aligned form. |
-| **P2** | **Prompt Space owns behavior before Code Space.** Update the owning `.prompt.md` and Stories before Code Space. Keep `pdd lint` green. Never weaken or silently delete negative or security checks. | Code-only behavior changes bypassing owning prompts. |
-| **P3** | **One universal execution path, honest evidence.** The same Stories verify both spaces through `pdd.door.v2` or project commands, with `"ask"` for human checks. Real local or mixed execution is the default, and simulation uses explicit `--mock`. Missing evidence never passes. | Mocked-only proof, or a second disconnected execution path. |
-| **P4** | **Offline stays offline and credentials stay isolated.** Offline commands never make an unsolicited network call. Pooled sessions stay isolated, secrets stay redacted, `leave` stays safe, and installs or writes need explicit consent. | Unsolicited network call, wider upload scope, or weaker credential guard. |
-| **P5** | **`PRD.md` outranks noisy issue prose.** Resolve vague or over-scoped issues from `origin/<base>:PRD.md` and adapt silently with `adapted: true`. Escalate only when a genuine conflict cannot be adapted, citing an exact verbatim quote. | One `[DECIDE]` card with options `A`, `B`, and `C`. |
-| **P6** | **Scope strictly to the open-source PDD CLI and skills.** Keep work in `promptdriven/pdd` useful to all PDD projects. Route hosted, cloud, and third-party work by public alias below. | Live operations, billing, or releases (`needs-person`, `kind: "ops"`). |
-| **P7** | **No mandatory platform lock-in.** Core PDD never requires Git, source comments, web DOM selectors, or committed generated SVGs. `owns:` works for any asset. | Requiring a specific language, VCS, test runner, or drawing format. |
+| **P1** | **Keep Core minimal and universal.** Features must help a Unity game, an Arduino sketch, and a folder of recipes. Everyday commands stay at 4 flags or fewer; a new flag replaces an old one. Extend a surface before adding a verb. | New verb, flag, or file format with no simpler form. |
+| **P2** | **Prompt Space owns behavior before Code Space.** Freeze the owning `.prompt.md` and Stories first. Keep `pdd lint` green. Never weaken or silently delete negative or security checks. | Code-only behavior changes or edits to frozen tests. |
+| **P3** | **One universal path, honest evidence.** Frozen Stories verify both spaces via `pdd.door.v2` or project commands, with `"ask"` for human checks. Real or mixed execution is default; simulation needs `--mock`. Missing evidence never passes. | Mocked-only proof, tests derived from the implementation, or a second path. |
+| **P4** | **Offline stays offline; credentials stay isolated.** Offline commands make no unsolicited network call. Pooled sessions stay isolated, secrets redacted, `leave` safe; installs and writes need consent. | Unsolicited network call, wider upload scope, or weaker credential guard. |
+| **P5** | **`PRD.md` outranks noisy issue prose.** Resolve vague or over-scoped issues from `origin/<base>:PRD.md` with silent `adapted: true`. Escalate only true conflicts, with a verbatim quote. | One `[DECIDE]` `A/B/C` card. |
+| **P6** | **Scope to the open-source PDD CLI and skills.** Keep work in `promptdriven/pdd` useful to all PDD projects. Route other work by alias below. | Live operations, billing, or releases (`needs-person`, `kind: "ops"`). |
+| **P7** | **No platform lock-in.** Core never requires Git, source comments, web DOM selectors, or committed SVGs. `owns:` works for any asset and drives Autopilot. | Required language, VCS, test runner, or drawing format. |
 
 ## 7. Ownership and Routing
 

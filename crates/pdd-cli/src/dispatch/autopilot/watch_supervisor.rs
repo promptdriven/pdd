@@ -153,8 +153,12 @@ pub(super) fn install_supervisor(
             .get("USER")
             .cloned()
             .unwrap_or_else(|| "ubuntu".to_string());
-        let linger_enabled = Command::new("loginctl")
-            .args(["show-user", &user, "-p", "Linger"])
+        let mut linger_cmd = Command::new("loginctl");
+        linger_cmd.args(["show-user", &user, "-p", "Linger"]);
+        for key in pdd_accounts::core::types::HERDR_PANE_ENV_KEYS {
+            linger_cmd.env_remove(key);
+        }
+        let linger_enabled = linger_cmd
             .output()
             .ok()
             .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("Linger=yes"));
@@ -204,17 +208,26 @@ pub(super) fn install_supervisor(
             .is_some_and(|v| v == "1");
         let mut service_enabled = skip_systemctl;
         if !skip_systemctl {
-            let reload_ok = Command::new("systemctl")
+            let mut clean_env = opts.env.clone();
+            pdd_accounts::wrappers::session::remove_herdr_pane_env(&mut clean_env);
+            let mut reload_cmd = Command::new("systemctl");
+            reload_cmd
                 .args(["--user", "daemon-reload"])
-                .envs(opts.env)
-                .status()
-                .is_ok_and(|s| s.success());
-            let enable_ok = reload_ok
-                && Command::new("systemctl")
+                .envs(&clean_env);
+            for key in pdd_accounts::core::types::HERDR_PANE_ENV_KEYS {
+                reload_cmd.env_remove(key);
+            }
+            let reload_ok = reload_cmd.status().is_ok_and(|s| s.success());
+            let enable_ok = reload_ok && {
+                let mut enable_cmd = Command::new("systemctl");
+                enable_cmd
                     .args(["--user", "enable", "--now", &unit_name])
-                    .envs(opts.env)
-                    .status()
-                    .is_ok_and(|s| s.success());
+                    .envs(&clean_env);
+                for key in pdd_accounts::core::types::HERDR_PANE_ENV_KEYS {
+                    enable_cmd.env_remove(key);
+                }
+                enable_cmd.status().is_ok_and(|s| s.success())
+            };
             service_enabled = enable_ok;
             if !enable_ok {
                 return refuse(
@@ -272,10 +285,15 @@ pub(super) fn uninstall_supervisor(opts: &RunCliOptions<'_>, repo: &str, cfg: &W
             .join(format!("{label}.plist"));
         let existed = plist_path.exists();
         if existed {
-            let _ = Command::new("launchctl")
-                .args(["unload", "-w", &plist_path.to_string_lossy()])
-                .envs(opts.env)
-                .status();
+            let mut clean_env = opts.env.clone();
+            pdd_accounts::wrappers::session::remove_herdr_pane_env(&mut clean_env);
+            let mut cmd = Command::new("launchctl");
+            cmd.args(["unload", "-w", &plist_path.to_string_lossy()])
+                .envs(&clean_env);
+            for key in pdd_accounts::core::types::HERDR_PANE_ENV_KEYS {
+                cmd.env_remove(key);
+            }
+            let _ = cmd.status();
             let _ = fs::remove_file(&plist_path);
         }
         if cfg.as_json {
@@ -311,20 +329,30 @@ pub(super) fn uninstall_supervisor(opts: &RunCliOptions<'_>, repo: &str, cfg: &W
             .env
             .get("PDD_AUTOPILOT_SKIP_SYSTEMCTL")
             .is_some_and(|v| v == "1");
+        let mut clean_env = opts.env.clone();
+        pdd_accounts::wrappers::session::remove_herdr_pane_env(&mut clean_env);
         if !skip_systemctl {
-            let _ = Command::new("systemctl")
+            let mut disable_cmd = Command::new("systemctl");
+            disable_cmd
                 .args(["--user", "disable", "--now", &unit_name])
-                .envs(opts.env)
-                .status();
+                .envs(&clean_env);
+            for key in pdd_accounts::core::types::HERDR_PANE_ENV_KEYS {
+                disable_cmd.env_remove(key);
+            }
+            let _ = disable_cmd.status();
         }
         let existed = unit_path.exists();
         if existed {
             let _ = fs::remove_file(&unit_path);
             if !skip_systemctl {
-                let _ = Command::new("systemctl")
+                let mut reload_cmd = Command::new("systemctl");
+                reload_cmd
                     .args(["--user", "daemon-reload"])
-                    .envs(opts.env)
-                    .status();
+                    .envs(&clean_env);
+                for key in pdd_accounts::core::types::HERDR_PANE_ENV_KEYS {
+                    reload_cmd.env_remove(key);
+                }
+                let _ = reload_cmd.status();
             }
         }
         if cfg.as_json {

@@ -16,7 +16,7 @@ use crate::rules::{
     ProjectLintResult, PromptMetrics,
 };
 use pdd_core::discovery::preflight::{standalone_prompt_problems, PreflightCache};
-use pdd_core::discovery::story_plan::{plan_for_lint, PlanOptions, MIGRATION_WARNING};
+use pdd_core::discovery::story_plan::{plan_for_lint, PlanOptions, NAMED_CRITERIA_WARNING};
 use pdd_core::discovery::{
     discover_project_for_lint, match_tests_for_lint, sparse_story_dependencies, DiscoveredProject,
 };
@@ -1044,8 +1044,8 @@ fn runtime_findings(
                 "legacy-criteria",
                 "Story coverage",
                 severity,
-                MIGRATION_WARNING,
-                format!("{label}: {MIGRATION_WARNING}"),
+                NAMED_CRITERIA_WARNING,
+                format!("{label}: {NAMED_CRITERIA_WARNING}"),
             ));
         }
     }

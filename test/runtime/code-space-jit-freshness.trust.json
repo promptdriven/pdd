@@ -1,0 +1,62 @@
+{
+  "entry_path": "prompts/cli/code-space-jit.prompt.md",
+  "steps": [
+    {
+      "id": "clone",
+      "op": "workspace_trust",
+      "input": {"workspace": "shop", "commands": ["./cart"], "team_record": true},
+      "checks": {"trust-workspace": [["result", "/ask", "=", true], ["result", "/route", "=", "interpreter"], ["result", "/mint", "=", false]]}
+    },
+    {
+      "id": "still-untrusted",
+      "op": "workspace_trust",
+      "input": {"workspace": "shop", "commands": ["./cart"], "local": {"$step": "clone#/local"}, "team_record": true},
+      "checks": {"trust-workspace": [["result", "/ask", "=", false], ["result", "/route", "=", "interpreter"], ["result", "/mint", "=", false]]}
+    },
+    {
+      "id": "approve",
+      "op": "workspace_trust",
+      "input": {"workspace": "shop", "commands": ["./cart"], "local": {"$step": "still-untrusted#/local"}, "team_record": true, "approve": true},
+      "checks": {"trust-workspace": [["result", "/route", "=", "local-stories"], ["result", "/ai_calls", "=", 0], ["result", "/mint", "=", false]]}
+    },
+    {
+      "id": "pass",
+      "op": "workspace_trust",
+      "input": {"workspace": "shop", "commands": ["./cart"], "local": {"$step": "approve#/local"}, "team_record": true, "stories_passed": true},
+      "checks": {"trust-workspace": [["result", "/mint", "=", true], ["result", "/route", "=", "local"], ["result", "/ai_calls", "=", 0]]}
+    },
+    {
+      "id": "try-again",
+      "op": "workspace_trust",
+      "input": {
+        "workspace": "shop", "commands": ["./cart"], "local": {"$step": "pass#/local"},
+        "env": ["THEME"], "ambient": {"THEME": "mint", "TOKEN": "synthetic"}, "dotenv": {"PASSWORD": "fixture"}
+      },
+      "checks": {
+        "trust-workspace": [["result", "/ask", "=", false], ["result", "/route", "=", "local"], ["result", "/mint", "=", false], ["result", "/ai_calls", "=", 0]],
+        "isolate-try": [["result", "/environment", "=", {"THEME": "mint"}], ["result", "/database", "=", "scratch"]]
+      }
+    },
+    {
+      "id": "command-change",
+      "op": "workspace_trust",
+      "input": {"workspace": "shop", "commands": ["./cart-v2"], "local": {"$step": "try-again#/local"}, "team_record": true},
+      "checks": {"trust-workspace": [["result", "/ask", "=", true], ["result", "/route", "=", "interpreter"], ["result", "/mint", "=", false]]}
+    },
+    {
+      "id": "another-clone",
+      "op": "workspace_trust",
+      "input": {"workspace": "copy", "commands": ["./cart"], "local": {"$step": "pass#/local"}, "team_record": true},
+      "checks": {"trust-workspace": [["result", "/ask", "=", true], ["result", "/route", "=", "interpreter"]]}
+    },
+    {
+      "id": "my-build",
+      "op": "workspace_trust",
+      "input": {"workspace": "mine", "commands": ["./cart"], "built_here": true, "ambient": {"TOKEN": "fixture"}, "dotenv": {"THEME": "mint"}},
+      "checks": {
+        "trust-workspace": [["result", "/ask", "=", false], ["result", "/route", "=", "local"], ["result", "/ai_calls", "=", 0]],
+        "isolate-try": [["result", "/environment", "=", {}], ["result", "/database", "=", "scratch"]]
+      }
+    }
+  ]
+}

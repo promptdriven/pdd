@@ -303,6 +303,8 @@ fn setup_init_doctor_and_release_helpers_work_cleanly() {
         login_shells: Some(&[]),
         uid_override: Some(Some(1000)),
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(report.schema_version, "pdd.doctor.v1");
     let formatted = format_doctor_report(&report, Some(&home.path().to_string_lossy()));
@@ -376,6 +378,8 @@ fn doctor_detects_stale_repo_and_global_blocks_without_mutating_files() {
         login_shells: Some(&[]),
         uid_override: Some(Some(1000)),
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
 
     assert_eq!(report.checks.instructions.status, "warn");
@@ -483,6 +487,8 @@ fn doctor_passes_on_current_blocks_and_flags_malformed_markers() {
         login_shells: Some(&[]),
         uid_override: Some(Some(1000)),
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(clean.checks.instructions.status, "ok");
     assert_eq!(clean.checks.instructions.files.len(), 1);
@@ -508,6 +514,8 @@ fn doctor_passes_on_current_blocks_and_flags_malformed_markers() {
         login_shells: Some(&[]),
         uid_override: Some(Some(1000)),
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(broken.checks.instructions.status, "warn");
     assert!(broken
