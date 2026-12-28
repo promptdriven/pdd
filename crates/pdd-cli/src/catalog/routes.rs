@@ -6,14 +6,7 @@ use super::{HelpForm, OperandSpec, OperandType, OptionSpec, RouteSpec};
 
 const CHOICES_1: &[&str] = &["code", "both"];
 const CHOICES_2: &[&str] = &["sim", "simulated", "real"];
-const CHOICES_3: &[&str] = &[
-    "auto",
-    "codex",
-    "claude",
-    "agy",
-    "pdd-codex",
-    "pdd-claude",
-];
+const CHOICES_3: &[&str] = &["auto", "codex", "claude", "agy", "pdd-codex", "pdd-claude"];
 const CHOICES_4: &[&str] = &["call", "screen", "terminal", "world"];
 const CHOICES_5: &[&str] = &["codex", "claude"];
 const ACCOUNT_ENROLL_PROVIDERS: &[&str] = &["codex", "claude", "agy"];

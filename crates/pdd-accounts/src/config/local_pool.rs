@@ -373,11 +373,7 @@ pub fn load_login_pool(
         let paused = check_bool("paused")?;
 
         let own_folder_key = folder_key_for_kind(kind).unwrap_or("configHome");
-        for fk in [
-            "codexHome",
-            "claudeConfigDir",
-            "appDataDir",
-        ] {
+        for fk in ["codexHome", "claudeConfigDir", "appDataDir"] {
             if fk != own_folder_key && obj.contains_key(fk) {
                 return Err(bad_pool(&format!(
                     "{fk} cannot be set on {kind} login {id}."

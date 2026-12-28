@@ -20,12 +20,7 @@ pub const ALL_CONFIG_VARS: &[&str] = &[
     "GEMINI_CLI_HOME",
     "ANTIGRAVITY_APP_DATA_DIR",
 ];
-pub const ALL_FOLDER_KEYS: &[&str] = &[
-    "codexHome",
-    "claudeConfigDir",
-    "appDataDir",
-    "configHome",
-];
+pub const ALL_FOLDER_KEYS: &[&str] = &["codexHome", "claudeConfigDir", "appDataDir", "configHome"];
 pub const POOL_FALLBACK_COOLDOWN_MS: i64 = 30 * 60 * 1000;
 
 pub fn config_var_for_kind(kind: &str) -> Option<&'static str> {

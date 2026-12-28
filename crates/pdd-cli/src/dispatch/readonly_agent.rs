@@ -300,8 +300,7 @@ mod tests {
     use super::*;
     #[test]
     fn audit_agy_print_mode() {
-        let (bin, args) =
-            build_readonly_agent_args("agy", Some("example"), false, None).unwrap();
+        let (bin, args) = build_readonly_agent_args("agy", Some("example"), false, None).unwrap();
         assert_eq!(bin, "agy");
         assert_eq!(
             args,
