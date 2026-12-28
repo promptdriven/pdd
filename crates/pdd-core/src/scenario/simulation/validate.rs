@@ -9,6 +9,7 @@ use super::{
     OVERRIDE_FIELDS, PORT_FIELDS, STATE_FIELDS, UNUSED_PORT_POINTERS,
 };
 use crate::scenario::checks::ScenarioRefusal;
+use crate::scenario::exact_json::{ExactJson, ExactObj};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -615,9 +616,10 @@ struct ResourceReq<'a> {
     operation: &'a str,
     action: &'a str,
     kinds: &'static [&'static str],
+    unindexed_fixture: bool,
 }
 
-fn required_resource_kinds(action: &str, binding: &Value) -> &'static [&'static str] {
+fn required_resource_kinds(action: &str, has_world_pointer: bool) -> &'static [&'static str] {
     match action {
         "world.read" | "world.write" => &["key-value"],
         "clock.now" | "port.write" | "port.prompt" => &["port"],
@@ -626,10 +628,155 @@ fn required_resource_kinds(action: &str, binding: &Value) -> &'static [&'static 
         "http.prompt" => &["http"],
         "service.prompt" => &["command", "http", "model", "port"],
         "prompt.mapping-required" => &["http", "port"],
-        "fixture.lookup" if binding.get("world_pointer").is_some() => &["command", "port"],
+        "fixture.lookup" if has_world_pointer => &["command", "port"],
         "fixture.lookup" => &["blob", "command", "http", "model"],
         _ => &[],
     }
+}
+
+fn is_port_only_action(action: &str) -> bool {
+    matches!(action, "port.write" | "port.prompt" | "clock.now")
+}
+
+fn build_resource_kind_conflict(
+    resource: &str,
+    mut entries: Vec<ResourceReq<'_>>,
+) -> Option<ScenarioRefusal> {
+    if entries.len() < 2
+        || entries[0]
+            .kinds
+            .iter()
+            .any(|k| entries.iter().all(|e| e.kinds.contains(k)))
+    {
+        return None;
+    }
+    entries.sort_unstable_by_key(|e| e.operation);
+    let mut conflict = None;
+    for (i, left) in entries.iter().enumerate() {
+        if let Some(right) = entries[i + 1..]
+            .iter()
+            .find(|right| !left.kinds.iter().any(|k| right.kinds.contains(k)))
+        {
+            conflict = Some((*left, *right));
+            break;
+        }
+    }
+    let (first, second) = conflict.unwrap_or((entries[0], entries[1]));
+    let unindexed_fixture_vs_port = ((first.unindexed_fixture
+        && is_port_only_action(second.action))
+        || (second.unindexed_fixture && is_port_only_action(first.action)))
+        && entries
+            .iter()
+            .all(|e| e.unindexed_fixture || e.kinds.contains(&"port"));
+    let (advice, hint) = if unindexed_fixture_vs_port {
+        let fixture_op = if first.unindexed_fixture {
+            first.operation
+        } else {
+            second.operation
+        };
+        (
+            format!(
+                "use indexed fixture.lookup on simulation.{fixture_op} (seed a 0 counter in initial_world, set world_pointer, and add an explicit one-based call_index per case) to share port resource '{resource}', or use separate resource prefixes."
+            ),
+            Some(format!(
+                "Convert simulation.{fixture_op} to indexed fixture.lookup (seed a 0 counter in initial_world, set world_pointer, and add an explicit one-based call_index per case) to share kind 'port' on '{resource}', or use separate resource prefixes."
+            )),
+        )
+    } else {
+        (
+            "use separate resource prefixes or matching simulation action families.".to_string(),
+            Some(format!(
+                "Use separate resource prefixes for incompatible operations on '{resource}' or bind them with matching simulation action families."
+            )),
+        )
+    };
+    Some(ScenarioRefusal::new(
+        "invalid-simulation-binding",
+        format!("simulation.{}", first.operation),
+        format!(
+            "simulation.{} ({}, requires kind '{}') conflicts with simulation.{} ({}, requires kind '{}') on resource '{resource}'; {advice}",
+            first.operation,
+            first.action,
+            first.kinds.join("'|'"),
+            second.operation,
+            second.action,
+            second.kinds.join("'|'"),
+        ),
+        hint,
+        None,
+    ))
+}
+
+fn collect_resource_kind_conflicts<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+) -> Vec<ScenarioRefusal> {
+    let mut grouped = BTreeMap::<&'a str, Vec<ResourceReq<'a>>>::new();
+    for (operation, action, has_world_pointer) in entries {
+        let Some((resource, _)) = operation.split_once('.') else {
+            continue;
+        };
+        let kinds = required_resource_kinds(action, has_world_pointer);
+        if !resource.is_empty() && !kinds.is_empty() {
+            grouped.entry(resource).or_default().push(ResourceReq {
+                operation,
+                action,
+                kinds,
+                unindexed_fixture: action == "fixture.lookup" && !has_world_pointer,
+            });
+        }
+    }
+    grouped
+        .into_iter()
+        .filter_map(|(resource, reqs)| build_resource_kind_conflict(resource, reqs))
+        .collect()
+}
+
+pub(crate) fn check_simulation_resource_kind_conflicts_exact(
+    sim: &ExactObj,
+) -> Result<(), ScenarioRefusal> {
+    let conflicts =
+        collect_resource_kind_conflicts(sim.js_ordered_entries().into_iter().filter_map(
+            |(operation, binding)| {
+                let obj = binding.as_object()?;
+                let action = obj.get("action").and_then(ExactJson::as_str)?;
+                let has_world_pointer = match obj.get("world_pointer") {
+                    Some(val) if action == "fixture.lookup" => {
+                        // Non-string world_pointer (e.g. null) is structurally invalid and handled
+                        // by validate_structural_binding_offline; do not misclassify as unindexed.
+                        val.as_str()?;
+                        true
+                    }
+                    Some(val) => val.as_str().is_some(),
+                    None => false,
+                };
+                Some((operation, action, has_world_pointer))
+            },
+        ));
+    if let Some(first) = conflicts.into_iter().next() {
+        return Err(first);
+    }
+    Ok(())
+}
+
+pub(super) fn has_simulation_resource_kind_conflict_exact(sim: &ExactObj) -> bool {
+    check_simulation_resource_kind_conflicts_exact(sim).is_err()
+}
+
+pub(super) fn has_simulation_resource_kind_conflict_val(sim: &Map<String, Value>) -> bool {
+    !collect_resource_kind_conflicts(sim.iter().filter_map(|(operation, binding)| {
+        let obj = binding.as_object()?;
+        let action = obj.get("action").and_then(Value::as_str)?;
+        let has_world_pointer = match obj.get("world_pointer") {
+            Some(val) if action == "fixture.lookup" => {
+                val.as_str()?;
+                true
+            }
+            Some(val) => val.as_str().is_some(),
+            None => false,
+        };
+        Some((operation.as_str(), action, has_world_pointer))
+    }))
+    .is_empty()
 }
 
 /// Validate all top-level `simulation.*` bindings, `initial_world` container shapes,
@@ -692,7 +839,7 @@ fn validate_scenario_simulation_inner(
             return errors;
         };
 
-        let mut grouped = BTreeMap::<&str, Vec<ResourceReq<'_>>>::new();
+        let mut valid_reqs: Vec<(&str, &str, bool)> = Vec::new();
         for (operation, binding) in sim_map {
             let section = format!("simulation.{operation}");
             if let Err(err) = validate_structural_binding_offline(
@@ -708,58 +855,16 @@ fn validate_scenario_simulation_inner(
                 errors.push(err);
                 continue;
             }
-            if let (Some((resource, _)), Some(action)) = (
-                operation.split_once('.'),
-                binding.get("action").and_then(Value::as_str),
-            ) {
-                let kinds = required_resource_kinds(action, binding);
-                if !resource.is_empty() && !kinds.is_empty() {
-                    grouped.entry(resource).or_default().push(ResourceReq {
-                        operation,
-                        action,
-                        kinds,
-                    });
-                }
+            if let Some(action) = binding.get("action").and_then(Value::as_str) {
+                let has_world_pointer = binding
+                    .get("world_pointer")
+                    .and_then(Value::as_str)
+                    .is_some();
+                valid_reqs.push((operation.as_str(), action, has_world_pointer));
             }
         }
 
-        for (resource, mut entries) in grouped {
-            if entries.len() < 2
-                || entries[0]
-                    .kinds
-                    .iter()
-                    .any(|k| entries.iter().all(|e| e.kinds.contains(k)))
-            {
-                continue;
-            }
-            entries.sort_unstable_by_key(|e| e.operation);
-            let mut conflict = None;
-            for (i, left) in entries.iter().enumerate() {
-                if let Some(right) = entries[i + 1..]
-                    .iter()
-                    .find(|right| !left.kinds.iter().any(|k| right.kinds.contains(k)))
-                {
-                    conflict = Some((*left, *right));
-                    break;
-                }
-            }
-            let (first, second) = conflict.unwrap_or((entries[0], entries[1]));
-            errors.push(ScenarioRefusal::new(
-                "invalid-simulation-binding",
-                format!("simulation.{}", first.operation),
-                format!(
-                    "simulation.{} ({}, requires kind '{}') conflicts with simulation.{} ({}, requires kind '{}') on resource '{resource}'; use separate resource prefixes or matching simulation action families.",
-                    first.operation,
-                    first.action,
-                    first.kinds.join("'|'"),
-                    second.operation,
-                    second.action,
-                    second.kinds.join("'|'"),
-                ),
-                None,
-                None,
-            ));
-        }
+        errors.extend(collect_resource_kind_conflicts(valid_reqs));
     }
 
     if let Some(steps) = root.get("steps").and_then(Value::as_array) {
