@@ -4,7 +4,7 @@
     "files": {
       "/full/prompts/catalog.prompt.md": {
         "kind": "file",
-        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | — | — |\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
+        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | \u2014 | \u2014 |\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
       },
       "/full/user_stories/catalog.md": {
         "kind": "file",
@@ -20,7 +20,7 @@
       },
       "/new-local/prompts/game.prompt.md": {
         "kind": "file",
-        "content": "# Game\n\nReturns the label for the game project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Game`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | — | — |\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Game` as the name.\n"
+        "content": "# Game\n\nReturns the label for the game project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Game`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | \u2014 | \u2014 |\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Game` as the name.\n"
       },
       "/new-local/user_stories/game.md": {
         "kind": "file",
@@ -36,7 +36,7 @@
       },
       "/mixed/prompts/catalog.prompt.md": {
         "kind": "file",
-        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | — | — |\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
+        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | \u2014 | \u2014 |\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
       },
       "/mixed/user_stories/catalog.md": {
         "kind": "file",
@@ -64,7 +64,7 @@
       },
       "/broken/prompts/catalog.prompt.md": {
         "kind": "file",
-        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | — | — |\n\n## Dependencies\n\n- [Rules](../contracts/missing.md#rules)\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
+        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | \u2014 | \u2014 |\n\n## Dependencies\n\n- [Rules](../contracts/missing.md#rules)\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
       },
       "/broken/user_stories/catalog.md": {
         "kind": "file",
@@ -80,7 +80,7 @@
       },
       "/outside/prompts/catalog.prompt.md": {
         "kind": "file",
-        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | — | — |\n\n## Dependencies\n\n- [Rules](../contracts/rules.md#rules)\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
+        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | \u2014 | \u2014 |\n\n## Dependencies\n\n- [Rules](../contracts/rules.md#rules)\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
       },
       "/outside/user_stories/catalog.md": {
         "kind": "file",
@@ -222,6 +222,36 @@
       "cases": [
         {
           "args": {
+            "cwd": "/full",
+            "paths": [
+              "prompts/catalog.prompt.md"
+            ],
+            "check": false,
+            "theme": "auto"
+          },
+          "result": {
+            "ok": true,
+            "written": 0,
+            "unchanged": 1,
+            "fresh": 1,
+            "stale": 0,
+            "missing": 0,
+            "orphan": 0,
+            "failed": 0,
+            "cards": [
+              {
+                "prompt_path": "/full/prompts/catalog.prompt.md",
+                "svg_path": "/full/.pdd/cards/catalog.prompt.svg",
+                "status": "unchanged",
+                "problems": []
+              }
+            ],
+            "skipped": [],
+            "warnings": []
+          }
+        },
+        {
+          "args": {
             "cwd": "/new-local",
             "paths": [
               "prompts/game.prompt.md"
@@ -267,11 +297,36 @@
       },
       "checks": {
         "full-checkout": [
-          ["result", "/exit_code", "=", 0],
-          ["result", "/counts/prompts", "=", 1],
-          ["result", "/counts/stories", "=", 1],
-          ["result", "/counts/tests", "=", 1],
-          ["result", "/summary_line", "contains", "0 errors"]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/counts/prompts",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/counts/stories",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/counts/tests",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary_line",
+            "contains",
+            "0 errors"
+          ]
         ]
       }
     },
@@ -287,13 +342,48 @@
       },
       "checks": {
         "new-local-project": [
-          ["result", "/exit_code", "=", 0],
-          ["result", "/counts/prompts", "=", 1],
-          ["result", "/counts/stories", "=", 1],
-          ["result", "/counts/tests", "=", 1],
-          ["result", "/summary_line", "contains", "0 errors"],
-          ["result", "/notes/0", "contains", "Sparse checkout"],
-          ["result", "/notes/0", "contains", "4"]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/counts/prompts",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/counts/stories",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/counts/tests",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary_line",
+            "contains",
+            "0 errors"
+          ],
+          [
+            "result",
+            "/notes/0",
+            "contains",
+            "Sparse checkout"
+          ],
+          [
+            "result",
+            "/notes/0",
+            "contains",
+            "4"
+          ]
         ]
       }
     },
@@ -310,13 +400,48 @@
       },
       "checks": {
         "new-local-project": [
-          ["result", "/exit_code", "=", 0],
-          ["result", "/counts/prompts", "=", 1],
-          ["result", "/counts/stories", "=", 1],
-          ["result", "/counts/tests", "=", 1],
-          ["result", "/summary_line", "contains", "0 errors"],
-          ["result", "/fixes_applied/0/code", "=", "prompt-card-sync"],
-          ["result", "/fixes_applied/0/path", "=", ".pdd/cards/game.prompt.svg"]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/counts/prompts",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/counts/stories",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/counts/tests",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary_line",
+            "contains",
+            "0 errors"
+          ],
+          [
+            "result",
+            "/fixes_applied/0/code",
+            "=",
+            "prompt-card-sync"
+          ],
+          [
+            "result",
+            "/fixes_applied/0/path",
+            "=",
+            ".pdd/cards/game.prompt.svg"
+          ]
         ]
       }
     },
@@ -332,12 +457,42 @@
       },
       "checks": {
         "mixed-projects": [
-          ["result", "/exit_code", "=", 0],
-          ["result", "/counts/prompts", "=", 1],
-          ["result", "/counts/stories", "=", 1],
-          ["result", "/counts/tests", "=", 1],
-          ["result", "/summary_line", "contains", "0 errors"],
-          ["result", "/notes/0", "contains", "Sparse checkout"]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/counts/prompts",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/counts/stories",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/counts/tests",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary_line",
+            "contains",
+            "0 errors"
+          ],
+          [
+            "result",
+            "/notes/0",
+            "contains",
+            "Sparse checkout"
+          ]
         ]
       }
     },
@@ -353,9 +508,24 @@
       },
       "checks": {
         "selected-deletion": [
-          ["result", "/exit_code", "=", 1],
-        ["result", "/ok", "=", false],
-          ["result", "/problems/0", "contains", "prompts/catalog.prompt.md"]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/problems/0",
+            "contains",
+            "prompts/catalog.prompt.md"
+          ]
         ]
       }
     },
@@ -371,8 +541,18 @@
       },
       "checks": {
         "broken-link": [
-          ["result", "/exit_code", "=", 1],
-          ["result", "/problems/0", "contains", "contracts/missing.md"]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/problems/0",
+            "contains",
+            "contracts/missing.md"
+          ]
         ]
       }
     },
@@ -388,10 +568,30 @@
       },
       "checks": {
         "excluded-dependency": [
-          ["result", "/exit_code", "=", 1],
-          ["result", "/problems/0", "contains", "contracts/rules.md"],
-          ["result", "/problems/0", "contains", "sparse checkout"],
-          ["result", "/problems/0", "contains", "full checkout"]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/problems/0",
+            "contains",
+            "contracts/rules.md"
+          ],
+          [
+            "result",
+            "/problems/0",
+            "contains",
+            "sparse checkout"
+          ],
+          [
+            "result",
+            "/problems/0",
+            "contains",
+            "full checkout"
+          ]
         ]
       }
     }
