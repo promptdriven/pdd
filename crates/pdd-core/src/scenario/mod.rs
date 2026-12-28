@@ -24,13 +24,14 @@ use exact_json::{
 use macros::MacroCtx;
 use pdd_infra::glob_regex::sha256_hex;
 use serde_json::Value;
+use simulation::{
+    check_simulation_resource_kind_conflicts_exact, normalize_simulation_map_exact,
+    normalize_simulation_overrides_exact, simulation_needs_normalization_exact,
+    simulation_needs_normalization_val,
+};
 pub use simulation::{
     is_valid_rfc6901_pointer, normalize_port_write_binding, validate_scenario_simulation,
     validate_scenario_simulation_with_files, STATE_FIELDS,
-};
-use simulation::{
-    normalize_simulation_map_exact, normalize_simulation_overrides_exact,
-    simulation_needs_normalization_exact, simulation_needs_normalization_val,
 };
 use std::collections::{HashMap, HashSet};
 use step_target::parse_step_target;
@@ -790,6 +791,9 @@ fn normalize_v1_scenario_exact(doc: &ExactJson) -> Result<(ExactJson, bool), Sce
             }
         }
         out_doc.insert(key.to_string(), val.clone());
+    }
+    if let Some(sim_obj) = out_doc.get("simulation").and_then(ExactJson::as_object) {
+        check_simulation_resource_kind_conflicts_exact(sim_obj)?;
     }
     if changed {
         Ok((ExactJson::Object(out_doc), true))
@@ -1801,6 +1805,9 @@ fn compile_short_scenario_inner(
         }
     }
     out_doc.insert("steps".into(), ExactJson::Array(compiled_steps));
+    if let Some(sim_obj) = out_doc.get("simulation").and_then(ExactJson::as_object) {
+        check_simulation_resource_kind_conflicts_exact(sim_obj)?;
+    }
 
     Ok((
         ExactJson::Object(out_doc),
