@@ -1,4 +1,4 @@
-//! `pdd lint --graph` end to end through the real binary (#3895), and `pdd lint --ai` reading
+//! `pdd status --graph` end to end through the real binary (#3895, #4370), and `pdd lint --ai` reading
 //! architecture docs and the graph summary, keeping adaptive mode on `--diff`, reviewing only
 //! changed files and running the reviewer in the real repo (#3897).
 
@@ -53,7 +53,7 @@ fn graph_prints_the_fixture_graph_with_and_without_git() {
     let expected =
         fs::read_to_string(fixture("single-app").join("expected.json")).expect("expected");
 
-    let out = pdd(dir.path(), &["lint", "--graph", "--no-git", "--json"]);
+    let out = pdd(dir.path(), &["status", "--graph", "--no-git", "--json"]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -64,7 +64,7 @@ fn graph_prints_the_fixture_graph_with_and_without_git() {
 
     git(dir.path(), &["init", "-q"]);
     git(dir.path(), &["add", "-A"]);
-    let out = pdd(dir.path(), &["lint", "--graph"]);
+    let out = pdd(dir.path(), &["status", "--graph"]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -72,27 +72,80 @@ fn graph_prints_the_fixture_graph_with_and_without_git() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    assert!(
+        !dir.path().join(".pdd/arch-graph.json").exists(),
+        "read-only graph must not write .pdd/arch-graph.json"
+    );
 }
 
 #[test]
 fn graph_refuses_targets_and_other_options() {
     let dir = tempfile::tempdir().expect("tempdir");
     for args in [
-        &["lint", "--graph", "prompts"][..],
-        &["lint", "--graph", "--diff"][..],
-        &["lint", "--graph", "--ai"][..],
+        &["status", "--graph", "prompts"][..],
+        &["status", "--graph", "--files"][..],
+        &["status", "--graph", "--changed"][..],
+        &["status", "--graph", "--slices"][..],
     ] {
         let out = pdd(dir.path(), args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
         assert!(
             String::from_utf8_lossy(&out.stderr).contains(
-                "--graph prints the graph of the whole repository, so it takes no targets. It accepts only --no-git and --json."
+                "pdd status --graph prints the graph of the whole repository, so it takes no targets. It accepts only --no-git and --json."
             ),
             "{args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    let bad_no_git = pdd(dir.path(), &["status", "--no-git"]);
+    assert_eq!(bad_no_git.status.code(), Some(2));
+    assert!(bad_no_git.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&bad_no_git.stderr)
+            .contains("Use --no-git with pdd status --graph."),
+        "{}",
+        String::from_utf8_lossy(&bad_no_git.stderr)
+    );
+
+    for retired in [
+        &["lint", "--graph"][..],
+        &["lint", "--no-git", "--graph"][..],
+        &["lint", "--graph", "--fix"][..],
+        &["help", "lint", "--graph"][..],
+    ] {
+        let out = pdd(dir.path(), retired);
+        assert_eq!(out.status.code(), Some(2), "{retired:?}");
+        assert!(out.stdout.is_empty(), "{retired:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "pdd lint --graph was removed. Run pdd status --graph instead.\n",
+            "{retired:?}"
+        );
+    }
+
+    // After `--`, `--graph` stays a literal operand rather than triggering the removed-flag pointer.
+    let literal_operand = pdd(dir.path(), &["lint", "--", "--graph"]);
+    assert!(
+        !String::from_utf8_lossy(&literal_operand.stderr).contains("pdd lint --graph was removed"),
+        "literal `-- --graph` must not trigger removed-flag refusal: {literal_operand:?}"
+    );
+
+    let status_help = pdd(dir.path(), &["status", "--help"]);
+    assert_eq!(status_help.status.code(), Some(0));
+    assert!(status_help.stderr.is_empty());
+    let status_stdout = String::from_utf8_lossy(&status_help.stdout);
+    assert!(
+        status_stdout.contains("pdd status --graph") && status_stdout.contains("--no-git"),
+        "{status_stdout}"
+    );
+
+    let lint_help = pdd(dir.path(), &["lint", "--help"]);
+    assert_eq!(lint_help.status.code(), Some(0));
+    assert!(lint_help.stderr.is_empty());
+    let lint_stdout = String::from_utf8_lossy(&lint_help.stdout);
+    assert!(!lint_stdout.contains("--graph"), "{lint_stdout}");
 }
 
 fn write(root: &Path, rel: &str, text: &str) {

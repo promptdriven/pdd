@@ -436,14 +436,27 @@ fn refuse_removed(input: &[String]) -> Result<(), CommandInputError> {
             )));
         }
     }
+    let rest_before_dd = match rest.iter().position(|w| w == "--") {
+        Some(pos) => &rest[..pos],
+        None => rest,
+    };
     for retired in REMOVED_COMMANDS {
-        if input.len() >= at + retired.words.len()
-            && retired
-                .words
-                .iter()
-                .enumerate()
-                .all(|(i, w)| input[at + i] == *w)
-        {
+        let is_flag_form =
+            retired.words.len() >= 2 && retired.words[1..].iter().all(|w| w.starts_with('-'));
+        let matched = if is_flag_form {
+            head == retired.words[0]
+                && retired.words[1..]
+                    .iter()
+                    .all(|flag| rest_before_dd.iter().any(|w| w == flag))
+        } else {
+            input.len() >= at + retired.words.len()
+                && retired
+                    .words
+                    .iter()
+                    .enumerate()
+                    .all(|(i, w)| input[at + i] == *w)
+        };
+        if matched {
             return Err(CommandInputError::new(retired.message));
         }
     }
