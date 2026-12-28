@@ -297,7 +297,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "\n",
             "Options:\n",
             "  --files        List discovered files (groups folders >20 unless --all).\n",
-            "  --slices       Plan topological slice waves & mode (serial/split/slices).\n",
+            "  --slices       Plan slice waves & mode (serial/split/slices/invalid).\n",
             "  --changed      Inspect changed code files against their owning prompts.\n",
             "  --from RANGE   Compare Git range (implies --changed).\n",
             "  --branch       Compare current branch vs base (implies --changed).\n",

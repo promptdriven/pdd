@@ -46,6 +46,7 @@ const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--look",
     "--full-page",
     "--affected",
+    "--stale",
     "--journeys",
     "--lf",
     "--cache-clear",

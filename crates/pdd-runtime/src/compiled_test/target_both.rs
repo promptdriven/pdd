@@ -27,6 +27,8 @@ pub struct TargetBothOptions {
     pub fresh: bool,
     pub max_calls: Option<u64>,
     pub timeout_secs: Option<u64>,
+    pub exclude_fixture_projects: Option<bool>,
+    pub stale_summary: Option<serde_json::Value>,
 }
 
 fn check_key(step_id: &str, check: &ExactValue) -> String {
@@ -1375,6 +1377,7 @@ pub fn run_target_both(
         words,
         &CodeTestOptions {
             ports: opts.ports.clone(),
+            exclude_fixture_projects: opts.exclude_fixture_projects,
             ..CodeTestOptions::default()
         },
         env,
@@ -1446,6 +1449,7 @@ pub fn run_target_both(
                 fresh: opts.fresh,
                 max_calls: opts.max_calls,
                 timeout_secs: opts.timeout_secs,
+                exclude_fixture_projects: opts.exclude_fixture_projects,
                 ..CheckOptions::default()
             };
             let check_ext = CheckOptionsExt {
@@ -1623,12 +1627,22 @@ pub fn run_target_both(
     ]);
 
     if opts.json {
-        let _ = write_stdout_epipe_safe(&format!("{}\n", stringify_exact_json(&report)));
+        let rendered = if let Some(ref extra) = opts.stale_summary {
+            super::merge_json_extra(&stringify_exact_json(&report), extra)
+        } else {
+            stringify_exact_json(&report)
+        };
+        let _ = write_stdout_epipe_safe(&format!("{rendered}\n"));
     } else {
         let _ = write_stdout_epipe_safe(&render_text_report(&report));
     }
 
     if (rows_opt.is_none_or(|r| r.is_empty()) || compared.compared == 0) && interp_exit != 0 {
+        if interp_exit == 1 {
+            if let Some(verification) = code_res.verification {
+                verification.save_failed(VerificationScope::Both, &checked_scenarios(&code_report));
+            }
+        }
         return interp_exit;
     }
     let has_commit = report
@@ -1654,6 +1668,9 @@ pub fn run_target_both(
         }
         0
     } else {
+        if let Some(verification) = code_res.verification {
+            verification.save_failed(VerificationScope::Both, &checked_scenarios(&code_report));
+        }
         1
     }
 }

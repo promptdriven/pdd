@@ -7,7 +7,7 @@ A screen can compile and still drop labels, hide boxes behind broken CSS, or ren
 **In short**
 - Starts when a person runs `pdd test --screen URL --drawing PATH` (with optional `--look` or `--full-page`).
 - Limits: 60-second browser limit, 10,000 ms Screen door readiness deadline, `0.15` normalized region tolerance, and `> 2` CSS pixel order threshold; 0 AI calls.
-- When it says no: missing or broken parts exit `1`, unsupported clipping exits `5`, and an unready Screen door exits `6` (`screen-not-ready`) with no fake missing-part table.
+- When it says no: missing or broken parts exit `1`, invalid arguments exit `2`, missing browser or unsupported clipping exits `5`, and an unready Screen door exits `6` (`screen-not-ready`) with no fake missing-part table. When `--json` is passed, all parser, early flag-validation, startup, invalid-URL, and missing-browser errors route through one structured JSON error writer emitting exactly one JSON object on `stdout` (`ok: false`, `passed: false`, `exit_code`, `error: { code, phase, message }`), omitting/sanitizing rejected URLs so embedded credentials are never echoed, and classifying missing-browser failures across all platforms (including Windows) as `browser-unavailable` (`browser_available: false`).
 
 ![Inputs, outputs and dependencies of cli/screen-compare](../../.pdd/cards/cli/screen-compare.prompt.svg)
 
