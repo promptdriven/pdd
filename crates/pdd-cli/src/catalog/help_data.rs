@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/command-catalog.prompt.md
 
-//! Static help text and retired commands synced 1:1 with `src/command-catalog.mjs`.
+//! Static help text and retired commands for the CLI catalog.
 
 use super::{HelpGroup, RemovedCommand};
 
@@ -33,7 +33,7 @@ pub const HELP_QUICK_START: &[&str] = &[
     "  1. pdd setup                   Install /pdd and offer repo setup.",
     "  2. pdd doctor                  Check Node, PATH, skills, MCP & gh health.",
     "  3. pdd init                    Add repo instructions explicitly.",
-    "  4. /pdd <task>                 Use Claude, Codex ($pdd), Gemini, Antigravity.",
+    "  4. /pdd <task>                 Use Claude, Codex ($pdd), or Antigravity.",
 ];
 
 pub const HELP_GROUPS: &[HelpGroup] = &[
@@ -134,7 +134,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "Set up this machine in 6 steps:\n",
             "  1. Prerequisites: git, Node.js >= 22.16.0, and gh; install missing ones.\n",
             "  2. Prompt Interpreter access: gh sign-in and your access status.\n",
-            "  3. Coding agents: find Codex, Claude Code, Antigravity, or Gemini;\n",
+            "  3. Coding agents: find Codex, Claude Code, or Antigravity;\n",
             "     install the ones you pick.\n",
             "  4. PDD Cloud accounts for installed agents, once access is active.\n",
             "  5. /pdd and /autopilot skills, pdd mcp, @promptdriven/runtime-client,\n",
@@ -269,7 +269,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  • Project pdd.json CLI version pin (cli_version / min_cli_version)\n",
             "  • Competing pdd installs, login-shell PATH parity, and legacy shell blocks\n",
             "  • Installed /pdd & /autopilot skills (stale, missing, or retired copies)\n",
-            "  • Agent MCP configs (Codex, Claude Code, Gemini, Antigravity)\n",
+            "  • Agent MCP configs (Codex, Claude Code, Antigravity)\n",
             "  • Managed @promptdriven/runtime-client cache & GitHub CLI / PDD Cloud access\n",
             "\n",
             "Options:\n",
@@ -342,7 +342,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  --diff [BASE]       Check only files changed since BASE (default: main).\n",
             "  --base REF          Compare changes against REF (implies --diff).\n",
             "  --ai                Run advisory AI review after offline checks.\n",
-            "  --provider NAME     AI provider (auto, codex, claude, gemini, agy,\n",
+            "  --provider NAME     AI provider (auto, codex, claude, agy,\n",
             "                      pdd-codex, pdd-claude, or agents.json entry).\n",
             "  --graph             Print the repository architecture graph as JSON.\n",
             "  --no-git            Scan filesystem (.gitignore-aware) without Git.\n",
@@ -534,7 +534,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "Usage: pdd mcp [--no-jit | --interpreter-only]\n",
             "\n",
             "Serve the current repository's Prompt Interpreter run tools over stdio MCP\n",
-            "for coding agents (Claude Code, Codex, Gemini, and Antigravity).\n",
+            "for coding agents (Claude Code, Codex, and Antigravity).\n",
             "\n",
             "This command speaks JSON-RPC on stdin/stdout and is meant to be launched\n",
             "by your coding agent, not run directly in an interactive terminal.\n",
@@ -745,7 +745,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "Usage: pdd autopilot [--json] | pdd autopilot <command> [options]\n",
             "\n",
             "Autopilot runs as the /autopilot skill inside your coding agent:\n",
-            "  • Antigravity, Claude Code, Gemini:  /autopilot\n",
+            "  • Antigravity, Claude Code:          /autopilot\n",
             "  • Codex:                             $autopilot\n",
             "Autopilot defaults to native subagents and selects Herdr Mission-Control\n",
             "inside a live Herdr session.\n",

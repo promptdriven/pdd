@@ -28,7 +28,7 @@ When behavior changes, update the prompt first and let the code follow.
 
 ## How to ask
 
-Type `/pdd` in Claude Code, Antigravity, or Gemini CLI (`$pdd` in Codex), then state **who** does **what** and **what they see**:
+Type `/pdd` in Claude Code or Antigravity (`$pdd` in Codex), then state **who** does **what** and **what they see**:
 
 | Weak ask | Strong ask |
 |---|---|

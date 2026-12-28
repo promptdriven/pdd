@@ -19,7 +19,7 @@ For offline authoring and checks, start with steps 1 and 3. To run live previews
 
 PDD is tested on macOS and Linux. Use [Node.js](https://nodejs.org) **22.16.0 or later** to install PDD via npm, run hosted Prompt Interpreter commands (`pdd test`, `pdd .`, `pdd lint --remote`, `pdd mcp`), or use Client JIT (`pdd test --jit`).
 
-Do this one time on each machine. Paste this line into **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity**:
+Do this one time on each machine. Paste this line into **Codex**, **Claude Code**, or **Antigravity**:
 
 ```text
 Install and set up pdd-cli
@@ -47,7 +47,7 @@ Run this command to set up PDD and install Codex and Claude Code.
 pdd setup --yes --agent codex,claude
 ```
 
-Download Antigravity (`agy`) from [Google Antigravity](https://antigravity.google), then run `pdd setup` to configure it for PDD. Run `pdd agy` to launch Antigravity with a PDD Cloud account. Setup also configures the PDD skills for detected Gemini CLI installations.
+Download Antigravity (`agy`) from [Google Antigravity](https://antigravity.google), then run `pdd setup` to configure it for PDD. Run `pdd agy` to launch Antigravity with a PDD Cloud account.
 
 `pdd setup` checks and installs prerequisites (`git`, Node.js 22.16.0 or later, and `gh`), installs the `/pdd` and `/autopilot` skills, and offers to register the Prompt Interpreter MCP tools and write Prompt Space notes. `--yes` accepts the machine setup prompts. Setup lists any steps that need your participation, such as GitHub sign-in, PDD Cloud access, and account connections. If your agent runs setup, it walks you through those steps one at a time. See the [CLI reference](cli.md#set-up-your-machine-and-repo) for setup options.
 
@@ -86,7 +86,7 @@ Approved accounts connect within 1 minute.
 
 ## 3. Ask your agent
 
-Start a new chat in any repository so your agent loads the skill. Type `/pdd` in **Claude Code**, **Gemini CLI**, or **Antigravity** (`$pdd` in **Codex**), then say what you want in plain words:
+Start a new chat in any repository so your agent loads the skill. Type `/pdd` in **Claude Code** or **Antigravity** (`$pdd` in **Codex**), then say what you want in plain words:
 
 ```text
 /pdd Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button

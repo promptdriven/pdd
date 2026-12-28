@@ -1,7 +1,6 @@
 // Prompt: prompts/cli/login-pool.prompt.md
 
-//! Local `pool.json` loader, cooldown ledger, agent auth status parsers, and login selector
-//! matching `src/autopilot/local-pool.mjs` and `src/shared/agent-process.mjs`.
+//! Local `pool.json` loader, cooldown ledger, agent auth status parsers, and login selector.
 
 use crate::cloud::codex_limits::{read_codex_limits, CodexLimitsResult};
 use crate::cloud::state::resolve_explicit_home_dir;
@@ -313,7 +312,7 @@ pub fn load_login_pool(
             .filter(|k| KINDS.contains(k))
             .ok_or_else(|| {
                 bad_pool(&format!(
-                    "unknown login kind {} (expected codex, claude, gemini or agy).",
+                    "unknown login kind {} (expected codex, claude, or agy).",
                     obj.get("kind").unwrap_or(&Value::Null)
                 ))
             })?;
@@ -377,7 +376,6 @@ pub fn load_login_pool(
         for fk in [
             "codexHome",
             "claudeConfigDir",
-            "geminiCliHome",
             "appDataDir",
         ] {
             if fk != own_folder_key && obj.contains_key(fk) {
@@ -760,46 +758,6 @@ fn default_probe_login(
         } else {
             (false, "signed_out")
         };
-    }
-    if login.kind() == "gemini" {
-        let res = run_direct_command(
-            login.command(),
-            &["--version".to_string()],
-            cwd,
-            &probe_env,
-            10_000,
-        );
-        if res.exit_code() != Some(0) {
-            return (false, "missing");
-        }
-        if env.get("GEMINI_API_KEY").is_some_and(|s| !s.is_empty())
-            || env.get("GOOGLE_API_KEY").is_some_and(|s| !s.is_empty())
-            || env.get("GOOGLE_GENAI_USE_VERTEXAI").map(String::as_str) == Some("true")
-            || env.get("GOOGLE_GENAI_USE_GCA").map(String::as_str) == Some("true")
-        {
-            return (true, "");
-        }
-        let base = env
-            .get("GEMINI_CLI_HOME")
-            .map(PathBuf::from)
-            .or_else(|| resolve_explicit_home_dir(env))
-            .unwrap_or_default();
-        for cand in [
-            base.join(".gemini").join("oauth_creds.json"),
-            base.join("oauth_creds.json"),
-        ] {
-            if let Some(creds) = read_json_object_quiet(&cand) {
-                remember_secrets_from_json(&Value::Object(creds.clone()));
-                if creds
-                    .get("refresh_token")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-                {
-                    return (true, "");
-                }
-            }
-        }
-        return (false, "signed_out");
     }
     (false, "unavailable")
 }

@@ -1147,7 +1147,7 @@ fn execute_code_test(
             continue;
         };
 
-        // Native-only check precedes general admission refusal (matches src/compiled-test.mjs).
+        // Native-only check precedes general admission refusal.
         let mut native_reasons: Vec<String> = Vec::new();
         let mut seen_entries: HashSet<String> = HashSet::new();
         for step in doc

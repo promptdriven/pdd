@@ -31,10 +31,9 @@ fn pr_3745_empty_and_bom_mcp_configs_warn_and_heal_cleanly() {
     fs::create_dir_all(home.join(".gemini/config")).unwrap();
     fs::create_dir_all(&cwd).unwrap();
 
-    // 0-byte JSON (Antigravity), BOM + whitespace JSON (Gemini CLI), valid empty JSON (Claude Code)
+    // 0-byte JSON (Antigravity) and BOM + whitespace JSON (Claude Code)
     fs::write(home.join(".gemini/config/mcp_config.json"), "").unwrap();
-    fs::write(home.join(".gemini/settings.json"), "\u{feff}  \n\t ").unwrap();
-    fs::write(home.join(".claude.json"), "{}\n").unwrap();
+    fs::write(home.join(".claude.json"), "\u{feff}  \n\t ").unwrap();
 
     let pkg_root = dir.path().join("pkg");
     let bin_dir = dir.path().join("bin");
@@ -89,15 +88,15 @@ fn pr_3745_empty_and_bom_mcp_configs_warn_and_heal_cleanly() {
         Some("empty JSON file (PDD MCP not registered)")
     );
 
-    let gem = report
+    let claude = report
         .checks
         .mcp
         .agents
         .iter()
-        .find(|a| a.name == "Gemini CLI")
-        .expect("Gemini CLI agent entry");
-    assert_eq!(gem.status, "empty");
-    assert_eq!(gem.remediation.as_deref(), Some("pdd setup --yes"));
+        .find(|a| a.name == "Claude Code")
+        .expect("Claude Code agent entry");
+    assert_eq!(claude.status, "empty");
+    assert_eq!(claude.remediation.as_deref(), Some("pdd setup --yes"));
 
     let empty_findings: Vec<_> = report
         .findings

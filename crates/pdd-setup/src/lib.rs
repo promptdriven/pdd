@@ -709,7 +709,7 @@ where
         if detected_agents.is_empty() {
             let _ = writeln!(
                 stdout,
-                "  • No coding agent CLI found (claude, codex, agy, gemini)."
+                "  • No coding agent CLI found (claude, codex, agy)."
             );
         } else {
             let _ = writeln!(stdout, "  ✓ Found {}.", agent_names(&detected_agents));

@@ -19,7 +19,7 @@ Read `PRD.md` (when present in the repository) and [`product/plan.md`](https://g
 
 - **Suspected security or credential vulnerability:** keep it out of public issues and use the [GitHub private advisory form](https://github.com/promptdriven/pdd/security/advisories/new) or `security@promptdriven.ai` per [`SECURITY.md`](https://github.com/promptdriven/pdd/blob/main/SECURITY.md).
 - **Belongs in `promptdriven/pdd`:** non-security bugs and enhancements in the `pdd` CLI, offline checks, local runtime/account clients (`pdd test`, `pdd <PROMPT.md|STORY|.>`, `pdd lint --remote`, `pdd mcp`, `pdd accounts`), bundled skills, prompts, Stories, launchers, and public docs. If a Prompt Interpreter command fails and you are unsure whether the cause is the local client or the hosted service, report it here with `pdd -VV` and exact output so maintainers can triage and route it.
-- **Outside this repository:** changes to hosted service internals (interpreter servers, hosted credential storage, usage accounting, billing dashboards), bugs inside third-party agent CLIs (Codex, Claude Code, Antigravity, Gemini CLI), or bugs in your own application. For hosted-service security or credential concerns, still use the private advisory form or `security@promptdriven.ai`.
+- **Outside this repository:** changes to hosted service internals (interpreter servers, hosted credential storage, usage accounting, billing dashboards), bugs inside third-party agent CLIs (Codex, Claude Code, Antigravity), or bugs in your own application. For hosted-service security or credential concerns, still use the private advisory form or `security@promptdriven.ai`.
 - **For feature requests and enhancements:** prefer extending an existing command or flag over proposing a new top-level verb, flag, or file format. Call out explicitly if your proposal introduces a new contract, changes a default, or alters privacy/approval rules (those require a maintainer decision).
 
 ### Check your `pdd` version and host health
@@ -81,7 +81,7 @@ Then collect:
 - **Runtime link or run ID:** the report link printed by `pdd test` (`https://…/r/…`), or a request ID printed by `pdd`. For an Autopilot or metrics issue, include the issue number and the output of `pdd autopilot --json`, `pdd metrics --window 24h --json`, and `git --version`.
 - **Smallest reproducible example:** the smallest repo or file shape that reproduces the problem (for example, one plain-English `.prompt.md`, one Story with 2 criteria, and its scenario JSON). `pdd test --files` lists the exact files a check uploads.
 - **Suspected cause or proposed direction (optional):** if you have a hypothesis or preferred scope, include supporting evidence (such as file and line), kept separate from observed facts.
-- **Agent:** the agent name and version (Claude Code, Codex, Antigravity, Gemini CLI), or `"none"` when run directly in a terminal.
+- **Agent:** the agent name and version (Claude Code, Codex, Antigravity), or `"none"` when run directly in a terminal.
 
 A report link (`…/r/…`) shows the steps, checks, and answers of a check, and anyone with the link can open it — include it only when the person agrees. **Never paste a Prompt Interpreter session link (`…/s/…`)** — anyone with that link can access the session and spend its AI calls.
 

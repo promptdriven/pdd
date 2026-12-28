@@ -45,7 +45,7 @@ Common context-scoped choices include:
 
 - `--tab`: `call`, `screen`, `terminal`, `world`
 - `--theme` on `draw`: `auto`, `light`, `dark`
-- `--provider` on `lint --ai`: `auto`, `codex`, `claude`, `gemini`, `pdd-codex`, `pdd-claude`
+- `--provider` on `lint --ai`: `auto`, `codex`, `claude`, `agy`, `pdd-codex`, `pdd-claude`
 
 It says no when:
 
