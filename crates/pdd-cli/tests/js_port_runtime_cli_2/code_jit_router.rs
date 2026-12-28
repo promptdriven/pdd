@@ -7177,3 +7177,332 @@ process.exit(0);
         "unchanged ready unit remains authorized"
     );
 }
+
+#[test]
+fn compiled_pdd_binary_runs_python_and_rust_door_v2_adapters() {
+    use sha2::{Digest, Sha256};
+
+    let sha =
+        |path: &std::path::Path| -> String { hex::encode(Sha256::digest(fs::read(path).unwrap())) };
+
+    let py_door_host = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime-jit/door-v2-py.py")
+        .canonicalize()
+        .unwrap();
+
+    // 1. Real Python project executed via compiled `pdd` CLI + `door-v2-py.py`
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("py_repo");
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.join("prompts")).unwrap();
+        fs::create_dir_all(repo.join("user_stories")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::create_dir_all(repo.join("pkg")).unwrap();
+        passed(
+            &Command::new("git")
+                .current_dir(&repo)
+                .args(["init", "-q"])
+                .output()
+                .unwrap(),
+        );
+
+        let owner = "prompts/greeter.prompt.md";
+        fs::write(repo.join(owner), "# Greeter\n\nGreets with fixed clock.\n").unwrap();
+        fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+        fs::write(
+            repo.join("pkg/greeter.py"),
+            "# Prompt: prompts/greeter.prompt.md\nimport datetime\n\ndef greet(name, greeting=\"Hello\"):\n    return {\n        \"msg\": f\"{greeting}, {name}!\",\n        \"now\": datetime.datetime.now(datetime.timezone.utc).isoformat().replace(\"+00:00\", \"Z\"),\n    }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("user_stories/greeter.md"),
+            "# Greeter\n\nAs a user, I want a greeting, so that I verify Python door.\n\n## Acceptance criteria\n\n1. **greet-default** Greets Ada with default greeting and fixed clock.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/greeter.json"),
+            json!({
+                "entry_path": owner,
+                "steps": [{
+                    "id": "s1",
+                    "op": "greet",
+                    "input": {"name": "Ada"},
+                    "checks": {
+                        "greet-default": [
+                            ["result", "/msg", "=", "Hello, Ada!"],
+                            ["result", "/now", "=", "2026-06-15T10:30:00Z"]
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let py_hash = sha(&repo.join("pkg/greeter.py"));
+        let init_hash = sha(&repo.join("pkg/__init__.py"));
+        fs::write(
+            repo.join("pdd.json"),
+            json!({
+                "code": {
+                    "targets": {
+                        (owner): {
+                            "kind": "door",
+                            "start": [if cfg!(windows) { "python" } else { "python3" }, py_door_host.to_string_lossy(), "."],
+                            "setup": {
+                                "modules": {
+                                    (owner): {
+                                        "file": "pkg/greeter.py",
+                                        "operations": {"greet": ["name", "greeting"]}
+                                    }
+                                },
+                                "file_hashes": {
+                                    "pkg/__init__.py": init_hash,
+                                    "pkg/greeter.py": py_hash
+                                },
+                                "fixed_time": "2026-06-15T10:30:00Z"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let run_py = |args: &[&str]| {
+            Command::new(BIN)
+                .args(args)
+                .current_dir(&repo)
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", test_path())
+                .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+                .output()
+                .unwrap()
+        };
+
+        let test_out = run_py(&["test", "--approve-workspace"]);
+        assert!(
+            test_out.status.success(),
+            "py test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&test_out.stdout),
+            stderr(&test_out)
+        );
+
+        let call_out = run_py(&[
+            owner,
+            "--call",
+            "greet",
+            "--input",
+            r#"{"name":"Ada"}"#,
+            "--json",
+        ]);
+        assert!(
+            call_out.status.success(),
+            "py call failed: {}",
+            stderr(&call_out)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&call_out.stdout).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["engine"], "local code", "{v}");
+        assert_eq!(v["result"]["msg"], "Hello, Ada!", "{v}");
+        assert_eq!(v["result"]["now"], "2026-06-15T10:30:00Z", "{v}");
+
+        let check_out = run_py(&[
+            "door",
+            "check",
+            owner,
+            "--call",
+            "greet",
+            "--input",
+            r#"{"name":"Grace","greeting":"Hi"}"#,
+            "--json",
+        ]);
+        assert!(
+            check_out.status.success(),
+            "py door check failed: {}",
+            stderr(&check_out)
+        );
+        let cv: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+        assert_eq!(cv["ok"], true, "{cv}");
+        assert_eq!(cv["result"]["msg"], "Hi, Grace!", "{cv}");
+        assert_eq!(cv["result"]["now"], "2026-06-15T10:30:00Z", "{cv}");
+    }
+
+    // 2. Real Rust project built & executed via compiled `pdd` CLI (`pdd __pdd-door-build-rust`)
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("rs_repo");
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.join("prompts")).unwrap();
+        fs::create_dir_all(repo.join("user_stories")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        passed(
+            &Command::new("git")
+                .current_dir(&repo)
+                .args(["init", "-q"])
+                .output()
+                .unwrap(),
+        );
+
+        let owner = "prompts/greeter.prompt.md";
+        fs::write(repo.join(owner), "# Greeter\n\nGreets with fixed clock.\n").unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"rs_greeter\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = \"1\"\n",
+        )
+        .unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub mod greeter;\n").unwrap();
+        fs::write(
+            repo.join("src/greeter.rs"),
+            "// Prompt: prompts/greeter.prompt.md\nuse serde_json::{json, Value};\nuse std::time::{SystemTime, UNIX_EPOCH};\n\npub fn greet(name: &str, greeting: Option<&str>) -> Value {\n    let g = greeting.unwrap_or(\"Hello\");\n    let epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();\n    json!({\"msg\": format!(\"{g}, {name}!\"), \"epoch\": epoch})\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("user_stories/greeter.md"),
+            "# Greeter\n\nAs a user, I want a Rust greeting, so that I verify Rust door.\n\n## Acceptance criteria\n\n1. **greet-default** Greets Ada with default greeting and fixed clock.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/greeter.json"),
+            json!({
+                "entry_path": owner,
+                "steps": [{
+                    "id": "s1",
+                    "op": "greet",
+                    "input": {"name": "Ada"},
+                    "checks": {
+                        "greet-default": [
+                            ["result", "/msg", "=", "Hello, Ada!"],
+                            ["result", "/epoch", "=", 1781519400]
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cargo_hash = sha(&repo.join("Cargo.toml"));
+        let lib_hash = sha(&repo.join("src/lib.rs"));
+        let rs_hash = sha(&repo.join("src/greeter.rs"));
+        let bin_rel = pdd_runtime::code_jit::rust_door_binary_rel_path();
+        fs::write(
+            repo.join("pdd.json"),
+            json!({
+                "code": {
+                    "targets": {
+                        (owner): {
+                            "kind": "door",
+                            "build": [BIN, pdd_runtime::code_jit::DOOR_BUILD_RUST_ARG],
+                            "start": [bin_rel],
+                            "inputs": ["Cargo.toml", "src/lib.rs"],
+                            "env": ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "CARGO_BUILD_JOBS"],
+                            "setup": {
+                                "modules": {
+                                    (owner): {
+                                        "file": "src/greeter.rs",
+                                        "operations": {"greet": ["name", "greeting"]}
+                                    }
+                                },
+                                "file_hashes": {
+                                    "Cargo.toml": cargo_hash,
+                                    "src/lib.rs": lib_hash,
+                                    "src/greeter.rs": rs_hash
+                                },
+                                "fixed_time": "2026-06-15T10:30:00Z"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let inherited_path = std::env::var("PATH").unwrap_or_else(|_| test_path());
+        let run_rs = |args: &[&str]| {
+            let mut cmd = Command::new(BIN);
+            cmd.args(args)
+                .current_dir(&repo)
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", &inherited_path)
+                .env("PDD_RUNTIME_RUNNER_PATH", "/missing");
+            for k in ["CARGO_HOME", "RUSTUP_HOME", "CARGO_BUILD_JOBS"] {
+                if let Ok(val) = std::env::var(k) {
+                    cmd.env(k, val);
+                }
+            }
+            // If CARGO_HOME is unset, point it to the real user's ~/.cargo so cached crates are reused.
+            if std::env::var("CARGO_HOME").is_err() {
+                if let Ok(real_home) = std::env::var("HOME") {
+                    cmd.env(
+                        "CARGO_HOME",
+                        std::path::Path::new(&real_home).join(".cargo"),
+                    );
+                }
+            }
+            if std::env::var("RUSTUP_HOME").is_err() {
+                if let Ok(real_home) = std::env::var("HOME") {
+                    cmd.env(
+                        "RUSTUP_HOME",
+                        std::path::Path::new(&real_home).join(".rustup"),
+                    );
+                }
+            }
+            cmd.output().unwrap()
+        };
+
+        let test_out = run_rs(&["test", "--approve-workspace"]);
+        assert!(
+            test_out.status.success(),
+            "rs test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&test_out.stdout),
+            stderr(&test_out)
+        );
+
+        let call_out = run_rs(&[
+            owner,
+            "--call",
+            "greet",
+            "--input",
+            r#"{"name":"Ada"}"#,
+            "--json",
+        ]);
+        assert!(
+            call_out.status.success(),
+            "rs call failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&call_out.stdout),
+            stderr(&call_out)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&call_out.stdout).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["engine"], "local code", "{v}");
+        assert_eq!(v["result"]["msg"], "Hello, Ada!", "{v}");
+        assert_eq!(v["result"]["epoch"], 1781519400, "{v}");
+
+        let check_out = run_rs(&[
+            "door",
+            "check",
+            owner,
+            "--call",
+            "greet",
+            "--input",
+            r#"{"name":"Grace","greeting":"Hi"}"#,
+            "--json",
+        ]);
+        assert!(
+            check_out.status.success(),
+            "rs door check failed: {}",
+            stderr(&check_out)
+        );
+        let cv: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+        assert_eq!(cv["ok"], true, "{cv}");
+        assert_eq!(cv["result"]["msg"], "Hi, Grace!", "{cv}");
+        assert_eq!(cv["result"]["epoch"], 1781519400, "{cv}");
+    }
+}
