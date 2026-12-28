@@ -578,18 +578,12 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
                 .is_some_and(OptionValue::is_flag)
                 || plan.options.get("-q").is_some_and(OptionValue::is_flag)))
         || (plan.local == "accounts"
-            && (plan
+            && plan
                 .options
                 .get("--quiet")
-                .is_some_and(OptionValue::is_flag)
-                || plan
-                    .options
-                    .get("--print-codex-home")
-                    .is_some_and(OptionValue::is_flag)
-                || opts.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")));
+                .is_some_and(OptionValue::is_flag));
     let allow_auto_switch_cleanup = !is_json
         && AUTO_SWITCH_CLEANUP_ROUTES.contains(&plan.local.as_str())
-        && plan.command_id != "accounts.auto"
         && !(plan.local == "accounts"
             && plan
                 .options
@@ -792,12 +786,6 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             .options
             .get("--quiet")
             .is_some_and(OptionValue::is_flag)
-            || plan
-                .options
-                .get("--print-codex-home")
-                .is_some_and(OptionValue::is_flag)
-            || opts.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")
-            || plan.command_id == "accounts.codex"
             || (plan.command_id == "accounts.interpreter" && code == 2));
     let json_flag = plan.options.get("--json").is_some_and(OptionValue::is_flag)
         || argv.iter().any(|a| a == "--json");

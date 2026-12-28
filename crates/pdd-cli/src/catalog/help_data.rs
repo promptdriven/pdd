@@ -24,6 +24,9 @@ pub const REMOVED_COMMANDS: &[RemovedCommand] = &[
     RemovedCommand { words: &["product"], message: "pdd product was removed. Use pdd status and pdd lint for product plans instead." },
     RemovedCommand { words: &["files"], message: "pdd files was removed. Run pdd status --files instead." },
     RemovedCommand { words: &["accounts", "auto", "on"], message: "pdd accounts auto on was removed. PDD does not override stock codex or claude commands; use pdd-codex or pdd-claude (or pdd codex / pdd claude) instead." },
+    RemovedCommand { words: &["accounts", "auto"], message: "pdd accounts auto was removed. PDD does not override stock codex or claude commands; use pdd codex / pdd claude, or remove any `# >>> pdd accounts auto >>>` block from your shell profile (or run pdd uninstall)." },
+    RemovedCommand { words: &["accounts", "sync"], message: "pdd accounts sync was removed. pdd codex, pdd claude, and pdd agy lease and refresh seats automatically on launch; run pdd accounts --verify (or pdd accounts) to inspect seats." },
+    RemovedCommand { words: &["accounts", "codex"], message: "pdd accounts codex was removed. Run pdd codex instead." },
 ];
 
 pub const HELP_HEADING: &str = "PDD: prompt-driven development for your coding agent.";
@@ -725,19 +728,6 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "Examples:\n",
             "  pdd accounts why\n",
             "  pdd accounts why --provider codex --json",
-        )),
-        "accounts auto" => Some(concat!(
-            "Usage: pdd accounts auto off|status\n",
-            "\n",
-            "Check or remove the legacy shell wrapper from ~/.zshrc, ~/.bashrc, and\n",
-            "~/.config/fish/config.fish.\n",
-            "\n",
-            "Recommended: launch PDD Cloud seats explicitly with `pdd codex`,\n",
-            "`pdd claude`, or `pdd agy` so your stock commands stay untouched.\n",
-            "\n",
-            "Examples:\n",
-            "  pdd accounts auto status   Check whether a legacy shell wrapper is active\n",
-            "  pdd accounts auto off      Remove any legacy shell wrapper blocks",
         )),
         "autopilot" => Some(concat!(
             "Usage: pdd autopilot [--json] | pdd autopilot <command> [options]\n",

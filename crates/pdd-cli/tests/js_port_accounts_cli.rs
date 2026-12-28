@@ -1167,7 +1167,7 @@ printf '{"result":"ok"}\n'
 }
 
 #[test]
-fn tool_routes_keep_every_token_while_accounts_codex_keeps_its_protocol() {
+fn tool_routes_keep_every_token_and_retired_accounts_subcommands_fail_closed() {
     let samples = [
         "--",
         "--help",
@@ -1189,15 +1189,36 @@ fn tool_routes_keep_every_token_while_accounts_codex_keeps_its_protocol() {
             }
         }
     }
-    let help = parse_argv(&["accounts", "codex", "--help"].map(String::from), |_| None).unwrap();
-    assert_eq!(help.local, "help");
-    let accounts = parse_argv(
-        &["accounts", "codex", "--", "--", "resume"].map(String::from),
-        |_| None,
-    )
-    .unwrap();
-    assert_eq!(accounts.command_id, "accounts.codex");
-    assert_eq!(accounts.operands, ["--", "resume"]);
+    for (argv, needle) in [
+        (
+            vec!["accounts", "codex", "--help"],
+            "pdd accounts codex was removed",
+        ),
+        (
+            vec!["accounts", "codex", "--", "--", "resume"],
+            "pdd accounts codex was removed",
+        ),
+        (
+            vec!["accounts", "sync", "--provider", "codex"],
+            "pdd accounts sync was removed",
+        ),
+        (
+            vec!["accounts", "auto", "on"],
+            "pdd accounts auto on was removed",
+        ),
+        (
+            vec!["accounts", "auto", "off"],
+            "pdd accounts auto was removed",
+        ),
+    ] {
+        let input: Vec<String> = argv.into_iter().map(String::from).collect();
+        let err = parse_argv(&input, |_| None).unwrap_err();
+        assert!(
+            err.message.contains(needle),
+            "argv={input:?} err={}",
+            err.message
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1250,36 +1271,47 @@ fn agy_is_an_enrollment_provider_choice() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn accounts_codex_forwards_child_output_without_a_tty() {
+fn accounts_removed_legacy_subcommands_fail_closed_with_hints() {
     let root = tempdir().unwrap();
     let home = root.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let fake = root.path().join("codex");
-    write_exec(
-        &fake,
-        "#!/bin/sh\necho \"codex-cli 0.99.0-e2e $*\"\necho \"to-stderr\" >&2\nexit 0\n",
-    );
-    let env = env_map(&[
-        ("PATH", std::env::var("PATH").unwrap_or_default()),
-        ("HOME", home.display().to_string()),
+    for (args, needles) in [
         (
-            "PDD_STATE_DIR",
-            root.path().join("state").display().to_string(),
+            &["accounts", "codex", "--version"][..],
+            &["pdd accounts codex was removed", "pdd codex"][..],
         ),
-        ("PDD_CODEX_BIN", fake.display().to_string()),
-        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
-    ]);
-    for (args, forwarded) in [
-        (&["accounts", "codex", "--", "--version"][..], "--version"),
-        (&["accounts", "codex", "exec", "hi"][..], "exec hi"),
+        (
+            &["accounts", "sync", "--provider", "codex"][..],
+            &["pdd accounts sync was removed", "pdd accounts --verify"][..],
+        ),
+        (
+            &["accounts", "auto", "on"][..],
+            &["pdd accounts auto on was removed", "pdd-codex"][..],
+        ),
+        (
+            &["accounts", "auto", "off"][..],
+            &["pdd accounts auto was removed", "pdd uninstall"][..],
+        ),
+        (
+            &["accounts", "auto", "status"][..],
+            &["pdd accounts auto was removed", "pdd uninstall"][..],
+        ),
     ] {
-        let out = run(args, root.path(), &env);
-        assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
-        assert_eq!(
-            out.stdout.trim(),
-            format!("codex-cli 0.99.0-e2e {forwarded}")
-        );
-        assert!(out.stderr.contains("to-stderr"));
+        let out = Command::new(pdd())
+            .args(args)
+            .current_dir(root.path())
+            .env("HOME", &home)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for needle in needles {
+            assert!(
+                stderr.contains(needle),
+                "args={args:?} missing {needle:?} in stderr={stderr}"
+            );
+        }
     }
 }
 

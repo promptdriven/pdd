@@ -4,7 +4,7 @@
 //!   from `.zshrc`, `.bashrc`, and `.config/fish/config.fish` and prints one line on stderr
 //! - Second run prints nothing on stderr
 //! - `pdd accounts status` never reports auto-switch as on
-//! - `pdd accounts auto status` stays read-only and `pdd accounts auto off` cleans up
+//! - `pdd accounts auto status` and `pdd accounts auto off` are removed (exit 2) and never mutate profiles
 //! - `pdd doctor` stays strictly read-only
 
 use crate::cloud_stub::EphemeralCloudOkStub;
@@ -66,7 +66,7 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .unwrap()
         .contains("# >>> pdd accounts auto >>>"));
 
-    // 2. `pdd accounts auto status` stays read-only and reports the existing blocks.
+    // 2. `pdd accounts auto status` is removed (exit 2) and stays read-only.
     let auto_status_before = Command::new(pdd_bin())
         .args(["accounts", "auto", "status"])
         .current_dir(tmp.path())
@@ -76,11 +76,11 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .env("PDD_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();
-    assert_eq!(auto_status_before.status.code(), Some(0));
-    let auto_status_stdout = String::from_utf8_lossy(&auto_status_before.stdout);
+    assert_eq!(auto_status_before.status.code(), Some(2));
+    let auto_status_stderr = String::from_utf8_lossy(&auto_status_before.stderr);
     assert!(
-        auto_status_stdout.contains("Terminal auto-switch: on ("),
-        "stdout={auto_status_stdout}"
+        auto_status_stderr.contains("pdd accounts auto was removed"),
+        "stderr={auto_status_stderr}"
     );
 
     // 3. `pdd doctor` writes zero files (must not mutate profiles).
@@ -242,12 +242,9 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
     assert_eq!(parsed["auto_switch"]["enabled"], false);
     assert_eq!(parsed["auto_switch"]["profiles"], serde_json::json!([]));
 
-    // 7. Re-seed a block and verify `pdd accounts auto off` cleans it cleanly.
-    fs::write(
-        home.join(".bashrc"),
-        format!("export OK=1\n{LEGACY_SH_BLOCK}"),
-    )
-    .unwrap();
+    // 7. Verify `pdd accounts auto off` is removed (exit 2, points to pdd uninstall) and never mutates files.
+    let seeded_bashrc = format!("export OK=1\n{LEGACY_SH_BLOCK}");
+    fs::write(home.join(".bashrc"), &seeded_bashrc).unwrap();
     let off_out = Command::new(pdd_bin())
         .args(["accounts", "auto", "off"])
         .current_dir(tmp.path())
@@ -257,10 +254,16 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .env("PDD_NO_UPDATE_CHECK", "1")
         .output()
         .unwrap();
-    assert_eq!(off_out.status.code(), Some(0));
+    assert_eq!(off_out.status.code(), Some(2));
+    let off_err = String::from_utf8_lossy(&off_out.stderr);
+    assert!(
+        off_err.contains("pdd accounts auto was removed"),
+        "stderr={off_err}"
+    );
+    assert!(off_err.contains("pdd uninstall"), "stderr={off_err}");
     assert_eq!(
         fs::read_to_string(home.join(".bashrc")).unwrap(),
-        "export OK=1\n"
+        seeded_bashrc
     );
 
     // 8. Boundary: read-only directory containing a legacy block fails open without crashing `pdd`.

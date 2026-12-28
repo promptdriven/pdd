@@ -1117,14 +1117,6 @@ fn cli_ux_polish_parser_errors_inline_values_and_focused_help() {
             &["Usage: pdd accounts reset LABEL", "--dry-run"],
         ),
         (
-            &["accounts", "codex", "--help"],
-            &["Usage: pdd accounts codex", "--pdd-help"],
-        ),
-        (
-            &["accounts", "sync", "--help"],
-            &["Usage: pdd accounts sync", "--timeout-ms"],
-        ),
-        (
             &["accounts", "pause", "--help"],
             &["Usage: pdd accounts pause LABEL"],
         ),
