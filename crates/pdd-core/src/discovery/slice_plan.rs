@@ -94,6 +94,7 @@ struct ParsedRunRow {
     part: String,
     slice: String,
     stories: Vec<String>,
+    unparseable_stories: Vec<String>,
     needs_raw: Vec<String>,
     owns_raw: String,
     owns: Vec<String>,
@@ -261,6 +262,253 @@ fn split_list_cell(raw: &str) -> Vec<String> {
         .map(clean_token)
         .filter(|s| !s.is_empty() && !is_none_marker(s))
         .collect()
+}
+
+const MAX_STORY_RANGE_SPAN: u64 = 200;
+
+const MAX_STORY_ID_DIGITS: usize = 20;
+
+enum StoryIdParse<'a> {
+    NotStoryId,
+    Overflow,
+    Valid(&'a str, &'a str, u64),
+}
+
+fn parse_story_id_detailed(raw: &str) -> StoryIdParse<'_> {
+    let s = raw.trim();
+    let Some(digit_start) = s.find(|c: char| c.is_ascii_digit()) else {
+        return StoryIdParse::NotStoryId;
+    };
+    if digit_start == 0 {
+        return StoryIdParse::NotStoryId;
+    }
+    let prefix = &s[..digit_start];
+    let digits = &s[digit_start..];
+    if !prefix.chars().all(|c| c.is_ascii_alphabetic())
+        || digits.is_empty()
+        || !digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return StoryIdParse::NotStoryId;
+    }
+    if digits.len() > MAX_STORY_ID_DIGITS {
+        return StoryIdParse::Overflow;
+    }
+    match digits.parse::<u64>() {
+        Ok(num) => StoryIdParse::Valid(prefix, digits, num),
+        Err(_) => StoryIdParse::Overflow,
+    }
+}
+
+fn parse_story_id_parts(raw: &str) -> Option<(&str, &str, u64)> {
+    match parse_story_id_detailed(raw) {
+        StoryIdParse::Valid(prefix, digits, num) => Some((prefix, digits, num)),
+        _ => None,
+    }
+}
+
+enum RangeParseResult {
+    NotRange,
+    Expanded(Vec<String>),
+    Invalid,
+}
+
+fn story_token_dedup_key(token: &str) -> String {
+    let trimmed = token.trim().strip_prefix("./").unwrap_or(token.trim());
+    if let Some((prefix, _digits, num)) = parse_story_id_parts(trimmed) {
+        format!("{}:{num}", prefix.to_ascii_lowercase())
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn try_expand_story_range(token: &str) -> RangeParseResult {
+    let s = token.trim();
+    if s.contains("--") {
+        return RangeParseResult::Invalid;
+    }
+    let sep_pos = s
+        .find("..")
+        .map(|i| (i, 2usize, true))
+        .or_else(|| s.find('–').map(|i| (i, '–'.len_utf8(), true)))
+        .or_else(|| s.find('—').map(|i| (i, '—'.len_utf8(), true)))
+        .or_else(|| s.find('-').map(|i| (i, 1usize, false)));
+    let Some((pos, sep_len, explicit_range_sep)) = sep_pos else {
+        return RangeParseResult::NotRange;
+    };
+    let lhs = s[..pos].trim();
+    let rhs = s[pos + sep_len..].trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return RangeParseResult::Invalid;
+    }
+    // Check if LHS is a `<prefix><digits>` Story ID.
+    let (l_prefix, l_digits, start_num) = match parse_story_id_detailed(lhs) {
+        StoryIdParse::Valid(p, d, n) => (p, d, n),
+        StoryIdParse::Overflow => return RangeParseResult::Invalid,
+        StoryIdParse::NotStoryId => {
+            if explicit_range_sep {
+                return RangeParseResult::Invalid;
+            }
+            // Reject prefixless numeric ASCII ranges and chains like `01-18`, `01-S18`, `01-18-20`, `01-S18-S20`.
+            let lhs_digits = lhs.chars().all(|c| c.is_ascii_digit());
+            let rhs_all_endpoints = rhs.split('-').map(str::trim).all(|seg| {
+                !seg.is_empty()
+                    && (seg.chars().all(|c| c.is_ascii_digit())
+                        || !matches!(parse_story_id_detailed(seg), StoryIdParse::NotStoryId))
+            });
+            if lhs_digits && rhs_all_endpoints {
+                return RangeParseResult::Invalid;
+            }
+            return RangeParseResult::NotRange;
+        }
+    };
+    // Parse RHS as either `<opt_prefix><end_digits>` or `<end_digits>`.
+    let end_num = if rhs.chars().all(|c| c.is_ascii_digit()) {
+        if rhs.len() > MAX_STORY_ID_DIGITS {
+            return RangeParseResult::Invalid;
+        }
+        match rhs.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => return RangeParseResult::Invalid,
+        }
+    } else {
+        match parse_story_id_detailed(rhs) {
+            StoryIdParse::Valid(r_prefix, _r_digits, n) => {
+                if !r_prefix.eq_ignore_ascii_case(l_prefix) {
+                    return RangeParseResult::Invalid;
+                }
+                n
+            }
+            StoryIdParse::Overflow => return RangeParseResult::Invalid,
+            StoryIdParse::NotStoryId => {
+                if explicit_range_sep {
+                    return RangeParseResult::Invalid;
+                }
+                // Catch chained/malformed ASCII ranges such as `S01-S18-S20`, `S01-J05-S20`, or `S01-05-10`,
+                // while keeping legitimate hyphenated Story slugs such as `S01-auth-flow`,
+                // `S01-oauth2-login`, and `S01-v2-checkout`.
+                let rest_segs: Vec<&str> = rhs.split('-').map(str::trim).collect();
+                if rest_segs.len() >= 2
+                    && rest_segs.iter().all(|seg| {
+                        !seg.is_empty()
+                            && (seg.chars().all(|c| c.is_ascii_digit())
+                                || !matches!(
+                                    parse_story_id_detailed(seg),
+                                    StoryIdParse::NotStoryId
+                                ))
+                    })
+                {
+                    return RangeParseResult::Invalid;
+                }
+                return RangeParseResult::NotRange;
+            }
+        }
+    };
+    if start_num > end_num || (end_num - start_num) >= MAX_STORY_RANGE_SPAN {
+        return RangeParseResult::Invalid;
+    }
+    let width = if l_digits.starts_with('0') && l_digits.len() > 1 {
+        l_digits.len()
+    } else {
+        0
+    };
+    let span = (end_num - start_num) as usize + 1;
+    let mut out = Vec::with_capacity(span);
+    for n in start_num..=end_num {
+        if width > 0 {
+            out.push(format!("{l_prefix}{n:0width$}"));
+        } else {
+            out.push(format!("{l_prefix}{n}"));
+        }
+    }
+    RangeParseResult::Expanded(out)
+}
+
+fn expand_stories_cell(raw: &str) -> (Vec<String>, Vec<String>) {
+    if is_none_marker(raw) {
+        return (Vec::new(), Vec::new());
+    }
+    let mut expanded = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut unparseable = Vec::new();
+    for item in raw.split([',', ';']) {
+        let tok = clean_token(item);
+        if tok.is_empty() || is_none_marker(&tok) {
+            continue;
+        }
+        match try_expand_story_range(&tok) {
+            RangeParseResult::Expanded(items) => {
+                for id in items {
+                    if seen.insert(story_token_dedup_key(&id)) {
+                        expanded.push(id);
+                    }
+                }
+            }
+            RangeParseResult::Invalid => {
+                unparseable.push(tok);
+            }
+            RangeParseResult::NotRange => {
+                let has_bad_chars = tok
+                    .chars()
+                    .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')))
+                    || tok.contains("..")
+                    || tok.contains("--")
+                    || tok.starts_with('-')
+                    || tok.ends_with('-')
+                    || matches!(parse_story_id_detailed(&tok), StoryIdParse::Overflow);
+                if has_bad_chars {
+                    unparseable.push(tok);
+                } else if seen.insert(story_token_dedup_key(&tok)) {
+                    expanded.push(tok);
+                }
+            }
+        }
+    }
+    (expanded, unparseable)
+}
+
+pub fn story_token_is_authored(token: &str, existing_stories: &[String]) -> bool {
+    let tok_clean = token.trim().strip_prefix("./").unwrap_or(token.trim());
+    let tok_low = tok_clean.to_ascii_lowercase();
+    if tok_low.is_empty() || matches!(parse_story_id_detailed(&tok_low), StoryIdParse::Overflow) {
+        return false;
+    }
+    let id_parts = parse_story_id_parts(&tok_low).map(|(p, _, n)| (p.to_string(), n));
+    for path in existing_stories {
+        let p_clean = path.trim().strip_prefix("./").unwrap_or(path.trim());
+        if crate::graph::facts::is_fixture_dir(p_clean) {
+            continue;
+        }
+        let p_low = p_clean.to_ascii_lowercase();
+        if p_low == tok_low
+            || p_low == format!("user_stories/{tok_low}")
+            || p_low == format!("user_stories/{tok_low}.md")
+        {
+            return true;
+        }
+        let file_name = p_low.rsplit('/').next().unwrap_or(&p_low);
+        let stem = file_name.strip_suffix(".md").unwrap_or(file_name);
+        if stem == tok_low {
+            return true;
+        }
+        if let Some((ref prefix, num)) = id_parts {
+            if let Some(rest) = stem.strip_prefix(prefix.as_str()) {
+                let d_end = rest
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                if d_end > 0 && d_end <= MAX_STORY_ID_DIGITS {
+                    if let Ok(found_num) = rest[..d_end].parse::<u64>() {
+                        if found_num == num {
+                            let next = rest[d_end..].chars().next();
+                            if next.is_none() || matches!(next, Some('-' | '_' | '.')) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_stage0_need_token(tok: &str) -> bool {
@@ -479,6 +727,17 @@ pub fn plan_slices_with_hints(
     plan_path: Option<&str>,
     hints: Option<&RepoModeHints>,
 ) -> SlicePlan {
+    plan_slices_with_options(plan_text, plan_path, hints, None)
+}
+
+/// Plan waves from `product/plan.md` text with optional repository mode hints
+/// and discovered Story paths on disk for pending-Story overload checks.
+pub fn plan_slices_with_options(
+    plan_text: Option<&str>,
+    plan_path: Option<&str>,
+    hints: Option<&RepoModeHints>,
+    existing_stories: Option<&[String]>,
+) -> SlicePlan {
     let path_str = plan_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -598,7 +857,11 @@ pub fn plan_slices_with_hints(
         }
         let part = clean_token(&get(col_part));
         let slice = get(col_slice);
-        let stories = split_list_cell(&get(col_stories));
+        let (stories, unparseable_stories) = if has_owns {
+            expand_stories_cell(&get(col_stories))
+        } else {
+            (split_list_cell(&get(col_stories)), Vec::new())
+        };
         let needs_raw = split_list_cell(&get(col_needs));
         let owns_raw = get(col_owns);
         let all_owns_tokens = split_list_cell(&owns_raw);
@@ -618,6 +881,7 @@ pub fn plan_slices_with_hints(
             part,
             slice,
             stories,
+            unparseable_stories,
             needs_raw,
             owns_raw,
             owns,
@@ -932,21 +1196,47 @@ pub fn plan_slices_with_hints(
 
     let mut advisory_findings = Vec::new();
     if has_owns {
-        let row_line: HashMap<&str, usize> =
-            rows.iter().map(|r| (r.run.as_str(), r.line)).collect();
-        for s in &ready {
-            if s.stories.len() >= 6 && s.split_from.is_none() {
+        for row in &rows {
+            for bad in &row.unparseable_stories {
                 advisory_findings.push(SlicePlanFinding {
                     path: path_str.clone(),
-                    line: *row_line.get(s.run.as_str()).unwrap_or(&1),
-                    code: "slice-overloaded".to_string(),
+                    line: row.line,
+                    code: "slice-stories-unparseable".to_string(),
                     severity: "warn".to_string(),
                     message: format!(
-                        "Slice `{}` packs {} Stories into one worker. Split it into balanced disjoint slices (<= 4 Stories each, explicit Owns paths, `Needs: —` when independent) before spawning.",
-                        s.run,
-                        s.stories.len()
+                        "Run `{}` has unparseable `Stories` entry `{bad}`. List explicit Story IDs or inclusive ranges such as `S01-S04`.",
+                        row.run
                     ),
                 });
+            }
+        }
+        let row_line: HashMap<&str, usize> =
+            rows.iter().map(|r| (r.run.as_str(), r.line)).collect();
+        for wave in &waves {
+            for s in &wave.slices {
+                if s.split_from.is_some() {
+                    continue;
+                }
+                let pending_count = match existing_stories {
+                    Some(authored) => s
+                        .stories
+                        .iter()
+                        .filter(|tok| !story_token_is_authored(tok, authored))
+                        .count(),
+                    None => s.stories.len(),
+                };
+                if pending_count >= 6 {
+                    advisory_findings.push(SlicePlanFinding {
+                        path: path_str.clone(),
+                        line: *row_line.get(s.run.as_str()).unwrap_or(&1),
+                        code: "slice-overloaded".to_string(),
+                        severity: "warn".to_string(),
+                        message: format!(
+                            "Slice `{}` packs {} pending Stories into one worker. Split it into balanced disjoint slices (<= 4 Stories each, explicit Owns paths, `Needs: —` when independent) before spawning.",
+                            s.run, pending_count
+                        ),
+                    });
+                }
             }
         }
     }
@@ -1051,5 +1341,181 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == "contract-owner-collision"));
+    }
+
+    #[test]
+    fn range_expansion_guards_overflow_malformed_ranges_dedup_and_legacy_plans() {
+        // 1. Span boundary: 200 succeeds, 201 fails, u64::MAX fails cleanly without overflow/panic.
+        let (ok200, bad200) = expand_stories_cell("S001-S200");
+        assert_eq!(ok200.len(), 200);
+        assert!(bad200.is_empty(), "{bad200:?}");
+
+        let (ok201, bad201) = expand_stories_cell("S001-S201");
+        assert!(ok201.is_empty(), "{ok201:?}");
+        assert_eq!(bad201, vec!["S001-S201"]);
+
+        let (ok_max, bad_max) = expand_stories_cell("S0-S18446744073709551615");
+        assert!(ok_max.is_empty(), "{ok_max:?}");
+        assert_eq!(bad_max, vec!["S0-S18446744073709551615"]);
+
+        // 2. Separators (`..`, em-dash, spaces) + mismatched prefix + malformed ASCII ranges vs valid slug.
+        let (expanded, bad) = expand_stories_cell(
+            "S01..S03, S04—S05, S06 - S07, S01-auth-flow, S01--S18, S01-S18-S20, S01-J05",
+        );
+        assert_eq!(
+            expanded,
+            vec![
+                "S01",
+                "S02",
+                "S03",
+                "S04",
+                "S05",
+                "S06",
+                "S07",
+                "S01-auth-flow"
+            ]
+        );
+        assert_eq!(bad, vec!["S01--S18", "S01-S18-S20", "S01-J05"]);
+
+        // 3. Normalized deduplication: `S01-S05, s1` -> 5 distinct Stories (not 6 -> no overload).
+        let (deduped, bad_dedup) = expand_stories_cell("S01-S05, s1, S002");
+        assert_eq!(deduped, vec!["S01", "S02", "S03", "S04", "S05"]);
+        assert!(bad_dedup.is_empty());
+
+        // 4. Legacy Runs table without `Owns` emits ZERO `slice-stories-unparseable` warnings.
+        let legacy_md = "\
+# Legacy: plan
+
+## Runs
+
+| Run | Part | Slice | Stories | Needs |
+|---|---|---|---|---|
+| R1 | app | Core | 18 stories, S01 through S18 | — |
+";
+        // 3b. Overflowing endpoints, excessive zero-padding, and mixed-prefix chains all emit unparseable without panic.
+        let huge_pad = format!("S{}0-S{}1", "0".repeat(70_000), "0".repeat(70_000));
+        let (ok_edge, bad_edge) = expand_stories_cell(&format!(
+            "S01-S18446744073709551616, S18446744073709551616-S20, S18446744073709551616, S000000000000000000001, S01-J05-S20, 01-18, 01-S18, 01-18-20, 01-S18-S20, S01\u{2212}S18, S01\u{2192}S18, {huge_pad}, S01-oauth2-login, S01-v2-checkout"
+        ));
+        assert_eq!(ok_edge, vec!["S01-oauth2-login", "S01-v2-checkout"]);
+        assert_eq!(bad_edge.len(), 12, "{bad_edge:?}");
+        assert!(!story_token_is_authored(
+            "S18446744073709551616",
+            &["user_stories/s18446744073709551616.md".to_string()]
+        ));
+        assert!(!story_token_is_authored(
+            "S01",
+            &["user_stories/s000000000000000000001-login.md".to_string()]
+        ));
+
+        // 3c. Auto-split Wave-1 parent with >= 3 owned prompt patterns stays exempt from slice-overloaded.
+        let split_md = "# Split: plan
+
+## Runs
+
+| Run | Part | Slice | Stories | Needs | Owns |
+|---|---|---|---|---|---|
+| R1-big | api | Big | S01-S06 | — | prompts/api/a.prompt.md, prompts/api/b.prompt.md, prompts/api/c.prompt.md |
+| R2-other | web | Other | S07 | — | prompts/web/home.prompt.md |
+";
+        let split_plan =
+            plan_slices_with_options(Some(split_md), Some("product/plan.md"), None, Some(&[]));
+        assert!(split_plan.valid);
+        assert!(
+            split_plan.waves[0]
+                .slices
+                .iter()
+                .any(|s| s.split_from.as_deref() == Some("R1-big")),
+            "expected R1-big to auto-split: {:?}",
+            split_plan.waves[0].slices
+        );
+        assert!(
+            !split_plan
+                .findings
+                .iter()
+                .any(|f| f.code == "slice-overloaded"),
+            "auto-split Wave-1 sub-slices must remain exempt from slice-overloaded: {:?}",
+            split_plan.findings
+        );
+
+        let legacy_plan = plan_slices(Some(legacy_md), Some("product/plan.md"));
+        assert!(!legacy_plan.has_owns);
+        assert!(legacy_plan.valid);
+        assert!(
+            legacy_plan.findings.is_empty(),
+            "legacy plans without Owns must remain backward compatible: {:?}",
+            legacy_plan.findings
+        );
+        assert_eq!(
+            legacy_plan.waves[0].slices[0].stories,
+            vec!["18 stories", "S01 through S18"],
+            "legacy plans without Owns must preserve raw Stories entries"
+        );
+    }
+
+    #[test]
+    fn expands_story_ranges_counts_pending_stories_and_warns_on_unparseable_cells() {
+        let md = r#"# App: plan
+
+## Runs
+
+| Run | Part | Slice | Stories | Needs | Owns |
+|---|---|---|---|---|---|
+| R1-server | server | Core | S01–S18 | — | prompts/server/**, user_stories/server/**, tests/server/** |
+| R2-billing | billing | Billing | S19-S26 | R1-server | prompts/billing/**, user_stories/billing/**, tests/billing/** |
+| R3-bad | cli | Bad | S18-S01, S*, 18 stories | — | prompts/cli/bad.prompt.md |
+"#;
+        // Stage 0 (no authored Stories on disk): both R1-server (18 pending) and R2-billing (8 pending) warn,
+        // plus 3 unparseable Stories tokens in R3-bad.
+        let stage0 = plan_slices_with_options(Some(md), Some("product/plan.md"), None, Some(&[]));
+        assert!(stage0.valid, "{stage0:?}");
+        assert_eq!(stage0.waves[0].slices[0].stories.len(), 18);
+        assert_eq!(stage0.waves[0].slices[0].stories[0], "S01");
+        assert_eq!(stage0.waves[0].slices[0].stories[17], "S18");
+        let overloaded: Vec<&str> = stage0
+            .findings
+            .iter()
+            .filter(|f| f.code == "slice-overloaded")
+            .map(|f| f.message.as_str())
+            .collect();
+        assert_eq!(overloaded.len(), 2, "{overloaded:?}");
+        assert!(overloaded
+            .iter()
+            .any(|m| m.contains("R1-server") && m.contains("18")));
+        assert!(overloaded
+            .iter()
+            .any(|m| m.contains("R2-billing") && m.contains("8")));
+        let unparseable_count = stage0
+            .findings
+            .iter()
+            .filter(|f| f.code == "slice-stories-unparseable")
+            .count();
+        assert_eq!(unparseable_count, 3, "{:?}", stage0.findings);
+
+        // Once 15 Stories of R1-server exist on disk, R1-server has only 3 pending Stories -> stays quiet,
+        // while brownfield Wave-2 R2-billing still warns on 8 pending Stories.
+        let authored: Vec<String> = (1..=15)
+            .map(|i| format!("user_stories/s{i:02}-feature.md"))
+            .collect();
+        let brownfield =
+            plan_slices_with_options(Some(md), Some("product/plan.md"), None, Some(&authored));
+        let bf_overloaded: Vec<&str> = brownfield
+            .findings
+            .iter()
+            .filter(|f| f.code == "slice-overloaded")
+            .map(|f| f.message.as_str())
+            .collect();
+        assert_eq!(bf_overloaded.len(), 1, "{bf_overloaded:?}");
+        assert!(bf_overloaded[0].contains("R2-billing") && bf_overloaded[0].contains("8"));
+
+        // S1 must NOT falsely match user_stories/s10-feature.md.
+        assert!(!story_token_is_authored(
+            "S1",
+            &["user_stories/s10-feature.md".to_string()]
+        ));
+        assert!(story_token_is_authored(
+            "S01",
+            &["user_stories/server/s1-login.md".to_string()]
+        ));
     }
 }

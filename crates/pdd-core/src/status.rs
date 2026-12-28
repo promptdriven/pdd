@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/status.prompt.md
 
-use crate::discovery::slice_plan::{plan_slices_with_hints, RepoModeHints, SlicePlan};
+use crate::discovery::slice_plan::{plan_slices_with_options, RepoModeHints, SlicePlan};
 use crate::discovery::{discover_project_with_files, sparse_story_dependencies};
 use crate::ownership::changed_map::{
     evaluate_changed_map, format_evaluated_changed_map_text, ChangedMapEvalRequest, DriftedItem,
@@ -431,10 +431,11 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
             part_count: parts_set.len(),
             total_pdd_files: prompt_paths.len() + story_paths.len() + test_paths.len() + ui_screens,
         };
-        Some(plan_slices_with_hints(
+        Some(plan_slices_with_options(
             plan_text.as_deref(),
             Some("product/plan.md"),
             Some(&hints),
+            Some(&story_paths),
         ))
     } else {
         None

@@ -12,8 +12,8 @@ use crate::rules::negative_probes::{
 use crate::rules::scenario_compile_lint::collect_planned_scenario_findings;
 use crate::rules::scope::{is_fixture_dir, resolve_lint_scope, LintScope, LintScopeRequest};
 use crate::rules::{
-    lint_repo_project_with_svg, LintFinding, ProjectLintCounts, ProjectLintRequest,
-    ProjectLintResult, PromptMetrics,
+    lint_repo_project_with_options, lint_repo_project_with_svg, LintFinding, ProjectLintCounts,
+    ProjectLintRequest, ProjectLintResult, PromptMetrics,
 };
 use pdd_core::discovery::preflight::{standalone_prompt_problems, PreflightCache};
 use pdd_core::discovery::story_plan::{plan_for_lint, PlanOptions, NAMED_CRITERIA_WARNING};
@@ -79,6 +79,8 @@ struct LocalLintPayload<'a> {
     problems: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unmatched: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    infos: Vec<String>,
     warnings: Vec<String>,
     findings: Vec<LintFinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -96,6 +98,23 @@ struct LintMetrics<'a> {
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn format_offline_summary_with_info(
+    ok: bool,
+    counts: ProjectLintCounts,
+    error_count: usize,
+    warning_count: usize,
+    info_count: usize,
+) -> String {
+    let base = format_offline_summary(ok, counts, error_count, warning_count);
+    if info_count == 0 {
+        base
+    } else if let Some(prefix) = base.strip_suffix(')') {
+        format!("{prefix}, {info_count} info)")
+    } else {
+        base
+    }
 }
 
 pub fn format_offline_summary(
@@ -139,6 +158,7 @@ fn write_lint_failure(
             metrics: metrics.then_some(LintMetrics { prompts: &[] }),
             problems: vec![msg.to_string()],
             unmatched: None,
+            infos: Vec::new(),
             warnings: Vec::new(),
             findings: Vec::new(),
             notes: Vec::new(),
@@ -290,6 +310,7 @@ fn run_lint(
                 metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                 problems: vec![msg.to_string()],
                 unmatched: None,
+                infos: Vec::new(),
                 warnings: Vec::new(),
                 findings: Vec::new(),
                 notes: Vec::new(),
@@ -353,6 +374,7 @@ fn run_lint(
                         metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                         problems: vec![msg],
                         unmatched: None,
+                        infos: Vec::new(),
                         warnings: Vec::new(),
                         findings: Vec::new(),
                         notes: Vec::new(),
@@ -386,6 +408,7 @@ fn run_lint(
                     metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                     problems,
                     unmatched: None,
+                    infos: Vec::new(),
                     warnings: Vec::new(),
                     findings: Vec::new(),
                     notes: Vec::new(),
@@ -451,6 +474,7 @@ fn run_lint(
                 metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                 problems,
                 unmatched: Some(scope.unmatched().to_vec()),
+                infos: Vec::new(),
                 warnings: Vec::new(),
                 findings: Vec::new(),
                 notes: Vec::new(),
@@ -574,7 +598,13 @@ fn run_lint(
     } else {
         scope.effective_files().to_vec()
     };
-    let project = lint_repo_project_with_svg(
+    let all_repo_stories: Vec<String> = scope
+        .allowed_files()
+        .iter()
+        .filter(|p| is_lintable_story_path(p) && !is_fixture_dir(p))
+        .cloned()
+        .collect();
+    let project = lint_repo_project_with_options(
         ProjectLintRequest {
             root: &root,
             files: Some(&effective_files),
@@ -591,6 +621,7 @@ fn run_lint(
             enforce_base_trust: false,
         },
         req.include_svg && !contracts_only,
+        Some(&all_repo_stories),
     );
 
     let disabled = project.effective_disabled();
@@ -604,6 +635,7 @@ fn run_lint(
 
     let mut diff_problems = Vec::new();
     let mut diff_warnings = Vec::new();
+    let mut diff_infos = Vec::new();
     let mut diff_findings = Vec::new();
     if let Some(ref dr) = diff_result {
         for err in dr.errors() {
@@ -621,14 +653,18 @@ fn run_lint(
             if sev == "off" {
                 continue;
             }
-            let formatted = if sev == "warn" {
-                if let Some(rest) = err.formatted().strip_prefix("Error:") {
-                    format!("Warning:{rest}")
-                } else {
-                    err.formatted().to_string()
-                }
-            } else {
-                err.formatted().to_string()
+            let formatted = match sev {
+                "warn" => err
+                    .formatted()
+                    .strip_prefix("Error:")
+                    .map(|rest| format!("Warning:{rest}"))
+                    .unwrap_or_else(|| err.formatted().to_string()),
+                "info" => err
+                    .formatted()
+                    .strip_prefix("Error:")
+                    .map(|rest| format!("Info:{rest}"))
+                    .unwrap_or_else(|| err.formatted().to_string()),
+                _ => err.formatted().to_string(),
             };
             diff_findings.push(LintFinding::new(
                 err.path(),
@@ -641,6 +677,8 @@ fn run_lint(
             ));
             if sev == "error" {
                 diff_problems.push(formatted);
+            } else if sev == "info" {
+                diff_infos.push(formatted);
             } else {
                 diff_warnings.push(formatted);
             }
@@ -656,14 +694,18 @@ fn run_lint(
             if sev == "off" {
                 continue;
             }
-            let formatted = if sev == "error" {
-                if let Some(rest) = warn.formatted().strip_prefix("Warning:") {
-                    format!("Error:{rest}")
-                } else {
-                    warn.formatted().to_string()
-                }
-            } else {
-                warn.formatted().to_string()
+            let formatted = match sev {
+                "error" => warn
+                    .formatted()
+                    .strip_prefix("Warning:")
+                    .map(|rest| format!("Error:{rest}"))
+                    .unwrap_or_else(|| warn.formatted().to_string()),
+                "info" => warn
+                    .formatted()
+                    .strip_prefix("Warning:")
+                    .map(|rest| format!("Info:{rest}"))
+                    .unwrap_or_else(|| warn.formatted().to_string()),
+                _ => warn.formatted().to_string(),
             };
             diff_findings.push(LintFinding::new(
                 warn.path(),
@@ -676,6 +718,8 @@ fn run_lint(
             ));
             if sev == "error" {
                 diff_problems.push(formatted);
+            } else if sev == "info" {
+                diff_infos.push(formatted);
             } else {
                 diff_warnings.push(formatted);
             }
@@ -693,6 +737,14 @@ fn run_lint(
         }
         if seen_warn.insert(w.clone()) {
             warnings.push(w);
+        }
+    }
+
+    let mut infos = Vec::new();
+    let mut seen_info = HashSet::new();
+    for info in project.infos().iter().cloned().chain(diff_infos) {
+        if seen_info.insert(info.clone()) {
+            infos.push(info);
         }
     }
 
@@ -733,6 +785,7 @@ fn run_lint(
             single_scenario_target,
             &mut problems,
             &mut warnings,
+            &mut infos,
             &mut findings,
         ) {
             return write_lint_failure(
@@ -754,8 +807,13 @@ fn run_lint(
         notes.push(format!("Offline warning limit exceeded ({limit} allowed)."));
     }
     let counts = project.counts();
-    let summary_line =
-        format_offline_summary(exit_code == 0, counts, problems.len(), warnings.len());
+    let summary_line = format_offline_summary_with_info(
+        exit_code == 0,
+        counts,
+        problems.len(),
+        warnings.len(),
+        infos.len(),
+    );
 
     if req.json {
         let payload = LocalLintPayload {
@@ -770,6 +828,7 @@ fn run_lint(
             }),
             problems,
             unmatched: None,
+            infos,
             warnings,
             findings,
             notes,
@@ -791,6 +850,9 @@ fn run_lint(
     }
     for n in &notes {
         stdout_buf.push_str(&format!("{n}\n"));
+    }
+    for info in &infos {
+        stdout_buf.push_str(&format!("{info}\n"));
     }
     for w in &warnings {
         stdout_buf.push_str(&format!("{w}\n"));
@@ -1033,10 +1095,10 @@ fn runtime_findings(
                     finding.path() == file.test.path() && finding.severity() == "error"
                 })
         }) {
-            let label = if severity == "error" {
-                "Error"
-            } else {
-                "Warning"
+            let label = match severity {
+                "error" => "Error",
+                "info" => "Info",
+                _ => "Warning",
             };
             findings.push(LintFinding::new(
                 file.test.path(),
@@ -1223,8 +1285,13 @@ fn collect_diff_negative_probe_findings(
             if severity == "error" {
                 out.push(finding);
             } else {
+                let label = if severity == "info" {
+                    "Info"
+                } else {
+                    "Warning"
+                };
                 let formatted = if let Some(rest) = finding.formatted().strip_prefix("Error:") {
-                    format!("Warning:{rest}")
+                    format!("{label}:{rest}")
                 } else {
                     finding.formatted().to_string()
                 };
@@ -1298,6 +1365,7 @@ pub fn run_offline_lint_gate(
 
     let mut errors = project.errors().to_vec();
     let mut warnings = project.warnings().to_vec();
+    let mut infos = project.infos().to_vec();
     let mut findings = project.findings().to_vec();
     let untrusted_config_overrides = project.untrusted_config_overrides().to_vec();
 
@@ -1309,6 +1377,7 @@ pub fn run_offline_lint_gate(
         single_scenario_target,
         &mut errors,
         &mut warnings,
+        &mut infos,
         &mut findings,
     )?;
 
@@ -1351,6 +1420,8 @@ pub fn run_offline_lint_gate(
             ));
             if severity == "error" {
                 errors.push(formatted);
+            } else if severity == "info" {
+                infos.push(formatted);
             } else {
                 warnings.push(formatted);
             }
@@ -1375,6 +1446,7 @@ fn apply_runtime_findings(
     single_scenario_target: bool,
     errors: &mut Vec<String>,
     warnings: &mut Vec<String>,
+    infos: &mut Vec<String>,
     findings: &mut Vec<LintFinding>,
 ) -> Result<(), WorkspaceError> {
     let runtime = runtime_findings(
@@ -1387,6 +1459,8 @@ fn apply_runtime_findings(
     for finding in runtime {
         if finding.severity() == "error" {
             errors.push(finding.formatted().to_string());
+        } else if finding.severity() == "info" {
+            infos.push(finding.formatted().to_string());
         } else {
             warnings.push(finding.formatted().to_string());
         }
