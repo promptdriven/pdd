@@ -43,6 +43,8 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--direct",
     "--stop",
     "--no-wait",
+    "--interactive",
+    "--wait",
 ];
 const DIRECT_SESSION_CONTROL_OPTIONS: &[&str] = &["--stop", "--save-last", "--product"];
 /// Removed direct-run options that were read after a prompt file, each with one value. After the

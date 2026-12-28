@@ -369,6 +369,8 @@ pub struct TryOptions {
     pub no_repo_metadata: bool,
     pub direct: bool,
     pub no_wait: bool,
+    pub interactive: bool,
+    pub wait: bool,
     pub data_file: Option<String>,
     pub show_data: bool,
     pub quiet: bool,
@@ -767,6 +769,40 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     (map, extra_word)
 }
 
+const NON_INTERACTIVE_ENV_VARS: &[&str] = &[
+    "CI",
+    "CODEX_THREAD_ID",
+    "CLAUDECODE",
+    "PDD_NO_OPEN",
+    "PDD_NONINTERACTIVE",
+];
+
+fn has_truthy_env(env: &BTreeMap<String, String>, key: &str) -> bool {
+    pdd_infra::subprocess::lookup_env_ci(env, key).is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+fn has_non_interactive_env(env: &BTreeMap<String, String>) -> bool {
+    NON_INTERACTIVE_ENV_VARS
+        .iter()
+        .any(|key| has_truthy_env(env, key))
+}
+
+fn should_use_interactive_door(
+    ext: &TryOptionsExt,
+    env: &BTreeMap<String, String>,
+    stdin_is_terminal: bool,
+) -> bool {
+    let o = &ext.base;
+    if !(o.cli || o.shell) || !stdin_is_terminal || o.no_wait {
+        return false;
+    }
+    let explicit_interactive = o.interactive || o.wait || o.shell;
+    !has_non_interactive_env(env) || explicit_interactive
+}
+
 fn build_try_options_json(
     ext: &TryOptionsExt,
     words: &[String],
@@ -871,7 +907,16 @@ fn build_try_options_json(
     if o.direct {
         map.insert("--direct".to_string(), Value::Bool(true));
     }
-    if o.no_wait {
+    if o.interactive {
+        map.insert("--interactive".to_string(), Value::Bool(true));
+    }
+    if o.wait {
+        map.insert("--wait".to_string(), Value::Bool(true));
+    }
+    let explicit_interactive = o.interactive || o.wait || o.shell;
+    let can_auto_no_wait =
+        !o.stop && !o.save_last && !ext.live_local.enabled && !is_direct_cli_prompt;
+    if o.no_wait || (has_non_interactive_env(env) && !explicit_interactive && can_auto_no_wait) {
         map.insert("--no-wait".to_string(), Value::Bool(true));
     }
     if let Some(ref data_file) = o.data_file {
@@ -1840,7 +1885,7 @@ pub fn run_try_ext(
         }
     }
     let interactive_door =
-        (ext.base.cli || ext.base.shell) && io::IsTerminal::is_terminal(&io::stdin());
+        should_use_interactive_door(ext, env, io::IsTerminal::is_terminal(&io::stdin()));
     spawn_runner(
         &bridge,
         "try",

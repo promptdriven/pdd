@@ -59,6 +59,15 @@ test('billing requires both TTYs and every browser guard to permit opening', () 
     };
     assert.equal(billingOpenUrl(billingUrl, context), mask === 0 ? billingUrl : null, `mask ${mask}`);
   }
+  assert.equal(
+    billingOpenUrl(billingUrl, {
+      stdoutIsTTY: true,
+      stderrIsTTY: true,
+      options: {},
+      env: { PDD_NONINTERACTIVE: '1' },
+    }),
+    null,
+  );
 });
 
 /** A minimal ustar archive holding `paths` (empty files). */

@@ -54,9 +54,60 @@ const HANDOFF_ERROR_CODE_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const HANDOFF_RFC3339_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 const HANDOFF_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64}|dirty:[0-9a-f]{32})$/;
 
+const NON_INTERACTIVE_ENV_VARS = [
+  'CI',
+  'CODEX_THREAD_ID',
+  'CLAUDECODE',
+  'PDD_NO_OPEN',
+  'PDD_NONINTERACTIVE',
+];
+
 function isCiEnv(env) {
   const raw = String(env?.CI ?? '').trim().toLowerCase();
   return raw.length > 0 && raw !== '0' && raw !== 'false';
+}
+
+export function hasNonInteractiveEnv(env) {
+  if (!env || typeof env !== 'object') return false;
+  return NON_INTERACTIVE_ENV_VARS.some((key) => {
+    const raw = String(env[key] ?? '').trim().toLowerCase();
+    return raw.length > 0 && raw !== '0' && raw !== 'false';
+  });
+}
+
+export function hasExplicitInteractiveOption(options) {
+  return Boolean(
+    options
+    && typeof options === 'object'
+    && (options['--interactive'] === true || options['--wait'] === true || options['--shell'] === true),
+  );
+}
+
+function isDirectCliPromptTarget(words, options) {
+  const list = Array.isArray(words) ? words : [];
+  const opts = options && typeof options === 'object' ? options : {};
+  const firstPrompt = typeof list[0] === 'string' && list[0].endsWith('.prompt.md');
+  if (!firstPrompt) return false;
+  if (list.length > 1 || opts['--show-data'] === true || opts['--quiet'] === true || opts['-q'] === true) {
+    return true;
+  }
+  return list.length === 1
+    && !opts['--page']
+    && !opts['--cli']
+    && !opts['--shell']
+    && opts['--serve'] === undefined
+    && !opts['--product']
+    && opts['--tab'] === undefined;
+}
+
+export function shouldAutoForwardNoWait(words, options, env) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (!hasNonInteractiveEnv(env) || hasExplicitInteractiveOption(opts)) return false;
+  if (opts['--no-wait'] !== undefined) return false;
+  if (opts['--stop'] || opts['--save-last'] || opts['--live-local'] || opts['--agent'] !== undefined) {
+    return false;
+  }
+  return !isDirectCliPromptTarget(words, opts);
 }
 
 function isSafeHandoffRelPath(relPath) {
@@ -3178,10 +3229,16 @@ export function buildHostPorts({
   const guardedFetch = fetchGuardConfig
     ? withRuntimeScopeFetchGuard(baseFetch, fetchGuardConfig)
     : baseFetch;
+  const nonInteractiveHost = hasNonInteractiveEnv(env) && !hasExplicitInteractiveOption(payloadOptions);
   const basePorts = {
     env,
     stdout: outputPort(process.stdout),
     stderr: outputPort(process.stderr),
+    ...(nonInteractiveHost ? {
+      interactive: false,
+      skipSavedWatch: true,
+      ...(payloadOptions?.['--agent'] === undefined ? { agentBridge: false } : {}),
+    } : {}),
     gh: createGhPort(env),
     clientVersion: pkgVersion,
     fetch: guardedFetch,
@@ -3928,8 +3985,25 @@ async function main() {
     if (plainUiCode !== null) {
       return typeof plainUiCode === 'number' ? plainUiCode : 0;
     }
-    // Reporting the parent's TTY must not implicitly start an agent on captured output.
-    if (!process.stdout.isTTY && payload.options?.['--agent'] === undefined) ports.agentBridge = false;
+    const tryOpts = payload.options ?? {};
+    const nonInteractiveHost = hasNonInteractiveEnv(runEnv) && !hasExplicitInteractiveOption(tryOpts);
+    const nonInteractiveTry = nonInteractiveHost
+      || tryOpts['--no-wait'] === true
+      || (tryOpts['--no-open'] === true && !hasExplicitInteractiveOption(tryOpts));
+    // Reporting the parent's TTY must not implicitly start an agent on captured output,
+    // nor in headless/CI/agent environments unless explicit --interactive/--wait/--shell is set.
+    if ((!process.stdout.isTTY || nonInteractiveTry) && tryOpts['--agent'] === undefined) {
+      ports.agentBridge = false;
+    }
+    if (nonInteractiveTry) {
+      ports.interactive = false;
+      ports.skipSavedWatch = true;
+    } else if (hasExplicitInteractiveOption(tryOpts)) {
+      ports.interactive = true;
+    }
+    const forwardedTryOpts = shouldAutoForwardNoWait(payload.words ?? [], tryOpts, runEnv)
+      ? { ...tryOpts, '--no-wait': true }
+      : tryOpts;
     const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
     if (websiteClose) ports.fetch = websiteClose.fetch;
     const archGraphPath = typeof payload.arch_graph_path === 'string' && payload.arch_graph_path.trim()
@@ -3938,16 +4012,15 @@ async function main() {
     const tryPorts = archGraphPath
       ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
       : ports;
-    const tryOpts = payload.options ?? {};
     const tryRealCodeBlocked = Boolean(
-      tryOpts['--no-jit']
-      || tryOpts['--interpreter-only']
-      || tryOpts['--live-local']
-      || tryOpts['--target'] !== undefined
-      || tryOpts['--stop']
-      || tryOpts['--save-last'],
+      forwardedTryOpts['--no-jit']
+      || forwardedTryOpts['--interpreter-only']
+      || forwardedTryOpts['--live-local']
+      || forwardedTryOpts['--target'] !== undefined
+      || forwardedTryOpts['--stop']
+      || forwardedTryOpts['--save-last'],
     );
-    const allowUnverified = payload.real_code_dev === true && !isCiEnv(runEnv) && !tryOpts['--ci'];
+    const allowUnverified = payload.real_code_dev === true && !isCiEnv(runEnv) && !forwardedTryOpts['--ci'];
     const realCode = tryRealCodeBlocked
       ? undefined
       : sanitizeRealCodeHandoff(payload.real_code, { allowUnverified });
@@ -3955,7 +4028,7 @@ async function main() {
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
-        options: payload.options ?? {},
+        options: forwardedTryOpts,
         ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
         ...(archGraphPath ? { archGraphPath } : {}),
         ...(realCode ? { realCode } : {}),

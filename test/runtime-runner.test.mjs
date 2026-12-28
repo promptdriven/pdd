@@ -3705,3 +3705,77 @@ export async function runTry(input) {
     );
   }
 });
+
+test('runtime-runner respects headless/agent env vars and forwards --no-wait unless explicit interactive flag is set', async t => {
+  const {
+    hasNonInteractiveEnv,
+    shouldAutoForwardNoWait,
+  } = await import('../runtime-jit/runtime-runner.mjs');
+  const envVars = ['CI', 'CODEX_THREAD_ID', 'CLAUDECODE', 'PDD_NO_OPEN', 'PDD_NONINTERACTIVE'];
+
+  assert.equal(hasNonInteractiveEnv({}), false);
+  assert.equal(hasNonInteractiveEnv({ CI: '0', PDD_NONINTERACTIVE: 'false' }), false);
+
+  for (const key of envVars) {
+    const env = { [key]: '1' };
+    assert.equal(hasNonInteractiveEnv(env), true, key);
+    const ports = buildHostPorts({ env, terminalOutput: true, payloadOptions: { '--page': true } });
+    assert.equal(ports.interactive, false, key);
+    assert.equal(ports.skipSavedWatch, true, key);
+    assert.equal(ports.agentBridge, false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true }, env), true, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true, '--interactive': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true, '--wait': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--shell': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['prompts/tool.prompt.md', 'arg1'], {}, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--stop': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--save-last': true }, env), false, key);
+  }
+
+  const tmp = makeTmp(t);
+  const clientDir = join(tmp, 'client');
+  writeFakeClient(clientDir, '2.6.3');
+  const logFile = join(tmp, 'try-call.json');
+  writeFileSync(join(clientDir, 'src/runtime/index.mjs'), `
+    import { writeFileSync } from 'node:fs';
+    export async function runTry(req, ports) {
+      writeFileSync(${JSON.stringify(logFile)}, JSON.stringify({
+        options: req.options,
+        interactive: ports.interactive ?? null,
+        skipSavedWatch: ports.skipSavedWatch ?? null,
+        agentBridge: ports.agentBridge ?? null,
+      }));
+      return 0;
+    }
+  `);
+
+  const runSub = (extraEnv, options, words = ['my-story']) => {
+    const cleanEnv = { ...process.env };
+    for (const k of envVars) delete cleanEnv[k];
+    const res = spawnSync(process.execPath, [RUNNER_PATH, 'try'], {
+      cwd: tmp,
+      encoding: 'utf8',
+      timeout: 15000,
+      env: {
+        ...cleanEnv,
+        ...extraEnv,
+        PDD_RUNTIME_CLIENT_PATH: clientDir,
+        PDD_RUNTIME_PAYLOAD: JSON.stringify({ cwd: tmp, words, options, terminal_output: true }),
+        PDD_NO_BACKGROUND_REFRESH: '1',
+      },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(readFileSync(logFile, 'utf8'));
+  };
+
+  const headless = runSub({ CODEX_THREAD_ID: 'thread-123' }, { '--page': true });
+  assert.equal(headless.options['--no-wait'], true);
+  assert.equal(headless.interactive, false);
+  assert.equal(headless.skipSavedWatch, true);
+  assert.equal(headless.agentBridge, false);
+
+  const optedIn = runSub({ CODEX_THREAD_ID: 'thread-123' }, { '--page': true, '--interactive': true });
+  assert.equal(optedIn.options['--no-wait'], undefined);
+  assert.equal(optedIn.options['--interactive'], true);
+  assert.equal(optedIn.interactive, true);
+});
