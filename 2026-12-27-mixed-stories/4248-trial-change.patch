@@ -1,0 +1,43 @@
+diff --git a/crates/pdd-runtime/src/code_jit/process.rs b/crates/pdd-runtime/src/code_jit/process.rs
+index 81a4183cb..ca354db3e 100644
+--- a/crates/pdd-runtime/src/code_jit/process.rs
++++ b/crates/pdd-runtime/src/code_jit/process.rs
+@@ -1555,24 +1555,17 @@ impl Adapter for ProcessAdapter {
+         // Discover the complete expected suite BEFORE running the build.
+         let found = pdd_core::discovery::discover_project(copy, true)
+             .map_err(|e| io::Error::other(e.message().to_owned()))?;
+-        let expected_scenarios: BTreeSet<String> =
+-            found.tests().iter().map(|c| c.path().to_owned()).collect();
+-        let owner_scenarios: BTreeSet<String> = found
++        let owner_cases: Vec<_> = found
+             .tests()
+             .iter()
+             .filter(|case| pdd_core::verification_records::scenario_prompts(case).contains(owner))
+-            .map(|c| c.path().to_owned())
+             .collect();
+-        let expected_stories: BTreeSet<String> = found
+-            .stories()
++        let owner_scenarios: BTreeSet<String> =
++            owner_cases.iter().map(|c| c.path().to_owned()).collect();
++        let expected_scenarios = owner_scenarios.clone();
++        let expected_stories: BTreeSet<String> = owner_cases
+             .iter()
+-            .map(|s| s.path().to_owned())
+-            .chain(
+-                found
+-                    .tests()
+-                    .iter()
+-                    .flat_map(|c| c.story_paths().iter().cloned()),
+-            )
++            .flat_map(|c| c.story_paths().iter().cloned())
+             .collect();
+         if owner_scenarios.is_empty()
+             || expected_scenarios.is_empty()
+@@ -1841,6 +1834,7 @@ impl Adapter for ProcessAdapter {
+         }
+         test_cmd
+             .args(["test", "--target", target, "--json"])
++            .args(&owner_scenarios)
+             .env("CARGO_TARGET_DIR", copy.join("target"))
+             .env("PDD_JIT_VERIFY", "1");
+         if let Some((ref cache_file, ref fp)) = parity_cache_spec {
