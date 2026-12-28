@@ -780,6 +780,11 @@ impl Executor {
                 &self.binding().build,
                 &self.binding().start,
             )
+            || is_java_door_jar(
+                &self.binding().kind,
+                &self.binding().build,
+                &self.binding().start,
+            )
     }
     pub fn usage(&self) -> Use {
         self.usage
@@ -1326,6 +1331,48 @@ fn is_rust_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
         || trimmed.ends_with("/target/pdd-door/target/debug/pdd_door.exe")
         || trimmed.ends_with("/target/pdd-door/target/release/pdd_door")
         || trimmed.ends_with("/target/pdd-door/target/release/pdd_door.exe")
+}
+
+fn is_java_door_jar(kind: &str, build: &[String], args: &[String]) -> bool {
+    if kind != "door" {
+        return false;
+    }
+    if !build.is_empty() {
+        if let Ok(build_cmd_idx) = unwrap_command_wrappers(build) {
+            if build
+                .get(build_cmd_idx)
+                .is_some_and(|exe| is_pdd_executable_name(exe))
+                && build.get(build_cmd_idx + 1).map(String::as_str)
+                    == Some(super::door_java::DOOR_BUILD_JAVA_ARG)
+            {
+                return true;
+            }
+        }
+    }
+    let Ok(cmd_idx) = unwrap_command_wrappers(args) else {
+        return false;
+    };
+    let Some(exe) = args.get(cmd_idx) else {
+        return false;
+    };
+    let stem = Path::new(exe)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if stem.as_deref() != Some("java") {
+        return false;
+    }
+    let Some(jar_rel) = args[cmd_idx..]
+        .iter()
+        .position(|a| a == "-jar")
+        .and_then(|pos| args.get(cmd_idx + pos + 1))
+    else {
+        return false;
+    };
+    let norm = jar_rel.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    trimmed == super::door_java::JAVA_DOOR_JAR_REL_PATH
+        || trimmed.ends_with(&format!("/{}", super::door_java::JAVA_DOOR_JAR_REL_PATH))
 }
 
 /// Strictly parses launch-side arguments after a bundled JS/Python door script (before the Host
