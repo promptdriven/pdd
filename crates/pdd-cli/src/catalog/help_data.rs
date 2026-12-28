@@ -5,9 +5,6 @@
 use super::{HelpGroup, RemovedCommand};
 
 pub const REMOVED_COMMANDS: &[RemovedCommand] = &[
-    RemovedCommand { words: &["simulate"], message: "pdd simulate was removed. Run pdd <PROMPT.md|STORY|.> instead." },
-    RemovedCommand { words: &["sim"], message: "pdd sim was removed. Run pdd <PROMPT.md|STORY|.> instead." },
-    RemovedCommand { words: &["try"], message: "pdd try was removed. Run pdd <PROMPT.md|STORY|.> instead." },
     RemovedCommand { words: &["workflow"], message: "pdd workflow was removed. Use /pdd (or $pdd) in your coding agent, pdd prove for base-vs-head proof, or /autopilot (run pdd autopilot for details)." },
     RemovedCommand { words: &["approve"], message: "pdd approve was removed. Review and approve prompt changes directly in chat or GitHub PR review." },
     RemovedCommand { words: &["graph"], message: "pdd graph was removed. Use /autopilot triage ($autopilot in Codex) or GitHub native issue dependencies instead." },

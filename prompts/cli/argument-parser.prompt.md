@@ -48,9 +48,9 @@ Read these routes from top to bottom. The first match decides the result:
 | 6 | Direct Prompt Interpreter target (`*.prompt.md`, `.`, bare empty `argv` with configured `project_entry`, leading direct-run options, or optional `resolveTarget(word)`) | Direct execution plan |
 | 7 | Anything else | Refused with `Unknown command "<sanitized>". Run pdd --help to see the commands.` (exit `2`) |
 
-Retired command refusals always take priority so removed words never run and never print help. `check` with `--lint` anywhere after refuses with `pdd check --lint was removed. Use pdd lint.`; any other `check` refuses with `pdd check was removed. Use pdd test.`; `files` refuses with `pdd files was removed. Run pdd status --files instead.`; `simulate`, `sim`, and other removed catalog words (such as `workflow`, `approve`, `graph`, `contracts`, `product`, or enabling legacy `accounts auto`) return their single-line catalog pointer to current commands (`/pdd`, `/autopilot`, `pdd <PROMPT.md|STORY|.>`, `pdd status`, `pdd lint`, `pdd prove`, `pdd-codex`, or `pdd-claude`).
+Retired command refusals always take priority so removed words never run and never print help. `files` refuses with `pdd files was removed. Run pdd status --files instead.`; other removed catalog words (`workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product`, `product contracts`, or enabling legacy `accounts auto`) return their single-line catalog pointer to current commands (`/pdd`, `/autopilot`, `pdd status`, `pdd lint`, `pdd prove`, `pdd-codex`, or `pdd-claude`). Unrecognized words such as `check`, `try`, `sim`, `simulate`, and `run` are not retired aliases and fall through to the standard unknown-command error (`Unknown command "<sanitized>". Run pdd --help to see the commands.` or `Unknown help command "<sanitized>". Run pdd --help to see the commands.`).
 
-For example: Sam runs `pdd help check --lint`; rule 2 fires before rule 3, so it refuses with `pdd check --lint was removed. Use pdd lint.` instead of printing help.
+For example: Sam runs `pdd help workflow`; rule 2 fires before rule 3, so it refuses with `pdd workflow was removed.` guidance instead of printing help, whereas `pdd check` and `pdd help try` fall through as unknown commands without mentioning "was removed".
 
 Special route rules:
 
