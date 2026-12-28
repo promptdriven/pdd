@@ -435,11 +435,17 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
     let dash = lines.iter().position(|l| *l == "-").unwrap();
     assert_match(lines[dash + 1], r"^  malformed-seat\s+you\s+");
 
+    assert!(lines[0].starts_with("Cached"), "{}", lines[0]);
+    assert!(output.contains("Pool Summary"), "{output}");
+    assert!(output.contains("⚠ Attention"), "{output}");
     // Shared seat: owner, quota left, reset time in local time, then RC EXPIRES, CREDITS and INTERPRETER.
+    let codex_header = lines
+        .iter()
+        .find(|l| l.starts_with("CODEX"))
+        .expect("CODEX header");
     assert!(
-        lines[0].contains("RC EXPIRES  CREDITS  INTERPRETER"),
-        "{}",
-        lines[0]
+        codex_header.contains("RC EXPIRES  CREDITS  INTERPRETER"),
+        "{codex_header}"
     );
     assert_match(
         row(&lines, "fast-cx"),
@@ -456,11 +462,14 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
         .is_match(&output));
     let hint = lines
         .iter()
-        .find(|l| l.starts_with("Re-sign in your "))
+        .find(|l| l.contains("Re-sign in your "))
         .expect("owned re-sign-in hint");
-    assert_eq!(
-        *hint,
-        "Re-sign in your seats (codex: sign-in-cx; agy: legacy+label, missing-label): pdd accounts add --provider <provider> --label <label> --replace"
+    assert!(
+        hint.contains(
+            "Re-sign in your seats (codex: sign-in-cx; agy: legacy+label, missing-label): select an unambiguous seat in pdd accounts status before replacing"
+        ) && !hint.contains("<provider>")
+            && !hint.contains("<label>"),
+        "{hint}"
     );
     assert!(!hint.contains("agy-sign-in"));
     assert!(!Regex::new(r"--label (?:legacy[-+]label|missing-label)")
@@ -542,13 +551,18 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
         .position(|line| line.starts_with(main))
         .unwrap();
     assert_eq!(&lines[index + 1..index + 3], &[gemini, claude]);
-    let columns: Vec<_> = lines[0].match_indices("WEEK").map(|(i, _)| i).collect();
+    let header_index = lines
+        .iter()
+        .position(|line| line.starts_with("ANTIGRAVITY"))
+        .unwrap();
+    let header = lines[header_index];
+    let columns: Vec<_> = header.match_indices("WEEK").map(|(i, _)| i).collect();
     for line in [gemini, claude] {
-        assert_eq!(line.find('%'), lines[0].find("5H").map(|i| i + 1));
+        assert_eq!(line.find('%'), header.find("5H").map(|i| i + 1));
         assert_eq!(line.rfind('%'), Some(columns[0] + 3));
         assert_eq!(line.find("Mon"), Some(columns[1]));
     }
-    assert!(lines[..index + 3]
+    assert!(lines[header_index..index + 3]
         .iter()
         .all(|line| line.chars().count() <= 100));
     assert!(!lines.iter().any(|line| line.starts_with("Antigravity:")));
@@ -617,7 +631,7 @@ fn accounts_list_falls_back_and_masks_antigravity_group_quotas() {
     assert!(!lines.iter().any(|line| line.starts_with("    ")));
     assert!(!lines.iter().any(|line| line.starts_with("Antigravity:")));
     assert!(lines.contains(
-        &"Re-sign in your seat (seat-f): pdd accounts add --provider agy --label seat-f --replace"
+        &"  • Re-sign in your seat (seat-f): pdd accounts add --provider agy --label seat-f --replace"
     ));
     fx.assert_only_refresh_gets(1);
 }
@@ -1692,7 +1706,7 @@ fn accounts_show_and_list_keep_owner_email_visible_when_sign_in_is_required() {
     assert!(!row(&lines, "custom-sign-in").contains("97%"));
     assert!(!row(&lines, "borrowed").contains('@'));
     assert!(compact.lines().any(|line| {
-        line.starts_with("Re-sign in your seat (custom-sign-in):")
+        line.contains("Re-sign in your seat (custom-sign-in):")
             && line.contains("--label custom-sign-in --replace")
             && line.contains("(sign-in email: work@example.org)")
     }));
@@ -1871,7 +1885,11 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     assert_eq!(shown_payload["account"]["interpreter_enabled"], true);
     let listing = run(&["accounts"]);
     assert_eq!(listing.code, 0, "{}", listing.stderr);
-    let list_header = listing.stdout.lines().next().unwrap();
+    let list_header = listing
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("CODEX"))
+        .unwrap();
     assert!(
         list_header.contains("RC EXPIRES  CREDITS  INTERPRETER"),
         "{list_header}"
@@ -2170,6 +2188,885 @@ fn accounts_next_pause_and_unpause_agy_parity_via_cli_binary() {
     let bad = run(&["accounts", "next", "--provider", "gemini"], &fx.cwd, &env);
     assert_eq!(bad.code, 2, "bad provider should exit 2");
     assert_eq!(cloud.requests().len(), before_bad);
+}
+
+#[test]
+fn accounts_unified_overview_fresh_bare_label_local_time_and_four_section_help() {
+    let cloud = FakeCloud::start(|req, _| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/accounts?refresh=true") | ("GET", "/v1/accounts") => (
+            200,
+            json!({
+                "accounts": [
+                    {
+                        "account_id": "acc_cx_1",
+                        "label": "cx-one",
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": true,
+                        "five_hour_used_percent": 20,
+                        "weekly_used_percent": 30,
+                        "weekly_reset_at": "2099-01-11T00:00:00Z",
+                        "quota_checked_at": "2026-12-14T11:57:00Z",
+                        "reset_credits_available": 2
+                    },
+                    {
+                        "account_id": "acc_cl_1",
+                        "label": "cl-one",
+                        "provider": "claude",
+                        "state": "ready",
+                        "is_owner": true,
+                        "weekly_used_percent": 25,
+                        "weekly_reset_at": "2099-07-11T00:00:00Z",
+                        "quota_checked_at": "2026-12-14T11:57:00Z"
+                    },
+                    {
+                        "account_id": "acc_status_named",
+                        "label": "status",
+                        "provider": "agy",
+                        "state": "ready",
+                        "is_owner": true,
+                        "quota_checked_at": "2026-12-14T11:57:00Z"
+                    }
+                ],
+                "pending_invites": [
+                    {
+                        "invite_id": "inv_team_9",
+                        "label": "team-seat",
+                        "provider": "codex",
+                        "owner_login": "alex"
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/v1/accounts/acc_cx_1") => (
+            200,
+            json!({
+                "account": {
+                    "account_id": "acc_cx_1",
+                    "label": "cx-one",
+                    "provider": "codex",
+                    "state": "ready",
+                    "is_owner": true,
+                    "provider_email": "owner@example.com",
+                    "interpreter_enabled": true,
+                    "five_hour_used_percent": 20,
+                    "weekly_used_percent": 30,
+                    "weekly_reset_at": "2099-01-11T00:00:00Z",
+                    "quota_checked_at": "2026-12-14T11:57:00Z"
+                }
+            }),
+        ),
+        ("GET", "/v1/accounts/acc_status_named") => (
+            200,
+            json!({
+                "account": {
+                    "account_id": "acc_status_named",
+                    "label": "status",
+                    "provider": "agy",
+                    "state": "ready",
+                    "is_owner": true,
+                    "provider_email": "agy@example.com"
+                }
+            }),
+        ),
+        ("POST", "/v1/accounts/verify") => (
+            200,
+            json!({
+                "accounts": [
+                    {
+                        "account_id": "acc_cx_1",
+                        "label": "cx-one",
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": true,
+                        "verify_status": "verified",
+                        "verify_error_code": null,
+                        "stale": false,
+                        "quota_checked_at": "2026-12-28T09:00:00Z",
+                        "signin_verified_at": "2026-12-28T09:00:00Z",
+                        "five_hour_used_percent": 15,
+                        "weekly_used_percent": 25,
+                        "weekly_reset_at": "2099-01-11T00:00:00Z"
+                    },
+                    {
+                        "account_id": "acc_cl_1",
+                        "label": "cl-one",
+                        "provider": "claude",
+                        "state": "ready",
+                        "is_owner": true,
+                        "verify_status": "verified",
+                        "verify_error_code": null,
+                        "stale": false,
+                        "quota_checked_at": "2026-12-28T09:00:00Z",
+                        "signin_verified_at": "2026-12-28T09:00:00Z"
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/v1/accounts/acc_cx_1/log") => (
+            200,
+            json!({
+                "entries": [
+                    {
+                        "created_at": "2099-01-11T00:00:00Z",
+                        "event": "leased",
+                        "actor_login": "maya"
+                    }
+                ]
+            }),
+        ),
+        _ => (404, json!({ "detail": "not_found" })),
+    });
+    let fx = TableFixture::with_cloud(cloud);
+    let mut env = fx.env.clone();
+    env.insert("TZ".into(), "America/Los_Angeles".into());
+
+    let overview = run(&["accounts"], &fx.cwd, &env);
+    assert_eq!(overview.code, 0, "stderr={}", overview.stderr);
+    assert!(overview.stdout.contains("Cached ("), "{}", overview.stdout);
+    assert!(
+        overview.stdout.contains("Pool Summary"),
+        "{}",
+        overview.stdout
+    );
+    assert!(
+        overview.stdout.contains("2 saved resets"),
+        "{}",
+        overview.stdout
+    );
+    assert!(
+        overview.stdout.contains("⚠ Attention"),
+        "{}",
+        overview.stdout
+    );
+    assert!(
+        overview.stdout.contains("inv_team_9"),
+        "{}",
+        overview.stdout
+    );
+    // Production CLI boundary DST proof on Unix (TZ=America/Los_Angeles):
+    // 2099-01-11T00:00:00Z -> Sat 01/10 16:00 (PST, UTC-8) and 2099-07-11T00:00:00Z -> Fri 07/10 17:00 (PDT, UTC-7).
+    #[cfg(unix)]
+    assert!(
+        overview.stdout.contains("01/10 16:00") && overview.stdout.contains("07/10 17:00"),
+        "production overview must resolve distinct winter PST and summer PDT offsets:\n{}",
+        overview.stdout
+    );
+
+    let claude_filtered = run(&["accounts", "--provider", "claude"], &fx.cwd, &env);
+    assert_eq!(claude_filtered.code, 0);
+    assert!(claude_filtered.stdout.contains("cl-one"));
+    assert!(!claude_filtered.stdout.contains("cx-one"));
+
+    let active_filtered = run(&["accounts", "--active"], &fx.cwd, &env);
+    assert_eq!(active_filtered.code, 0);
+    assert!(
+        active_filtered
+            .stdout
+            .contains("No active Cloud seats right now."),
+        "{}",
+        active_filtered.stdout
+    );
+
+    let fresh = run(
+        &["accounts", "--fresh", "--provider", "codex"],
+        &fx.cwd,
+        &env,
+    );
+    assert_eq!(fresh.code, 0, "stderr={}", fresh.stderr);
+    assert!(fresh.stdout.contains("Live quota and sign-in check"));
+    assert!(fresh.stdout.contains("codex cx-one: verified"));
+    assert!(!fresh.stdout.contains("cl-one"));
+
+    let legacy_verify = run(&["accounts", "list", "--verify"], &fx.cwd, &env);
+    assert_eq!(legacy_verify.code, 0);
+    assert!(legacy_verify
+        .stdout
+        .contains("Live quota and sign-in check"));
+
+    // Mixed-provider JSON filtering omits unrelated accounts, invites, active seats, and sessions.
+    let claude_json = run(
+        &["accounts", "--provider", "claude", "--json"],
+        &fx.cwd,
+        &env,
+    );
+    assert_eq!(claude_json.code, 0, "stderr={}", claude_json.stderr);
+    let cj: Value = serde_json::from_str(&claude_json.stdout).unwrap();
+    assert_eq!(cj["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(cj["accounts"][0]["label"], "cl-one");
+    assert!(cj["pending_invites"].as_array().unwrap().is_empty());
+
+    // Positive JSON invite check: matching Codex invite survives `--provider codex --json`.
+    let codex_json = run(
+        &["accounts", "--provider", "codex", "--json"],
+        &fx.cwd,
+        &env,
+    );
+    assert_eq!(codex_json.code, 0, "stderr={}", codex_json.stderr);
+    let cxj: Value = serde_json::from_str(&codex_json.stdout).unwrap();
+    let cx_invites = cxj["pending_invites"].as_array().unwrap();
+    assert_eq!(cx_invites.len(), 1, "{cxj}");
+    assert_eq!(cx_invites[0]["invite_id"], "inv_team_9");
+    assert!(cj["active"].get("codex").is_none());
+
+    let bare = run(&["accounts", "cx-one", "--fresh"], &fx.cwd, &env);
+    assert_eq!(bare.code, 0, "stderr={}", bare.stderr);
+    assert!(
+        bare.stdout.contains("Label:         cx-one"),
+        "{}",
+        bare.stdout
+    );
+    assert!(
+        bare.stdout.contains("Live check:    verified"),
+        "{}",
+        bare.stdout
+    );
+    #[cfg(unix)]
+    assert!(bare.stdout.contains("4:00 PM PST"), "{}", bare.stdout);
+    assert!(
+        !bare.stdout.contains("2099-01-11T00:00:00Z"),
+        "{}",
+        bare.stdout
+    );
+
+    // Single-seat --fresh fails explicitly when the target seat is absent from /v1/accounts/verify.
+    let missing_verify = run(&["accounts", "info", "status", "--fresh"], &fx.cwd, &env);
+    assert_eq!(missing_verify.code, 1, "stdout={}", missing_verify.stdout);
+    assert!(missing_verify
+        .stderr
+        .contains("Could not verify Cloud accounts."));
+
+    // Reserved subcommand `status` still runs status, while `info status` inspects seat "status".
+    let reserved_status = run(&["accounts", "status", "--json"], &fx.cwd, &env);
+    assert_eq!(reserved_status.code, 0, "stderr={}", reserved_status.stderr);
+    let st_json: Value = serde_json::from_str(&reserved_status.stdout).unwrap();
+    assert!(st_json.get("enrolled").is_some());
+
+    // Retired commands still fail closed with exit 2 and never fall through to bare-label lookup.
+    for retired in ["codex", "sync", "auto"] {
+        let r = run(&["accounts", retired], &fx.cwd, &env);
+        assert_eq!(
+            r.code, 2,
+            "retired {retired}: stdout={} stderr={}",
+            r.stdout, r.stderr
+        );
+        assert!(r.stderr.contains("was removed"), "{retired}: {}", r.stderr);
+    }
+    // Option-first reserved and retired subcommands must fail closed (exit 2) with ZERO Cloud
+    // requests instead of falling through to bare-label lookup or live verification.
+    let zero_calls_before = fx.cloud.requests().len();
+    let opt_first_status = run(&["accounts", "--fresh", "status"], &fx.cwd, &env);
+    assert_eq!(
+        opt_first_status.code, 2,
+        "stdout={} stderr={}",
+        opt_first_status.stdout, opt_first_status.stderr
+    );
+    assert!(
+        opt_first_status.stderr.contains("is a subcommand")
+            || opt_first_status.stdout.contains("is a subcommand"),
+        "stdout={} stderr={}",
+        opt_first_status.stdout,
+        opt_first_status.stderr
+    );
+    for retired in ["codex", "sync", "auto"] {
+        let r = run(&["accounts", "--provider", "codex", retired], &fx.cwd, &env);
+        assert_eq!(
+            r.code, 2,
+            "option-first retired {retired}: stdout={} stderr={}",
+            r.stdout, r.stderr
+        );
+        assert!(
+            r.stderr.contains("was removed") || r.stdout.contains("was removed"),
+            "option-first retired {retired}: stdout={} stderr={}",
+            r.stdout,
+            r.stderr
+        );
+    }
+    assert_eq!(
+        fx.cloud.requests().len(),
+        zero_calls_before,
+        "option-first reserved/retired refusals must make ZERO Cloud HTTP requests"
+    );
+
+    let info_reserved = run(&["accounts", "info", "status"], &fx.cwd, &env);
+    assert_eq!(info_reserved.code, 0, "stderr={}", info_reserved.stderr);
+    assert!(info_reserved.stdout.contains("Label:         status"));
+
+    let bad_combo = run(&["accounts", "cx-one", "--active"], &fx.cwd, &env);
+    assert_eq!(bad_combo.code, 2, "stderr={}", bad_combo.stderr);
+
+    // Fresh single-seat --json preserves UTC ISO-8601 timestamps without timezone conversion.
+    let fresh_json = run(&["accounts", "cx-one", "--fresh", "--json"], &fx.cwd, &env);
+    assert_eq!(fresh_json.code, 0, "stderr={}", fresh_json.stderr);
+    let fj: Value = serde_json::from_str(&fresh_json.stdout).unwrap();
+    assert_eq!(
+        fj["account"]["quota_checked_at"],
+        "2026-12-28T09:00:00.000Z"
+    );
+    assert_eq!(
+        fj["account"]["signin_verified_at"],
+        "2026-12-28T09:00:00.000Z"
+    );
+    assert_eq!(fj["account"]["weekly_reset_at"], "2099-01-11T00:00:00Z");
+
+    // Orphaned live local session (in real Codex runtime root, not present in Cloud accounts)
+    // is visible in unfiltered `--json` yet excluded from `--active --json`.
+    let codex_rt_root = PathBuf::from(&env["PDD_STATE_DIR"]).join("codex-rt-test");
+    env.insert(
+        "PDD_CODEX_RUNTIME_ROOT".into(),
+        codex_rt_root.to_string_lossy().into_owned(),
+    );
+    let write_codex_pin_session =
+        |dir_name: &str, lease_id: &str, account_id: &str, label: &str| {
+            let dir = codex_rt_root.join(dir_name);
+            let pids_dir = dir.join("pids");
+            fs::create_dir_all(&pids_dir).unwrap();
+            fs::write(
+                dir.join("lease.json"),
+                json!({
+                    "lease_id": lease_id,
+                    "account_id": account_id,
+                    "label": label,
+                    "expires_at": "2099-01-01T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let pid = std::process::id();
+            fs::write(
+                pids_dir.join(pid.to_string()),
+                json!({ "pid": pid, "lease_id": lease_id }).to_string(),
+            )
+            .unwrap();
+        };
+    write_codex_pin_session(
+        "pdd-codex-pin-ghost",
+        "lease-ghost",
+        "acc_deleted_ghost",
+        "ghost-cx",
+    );
+    let unfiltered_with_orphan = run(&["accounts", "--json"], &fx.cwd, &env);
+    assert_eq!(unfiltered_with_orphan.code, 0);
+    let uoj: Value = serde_json::from_str(&unfiltered_with_orphan.stdout).unwrap();
+    assert_eq!(
+        uoj["live_sessions"].as_array().unwrap().len(),
+        1,
+        "orphan runtime session must be detected by collect_live_local_sessions: {uoj}"
+    );
+    let active_json = run(&["accounts", "--active", "--json"], &fx.cwd, &env);
+    assert_eq!(active_json.code, 0, "stderr={}", active_json.stderr);
+    let aj: Value = serde_json::from_str(&active_json.stdout).unwrap();
+    assert!(aj["accounts"].as_array().unwrap().is_empty(), "{aj}");
+    assert!(aj["live_sessions"].as_array().unwrap().is_empty(), "{aj}");
+    assert!(aj["pending_invites"].as_array().unwrap().is_empty(), "{aj}");
+
+    // Single-seat --fresh when verification returns a malformed target record fails with exit 1.
+    let bad_verify_cloud =
+        FakeCloud::start(|req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts?refresh=true") | ("GET", "/v1/accounts") => (
+                200,
+                json!({
+                    "accounts": [{
+                        "account_id": "acc_bad",
+                        "label": "bad-seat",
+                        "provider": "codex",
+                        "state": "reauth_required",
+                        "reauth_reason": "stale_reason",
+                        "reauth_at": "2026-12-01T00:00:00Z",
+                        "is_owner": true
+                    }],
+                    "pending_invites": []
+                }),
+            ),
+            ("POST", "/v1/accounts/verify") => (
+                200,
+                json!({
+                    "accounts": [{
+                        "account_id": "acc_bad",
+                        "label": "bad-seat",
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": null,
+                        "verify_status": "verified",
+                        "verify_error_code": null,
+                        "stale": false,
+                        "quota_checked_at": null,
+                        "signin_verified_at": null
+                    }]
+                }),
+            ),
+            _ => (404, json!({})),
+        });
+    let bad_fx = TableFixture::with_cloud(bad_verify_cloud);
+    let malformed_res = run(
+        &["accounts", "bad-seat", "--fresh"],
+        &bad_fx.cwd,
+        &bad_fx.env,
+    );
+    assert_eq!(malformed_res.code, 1, "stdout={}", malformed_res.stdout);
+    assert!(malformed_res.stdout.is_empty());
+    assert!(malformed_res
+        .stderr
+        .contains("Could not verify Cloud accounts."));
+
+    // Single-seat --fresh recovery clears stale reauth_reason/reauth_at from cached details (#4382).
+    let recover_cloud = FakeCloud::start(|req, _| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/accounts?refresh=true") | ("GET", "/v1/accounts") => (
+            200,
+            json!({
+                "accounts": [{
+                    "account_id": "acc_rec",
+                    "label": "rec-seat",
+                    "provider": "codex",
+                    "state": "reauth_required",
+                    "reauth_reason": "refresh_token_reused",
+                    "reauth_at": "2026-12-01T00:00:00Z",
+                    "is_owner": true
+                }],
+                "pending_invites": []
+            }),
+        ),
+        ("GET", "/v1/accounts/acc_rec") => (
+            200,
+            json!({
+                "account": {
+                    "account_id": "acc_rec",
+                    "label": "rec-seat",
+                    "provider": "codex",
+                    "state": "reauth_required",
+                    "reauth_reason": "refresh_token_reused",
+                    "reauth_at": "2026-12-01T00:00:00Z",
+                    "last_refresh_error": "invalid_grant",
+                    "is_owner": true,
+                    "provider_email": "rec@example.com"
+                }
+            }),
+        ),
+        ("POST", "/v1/accounts/verify") => (
+            200,
+            json!({
+                "accounts": [{
+                    "account_id": "acc_rec",
+                    "label": "rec-seat",
+                    "provider": "codex",
+                    "state": "ready",
+                    "is_owner": true,
+                    "verify_status": "verified",
+                    "verify_error_code": null,
+                    "stale": false,
+                    "quota_checked_at": "2026-12-28T09:30:00Z",
+                    "signin_verified_at": "2026-12-28T09:30:00Z"
+                }]
+            }),
+        ),
+        _ => (404, json!({})),
+    });
+    let rec_fx = TableFixture::with_cloud(recover_cloud);
+    let rec_json = run(
+        &["accounts", "rec-seat", "--fresh", "--json"],
+        &rec_fx.cwd,
+        &rec_fx.env,
+    );
+    assert_eq!(rec_json.code, 0, "stderr={}", rec_json.stderr);
+    let rj: Value = serde_json::from_str(&rec_json.stdout).unwrap();
+    assert_eq!(rj["account"]["state"], "ready");
+    assert_eq!(rj["account"]["reauth_reason"], Value::Null);
+    assert_eq!(rj["account"]["reauth_at"], Value::Null);
+    assert!(rj["account"].get("last_refresh_error").is_none());
+
+    // Single-seat --fresh rejects a verify reply that matches account_id under a different provider.
+    let mismatch_cloud =
+        FakeCloud::start(|req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts?refresh=true") | ("GET", "/v1/accounts") => (
+                200,
+                json!({
+                    "accounts": [{
+                        "account_id": "acc_clash",
+                        "label": "codex-seat",
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": true
+                    }],
+                    "pending_invites": []
+                }),
+            ),
+            ("POST", "/v1/accounts/verify") => (
+                200,
+                json!({
+                    "accounts": [{
+                        "account_id": "acc_clash",
+                        "label": "claude-seat",
+                        "provider": "claude",
+                        "state": "ready",
+                        "is_owner": true,
+                        "verify_status": "verified",
+                        "verify_error_code": null,
+                        "stale": false,
+                        "quota_checked_at": "2026-12-28T09:30:00Z",
+                        "signin_verified_at": "2026-12-28T09:30:00Z"
+                    }]
+                }),
+            ),
+            _ => (404, json!({})),
+        });
+    let mismatch_fx = TableFixture::with_cloud(mismatch_cloud);
+    let mismatch_res = run(
+        &["accounts", "codex-seat", "--fresh"],
+        &mismatch_fx.cwd,
+        &mismatch_fx.env,
+    );
+    assert_eq!(mismatch_res.code, 1, "stdout={}", mismatch_res.stdout);
+    assert!(mismatch_res.stdout.is_empty());
+    assert!(mismatch_res
+        .stderr
+        .contains("Could not verify Cloud accounts."));
+    // Failed verification short-circuits before GET /v1/accounts/<id>.
+    for (name, fx_ref) in [
+        ("malformed_verify", &bad_fx),
+        ("mismatch_verify", &mismatch_fx),
+    ] {
+        assert!(
+            !fx_ref
+                .cloud
+                .requests()
+                .iter()
+                .any(|req| req.path.starts_with("/v1/accounts/acc_")),
+            "{name} must issue zero detail GETs after failed verify POST"
+        );
+    }
+
+    // Single-seat --fresh fails closed if GET /v1/accounts/<id> returns a mismatched provider.
+    let detail_mismatch_cloud =
+        FakeCloud::start(|req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts?refresh=true") | ("GET", "/v1/accounts") => (
+                200,
+                json!({
+                    "accounts": [{
+                        "account_id": "acc_dm",
+                        "label": "dm-seat",
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": true
+                    }],
+                    "pending_invites": []
+                }),
+            ),
+            ("POST", "/v1/accounts/verify") => (
+                200,
+                json!({
+                    "accounts": [{
+                        "account_id": "acc_dm",
+                        "label": "dm-seat",
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": true,
+                        "verify_status": "verified",
+                        "verify_error_code": null,
+                        "stale": false,
+                        "quota_checked_at": "2026-12-28T09:30:00Z",
+                        "signin_verified_at": "2026-12-28T09:30:00Z"
+                    }]
+                }),
+            ),
+            ("GET", "/v1/accounts/acc_dm") => (
+                200,
+                json!({
+                    "account": {
+                        "account_id": "acc_dm",
+                        "label": "wrong-claude-seat",
+                        "provider": "claude",
+                        "state": "ready",
+                        "is_owner": true
+                    }
+                }),
+            ),
+            _ => (404, json!({})),
+        });
+    let dm_fx = TableFixture::with_cloud(detail_mismatch_cloud);
+    let dm_res = run(&["accounts", "dm-seat", "--fresh"], &dm_fx.cwd, &dm_fx.env);
+    assert_eq!(dm_res.code, 1, "stdout={}", dm_res.stdout);
+    assert!(dm_res.stdout.is_empty());
+    assert!(dm_res.stderr.contains("Invalid Cloud account details."));
+    // Cached single-seat inspection (without --fresh) also fails closed on detail provider mismatch.
+    let dm_cached = run(&["accounts", "dm-seat"], &dm_fx.cwd, &dm_fx.env);
+    assert_eq!(dm_cached.code, 1, "stdout={}", dm_cached.stdout);
+    assert!(dm_cached.stdout.is_empty());
+    assert!(dm_cached.stderr.contains("Invalid Cloud account details."));
+
+    // Single-seat --fresh rejects a malformed whitespace-padded resolved provider without trimming.
+    let padded_prov_cloud =
+        FakeCloud::start(|req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts?refresh=true") | ("GET", "/v1/accounts") => (
+                200,
+                json!({
+                    "accounts": [{
+                        "account_id": "acc_pad",
+                        "label": "pad-seat",
+                        "provider": " codex ",
+                        "state": "ready",
+                        "is_owner": true
+                    }],
+                    "pending_invites": []
+                }),
+            ),
+            _ => (404, json!({})),
+        });
+    let pad_fx = TableFixture::with_cloud(padded_prov_cloud);
+    let pad_res = run(
+        &["accounts", "pad-seat", "--fresh"],
+        &pad_fx.cwd,
+        &pad_fx.env,
+    );
+    assert_eq!(pad_res.code, 1, "stdout={}", pad_res.stdout);
+    assert!(pad_res.stdout.is_empty());
+    assert!(pad_res.stderr.contains("Cloud account has no provider."));
+    // Cached inspection (without --fresh) also rejects whitespace-padded resolved provider.
+    let pad_cached = run(&["accounts", "pad-seat"], &pad_fx.cwd, &pad_fx.env);
+    assert_eq!(pad_cached.code, 1, "stdout={}", pad_cached.stdout);
+    assert!(pad_cached.stdout.is_empty());
+    assert!(pad_cached.stderr.contains("Cloud account has no provider."));
+
+    // Explicitly supplied blank label exits 2 across bare, info, and show forms (with zero Cloud calls).
+    let reqs_before_blank = fx.cloud.requests().len();
+    for blank_args in [
+        &["accounts", "   ", "--fresh", "--json"][..],
+        &["accounts", "info", "   "][..],
+        &["accounts", "info", "   ", "--fresh"][..],
+        &["accounts", "show", "   "][..],
+        &["accounts", "show", "   ", "--fresh"][..],
+    ] {
+        let r = run(blank_args, &fx.cwd, &env);
+        assert_eq!(r.code, 2, "args={blank_args:?} stdout={}", r.stdout);
+        assert!(r.stdout.is_empty());
+    }
+    assert_eq!(
+        fx.cloud.requests().len(),
+        reqs_before_blank,
+        "blank labels must exit 2 before sending any Cloud request"
+    );
+
+    // Positive live-session check: matching active session survives `--active`, `--active --json`, and `--fresh --active`
+    // while the orphaned ghost session stays excluded.
+    write_codex_pin_session("pdd-codex-pin-live", "lease-live-cx1", "acc_cx_1", "cx-one");
+    let active_pos_json = run(&["accounts", "--active", "--json"], &fx.cwd, &env);
+    assert_eq!(active_pos_json.code, 0, "stderr={}", active_pos_json.stderr);
+    let apj: Value = serde_json::from_str(&active_pos_json.stdout).unwrap();
+    assert_eq!(apj["accounts"].as_array().unwrap().len(), 1, "{apj}");
+    assert_eq!(apj["accounts"][0]["label"], "cx-one");
+    assert_eq!(apj["live_sessions"].as_array().unwrap().len(), 1, "{apj}");
+    assert_eq!(apj["live_sessions"][0]["account_id"], "acc_cx_1");
+    assert!(apj["pending_invites"].as_array().unwrap().is_empty());
+
+    let fresh_active = run(&["accounts", "--fresh", "--active"], &fx.cwd, &env);
+    assert_eq!(fresh_active.code, 0, "stderr={}", fresh_active.stderr);
+    assert!(
+        fresh_active.stdout.contains("codex cx-one:") && !fresh_active.stdout.contains("cl-one"),
+        "{}",
+        fresh_active.stdout
+    );
+
+    // Whitespace-padded account_id fails closed before any verify POST or detail GET (cached & --fresh).
+    let padded_id_cloud =
+        FakeCloud::start(|req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts?refresh=true") | ("GET", "/v1/accounts") => (
+                200,
+                json!({
+                    "accounts": [{
+                        "account_id": " acc_pad_id ",
+                        "label": "pad-id-seat",
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": true
+                    }],
+                    "pending_invites": []
+                }),
+            ),
+            _ => (500, json!({ "detail": "should_not_be_called" })),
+        });
+    let pad_id_fx = TableFixture::with_cloud(padded_id_cloud);
+    for args in [
+        &["accounts", "pad-id-seat"][..],
+        &["accounts", "pad-id-seat", "--fresh"][..],
+    ] {
+        let r = run(args, &pad_id_fx.cwd, &pad_id_fx.env);
+        assert_eq!(r.code, 1, "args={args:?} stdout={}", r.stdout);
+        assert!(r.stdout.is_empty());
+        assert!(
+            r.stderr.contains("Cloud account has no ID."),
+            "{}",
+            r.stderr
+        );
+    }
+    for (label, fx_ref) in [("padded_id", &pad_id_fx), ("padded_prov", &pad_fx)] {
+        assert!(
+            fx_ref.cloud.requests().iter().all(|req| {
+                req.method == "GET"
+                    && (req.path == "/v1/accounts?refresh=true" || req.path == "/v1/accounts")
+            }),
+            "{label} must issue only account list GETs (zero verify POST or detail GETs): {:?}",
+            fx_ref
+                .cloud
+                .requests()
+                .iter()
+                .map(|r| (&r.method, &r.path))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // Cached single-seat 401 (without --fresh) uses the inspection heading and trusted local hint only.
+    for fail_phase in ["resolve", "detail"] {
+        let phase = fail_phase.to_string();
+        let cached401_cloud = FakeCloud::start(move |req, _| {
+            let untrusted_401 = (401, json!({ "detail": "untrusted-cached-401-body" }));
+            match (phase.as_str(), req.method.as_str(), req.path.as_str()) {
+                ("resolve", "GET", "/v1/accounts?refresh=true" | "/v1/accounts") => untrusted_401,
+                (_, "GET", "/v1/accounts?refresh=true" | "/v1/accounts") => (
+                    200,
+                    json!({
+                        "accounts": [{
+                            "account_id": "acc_c401",
+                            "label": "cached-401",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true
+                        }],
+                        "pending_invites": []
+                    }),
+                ),
+                ("detail", "GET", "/v1/accounts/acc_c401") => untrusted_401,
+                _ => (404, json!({})),
+            }
+        });
+        let fc = TableFixture::with_cloud(cached401_cloud);
+        let rc = run(&["accounts", "cached-401"], &fc.cwd, &fc.env);
+        assert_eq!(rc.code, 1, "cached phase={fail_phase} stdout={}", rc.stdout);
+        assert!(rc.stdout.is_empty());
+        assert!(
+            rc.stderr.contains("Could not inspect Cloud account.")
+                && rc
+                    .stderr
+                    .contains("Token from GH_TOKEN was rejected (401).")
+                && !rc.stderr.contains("untrusted-cached-401-body"),
+            "cached phase={fail_phase} stderr={}",
+            rc.stderr
+        );
+    }
+
+    // Single-seat --fresh applies trusted 401 handling across ALL 3 requests (resolve, verify, detail GET)
+    // and never leaks untrusted server 401 body text.
+    for fail_phase in ["resolve", "verify", "detail"] {
+        let phase = fail_phase.to_string();
+        let auth401_cloud = FakeCloud::start(move |req, _| {
+            let untrusted_401 = (
+                401,
+                json!({ "detail": "untrusted-401-body\nforged-hint-line" }),
+            );
+            match (phase.as_str(), req.method.as_str(), req.path.as_str()) {
+                ("resolve", "GET", "/v1/accounts?refresh=true" | "/v1/accounts") => untrusted_401,
+                (_, "GET", "/v1/accounts?refresh=true" | "/v1/accounts") => (
+                    200,
+                    json!({
+                        "accounts": [{
+                            "account_id": "acc_401",
+                            "label": "seat-401",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true
+                        }],
+                        "pending_invites": []
+                    }),
+                ),
+                ("verify", "POST", "/v1/accounts/verify") => untrusted_401,
+                (_, "POST", "/v1/accounts/verify") => (
+                    200,
+                    json!({
+                        "accounts": [{
+                            "account_id": "acc_401",
+                            "label": "seat-401",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "verify_status": "verified",
+                            "verify_error_code": null,
+                            "stale": false,
+                            "quota_checked_at": "2026-12-28T09:30:00Z",
+                            "signin_verified_at": "2026-12-28T09:30:00Z"
+                        }]
+                    }),
+                ),
+                ("detail", "GET", "/v1/accounts/acc_401") => untrusted_401,
+                _ => (404, json!({})),
+            }
+        });
+        let f401 = TableFixture::with_cloud(auth401_cloud);
+        let r401 = run(&["accounts", "seat-401", "--fresh"], &f401.cwd, &f401.env);
+        assert_eq!(r401.code, 1, "phase={fail_phase} stdout={}", r401.stdout);
+        assert!(r401.stdout.is_empty(), "phase={fail_phase}");
+        assert!(
+            r401.stderr.contains("Could not verify Cloud accounts.")
+                && r401
+                    .stderr
+                    .contains("Token from GH_TOKEN was rejected (401)."),
+            "phase={fail_phase} stderr={}",
+            r401.stderr
+        );
+        assert!(
+            !r401.stderr.contains("untrusted-401-body")
+                && !r401.stderr.contains("forged-hint-line"),
+            "phase={fail_phase} leaked untrusted 401 text: {}",
+            r401.stderr
+        );
+    }
+
+    let log_human = run(&["accounts", "log", "cx-one"], &fx.cwd, &env);
+    assert_eq!(log_human.code, 0, "stderr={}", log_human.stderr);
+    #[cfg(unix)]
+    assert!(
+        log_human.stdout.contains("4:00 PM PST"),
+        "{}",
+        log_human.stdout
+    );
+    // Platform-independent check: UTC ISO-8601 is never leaked and rendered line carries a 12-hour clock.
+    assert!(
+        !log_human.stdout.contains("2099-01-11T00:00:00Z")
+            && (log_human.stdout.contains(" AM ") || log_human.stdout.contains(" PM ")),
+        "{}",
+        log_human.stdout
+    );
+
+    let log_json = run(&["accounts", "log", "cx-one", "--json"], &fx.cwd, &env);
+    assert_eq!(log_json.code, 0);
+    let parsed_log: Value = serde_json::from_str(&log_json.stdout).unwrap();
+    assert_eq!(
+        parsed_log["entries"][0]["created_at"],
+        "2099-01-11T00:00:00Z"
+    );
+
+    let help = run(&["accounts", "--help"], &fx.cwd, &env);
+    assert_eq!(help.code, 0);
+    for section in [
+        "See Your Seats:",
+        "Add & Launch:",
+        "Control Seats:",
+        "Share With Your Team:",
+        "pdd accounts --fresh",
+        "pdd accounts <LABEL> [--fresh]",
+        "pdd accounts leave LABEL",
+    ] {
+        assert!(
+            help.stdout.contains(section),
+            "missing {section}:
+{}",
+            help.stdout
+        );
+    }
+    for line in help.stdout.lines() {
+        assert!(
+            line.chars().count() <= 79,
+            "help line exceeds 79 columns ({}): {line}",
+            line.chars().count()
+        );
+    }
 }
 
 #[path = "parity/accounts/accounts_policy_why.rs"]

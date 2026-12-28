@@ -1,0 +1,672 @@
+{
+  "entry_path": "prompts/cli/accounts-overview.prompt.md",
+  "initial_world": {},
+  "steps": [
+    {
+      "id": "overview-large-pool",
+      "op": "render_accounts_overview",
+      "input": {
+        "now_ms": 1797249600000,
+        "stale": false,
+        "tz_offset_minutes": -480,
+        "tz_label": "PST",
+        "accounts": [
+          {
+            "account_id": "a7",
+            "label": "cx-reauth",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "quota_checked_at": "2026-12-14T11:55:00Z"
+          },
+          {
+            "account_id": "a6",
+            "label": "cx-cool",
+            "provider": "codex",
+            "state": "cooling",
+            "is_owner": true,
+            "cooling_until": "2026-12-14T15:00:00Z",
+            "quota_checked_at": "2026-12-14T11:55:00Z"
+          },
+          {
+            "account_id": "a5",
+            "label": "cx-soon",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "five_hour_used_percent": 50,
+            "weekly_used_percent": 60,
+            "weekly_reset_at": "2026-12-15T12:00:00Z",
+            "quota_checked_at": "2026-12-14T11:55:00Z"
+          },
+          {
+            "account_id": "a4",
+            "label": "cx9",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "five_hour_used_percent": 5,
+            "weekly_used_percent": 10,
+            "weekly_reset_at": "2026-12-22T12:00:00Z",
+            "quota_checked_at": "2026-12-14T11:55:00Z"
+          },
+          {
+            "account_id": "a3",
+            "label": "cx7",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "five_hour_used_percent": 15,
+            "weekly_used_percent": 25,
+            "weekly_reset_at": "2026-12-21T12:00:00Z",
+            "quota_checked_at": "2026-12-14T11:55:00Z"
+          },
+          {
+            "account_id": "a2",
+            "label": "cx4",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "five_hour_used_percent": 10,
+            "weekly_used_percent": 20,
+            "weekly_reset_at": "2026-12-20T12:00:00Z",
+            "quota_checked_at": "2026-12-14T11:56:00Z",
+            "reset_credits_available": 1
+          },
+          {
+            "account_id": "a1",
+            "label": "cx1",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "five_hour_used_percent": 20,
+            "weekly_used_percent": 30,
+            "weekly_reset_at": "2026-12-19T12:00:00Z",
+            "quota_checked_at": "2026-12-14T11:57:00Z",
+            "reset_credits_available": 2,
+            "next_reset_credit_expires_at": "2026-12-16T12:00:00Z"
+          },
+          {
+            "account_id": "c1",
+            "label": "cl-one",
+            "provider": "claude",
+            "state": "ready",
+            "is_owner": true,
+            "five_hour_used_percent": 10,
+            "weekly_used_percent": 20,
+            "weekly_reset_at": "2026-12-18T12:00:00Z",
+            "quota_checked_at": "2026-12-14T11:57:00Z"
+          }
+        ],
+        "pending_invites": [
+          {
+            "invite_id": "inv_team_1",
+            "label": "team-cx",
+            "provider": "codex",
+            "owner_login": "alex"
+          }
+        ],
+        "active_by_provider": {},
+        "live_usage": {
+          "codex": {
+            "a1": {
+              "count": 1,
+              "any_pinned": false
+            },
+            "a2": {
+              "count": 1,
+              "any_pinned": false
+            },
+            "a3": {
+              "count": 1,
+              "any_pinned": false
+            },
+            "a4": {
+              "count": 1,
+              "any_pinned": false
+            }
+          }
+        }
+      },
+      "checks": {
+        "overview-summary-attention-and-sort": [
+          [
+            "result",
+            "/text",
+            "contains",
+            "Cached (3m ago) \u2014 run pdd accounts --fresh for live check"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "Pool Summary"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "4 active (cx1, cx4, cx7 +1)"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "3 saved resets"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "\u26a0 Attention"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "cx-reauth"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "inv_team_1"
+          ],
+          [
+            "result",
+            "/visible_labels/0",
+            "=",
+            "cx1"
+          ],
+          [
+            "result",
+            "/visible_labels/4",
+            "=",
+            "cx-soon"
+          ],
+          [
+            "result",
+            "/visible_labels/5",
+            "=",
+            "cx-cool"
+          ],
+          [
+            "result",
+            "/visible_labels/6",
+            "=",
+            "cx-reauth"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "pdd accounts add --provider codex --label cx-reauth --replace"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "2d left"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "filter-provider-claude",
+      "op": "render_accounts_overview",
+      "input": {
+        "now_ms": 1797249600000,
+        "provider_filter": "claude",
+        "accounts": [
+          {
+            "account_id": "a1",
+            "label": "cx1",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true
+          },
+          {
+            "account_id": "c1",
+            "label": "cl-one",
+            "provider": "claude",
+            "state": "ready",
+            "is_owner": true
+          }
+        ],
+        "pending_invites": [
+          {
+            "invite_id": "inv-cx-hidden",
+            "label": "team-cx",
+            "provider": "codex",
+            "owner_login": "alex"
+          },
+          {
+            "invite_id": "inv-cl-shown",
+            "label": "team-cl",
+            "provider": "claude",
+            "owner_login": "sam"
+          }
+        ],
+        "active_by_provider": {},
+        "live_usage": {}
+      },
+      "checks": {
+        "overview-filters": [
+          [
+            "result",
+            "/visible_labels",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/visible_labels/0",
+            "=",
+            "cl-one"
+          ],
+          [
+            "result",
+            "/text",
+            "not_contains",
+            "cx1"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "inv-cl-shown"
+          ],
+          [
+            "result",
+            "/text",
+            "not_contains",
+            "inv-cx-hidden"
+          ],
+          [
+            "result",
+            "/json_pending_invites",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/json_pending_invites/0/invite_id",
+            "=",
+            "inv-cl-shown"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "filter-active-only",
+      "op": "render_accounts_overview",
+      "input": {
+        "now_ms": 1797249600000,
+        "active_only": true,
+        "accounts": [
+          {
+            "account_id": "a1",
+            "label": "cx1",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true
+          },
+          {
+            "account_id": "a2",
+            "label": "cx2",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true
+          }
+        ],
+        "pending_invites": [
+          {
+            "invite_id": "inv-active-hidden",
+            "label": "team-cx",
+            "provider": "codex",
+            "owner_login": "alex"
+          }
+        ],
+        "active_by_provider": {},
+        "live_usage": {
+          "codex": {
+            "a1": {
+              "count": 2,
+              "any_pinned": false
+            }
+          }
+        }
+      },
+      "checks": {
+        "overview-filters": [
+          [
+            "result",
+            "/visible_labels",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/visible_labels/0",
+            "=",
+            "cx1"
+          ],
+          [
+            "result",
+            "/text",
+            "not_contains",
+            "cx2"
+          ],
+          [
+            "result",
+            "/text",
+            "not_contains",
+            "inv-active-hidden"
+          ],
+          [
+            "result",
+            "/json_pending_invites",
+            "count",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "lookup-fresh-overview",
+      "op": "resolve_accounts_lookup",
+      "input": {
+        "fresh": true,
+        "provider": "codex"
+      },
+      "checks": {
+        "fresh-and-lookup-routing": [
+          [
+            "result",
+            "/mode",
+            "=",
+            "verify"
+          ],
+          [
+            "result",
+            "/live_verify",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/provider",
+            "=",
+            "codex"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "lookup-legacy-verify-overview",
+      "op": "resolve_accounts_lookup",
+      "input": {
+        "verify": true
+      },
+      "checks": {
+        "fresh-and-lookup-routing": [
+          [
+            "result",
+            "/mode",
+            "=",
+            "verify"
+          ],
+          [
+            "result",
+            "/live_verify",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "lookup-bare-label-fresh",
+      "op": "resolve_accounts_lookup",
+      "input": {
+        "label": "cx4",
+        "fresh": true
+      },
+      "checks": {
+        "fresh-and-lookup-routing": [
+          [
+            "result",
+            "/mode",
+            "=",
+            "show"
+          ],
+          [
+            "result",
+            "/live_verify",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/label",
+            "=",
+            "cx4"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "lookup-label-with-active-refused",
+      "op": "resolve_accounts_lookup",
+      "input": {
+        "label": "cx4",
+        "active": true
+      },
+      "checks": {
+        "fresh-and-lookup-routing": [
+          [
+            "error",
+            "/code",
+            "=",
+            "invalid_args"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "lookup-blank-label-refused",
+      "op": "resolve_accounts_lookup",
+      "input": {
+        "label": "   ",
+        "fresh": true
+      },
+      "checks": {
+        "fresh-and-lookup-routing": [
+          [
+            "error",
+            "/code",
+            "=",
+            "invalid_args"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "local-time-pst",
+      "op": "format_local_human_time",
+      "input": {
+        "iso": "2027-01-11T00:00:00Z",
+        "now_ms": 1798070400000,
+        "tz_offset_minutes": -480,
+        "tz_label": "PST"
+      },
+      "checks": {
+        "local-time-human-utc-json": [
+          [
+            "result",
+            "/text",
+            "=",
+            "Sun, Jan 10 at 4:00 PM PST (18d left)"
+          ],
+          [
+            "result",
+            "/utc_iso",
+            "=",
+            "2027-01-11T00:00:00.000Z"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "four-section-help-check",
+      "op": "format_accounts_help",
+      "input": {},
+      "checks": {
+        "four-section-help": [
+          [
+            "result",
+            "/text",
+            "contains",
+            "See Your Seats"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "Add & Launch"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "Control Seats"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "Share With Your Team"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "pdd accounts --fresh"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "pdd accounts leave LABEL"
+          ],
+          [
+            "result",
+            "/sections",
+            "count",
+            4
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "pdd accounts <LABEL>"
+          ],
+          [
+            "result",
+            "/max_line_width",
+            "<=",
+            79
+          ]
+        ]
+      }
+    },
+    {
+      "id": "local-time-cross-dst-year",
+      "op": "format_local_human_time",
+      "input": {
+        "iso": "2027-07-15T20:00:00Z",
+        "now_ms": 1798788600000,
+        "tz_offset_minutes": -420,
+        "now_tz_offset_minutes": -480,
+        "tz_label": "PDT"
+      },
+      "checks": {
+        "local-time-human-utc-json": [
+          [
+            "result",
+            "/text",
+            "contains",
+            "Jul 15, 2027 at 1:00 PM PDT"
+          ],
+          [
+            "result",
+            "/utc_iso",
+            "=",
+            "2027-07-15T20:00:00.000Z"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "overview-cross-dst-expiries",
+      "op": "render_accounts_overview",
+      "input": {
+        "now_ms": 1793404800000,
+        "stale": false,
+        "tz_offset_minutes": -420,
+        "tz_label": "PDT",
+        "tz_offsets_by_iso": {
+          "2026-10-31T20:00:00Z": {
+            "tz_offset_minutes": -420,
+            "tz_label": "PDT"
+          },
+          "2026-11-02T20:00:00Z": {
+            "tz_offset_minutes": -480,
+            "tz_label": "PST"
+          }
+        },
+        "accounts": [
+          {
+            "account_id": "dst1",
+            "label": "cx-pdt",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "quota_checked_at": "2026-10-30T23:57:00Z",
+            "reset_credits_available": 1,
+            "next_reset_credit_expires_at": "2026-10-31T20:00:00Z"
+          },
+          {
+            "account_id": "dst2",
+            "label": "cx-pst",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "quota_checked_at": "2026-10-30T23:57:00Z",
+            "reset_credits_available": 1,
+            "next_reset_credit_expires_at": "2026-11-02T20:00:00Z"
+          }
+        ],
+        "pending_invites": [],
+        "active_by_provider": {},
+        "live_usage": {}
+      },
+      "checks": {
+        "local-time-human-utc-json": [
+          [
+            "result",
+            "/text",
+            "contains",
+            "1:00 PM PDT"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "12:00 PM PST"
+          ]
+        ]
+      }
+    }
+  ]
+}

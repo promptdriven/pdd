@@ -23,15 +23,16 @@ use enroll::{
 };
 use format::{
     account_display_state, account_display_state_with_saved_marks, account_email_metadata,
-    account_provider_email, format_account_quota_summary, format_reauth_show_lines,
-    insert_reauth_json_fields, quote_shell_arg_portable, sanitize_label, sanitize_status_text,
-    with_left_percent_active_map, with_left_percent_fields, SeatCheckAges,
+    account_provider_email, format_account_quota_summary, format_local_timestamp_with_relative,
+    format_reauth_show_lines, format_status_quota, insert_reauth_json_fields,
+    quote_shell_arg_portable, sanitize_label, sanitize_status_text, with_left_percent_active_map,
+    with_left_percent_fields, SeatCheckAges,
 };
-use listing::render_accounts_table_with_usage;
 use listing::sessions::{
     collect_live_local_sessions, run_whoami_command, selection_state_for_seat,
     summarize_live_seats, LiveLocalSession,
 };
+use listing::{render_accounts_overview, OverviewRenderOptions};
 use policy::{run_policy_command, PolicyCommandInput};
 use reset::{run_reset_command, ResetCommandInput};
 use share::{
@@ -650,7 +651,14 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
                 None,
             );
         }
-        let wake_str = wake_at.map(|w| format!(" until {w}")).unwrap_or_default();
+        let wake_str = wake_at
+            .map(|w| {
+                format!(
+                    " until {}",
+                    format_local_timestamp_with_relative(Some(w), now_epoch_ms())
+                )
+            })
+            .unwrap_or_default();
         return Ok(AccountsCliResult::new(
             1,
             format!("All {provider} accounts are cooling{wake_str}."),
@@ -1072,24 +1080,137 @@ fn fetch_accounts_list_or_saved(
     Ok((listed, true))
 }
 
+/// Replaces verification-owned fields on a seat detail object from the live
+/// verification snapshot, removing stale cached values when absent in `src` so
+/// recovered or newly-revoked seats never mix cached and verified metadata (#4382).
+fn is_verification_owned_key(key: &str) -> bool {
+    key.starts_with("verify_")
+        || key.starts_with("quota_")
+        || key.starts_with("signin_")
+        || key.starts_with("five_hour_")
+        || key.starts_with("weekly_")
+        || matches!(
+            key,
+            "state"
+                | "stale"
+                | "reauth_reason"
+                | "reauth_at"
+                | "last_refresh_error"
+                | "last_refresh_at"
+                | "refreshed_at"
+                | "access_token_expires_at"
+                | "cooling_until"
+                | "agy_quota_groups"
+        )
+}
+
+fn merge_verified_seat_onto_details(
+    dest: &mut serde_json::Map<String, Value>,
+    src: &serde_json::Map<String, Value>,
+) {
+    // Remove every verification-owned key from `dest` not supplied by the fresh snapshot
+    // (including full `verify_*`, `quota_*`, `signin_*`, `five_hour_*`, `weekly_*` families).
+    dest.retain(|key, _| !is_verification_owned_key(key) || src.contains_key(key));
+    for (key, val) in src {
+        if is_verification_owned_key(key) {
+            dest.insert(key.clone(), val.clone());
+        }
+    }
+    if src.get("verify_status").and_then(Value::as_str) == Some("refused") {
+        dest.insert(
+            "state".to_string(),
+            Value::String("reauth_required".to_string()),
+        );
+    }
+}
+
+fn format_single_seat_401_error(err: &CloudAccountsError, live_verify: bool) -> AccountsCliResult {
+    if live_verify {
+        return listing::verify::format_verify_error(err);
+    }
+    const INSPECT_FAILED: &str = "Could not inspect Cloud account.";
+    if let Some(hint) = err.local_hint().map(str::trim).filter(|h| !h.is_empty()) {
+        let safe_hint = redact_secrets(hint, &[]);
+        return AccountsCliResult::new(1, format!("{INSPECT_FAILED}\n{safe_hint}"));
+    }
+    AccountsCliResult::new(1, INSPECT_FAILED)
+}
+
 fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudAccountsError> {
-    let resolved = resolve_account(
+    let bare_lookup = input.command_id == "accounts";
+    let resolved = match resolve_account(
         input.operands.first().map(String::as_str),
         input.cwd,
         input.env,
         opt_str(input.options, "--provider"),
-    )?;
+    ) {
+        Ok(r) => r,
+        Err(err) if err.status() == 401 => {
+            let live_verify =
+                opt_flag(input.options, "--fresh") || opt_flag(input.options, "--verify");
+            return Ok(format_single_seat_401_error(&err, live_verify));
+        }
+        Err(err) if bare_lookup && err.code() == "account_not_found" => {
+            return Err(CloudAccountsError::new(
+                format!(
+                    "{} Run pdd accounts --help to see subcommands.",
+                    err.message()
+                ),
+                err.code(),
+            ));
+        }
+        Err(err) => return Err(err),
+    };
     let account_id = resolved.account()["account_id"]
         .as_str()
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty() && id.trim() == *id)
         .ok_or_else(|| CloudAccountsError::new("Cloud account has no ID.", "invalid_account"))?;
-    let mut details = get_cloud_account(account_id, input.cwd, input.env)?;
+    let live_verify = opt_flag(input.options, "--fresh") || opt_flag(input.options, "--verify");
+    let resolved_provider = resolved
+        .account()
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.trim() == *s)
+        .ok_or_else(|| {
+            CloudAccountsError::new("Cloud account has no provider.", "invalid_account")
+        })?;
+    let verified = if live_verify {
+        match listing::verify::verify_single_account(resolved_provider, account_id, input) {
+            Ok(v) => Some(v),
+            Err(err_res) => return Ok(err_res),
+        }
+    } else {
+        None
+    };
+    let mut details = match get_cloud_account(account_id, input.cwd, input.env) {
+        Ok(d) => d,
+        Err(err) if err.status() == 401 => {
+            return Ok(format_single_seat_401_error(&err, live_verify));
+        }
+        Err(err) => return Err(err),
+    };
     let account = details
         .get_mut("account")
-        .filter(|account| account["account_id"].as_str() == Some(account_id))
+        .filter(|account| {
+            account["account_id"].as_str() == Some(account_id)
+                && account["provider"].as_str() == Some(resolved_provider)
+        })
         .ok_or_else(|| {
             CloudAccountsError::new("Invalid Cloud account details.", "invalid_account")
         })?;
+    if let Some(ref v) = verified {
+        let verified_matches_detail = v.account_json["account_id"].as_str() == Some(account_id)
+            && v.account_json["provider"].as_str() == Some(resolved_provider);
+        if !verified_matches_detail {
+            return Err(CloudAccountsError::new(
+                "Invalid Cloud account details.",
+                "invalid_account",
+            ));
+        }
+        if let (Some(dest), Some(src)) = (account.as_object_mut(), v.account_json.as_object()) {
+            merge_verified_seat_onto_details(dest, src);
+        }
+    }
     if let Some(email) = account_email_metadata(account) {
         account["provider_email"] = email;
     }
@@ -1137,6 +1258,28 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
         "Label:         {label}\nProvider:      {provider}\nOwner:         {owner}\nStatus:        {status}{}\nSign-in email: {display_email}",
         format_reauth_show_lines(account, &disp_state, owned)
     );
+    if let Some(ref v) = verified {
+        let mut live_line = v.outcome.to_string();
+        if v.stale {
+            live_line.push_str(" (cached quota)");
+        }
+        if let Some(diag) = v.diagnostic {
+            live_line.push_str(" — ");
+            live_line.push_str(diag);
+        }
+        message.push_str(&format!("\nLive check:    {live_line}"));
+    }
+    let quota_line = format_status_quota(
+        account
+            .get("five_hour_used_percent")
+            .and_then(Value::as_f64),
+        account.get("five_hour_reset_at").and_then(Value::as_str),
+        account.get("weekly_used_percent").and_then(Value::as_f64),
+        account.get("weekly_reset_at").and_then(Value::as_str),
+    );
+    if quota_line != "-" && disp_state != "reauth_required" {
+        message.push_str(&format!("\nQuota:         {quota_line}"));
+    }
     if account["provider"].as_str() == Some("codex") {
         let interpreter_state = if interpreter_enabled { "on" } else { "off" };
         message.push_str(&format!("\nInterpreter:   {interpreter_state}"));
@@ -1291,27 +1434,139 @@ fn dispatch_accounts_inner(
                     with_left_percent_fields(&Value::Object(obj))
                 })
                 .collect();
-            if stale && json_output {
-                eprintln!("{STALE_LIST_NOTE}");
+            let provider_filter =
+                opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            let active_only = opt_flag(input.options, "--active");
+            if let Some(p) = provider_filter {
+                if !matches!(p, "codex" | "claude" | "agy") {
+                    return Ok(AccountsCliResult::new(
+                        2,
+                        redact_secrets(
+                            &format!(
+                                "Unsupported provider \"{p}\". Choose one of: codex, claude, agy."
+                            ),
+                            &[],
+                        ),
+                    ));
+                }
             }
             let mut msg = if json_output {
+                if stale {
+                    eprintln!("{STALE_LIST_NOTE}");
+                }
+                let filtered_accounts: Vec<Value> = normalized_accounts
+                    .iter()
+                    .filter(|acc| {
+                        if let Some(pf) = provider_filter {
+                            if acc.get("provider").and_then(Value::as_str) != Some(pf) {
+                                return false;
+                            }
+                        }
+                        if active_only {
+                            let prov = acc.get("provider").and_then(Value::as_str).unwrap_or("");
+                            let acc_id = acc
+                                .get("account_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            let live_count = acc_id
+                                .and_then(|id| live_usage.get(prov)?.get(id))
+                                .map_or(0, |u| u.count);
+                            if live_count == 0 {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .cloned()
+                    .collect();
+                // `--json` intentionally preserves raw Cloud `pending_invites` when unfiltered
+                // (backward-compatible script contract), scoping by `--provider` and suppressing
+                // invites under `--active`. Human `⚠ Attention` deduplicates against enrolled IDs.
+                let filtered_invites: Vec<Value> = if active_only {
+                    Vec::new()
+                } else if let Some(pf) = provider_filter {
+                    pending_invites
+                        .iter()
+                        .filter(|inv| inv.get("provider").and_then(Value::as_str) == Some(pf))
+                        .cloned()
+                        .collect()
+                } else {
+                    pending_invites.clone()
+                };
+                let filtered_seat_keys: std::collections::BTreeSet<(&str, &str)> =
+                    filtered_accounts
+                        .iter()
+                        .filter_map(|a| {
+                            let prov = a.get("provider").and_then(Value::as_str)?;
+                            let id = a.get("account_id").and_then(Value::as_str)?;
+                            Some((prov, id))
+                        })
+                        .collect();
+                let filtered_active_map: serde_json::Map<String, Value> = updated
+                    .active()
+                    .iter()
+                    .filter(|(prov, entry)| {
+                        if let Some(pf) = provider_filter {
+                            if prov.as_str() != pf {
+                                return false;
+                            }
+                        }
+                        if active_only {
+                            let aid = entry
+                                .get("account_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !filtered_seat_keys.contains(&(prov.as_str(), aid)) {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let filtered_live_sessions: Vec<Value> = live_sessions
+                    .iter()
+                    .filter(|sess| {
+                        if provider_filter.is_some_and(|pf| sess.provider != pf) {
+                            return false;
+                        }
+                        if active_only
+                            && sess.account_id.as_deref().is_none_or(|id| {
+                                !filtered_seat_keys.contains(&(sess.provider.as_str(), id))
+                            })
+                        {
+                            return false;
+                        }
+                        true
+                    })
+                    .map(LiveLocalSession::to_json)
+                    .collect();
                 let payload = json!({
-                    "accounts": normalized_accounts,
-                    "pending_invites": pending_invites,
-                    "active": with_left_percent_active_map(updated.active(), &normalized_accounts),
-                    "live_sessions": live_sessions.iter().map(LiveLocalSession::to_json).collect::<Vec<_>>(),
+                    "accounts": filtered_accounts,
+                    "pending_invites": filtered_invites,
+                    "active": with_left_percent_active_map(&filtered_active_map, &filtered_accounts),
+                    "live_sessions": filtered_live_sessions,
                     "list_source": if stale { "saved" } else { "live" },
                 });
                 serde_json::to_string_pretty(&redact_json_value(&payload, &[]))
                     .unwrap_or_else(|_| "{}".to_string())
             } else {
-                render_accounts_table_with_usage(
+                let tz_ctx = format::resolve_local_tz_context(&normalized_accounts, now_ms);
+                render_accounts_overview(
                     &normalized_accounts,
                     &pending_invites,
                     updated.active(),
                     &live_usage,
                     now_ms,
                     input.stdout_is_tty && input.env.get("NO_COLOR").is_none_or(String::is_empty),
+                    &OverviewRenderOptions {
+                        stale,
+                        provider_filter,
+                        active_only,
+                        tz_name: tz_ctx.tz_name.as_deref(),
+                        tz_overrides_ms: Some(&tz_ctx.offsets_by_ms),
+                        now_offset_override: Some(tz_ctx.now_offset_secs),
+                    },
                 )
             };
             if stale && !json_output {
@@ -1319,7 +1574,7 @@ fn dispatch_accounts_inner(
             }
             Ok(AccountsCliResult::new(0, msg))
         }
-        "show" => show_account(input),
+        "show" | "info" => show_account(input),
         "status" => {
             let (code, msg) = run_status_command(
                 opt_flag(input.options, "--json"),
@@ -1944,15 +2199,21 @@ fn dispatch_accounts_inner(
                     format!("No audit events recorded for \"{lbl}\"."),
                 ));
             }
+            let log_now_ms = now_epoch_ms();
             let lines: Vec<String> = entries
                 .iter()
                 .map(|r| {
-                    let ts = r
+                    let raw_ts = r
                         .get("created_at")
                         .or_else(|| r.get("at"))
                         .or_else(|| r.get("timestamp"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("-");
+                        .and_then(Value::as_str);
+                    let formatted_ts = format_local_timestamp_with_relative(raw_ts, log_now_ms);
+                    let ts = if formatted_ts.is_empty() {
+                        "-".to_string()
+                    } else {
+                        formatted_ts
+                    };
                     let ev = r
                         .get("event")
                         .or_else(|| r.get("action"))
@@ -1989,7 +2250,76 @@ fn dispatch_accounts_inner(
 }
 
 pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
-    let sub = if input.command_id == "accounts" {
+    if matches!(
+        input.command_id,
+        "accounts" | "accounts.info" | "accounts.show"
+    ) && input.operands.first().is_some_and(|s| s.trim().is_empty())
+    {
+        return AccountsCliResult::new(
+            2,
+            "Account label cannot be blank. Run pdd accounts --help.",
+        );
+    }
+    const RESERVED_ACCOUNTS_SUBCOMMANDS: &[&str] = &[
+        "list",
+        "show",
+        "info",
+        "status",
+        "whoami",
+        "current",
+        "why",
+        "add",
+        "import",
+        "use",
+        "next",
+        "policy",
+        "reset",
+        "pause",
+        "unpause",
+        "interpreter",
+        "share",
+        "accept",
+        "unshare",
+        "leave",
+        "remove",
+        "log",
+    ];
+    let bare_label = input.command_id == "accounts" && !input.operands.is_empty();
+    if bare_label {
+        let first_op = input.operands[0].trim();
+        match first_op {
+            "codex" => {
+                return AccountsCliResult::new(
+                    2,
+                    "pdd accounts codex was removed. Use pdd codex, pdd accounts add --provider codex, or pdd accounts.",
+                );
+            }
+            "sync" => {
+                return AccountsCliResult::new(
+                    2,
+                    "pdd accounts sync was removed. PDD Cloud accounts are always live; use pdd accounts --fresh.",
+                );
+            }
+            "auto" => {
+                return AccountsCliResult::new(
+                    2,
+                    "pdd accounts auto was removed. Run pdd codex, pdd claude, or pdd agy directly.",
+                );
+            }
+            other if RESERVED_ACCOUNTS_SUBCOMMANDS.contains(&other) => {
+                return AccountsCliResult::new(
+                    2,
+                    format!(
+                        "\"{other}\" is a subcommand, not a bare seat label. Put options after `pdd accounts {other}`, or run `pdd accounts info {other}` to inspect a seat with that label."
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    let sub = if bare_label {
+        "show"
+    } else if input.command_id == "accounts" {
         "list"
     } else {
         input
@@ -1997,7 +2327,29 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
             .strip_prefix("accounts.")
             .unwrap_or(input.command_id)
     };
-    if sub == "list" && opt_flag(input.options, "--verify") {
+    if matches!(sub, "show" | "info") && opt_flag(input.options, "--active") {
+        return AccountsCliResult::new(
+            2,
+            "Cannot combine a seat LABEL with --active. Run pdd accounts --active to list active seats, or pass a seat label alone to inspect one seat.",
+        );
+    }
+    if matches!(sub, "list" | "show" | "info") {
+        if let Some(p) = opt_str(input.options, "--provider") {
+            if !matches!(p, "codex" | "claude" | "agy") {
+                return AccountsCliResult::new(
+                    2,
+                    redact_secrets(
+                        &format!(
+                            "Unsupported provider \"{p}\". Choose one of: codex, claude, agy."
+                        ),
+                        &[],
+                    ),
+                );
+            }
+        }
+    }
+    if sub == "list" && (opt_flag(input.options, "--fresh") || opt_flag(input.options, "--verify"))
+    {
         return listing::verify::run_verify(input);
     }
     let is_json = opt_flag(input.options, "--json");
@@ -2067,5 +2419,150 @@ mod saved_list_fallback_tests {
         let chosen2 = select_saved_list_fallback_error(primary2, net_fallback);
         assert_eq!(chosen2.code(), "http_error");
         assert_eq!(chosen2.status(), 503);
+    }
+
+    #[test]
+    fn merge_verified_seat_clears_stale_reauth_and_quota_fields_on_recovery_and_new_reauth() {
+        // 1. Recovery from reauth_required -> ready clears stale reauth & quota fields
+        //    while keeping detail-only fields (shared_with, reset_credits_mode, free_until).
+        let mut detail = json!({
+            "account_id": "acc_1",
+            "label": "cx-one",
+            "provider": "codex",
+            "state": "reauth_required",
+            "reauth_reason": "refresh_token_reused",
+            "reauth_at": "2026-12-01T00:00:00Z",
+            "last_refresh_error": "invalid_grant",
+            "cooling_until": "2026-12-02T00:00:00Z",
+            "verify_error_code": "codex_invalid_grant",
+            "quota_as_of": "2026-12-01T00:00:00Z",
+            "quota_error_code": "old_quota_err",
+            "signin_error_code": "old_signin_err",
+            "last_refresh_at": "2026-12-01T00:00:00Z",
+            "refreshed_at": "2026-12-01T00:00:00Z",
+            "access_token_expires_at": "2026-12-01T01:00:00Z",
+            "five_hour_used_percent": 99,
+            "weekly_used_percent": 100,
+            "shared_with": ["teammate"],
+            "reset_credits_mode": "auto",
+            "free_until": "2027-01-11T00:00:00Z"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let verified_ready = json!({
+            "account_id": "acc_1",
+            "state": "ready",
+            "verify_status": "verified",
+            "verify_error_code": null,
+            "verify_error_message": null,
+            "stale": false,
+            "quota_checked_at": "2026-12-28T10:00:00Z",
+            "signin_verified_at": "2026-12-28T10:00:00Z",
+            "reauth_reason": null,
+            "reauth_at": null,
+            "verify_latency_ms": 42
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        merge_verified_seat_onto_details(&mut detail, &verified_ready);
+        assert_eq!(detail.get("state"), Some(&json!("ready")));
+        assert_eq!(detail.get("reauth_reason"), Some(&Value::Null));
+        assert_eq!(detail.get("reauth_at"), Some(&Value::Null));
+
+        let mut detail_omit = json!({
+            "account_id": "acc_1",
+            "state": "reauth_required",
+            "reauth_reason": "refresh_token_reused",
+            "reauth_at": "2026-12-01T00:00:00Z",
+            "shared_with": ["teammate"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let verified_omit = json!({
+            "account_id": "acc_1",
+            "state": "ready",
+            "verify_status": "verified",
+            "verify_error_code": null,
+            "stale": false,
+            "quota_checked_at": "2026-12-28T10:00:00.000Z",
+            "signin_verified_at": "2026-12-28T10:00:00.000Z"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        merge_verified_seat_onto_details(&mut detail_omit, &verified_omit);
+        assert_eq!(detail_omit.get("state"), Some(&json!("ready")));
+        assert_eq!(detail_omit.get("reauth_reason"), None);
+        assert_eq!(detail_omit.get("reauth_at"), None);
+        assert_eq!(detail_omit.get("shared_with"), Some(&json!(["teammate"])));
+        assert!(!detail.contains_key("last_refresh_error"));
+        assert!(!detail.contains_key("cooling_until"));
+        assert!(!detail.contains_key("quota_as_of"));
+        assert!(!detail.contains_key("quota_error_code"));
+        assert!(!detail.contains_key("signin_error_code"));
+        assert_eq!(detail["verify_latency_ms"], 42);
+        assert!(!detail.contains_key("last_refresh_at"));
+        assert!(!detail.contains_key("refreshed_at"));
+        assert!(!detail.contains_key("access_token_expires_at"));
+        assert!(!detail.contains_key("five_hour_used_percent"));
+        assert!(!detail.contains_key("weekly_used_percent"));
+        assert_eq!(detail["shared_with"], json!(["teammate"]));
+        assert_eq!(detail["reset_credits_mode"], "auto");
+        assert_eq!(detail["free_until"], "2027-01-11T00:00:00Z");
+
+        // 2. New reauth event without a supplied reauth_reason must remove stale old reason
+        //    instead of pairing old reason with new reauth_at (#4382).
+        let mut stale_reauth = json!({
+            "account_id": "acc_1",
+            "state": "reauth_required",
+            "reauth_reason": "old_reason",
+            "reauth_at": "2026-12-01T00:00:00Z"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let new_reauth_no_reason = json!({
+            "account_id": "acc_1",
+            "state": "ready",
+            "verify_status": "refused",
+            "verify_error_code": "credential_refused",
+            "reauth_at": "2026-12-28T10:05:00Z"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        merge_verified_seat_onto_details(&mut stale_reauth, &new_reauth_no_reason);
+        assert_eq!(stale_reauth["state"], "reauth_required");
+        assert_eq!(stale_reauth["reauth_at"], "2026-12-28T10:05:00Z");
+        assert!(!stale_reauth.contains_key("reauth_reason"));
+
+        // 3. Direct library dispatch rejects unsupported `--provider` before any network call
+        //    on both cached overview and `--fresh` verification.
+        let mut bad_opts = BTreeMap::new();
+        bad_opts.insert("--fresh".to_string(), AccountsOptionValue::Flag(true));
+        bad_opts.insert(
+            "--provider".to_string(),
+            AccountsOptionValue::Text("bogus".to_string()),
+        );
+        let env = BTreeMap::new();
+        let res = run_accounts_cli(&AccountsCliInput {
+            command_id: "accounts",
+            operands: &[],
+            options: &bad_opts,
+            cwd: Path::new("."),
+            env: &env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stdin_text: None,
+        });
+        assert_eq!(res.exit_code, 2, "{}", res.message);
+        assert!(
+            res.message.contains("Unsupported provider"),
+            "{}",
+            res.message
+        );
     }
 }

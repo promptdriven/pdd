@@ -100,13 +100,13 @@
     {
       "id": "reject-unknown-subcommand",
       "op": "runPdd",
-      "input": { "argv": ["accounts", "bogus"] },
+      "input": { "argv": ["vector", "bogus"] },
       "checks": {
         "missing-operand-and-subcommand-errors": [
           ["result", "/exit_code", "=", 2],
           ["result", "/stdout", "=", ""],
           ["result", "/stderr", "contains", "bogus"],
-          ["result", "/stderr", "contains", "pdd accounts --help"]
+          ["result", "/stderr", "contains", "pdd vector --help"]
         ]
       }
     },

@@ -959,10 +959,7 @@ fn cli_ux_polish_parser_errors_inline_values_and_focused_help() {
             &["lint", "--diff", "--diff"],
             &["--diff", "more than once", "pdd lint --help"],
         ),
-        (
-            &["accounts", "bogus"],
-            &["bogus", "Valid subcommands:", "pdd accounts --help"],
-        ),
+        (&["accounts", "foo", "bar"], &["bar", "pdd accounts --help"]),
         (
             &["vector", "bogus"],
             &["bogus", "export", "pdd vector --help"],
