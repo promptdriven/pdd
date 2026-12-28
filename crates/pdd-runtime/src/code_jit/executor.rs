@@ -773,8 +773,13 @@ impl Executor {
     pub(super) fn has_build(&self) -> bool {
         !self.binding().build.is_empty()
     }
-    pub(super) fn is_js_door(&self) -> bool {
-        self.js_door_script_index().is_some()
+    pub(super) fn is_bundled_door(&self) -> bool {
+        self.bundled_door_script().is_some()
+            || is_rust_door_binary(
+                &self.binding().kind,
+                &self.binding().build,
+                &self.binding().start,
+            )
     }
     pub fn usage(&self) -> Use {
         self.usage
@@ -830,12 +835,12 @@ impl Executor {
     fn artifact_index(&self) -> Option<usize> {
         artifact_index_for(&self.binding().start)
     }
-    fn js_door_script_index(&self) -> Option<usize> {
-        js_door_script_index_for(&self.binding().kind, &self.binding().start)
+    fn bundled_door_script(&self) -> Option<(usize, BundledDoorKind)> {
+        bundled_door_script_index_for(&self.binding().kind, &self.binding().start)
     }
-    /// For `door` bindings invoking `door-v2-js.mjs <target>`, locate the target module arg
-    /// (relative or absolute) so `start()` enforces canonical workspace containment and
-    /// `command()` always passes the authoritative `--root <canonical_workspace_root>`.
+    /// For `door` bindings invoking `door-v2-js.mjs <target>` or `door-v2-py.py [target]`,
+    /// locate the target module/project arg so `start()` enforces canonical workspace
+    /// containment and `command()` passes the authoritative `--root <canonical_workspace_root>`.
     fn door_target_index(&self) -> Option<usize> {
         door_target_index_for(&self.binding().kind, &self.binding().start)
     }
@@ -857,9 +862,9 @@ impl Executor {
             path.to_owned()
         });
         let artifact_idx = self.artifact_index();
-        let js_door_script_idx = self.js_door_script_index();
+        let bundled_door_idx = self.bundled_door_script().map(|(i, _)| i);
         let door_target_idx = self.door_target_index();
-        let authoritative_root = if !build && js_door_script_idx.is_some() {
+        let authoritative_root = if !build && bundled_door_idx.is_some() {
             fs::canonicalize(self.workspace.root())
                 .ok()
                 .map(strip_windows_verbatim)
@@ -873,7 +878,7 @@ impl Executor {
             } else {
                 cmd.arg(arg);
             }
-            if !build && js_door_script_idx == Some(i) {
+            if !build && bundled_door_idx == Some(i) {
                 if let Some(root) = &authoritative_root {
                     cmd.arg("--root").arg(root);
                 }
@@ -967,24 +972,22 @@ impl Executor {
         if self.binding().kind != kind {
             return Err(error("wrong-boundary"));
         }
-        if let Some(script_idx) = self.js_door_script_index() {
-            if self.binding().start[script_idx + 1..]
-                .iter()
-                .any(|arg| arg == "--root" || arg.starts_with("--root="))
-            {
-                return Err(error("permission"));
-            }
-            let Some(target_idx) = self.door_target_index() else {
-                return Err(error("permission"));
-            };
-            let raw_target = &self.binding().start[target_idx];
-            if raw_target.contains('\0') || raw_target.split(['/', '\\']).any(|seg| seg == "..") {
-                return Err(error("permission"));
-            }
-            let root = fs::canonicalize(self.workspace.root())?;
-            let target = fs::canonicalize(self.workspace.root().join(raw_target))?;
-            if !target.starts_with(&root) || target == root {
-                return Err(error("permission"));
+        if let Some((script_idx, door_kind)) = self.bundled_door_script() {
+            let target_idx =
+                parse_bundled_door_launch_target(door_kind, script_idx, &self.binding().start)?;
+            if let Some(target_idx) = target_idx {
+                let raw_target = &self.binding().start[target_idx];
+                if raw_target.contains('\0') || raw_target.split(['/', '\\']).any(|seg| seg == "..")
+                {
+                    return Err(error("permission"));
+                }
+                let root = fs::canonicalize(self.workspace.root())?;
+                let target = fs::canonicalize(self.workspace.root().join(raw_target))?;
+                if !target.starts_with(&root)
+                    || (door_kind == BundledDoorKind::Js && target == root)
+                {
+                    return Err(error("permission"));
+                }
             }
         }
         Ok(self.command(&self.binding().start, false))
@@ -1193,38 +1196,72 @@ impl Executor {
     }
 }
 
+fn is_versioned_python_stem(name: &str) -> bool {
+    let rest = name
+        .strip_prefix("python3.")
+        .or_else(|| name.strip_prefix("python3"));
+    match rest {
+        Some(digits) => !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+fn artifact_index_for_script_interpreter(
+    args: &[String],
+    base: usize,
+    name: &str,
+) -> Option<usize> {
+    let mut options = args.iter().enumerate().skip(base + 1);
+    while let Some((i, arg)) = options.next() {
+        match arg.as_str() {
+            "-c" | "-e" | "--eval" | "-m" | "-" => return None,
+            "-r" | "--require" | "--import" | "--loader" | "-W" | "-X" => {
+                options.next()?;
+            }
+            "--" => return options.next().map(|(i, _)| i),
+            "run" if name == "deno" => continue,
+            _ if arg.starts_with('-') => continue,
+            _ => return Some(i),
+        }
+    }
+    None
+}
+
 fn artifact_index_for(args: &[String]) -> Option<usize> {
     let base = unwrap_command_wrappers(args).ok()?;
     let first = args.get(base)?;
     let program = Path::new(first);
-    let name = program.file_stem()?.to_str()?;
-    match name {
+    let name = program.file_stem()?.to_str()?.to_ascii_lowercase();
+    match name.as_str() {
         "java" => args[base..]
             .iter()
             .position(|arg| arg == "-jar")
             .and_then(|rel| args.get(base + rel + 1).map(|_| base + rel + 1)),
-        "node" | "python" | "python3" | "deno" | "ruby" | "bash" | "sh" => {
-            let mut options = args.iter().enumerate().skip(base + 1);
-            while let Some((i, arg)) = options.next() {
-                match arg.as_str() {
-                    "-c" | "-e" | "--eval" | "-m" | "-" => return None,
-                    "-r" | "--require" | "--import" | "--loader" | "-W" | "-X" => {
-                        options.next()?;
-                    }
-                    "--" => return options.next().map(|(i, _)| i),
-                    "run" if name == "deno" => continue,
-                    _ if arg.starts_with('-') => continue,
-                    _ => return Some(i),
-                }
-            }
-            None
+        "node" | "python" | "python3" | "py" | "deno" | "ruby" | "bash" | "sh" => {
+            artifact_index_for_script_interpreter(args, base, &name)
         }
+        s if is_versioned_python_stem(s) => artifact_index_for_script_interpreter(args, base, s),
         _ if program.components().count() > 1 => Some(base),
         _ => None,
     }
 }
 
-fn js_door_script_index_for(kind: &str, args: &[String]) -> Option<usize> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BundledDoorKind {
+    Js,
+    Python,
+}
+
+impl BundledDoorKind {
+    fn script_name(self) -> &'static str {
+        match self {
+            Self::Js => "door-v2-js.mjs",
+            Self::Python => "door-v2-py.py",
+        }
+    }
+}
+
+fn bundled_door_script_index_for(kind: &str, args: &[String]) -> Option<(usize, BundledDoorKind)> {
     if kind != "door" {
         return None;
     }
@@ -1232,17 +1269,100 @@ fn js_door_script_index_for(kind: &str, args: &[String]) -> Option<usize> {
     let script_name = Path::new(&args[script_idx])
         .file_name()
         .and_then(|s| s.to_str())?;
-    (script_name == "door-v2-js.mjs").then_some(script_idx)
+    match script_name {
+        "door-v2-js.mjs" => Some((script_idx, BundledDoorKind::Js)),
+        "door-v2-py.py" => Some((script_idx, BundledDoorKind::Python)),
+        _ => None,
+    }
+}
+
+fn is_pdd_executable_name(raw: &str) -> bool {
+    let Some(base) = Path::new(raw).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = base.to_ascii_lowercase();
+    if matches!(lower.as_str(), "pdd" | "pdd.exe" | "pdd.cmd" | "pdd.bat") {
+        return true;
+    }
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if cur_exe.file_name().and_then(|s| s.to_str()) == Some(base) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_rust_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
+    if kind != "door" {
+        return false;
+    }
+    if !build.is_empty() {
+        if let Ok(build_cmd_idx) = unwrap_command_wrappers(build) {
+            if build
+                .get(build_cmd_idx)
+                .is_some_and(|exe| is_pdd_executable_name(exe))
+                && build.get(build_cmd_idx + 1).map(String::as_str)
+                    == Some(super::door_rust::DOOR_BUILD_RUST_ARG)
+            {
+                return true;
+            }
+        }
+    }
+    let Ok(cmd_idx) = unwrap_command_wrappers(args) else {
+        return false;
+    };
+    let Some(program) = args.get(cmd_idx) else {
+        return false;
+    };
+    let norm = program.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    matches!(
+        trimmed,
+        "target/pdd-door/target/debug/pdd_door"
+            | "target/pdd-door/target/debug/pdd_door.exe"
+            | "target/pdd-door/target/release/pdd_door"
+            | "target/pdd-door/target/release/pdd_door.exe"
+    ) || trimmed.ends_with("/target/pdd-door/target/debug/pdd_door")
+        || trimmed.ends_with("/target/pdd-door/target/debug/pdd_door.exe")
+        || trimmed.ends_with("/target/pdd-door/target/release/pdd_door")
+        || trimmed.ends_with("/target/pdd-door/target/release/pdd_door.exe")
+}
+
+/// Strictly parses launch-side arguments after a bundled JS/Python door script (before the Host
+/// injects `--root <worktree>`). Rejects any user-supplied `--root`, unknown flags, or extra
+/// positional arguments, and enforces 1 target for JS and 0..=1 target for Python.
+fn parse_bundled_door_launch_target(
+    door_kind: BundledDoorKind,
+    script_idx: usize,
+    args: &[String],
+) -> io::Result<Option<usize>> {
+    let rest = &args[script_idx + 1..];
+    if rest
+        .iter()
+        .any(|arg| arg == "--root" || arg.starts_with("--root="))
+    {
+        return Err(error("permission"));
+    }
+    match rest.len() {
+        0 => match door_kind {
+            BundledDoorKind::Js => Err(error("permission")),
+            BundledDoorKind::Python => Ok(None),
+        },
+        1 => {
+            if rest[0].starts_with('-') || rest[0].is_empty() {
+                return Err(error("permission"));
+            }
+            Ok(Some(script_idx + 1))
+        }
+        _ => Err(error("permission")),
+    }
 }
 
 fn door_target_index_for(kind: &str, args: &[String]) -> Option<usize> {
-    let script_idx = js_door_script_index_for(kind, args)?;
-    let target_idx = script_idx + 1;
-    let target = args.get(target_idx)?;
-    if target.starts_with('-') {
-        return None;
-    }
-    Some(target_idx)
+    let (script_idx, door_kind) = bundled_door_script_index_for(kind, args)?;
+    parse_bundled_door_launch_target(door_kind, script_idx, args)
+        .ok()
+        .flatten()
 }
 
 fn artifact_digest_for_path(path: &Path) -> io::Result<String> {
@@ -1347,6 +1467,55 @@ fn env_uses_split_string(args: &[String]) -> bool {
     false
 }
 
+/// Reports whether a handoff `program` invokes the bundled Python door with a directory target
+/// or no target file (in which case complete `setup.file_hashes` pinning is required).
+pub fn is_bundled_python_door_without_file_target(
+    worktree: &Path,
+    kind: &str,
+    program: &[String],
+) -> bool {
+    if kind != "door" || program.is_empty() || env_uses_split_string(program) {
+        return false;
+    }
+    let Some((script_idx, door_kind)) = bundled_door_script_index_for(kind, program) else {
+        return false;
+    };
+    if door_kind != BundledDoorKind::Python {
+        return false;
+    }
+    let idx = script_idx + 1;
+    let target_pos = if program.get(idx).map(String::as_str) == Some("--root") {
+        idx + 2
+    } else if program.get(idx).is_some_and(|a| a.starts_with("--root=")) {
+        idx + 1
+    } else {
+        return false;
+    };
+    let target_idx = if target_pos >= program.len() {
+        None
+    } else if program.len() == target_pos + 1 && !program[target_pos].starts_with('-') {
+        Some(target_pos)
+    } else {
+        return false;
+    };
+    let Some(t_idx) = target_idx else {
+        return true;
+    };
+    let raw = &program[t_idx];
+    if raw.is_empty() || raw.contains('\0') || raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
+    let p = Path::new(raw);
+    let full = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        worktree.join(p)
+    };
+    fs::canonicalize(&full)
+        .and_then(|c| fs::metadata(&c))
+        .is_ok_and(|m| m.is_dir())
+}
+
 /// Computes the expected worktree-relative launch file(s) from a `RealCodeUnit`'s
 /// `(worktree, cwd, kind, program)` for structural validation in `RealCodeHandoff::is_valid`.
 pub(crate) fn expected_handoff_launch_files(
@@ -1360,9 +1529,9 @@ pub(crate) fn expected_handoff_launch_files(
     }
     let cmd_idx = unwrap_command_wrappers(program)?;
     let artifact_idx = artifact_index_for(program);
-    let js_door_script_idx = js_door_script_index_for(kind, program);
-    let door_target_idx = if let Some(script_idx) = js_door_script_idx {
-        // Require exactly one canonical `--root <worktree>` immediately following `door-v2-js.mjs`.
+    let bundled_door = bundled_door_script_index_for(kind, program);
+    let door_target_idx = if let Some((script_idx, _)) = bundled_door {
+        // Require exactly one canonical `--root <worktree>` immediately following the bundled door script.
         let idx = script_idx + 1;
         let (root_val, target_idx) = if program.get(idx).map(String::as_str) == Some("--root") {
             (program.get(idx + 1).map(String::as_str), idx + 2)
@@ -1380,10 +1549,14 @@ pub(crate) fn expected_handoff_launch_files(
         {
             return Err(error("permission"));
         }
-        program
-            .get(target_idx)
-            .filter(|a| !a.starts_with('-'))
-            .map(|_| target_idx)
+        if let Some(arg) = program.get(target_idx) {
+            if program.len() != target_idx + 1 || arg.starts_with('-') {
+                return Err(error("permission"));
+            }
+            Some(target_idx)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1429,16 +1602,55 @@ pub(crate) fn expected_handoff_launch_files(
             out.insert(rel);
         }
     }
-    if let Some(idx) = js_door_script_idx {
+    if let Some((idx, door_kind)) = bundled_door {
         let is_rel = !Path::new(&program[idx]).is_absolute();
         if let Some(rel) = resolve_rel(&program[idx], is_rel)? {
             out.insert(rel);
         }
-        let Some(t_idx) = door_target_idx else {
-            return Err(error("permission"));
-        };
-        if let Some(rel) = resolve_rel(&program[t_idx], true)? {
-            out.insert(rel);
+        match (door_kind, door_target_idx) {
+            (BundledDoorKind::Js, None) => return Err(error("permission")),
+            (BundledDoorKind::Js, Some(t_idx)) => {
+                if let Some(rel) = resolve_rel(&program[t_idx], true)? {
+                    out.insert(rel);
+                }
+            }
+            (BundledDoorKind::Python, Some(t_idx)) => {
+                let raw = &program[t_idx];
+                if raw.is_empty()
+                    || raw.contains('\0')
+                    || raw.split(['/', '\\']).any(|seg| seg == "..")
+                {
+                    return Err(error("permission"));
+                }
+                let p = Path::new(raw);
+                let full = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    worktree.join(p)
+                };
+                let canon_worktree = fs::canonicalize(worktree).map_err(|_| error("permission"))?;
+                let canon_target = fs::canonicalize(&full).map_err(|_| error("permission"))?;
+                let meta = fs::metadata(&canon_target).map_err(|_| error("permission"))?;
+                let rel_path = canon_target
+                    .strip_prefix(&canon_worktree)
+                    .map_err(|_| error("permission"))?;
+                if meta.is_dir() {
+                    // Directory target (`.` / worktree root / contained package dir) is valid
+                    // and not hashed directly in `unit.files`.
+                } else if meta.is_file() {
+                    if rel_path.as_os_str().is_empty() {
+                        return Err(error("permission"));
+                    }
+                    let rel = rel_path
+                        .to_str()
+                        .ok_or_else(|| error("permission"))?
+                        .replace('\\', "/");
+                    out.insert(rel);
+                } else {
+                    return Err(error("permission"));
+                }
+            }
+            (BundledDoorKind::Python, None) => {}
         }
     } else if let Some(idx) = artifact_idx {
         if idx != cmd_idx {
@@ -1461,20 +1673,12 @@ pub fn resolve_handoff_program(
     }
     let cmd_idx = unwrap_command_wrappers(&binding.start)?;
     let artifact_idx = artifact_index_for(&binding.start);
-    let js_door_script_idx = js_door_script_index_for(&binding.kind, &binding.start);
-    let door_target_idx = door_target_index_for(&binding.kind, &binding.start);
-
-    if let Some(script_idx) = js_door_script_idx {
-        if binding.start[script_idx + 1..]
-            .iter()
-            .any(|arg| arg == "--root" || arg.starts_with("--root="))
-        {
-            return Err(error("permission"));
-        }
-        if door_target_idx.is_none() {
-            return Err(error("permission"));
-        }
-    }
+    let bundled_door = bundled_door_script_index_for(&binding.kind, &binding.start);
+    let door_target_idx = if let Some((script_idx, door_kind)) = bundled_door {
+        parse_bundled_door_launch_target(door_kind, script_idx, &binding.start)?
+    } else {
+        None
+    };
 
     let mut pinned = std::collections::BTreeSet::new();
     let pin_contained =
@@ -1542,7 +1746,7 @@ pub fn resolve_handoff_program(
         if arg.contains('\0') {
             return Err(error("permission"));
         }
-        if js_door_script_idx == Some(idx) {
+        if let Some((_, door_kind)) = bundled_door.filter(|(s, _)| *s == idx) {
             if arg.split(['/', '\\']).any(|seg| seg == "..") {
                 return Err(error("permission"));
             }
@@ -1554,7 +1758,7 @@ pub fn resolve_handoff_program(
             };
             let canon = strip_windows_verbatim(fs::canonicalize(&lexical)?);
             if !canon.is_file()
-                || canon.file_name().and_then(|s| s.to_str()) != Some("door-v2-js.mjs")
+                || canon.file_name().and_then(|s| s.to_str()) != Some(door_kind.script_name())
             {
                 return Err(error("permission"));
             }
@@ -1588,10 +1792,24 @@ pub fn resolve_handoff_program(
                 canon_root.join(p)
             };
             let canon = strip_windows_verbatim(fs::canonicalize(&lexical)?);
-            if !canon.is_file() || !canon.starts_with(canon_root) || canon == canon_root {
+            let is_python_target = door_target_idx == Some(idx)
+                && bundled_door.is_some_and(|(_, k)| k == BundledDoorKind::Python);
+            if !canon.starts_with(canon_root) {
                 return Err(error("permission"));
             }
-            pin_contained(&canon, &mut pinned)?;
+            if is_python_target {
+                if !canon.is_file() && !canon.is_dir() {
+                    return Err(error("permission"));
+                }
+                if canon.is_file() && canon != canon_root {
+                    pin_contained(&canon, &mut pinned)?;
+                }
+            } else {
+                if !canon.is_file() || canon == canon_root {
+                    return Err(error("permission"));
+                }
+                pin_contained(&canon, &mut pinned)?;
+            }
             if !p.is_absolute() && (cwd_differs_from_root || canon != lexical) {
                 rewritten_args.insert(
                     idx,
@@ -1638,7 +1856,7 @@ pub fn resolve_handoff_program(
         .to_owned();
     for (idx, arg) in binding.start.iter().enumerate() {
         program.push(rewritten_args.remove(&idx).unwrap_or_else(|| arg.clone()));
-        if js_door_script_idx == Some(idx) {
+        if bundled_door.is_some_and(|(s, _)| s == idx) {
             program.push("--root".into());
             program.push(root_str.clone());
         }
@@ -2319,7 +2537,7 @@ impl Wire {
         self.process.id()
     }
     pub fn requires_setup(&self) -> bool {
-        self.host.is_js_door()
+        self.host.is_bundled_door()
     }
     pub fn is_setup_done(&self) -> bool {
         self.setup_done
@@ -2686,6 +2904,33 @@ impl Mcp {
             if !progressed {
                 thread::sleep(Duration::from_millis(5));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod versioned_python_stem_tests {
+    use super::*;
+
+    #[test]
+    fn versioned_python_stem_detection() {
+        assert!(is_versioned_python_stem("python3.12"));
+        assert!(is_versioned_python_stem("python312"));
+        assert!(is_versioned_python_stem("python3.8"));
+        assert!(!is_versioned_python_stem("python3"));
+        assert!(!is_versioned_python_stem("python3."));
+        assert!(!is_versioned_python_stem("python3.12a"));
+        assert!(!is_versioned_python_stem("node"));
+        for exe in ["python3.12.exe", "python312.exe", "python3.12", "python3"] {
+            let args = vec![
+                exe.to_owned(),
+                "-u".to_owned(),
+                "door-v2-py.py".to_owned(),
+                "--root".to_owned(),
+                ".".to_owned(),
+                "app.py".to_owned(),
+            ];
+            assert_eq!(artifact_index_for(&args), Some(2), "exe={exe}");
         }
     }
 }

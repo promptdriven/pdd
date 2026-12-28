@@ -61,13 +61,17 @@
           "crates/pdd-runtime/src/code_jit/**",
           "crates/pdd-runtime/tests/code_jit.rs",
           "crates/pdd-runtime/tests/code_jit_door_v2.rs",
+          "crates/pdd-runtime/tests/code_jit_door_v2_adapters.rs",
           "runtime-jit/door-v2-js.mjs",
+          "runtime-jit/door-v2-py.py",
+          "runtime-jit/runtime-runner.mjs",
           "test/door-v2-js.test.mjs",
+          "test/door-v2-py.test.mjs",
           "prompts/cli/code-space-jit.prompt.md",
           "test/runtime/code-space-jit-*.json"
         ],
         "needs": ["cargo", "node", "python3"],
-        "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && cargo test --locked -p pdd-runtime --test code_jit_door_v2 && node --test test/door-v2-js.test.mjs"
+        "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && cargo test --locked -p pdd-runtime --test code_jit_door_v2 --test code_jit_door_v2_adapters && node --test test/door-v2-js.test.mjs test/door-v2-py.test.mjs"
       },
       {
         "id": "sparse-checkout-cli",

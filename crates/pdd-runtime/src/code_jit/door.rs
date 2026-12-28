@@ -2579,6 +2579,19 @@ pub(crate) fn validate_setup(
             return Err(error("door-invalid-setup"));
         }
     }
+    if let Some(export) = setup.export.as_deref() {
+        if export.is_empty() || export.len() > 256 || export.contains('\0') {
+            return Err(error("door-invalid-setup"));
+        }
+    }
+    if setup.params.len() > 64
+        || setup
+            .params
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 256 || p.contains('\0'))
+    {
+        return Err(error("door-invalid-setup"));
+    }
     if let Some(ts) = setup.fixed_time.as_deref() {
         parse_fixed_time(ts)?;
         if let Some(existing) = effective_fixed_time {
@@ -2645,7 +2658,12 @@ pub(crate) fn validate_setup(
         }
         match sub.kind.as_str() {
             "prompt" => {
-                if sub.prompt.as_deref().is_none_or(str::is_empty) || sub.resource.is_some() {
+                if sub
+                    .prompt
+                    .as_deref()
+                    .is_none_or(|p| p.is_empty() || p.len() > 512 || p.contains('\0'))
+                    || sub.resource.is_some()
+                {
                     return Err(error("door-invalid-setup"));
                 }
             }
@@ -2707,4 +2725,76 @@ fn validate_setup_ack(ack: &Value) -> io::Result<()> {
         return Err(error(code));
     }
     Err(error("door-invalid-frame"))
+}
+
+#[cfg(test)]
+mod setup_validation_tests {
+    use super::*;
+
+    #[test]
+    fn validate_setup_rejects_excess_top_level_params_and_nul_sub_prompt() {
+        let too_many = DoorSetup {
+            params: (0..65).map(|i| format!("p{i}")).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_setup(&too_many, None).unwrap_err().to_string(),
+            "door-invalid-setup"
+        );
+
+        let bad_export = DoorSetup {
+            export: Some("".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_setup(&bad_export, None).unwrap_err().to_string(),
+            "door-invalid-setup"
+        );
+
+        let mut nul_sub_prompt = DoorSetup::default();
+        nul_sub_prompt.modules.insert(
+            "prompts/a.prompt.md".into(),
+            DoorModule {
+                file: "src/a.rs".into(),
+                operations: BTreeMap::new(),
+                swap: Some(Substitution {
+                    kind: "prompt".into(),
+                    prompt: Some("prompts/b\0.prompt.md".into()),
+                    resource: None,
+                }),
+                errors: BTreeMap::new(),
+            },
+        );
+        assert_eq!(
+            validate_setup(&nul_sub_prompt, None)
+                .unwrap_err()
+                .to_string(),
+            "door-invalid-setup"
+        );
+
+        // Existing JS/TS single-file and multi-module setups remain accepted cleanly.
+        let js_single = DoorSetup {
+            file: Some("src/pricing.mjs".into()),
+            export: Some("quote".into()),
+            params: vec!["sku".into(), "qty".into()],
+            ..Default::default()
+        };
+        assert!(validate_setup(&js_single, None).is_ok());
+
+        let mut js_multi = DoorSetup::default();
+        js_multi.modules.insert(
+            "prompts/pricing.prompt.md".into(),
+            DoorModule {
+                file: "src/pricing.mjs".into(),
+                operations: BTreeMap::from([("quote".into(), vec!["sku".into(), "qty".into()])]),
+                swap: Some(Substitution {
+                    kind: "prompt".into(),
+                    prompt: Some("prompts/pricing.prompt.md".into()),
+                    resource: None,
+                }),
+                errors: BTreeMap::new(),
+            },
+        );
+        assert!(validate_setup(&js_multi, None).is_ok());
+    }
 }
