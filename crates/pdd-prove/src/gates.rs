@@ -601,11 +601,13 @@ where
 /// Stream `git ls-tree -r -z` at `base_sha` offline in a single pass, collecting:
 /// 1. All regular-file `*.prompt.md` blobs (failing closed on non-UTF-8 or non-canonical paths).
 /// 2. Regular-file blobs whose path is in `scope_paths` (avoiding pathspec `ARG_MAX` limits).
+type BaseTreeBlobs = (BTreeMap<String, String>, BTreeMap<String, String>);
+
 fn list_base_prompt_and_scope_blobs(
     root: &Path,
     base_sha: &str,
     scope_paths: &HashSet<&str>,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), String> {
+) -> Result<BaseTreeBlobs, String> {
     let mut prompt_blobs = BTreeMap::new();
     let mut scope_blobs = BTreeMap::new();
     stream_ls_tree_regular_blobs(
@@ -648,6 +650,7 @@ type WorkingTreeIndexEntries = (
 ///   by sparse checkout, paired with their indexed blob OIDs so discovery inspects them offline.
 /// - `sparse_file_blobs`: tracked regular-file skip-worktree (`S`/`s`) paths in `scope_paths`,
 ///   paired with their indexed blob OIDs so `Prompt:` headers on sparse-excluded files are checked.
+///
 /// Fails closed on malformed records, unmerged `.prompt.md` stages, or non-UTF-8/non-canonical paths.
 fn list_working_tree_prompt_entries(
     root: &Path,

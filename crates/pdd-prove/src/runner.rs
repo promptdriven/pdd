@@ -1406,20 +1406,22 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             }
         }
     }
-    if has_non_prompt_changes && !commands_blocked {
-        if !active_verify.required_tiers().is_empty() && failed_errors.is_empty() {
-            let unproved_tiers: Vec<&str> = active_verify
-                .required_tiers()
-                .iter()
-                .map(String::as_str)
-                .filter(|tier| proof_tiers.status_for(tier) != "Proved")
-                .collect();
-            if !unproved_tiers.is_empty() {
-                not_proved_reasons.push(format!(
-                    "[required-tier-not-proved] Required proof tier(s) not proved ({}). Add and pass matching verify.checks[] entries for each required tier.",
-                    unproved_tiers.join(", ")
-                ));
-            }
+    if has_non_prompt_changes
+        && !commands_blocked
+        && !active_verify.required_tiers().is_empty()
+        && failed_errors.is_empty()
+    {
+        let unproved_tiers: Vec<&str> = active_verify
+            .required_tiers()
+            .iter()
+            .map(String::as_str)
+            .filter(|tier| proof_tiers.status_for(tier) != "Proved")
+            .collect();
+        if !unproved_tiers.is_empty() {
+            not_proved_reasons.push(format!(
+                "[required-tier-not-proved] Required proof tier(s) not proved ({}). Add and pass matching verify.checks[] entries for each required tier.",
+                unproved_tiers.join(", ")
+            ));
         }
     }
 
