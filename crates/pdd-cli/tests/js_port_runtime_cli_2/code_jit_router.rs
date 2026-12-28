@@ -7386,7 +7386,15 @@ fn compiled_pdd_binary_runs_python_and_rust_door_v2_adapters() {
         )
         .unwrap();
 
+        let workspace_lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("Cargo.lock");
+        fs::copy(&workspace_lock, repo.join("Cargo.lock")).unwrap();
         let cargo_hash = sha(&repo.join("Cargo.toml"));
+        let lock_hash = sha(&repo.join("Cargo.lock"));
         let lib_hash = sha(&repo.join("src/lib.rs"));
         let rs_hash = sha(&repo.join("src/greeter.rs"));
         let bin_rel = pdd_runtime::code_jit::rust_door_binary_rel_path();
@@ -7399,8 +7407,15 @@ fn compiled_pdd_binary_runs_python_and_rust_door_v2_adapters() {
                             "kind": "door",
                             "build": [BIN, pdd_runtime::code_jit::DOOR_BUILD_RUST_ARG],
                             "start": [bin_rel],
-                            "inputs": ["Cargo.toml", "src/lib.rs"],
-                            "env": ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "CARGO_BUILD_JOBS"],
+                            "inputs": ["Cargo.toml", "Cargo.lock", "src/lib.rs"],
+                            "env": [
+                                "PATH",
+                                "HOME",
+                                "CARGO_HOME",
+                                "RUSTUP_HOME",
+                                "RUSTUP_TOOLCHAIN",
+                                "CARGO_BUILD_JOBS"
+                            ],
                             "setup": {
                                 "modules": {
                                     (owner): {
@@ -7410,6 +7425,7 @@ fn compiled_pdd_binary_runs_python_and_rust_door_v2_adapters() {
                                 },
                                 "file_hashes": {
                                     "Cargo.toml": cargo_hash,
+                                    "Cargo.lock": lock_hash,
                                     "src/lib.rs": lib_hash,
                                     "src/greeter.rs": rs_hash
                                 },
@@ -7432,7 +7448,12 @@ fn compiled_pdd_binary_runs_python_and_rust_door_v2_adapters() {
                 .env("HOME", home.path())
                 .env("PATH", &inherited_path)
                 .env("PDD_RUNTIME_RUNNER_PATH", "/missing");
-            for k in ["CARGO_HOME", "RUSTUP_HOME", "CARGO_BUILD_JOBS"] {
+            for k in [
+                "CARGO_HOME",
+                "RUSTUP_HOME",
+                "RUSTUP_TOOLCHAIN",
+                "CARGO_BUILD_JOBS",
+            ] {
                 if let Ok(val) = std::env::var(k) {
                     cmd.env(k, val);
                 }

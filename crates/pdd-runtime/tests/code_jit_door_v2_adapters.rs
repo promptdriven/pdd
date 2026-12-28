@@ -22,6 +22,46 @@ fn sha256_file(path: &Path) -> String {
     hex::encode(Sha256::digest(fs::read(path).unwrap()))
 }
 
+fn repo_cargo_lock_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("Cargo.lock")
+}
+
+/// Seeds `dir/Cargo.lock` from the repository's own `Cargo.lock` so offline builds
+/// against a pruned crate cache (such as CI's `Swatinem/rust-cache`, which only retains
+/// crates from `pdd`'s lockfile even if a locked version was later yanked on crates.io)
+/// resolve deterministically. When `exact` is true, normalizes the lockfile for
+/// `dir/Cargo.toml` via `cargo metadata --offline` so pinned `--locked` builds succeed.
+fn seed_cargo_lock(dir: &Path, exact: bool) {
+    let src = repo_cargo_lock_path();
+    if !src.is_file() {
+        return;
+    }
+    fs::copy(&src, dir.join("Cargo.lock")).unwrap();
+    if exact {
+        let out = Command::new("cargo")
+            .args([
+                "metadata",
+                "--offline",
+                "--format-version",
+                "1",
+                "--manifest-path",
+            ])
+            .arg(dir.join("Cargo.toml"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "seed_cargo_lock cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 fn prompt(module: &str) -> String {
     format!("prompts/{module}.prompt.md")
 }
@@ -75,6 +115,7 @@ fn make_project(files: &[(&str, &str)], start: Vec<String>, build: Vec<String>) 
             "HOME",
             "CARGO_HOME",
             "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
             "CARGO_BUILD_JOBS",
         ]
         .map(String::from)
@@ -474,6 +515,7 @@ fn verify_shop_in(language: &str) {
     let rust_state = tempdir().unwrap();
     if language == "rust" {
         write_files(rust_root.path(), RUST_SHOP_FILES);
+        seed_cargo_lock(rust_root.path(), false);
     }
 
     let open_shop = |setup: &DoorSetup| -> std::io::Result<Executor> {
@@ -1182,10 +1224,15 @@ pub fn write_readonly_catalog(sku: &str, price: i64) -> Value {
         ],
     );
 
+    seed_cargo_lock(dir.path(), false);
     let all_hashes = BTreeMap::from([
         (
             "Cargo.toml".into(),
             sha256_file(&dir.path().join("Cargo.toml")),
+        ),
+        (
+            "Cargo.lock".into(),
+            sha256_file(&dir.path().join("Cargo.lock")),
         ),
         (
             "src/lib.rs".into(),
@@ -1618,6 +1665,7 @@ fn rust_adapter_workspace_member_path_dep_autobins_false_and_single_file_mode() 
         ],
     );
 
+    seed_cargo_lock(ws_root.path(), false);
     let member_dir = ws_root.path().join("crates/member");
     let setup = DoorSetup {
         file: Some("src/calc.rs".into()),
@@ -1825,6 +1873,7 @@ pub fn call_nested(_sku: &str) -> String {
         fixed_time: Some("2027-02-03T04:05:06Z".into()),
         ..Default::default()
     };
+    seed_cargo_lock(dir.path(), false);
     let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
     let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
     assert!(bin.is_file());
@@ -1955,9 +2004,11 @@ fn rust_adapter_out_dir_safety_and_fail_closed_asset_and_path_dep_pinning() {
         assert_eq!(fs::read_to_string(&victim_file).unwrap(), "intact");
     }
 
+    seed_cargo_lock(dir.path(), false);
     let mut full_hashes = BTreeMap::new();
     for rel in [
         "Cargo.toml",
+        "Cargo.lock",
         "src/lib.rs",
         "src/app.rs",
         "src/msg.txt",
@@ -2101,6 +2152,7 @@ pub fn boom() -> Value {
         ..Default::default()
     };
 
+    seed_cargo_lock(dir.path(), false);
     let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
     let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
     assert!(bin.is_file());
@@ -2385,9 +2437,11 @@ pub fn make_receipt(fail: bool) -> Result<Receipt, String> {
         ],
     );
 
+    seed_cargo_lock(dir.path(), false);
     let mut hashes = BTreeMap::new();
     for rel in [
         "Cargo.toml",
+        "Cargo.lock",
         ".cargo/config.toml",
         "tools/custom_build.rs",
         "crates/helper/Cargo.toml",
@@ -2412,10 +2466,22 @@ pub fn make_receipt(fail: bool) -> Result<Receipt, String> {
     let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
     assert!(bin.is_file());
     let repeat = prepare_rust_door(dir.path(), &setup, &out_dir).unwrap();
+    let non_lock: Vec<&str> = repeat
+        .rewritten_files
+        .iter()
+        .map(String::as_str)
+        .filter(|f| *f != "Cargo.lock")
+        .collect();
     assert!(
-        repeat.rewritten_files.is_empty(),
-        "repeat pinned prep with .cargo must succeed incrementally: {:?}",
+        non_lock.is_empty(),
+        "repeat pinned prep with .cargo must keep source/manifest files unchanged: {:?}",
         repeat.rewritten_files
+    );
+    let repeat2 = prepare_rust_door(dir.path(), &setup, &out_dir).unwrap();
+    assert!(
+        repeat2.rewritten_files.is_empty(),
+        "second repeat pinned prep with .cargo must rewrite zero files: {:?}",
+        repeat2.rewritten_files
     );
 
     // 2. Run binary: verifies root workspace member dep, custom build script, non-colliding
@@ -2762,6 +2828,7 @@ pub fn both_clocks() -> (u64, u64) {
             ..Default::default()
         };
 
+        seed_cargo_lock(dir.path(), false);
         let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
         let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
         assert!(bin.is_file());
@@ -3059,6 +3126,7 @@ pub fn secs() -> u64 {
             ..Default::default()
         };
 
+        seed_cargo_lock(dir.path(), false);
         let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
         let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
         assert!(bin.is_file());
@@ -3440,6 +3508,7 @@ pub fn write_then_denied_catalog() -> Value {
             ]),
             ..Default::default()
         };
+        seed_cargo_lock(proj.root.path(), false);
         let out_dir = proj.root.path().join(RUST_DOOR_REL_DIR);
         let bin = build_rust_door(proj.root.path(), &setup, &out_dir).unwrap();
         assert!(bin.is_file());
@@ -3676,6 +3745,7 @@ pub fn submit(req: Request) -> Result<i64, Error> {
             ..Default::default()
         };
 
+        seed_cargo_lock(dir.path(), false);
         let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
         let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
         assert!(bin.is_file());
@@ -3834,6 +3904,7 @@ pub fn sibling_clocks() -> (u64, u64) {
         ..Default::default()
     };
 
+    seed_cargo_lock(dir.path(), false);
     let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
     let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
     assert!(bin.is_file());
@@ -4064,6 +4135,7 @@ pub fn execute(input: Value) -> Value {
         ..Default::default()
     };
 
+    seed_cargo_lock(dir.path(), false);
     let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
     let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
     assert!(bin.is_file());
@@ -4285,6 +4357,7 @@ pub fn dispatch(op: &str, input: serde_json::Value) -> serde_json::Value {
         ..Default::default()
     };
 
+    seed_cargo_lock(dir.path(), false);
     let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
     let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
     assert!(bin.is_file());
@@ -4444,6 +4517,7 @@ fn main() {}
         declared_errors: vec!["OUT_OF_STOCK".into()],
         ..Default::default()
     };
+    seed_cargo_lock(dir.path(), false);
     let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
     let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
     let frames = vec![
@@ -4522,6 +4596,7 @@ serde_json = "1"
         file: Some("src/router.rs".into()),
         ..Default::default()
     };
+    seed_cargo_lock(dir2.path(), false);
     let single_out = dir2.path().join(RUST_DOOR_REL_DIR);
     let single_bin = build_rust_door(dir2.path(), &single_setup, &single_out).unwrap();
     let single_frames = vec![
@@ -4700,6 +4775,7 @@ pub fn now_secs() -> u64 {
         ..Default::default()
     };
 
+    seed_cargo_lock(dir.path(), false);
     let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
     let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
     let frames = vec![
@@ -4828,6 +4904,7 @@ pub fn banner() -> &'static str {
 }
 "#;
     fs::write(dir.path().join("Cargo.toml"), cargo_toml).unwrap();
+    seed_cargo_lock(dir.path(), false);
     fs::write(dir.path().join("README.md"), readme).unwrap();
     fs::write(dir.path().join("src/lib.rs"), lib_rs).unwrap();
 
@@ -4836,6 +4913,10 @@ pub fn banner() -> &'static str {
             (
                 "Cargo.toml".into(),
                 sha256_file(&dir.path().join("Cargo.toml")),
+            ),
+            (
+                "Cargo.lock".into(),
+                sha256_file(&dir.path().join("Cargo.lock")),
             ),
             (
                 "README.md".into(),
@@ -5051,6 +5132,7 @@ pub fn both_epochs() -> serde_json::Value {
 }
 "#;
     fs::write(dir.path().join("Cargo.toml"), root_toml).unwrap();
+    seed_cargo_lock(dir.path(), false);
     fs::write(dir.path().join("crates/helper/Cargo.toml"), helper_toml).unwrap();
     fs::write(dir.path().join("crates/helper/src/lib.rs"), helper_lib).unwrap();
     fs::write(dir.path().join("src/lib.rs"), main_lib).unwrap();
@@ -5060,6 +5142,10 @@ pub fn both_epochs() -> serde_json::Value {
             (
                 "Cargo.toml".into(),
                 sha256_file(&dir.path().join("Cargo.toml")),
+            ),
+            (
+                "Cargo.lock".into(),
+                sha256_file(&dir.path().join("Cargo.lock")),
             ),
             (
                 "src/lib.rs".into(),
@@ -5208,6 +5294,7 @@ pub fn summarize(sku: String) -> serde_json::Value {
 }
 "#;
     fs::write(dir.path().join("Cargo.toml"), root_toml).unwrap();
+    seed_cargo_lock(dir.path(), false);
     fs::write(dir.path().join("src/lib.rs"), main_lib).unwrap();
     fs::write(dir.path().join("src/pricing.rs"), pricing_rs).unwrap();
     fs::write(dir.path().join("crates/dep_a/Cargo.toml"), dep_a_toml).unwrap();
@@ -5220,6 +5307,10 @@ pub fn summarize(sku: String) -> serde_json::Value {
             (
                 "Cargo.toml".into(),
                 sha256_file(&dir.path().join("Cargo.toml")),
+            ),
+            (
+                "Cargo.lock".into(),
+                sha256_file(&dir.path().join("Cargo.lock")),
             ),
             (
                 "src/lib.rs".into(),
@@ -5419,6 +5510,7 @@ pub fn ping() -> String {
     let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
     let (bin1, bin2) = std::thread::scope(|s| {
         let p1 = dir.path();
+        seed_cargo_lock(p1, false);
         let s1 = &setup;
         let o1 = &out_dir;
         let h1 = s.spawn(move || build_rust_door(p1, s1, o1).unwrap());
@@ -5512,6 +5604,7 @@ fn rust_door_single_file_export_fallback_private_mod_cfg_and_directional_serde()
         params: vec!["name".into()],
         ..Default::default()
     };
+    seed_cargo_lock(sf_dir.path(), false);
     let sf_bin = build_rust_door(
         sf_dir.path(),
         &sf_setup,
@@ -5613,6 +5706,7 @@ pub fn platform_convert(value: u64) -> u64 {
         )]),
         ..Default::default()
     };
+    seed_cargo_lock(dir.path(), false);
     let bin = build_rust_door(dir.path(), &setup, &dir.path().join(RUST_DOOR_REL_DIR)).unwrap();
     let cfg_input = if cfg!(windows) {
         json!({"value": "ok"})
@@ -5832,6 +5926,7 @@ pub fn checkout(sku: String) -> Result<serde_json::Value, StockError> {
         ]),
         ..Default::default()
     };
+    seed_cargo_lock(dir.path(), false);
     let out_dir = dir.path().join(RUST_DOOR_REL_DIR);
     let bin = build_rust_door(dir.path(), &setup, &out_dir).unwrap();
     let out = run_rust_door_frames(
@@ -6101,8 +6196,10 @@ pub fn inner_reentry_check() -> serde_json::Value {
         )
         .unwrap();
 
+        seed_cargo_lock(root, true);
         let hashes = BTreeMap::from([
             ("Cargo.toml".into(), sha256_file(&root.join("Cargo.toml"))),
+            ("Cargo.lock".into(), sha256_file(&root.join("Cargo.lock"))),
             ("src/lib.rs".into(), sha256_file(&root.join("src/lib.rs"))),
             ("src/db.rs".into(), sha256_file(&root.join("src/db.rs"))),
             (
@@ -6340,8 +6437,10 @@ pub fn ok_op() -> i64 {
     )
     .unwrap();
 
+    seed_cargo_lock(root, true);
     let hashes = BTreeMap::from([
         ("Cargo.toml".into(), sha256_file(&root.join("Cargo.toml"))),
+        ("Cargo.lock".into(), sha256_file(&root.join("Cargo.lock"))),
         ("src/lib.rs".into(), sha256_file(&root.join("src/lib.rs"))),
     ]);
     let setup = DoorSetup {
@@ -6931,8 +7030,10 @@ pub fn release_and_check_worker() -> String {
     )
     .unwrap();
 
+    seed_cargo_lock(root, false);
     let hashes = BTreeMap::from([
         ("Cargo.toml".into(), sha256_file(&root.join("Cargo.toml"))),
+        ("Cargo.lock".into(), sha256_file(&root.join("Cargo.lock"))),
         (
             "lib/entry.rs".into(),
             sha256_file(&root.join("lib/entry.rs")),
@@ -7269,6 +7370,7 @@ edition = "2021"
             "[package]\nname = \"hier_race\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .unwrap();
+        seed_cargo_lock(h_dir.path(), false);
         fs::write(
             h_dir.path().join("src/lib.rs"),
             "pub fn ok() -> i64 { 1 }\n",
@@ -7364,6 +7466,7 @@ pub fn handle(req: CustomReq) -> CustomResp {
             export: Some("handle".into()),
             ..Default::default()
         };
+        seed_cargo_lock(sf_dir.path(), false);
         let sf_bin = build_rust_door(
             sf_dir.path(),
             &sf_setup,
@@ -7682,6 +7785,7 @@ pub fn add(a: i32, b: i32) -> i32 {
         ]),
         ..Default::default()
     };
+    seed_cargo_lock(root, false);
     let bin = build_rust_door(root, &setup, &root.join(RUST_DOOR_REL_DIR)).unwrap();
     let out = run_rust_door_frames(
         &bin,
@@ -7751,6 +7855,7 @@ pub fn execute(_input: serde_json::Value) -> serde_json::Value {
             )]),
             ..Default::default()
         };
+        seed_cargo_lock(d2.path(), false);
         let b2 = build_rust_door(d2.path(), &s2, &d2.path().join(RUST_DOOR_REL_DIR)).unwrap();
         let o2 = run_rust_door_frames(
             &b2,
@@ -7792,6 +7897,7 @@ pub fn execute(_input: serde_json::Value) -> serde_json::Value {
             )]),
             ..Default::default()
         };
+        seed_cargo_lock(d3.path(), false);
         let b3 = build_rust_door(d3.path(), &s3, &d3.path().join(RUST_DOOR_REL_DIR)).unwrap();
         let o3 = run_rust_door_frames(
             &b3,
@@ -7827,6 +7933,7 @@ pub fn execute(_input: serde_json::Value) -> serde_json::Value {
             )]),
             ..Default::default()
         };
+        seed_cargo_lock(d4.path(), false);
         let b4 = build_rust_door(d4.path(), &s4, &d4.path().join(RUST_DOOR_REL_DIR)).unwrap();
         let o4 = run_rust_door_frames(
             &b4,
@@ -7926,16 +8033,7 @@ pub fn answer() -> u32 {
     )
     .unwrap();
 
-    let gen_lock = std::process::Command::new("cargo")
-        .args(["generate-lockfile", "--offline"])
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
-    assert!(
-        gen_lock.status.success(),
-        "cargo generate-lockfile failed: {}",
-        String::from_utf8_lossy(&gen_lock.stderr)
-    );
+    seed_cargo_lock(dir.path(), true);
     assert!(dir.path().join("Cargo.lock").is_file());
 
     let unpinned_setup = DoorSetup {
@@ -8348,6 +8446,7 @@ pub fn read_clocks() -> Vec<u64> {
         ..Default::default()
     };
 
+    seed_cargo_lock(dir.path(), false);
     let built = build_rust_door(dir.path(), &setup, &dir.path().join(RUST_DOOR_REL_DIR)).unwrap();
     let out = run_rust_door_frames(
         &built,
@@ -8804,6 +8903,7 @@ pub fn run_all() -> Result<Summary, String> {
         modules: base_modules.clone(),
         ..Default::default()
     };
+    seed_cargo_lock(root, false);
     let built = build_rust_door(root, &unpinned_setup, &root.join(RUST_DOOR_REL_DIR)).unwrap();
     let out = run_rust_door_frames(
         &built,
@@ -8893,6 +8993,7 @@ pub fn run_all() -> Result<Summary, String> {
     let mut full_hashes = BTreeMap::new();
     for rel in [
         "Cargo.toml",
+        "Cargo.lock",
         "README.md",
         "src/lib.rs",
         "src/a.rs",
@@ -9203,9 +9304,11 @@ pub fn roundtrip_nul_err(tag: String) -> Result<String, err_swap::NulErr> {
     )
     .unwrap();
 
+    seed_cargo_lock(root, false);
     let mut hashes = BTreeMap::new();
     for rel in [
         "Cargo.toml",
+        "Cargo.lock",
         ".cargo/config.toml",
         "src/lib.rs",
         "src/io_swap.rs",
@@ -9501,9 +9604,11 @@ pub mod shop;
     )
     .unwrap();
 
+    seed_cargo_lock(root, true);
     let mut hashes = BTreeMap::new();
     for rel in [
         "Cargo.toml",
+        "Cargo.lock",
         "build.rs",
         "src/lib.rs",
         "src/api.rs",
