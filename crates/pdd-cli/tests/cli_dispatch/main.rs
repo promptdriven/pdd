@@ -205,8 +205,6 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
         &["test", "--explain-bindings", "--json"][..],
         &["jobs"][..],
         &["accounts", "--help"][..],
-        &["accounts", "auto", "status"][..],
-        &["accounts", "sync", "--quiet"][..],
         &["accounts", "status", "--json"][..],
     ] {
         let out = Command::new(pdd_bin)
@@ -223,6 +221,43 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
             "command {:?} failed: stderr={}",
             args,
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for (args, expected) in [
+        (
+            &["accounts", "auto", "status"][..],
+            "pdd accounts auto was removed",
+        ),
+        (
+            &["accounts", "sync", "--quiet"][..],
+            "pdd accounts sync was removed",
+        ),
+        (&["accounts", "codex"][..], "pdd accounts codex was removed"),
+    ] {
+        let out = Command::new(pdd_bin)
+            .args(args)
+            .current_dir(tmp.path())
+            .env("HOME", home_dir.path())
+            .env("PDD_STATE_DIR", state_dir.path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "removed command {:?} should exit 2: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected),
+            "removed command {:?} missing hint {:?}: {}",
+            args,
+            expected,
+            stderr
         );
     }
 
