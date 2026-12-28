@@ -1,6 +1,8 @@
 {
   "entry_path": "prompts/cli/pdd-cli.prompt.md",
-  "initial_world": { "unused": [] },
+  "initial_world": {
+    "unused": []
+  },
   "simulation": {
     "package.readVersion": "port.write(/unused)",
     "skills.findSkills": "port.write(/unused)",
@@ -17,49 +19,281 @@
     {
       "id": "lint-help-shows-fix",
       "op": "runPdd",
-      "input": { "argv": ["lint", "--help"] },
+      "input": {
+        "argv": [
+          "lint",
+          "--help"
+        ]
+      },
       "checks": {
         "reject-incompatible-modes": [
-          ["result", "/stdout", "contains", "--fix"],
-          ["result", "/stderr", "=", ""],
-          ["result", "/exit_code", "=", 0]
+          [
+            "result",
+            "/stdout",
+            "contains",
+            "--fix"
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout",
+            "contains",
+            "--no-fix"
+          ]
         ]
       }
     },
     {
       "id": "reject-fix-with-remote",
       "op": "runPdd",
-      "input": { "argv": ["lint", "--remote", "--fix"] },
+      "input": {
+        "argv": [
+          "lint",
+          "--remote",
+          "--fix"
+        ]
+      },
       "checks": {
         "reject-incompatible-modes": [
-          ["result", "/stdout", "=", ""],
-          ["result", "/stderr", "contains", "--fix"],
-          ["result", "/exit_code", "=", 2],
-          ["calls", "dispatch.startRun", "=", 0]
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "contains",
+            "--fix"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "calls",
+            "dispatch.startRun",
+            "=",
+            0
+          ]
         ]
       }
     },
     {
       "id": "reject-fix-with-graph",
       "op": "runPdd",
-      "input": { "argv": ["lint", "--graph", "--fix"] },
+      "input": {
+        "argv": [
+          "lint",
+          "--graph",
+          "--fix"
+        ]
+      },
       "checks": {
         "reject-incompatible-modes": [
-          ["result", "/stdout", "=", ""],
-          ["result", "/stderr", "contains", "--graph"],
-          ["result", "/exit_code", "=", 2]
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "contains",
+            "--graph"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
         ]
       }
     },
     {
       "id": "reject-fix-with-ai",
       "op": "runPdd",
-      "input": { "argv": ["lint", "--ai", "--fix"] },
+      "input": {
+        "argv": [
+          "lint",
+          "--ai",
+          "--fix"
+        ]
+      },
       "checks": {
         "reject-incompatible-modes": [
-          ["result", "/stdout", "=", ""],
-          ["result", "/stderr", "contains", "--ai"],
-          ["result", "/exit_code", "=", 2]
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "contains",
+            "--ai"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-fix-with-no-fix",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "lint",
+          "--fix",
+          "--no-fix"
+        ]
+      },
+      "checks": {
+        "reject-incompatible-modes": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "contains",
+            "--no-fix"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-no-fix-with-remote",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "lint",
+          "--remote",
+          "--no-fix"
+        ]
+      },
+      "checks": {
+        "reject-incompatible-modes": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "contains",
+            "--no-fix"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "calls",
+            "dispatch.startRun",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-no-fix-with-graph",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "lint",
+          "--graph",
+          "--no-fix"
+        ]
+      },
+      "checks": {
+        "reject-incompatible-modes": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "contains",
+            "--graph"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-no-fix-with-ai",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "lint",
+          "--ai",
+          "--no-fix"
+        ]
+      },
+      "checks": {
+        "reject-incompatible-modes": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "contains",
+            "--ai"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
         ]
       }
     }
