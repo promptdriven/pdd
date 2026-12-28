@@ -385,7 +385,7 @@ fn non_interactive_env_auto_forwards_no_wait_and_disables_interactive_door() {
     );
 
     // Falsy env values keep human interactive behavior.
-    for falsy in ["", "0", "false", "FALSE"] {
+    for falsy in ["", "0", "false", "FALSE", "no", "NO", "off", "OFF"] {
         let mut env = clean.clone();
         env.insert("CI".to_string(), falsy.to_string());
         env.insert("PDD_NONINTERACTIVE".to_string(), falsy.to_string());
@@ -405,6 +405,9 @@ fn non_interactive_env_auto_forwards_no_wait_and_disables_interactive_door() {
         "CI",
         "CODEX_THREAD_ID",
         "CLAUDECODE",
+        "ANTIGRAVITY_AGENT",
+        "GEMINI_CLI_SESSION",
+        "GEMINI_CLI_SESSION_ID",
         "PDD_NO_OPEN",
         "PDD_NONINTERACTIVE",
     ] {

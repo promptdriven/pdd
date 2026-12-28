@@ -58,21 +58,26 @@ const NON_INTERACTIVE_ENV_VARS = [
   'CI',
   'CODEX_THREAD_ID',
   'CLAUDECODE',
+  'ANTIGRAVITY_AGENT',
+  'GEMINI_CLI_SESSION',
+  'GEMINI_CLI_SESSION_ID',
   'PDD_NO_OPEN',
   'PDD_NONINTERACTIVE',
 ];
+const FALSY_ENV_VALUES = new Set(['', '0', 'false', 'no', 'off']);
+
+function isTruthyEnvValue(value) {
+  return !FALSY_ENV_VALUES.has(String(value ?? '').trim().toLowerCase());
+}
 
 function isCiEnv(env) {
-  const raw = String(env?.CI ?? '').trim().toLowerCase();
-  return raw.length > 0 && raw !== '0' && raw !== 'false';
+  return isTruthyEnvValue(env?.CI);
 }
 
 export function hasNonInteractiveEnv(env) {
   if (!env || typeof env !== 'object') return false;
-  return NON_INTERACTIVE_ENV_VARS.some((key) => {
-    const raw = String(env[key] ?? '').trim().toLowerCase();
-    return raw.length > 0 && raw !== '0' && raw !== 'false';
-  });
+  if (NON_INTERACTIVE_ENV_VARS.some((key) => isTruthyEnvValue(env[key]))) return true;
+  return Object.keys(env).some((key) => key.toUpperCase().startsWith('GEMINI_CLI_SESSION') && isTruthyEnvValue(env[key]));
 }
 
 export function hasExplicitInteractiveOption(options) {
@@ -3236,7 +3241,6 @@ export function buildHostPorts({
     stderr: outputPort(process.stderr),
     ...(nonInteractiveHost ? {
       interactive: false,
-      skipSavedWatch: true,
       ...(payloadOptions?.['--agent'] === undefined ? { agentBridge: false } : {}),
     } : {}),
     gh: createGhPort(env),
@@ -3987,9 +3991,7 @@ async function main() {
     }
     const tryOpts = payload.options ?? {};
     const nonInteractiveHost = hasNonInteractiveEnv(runEnv) && !hasExplicitInteractiveOption(tryOpts);
-    const nonInteractiveTry = nonInteractiveHost
-      || tryOpts['--no-wait'] === true
-      || (tryOpts['--no-open'] === true && !hasExplicitInteractiveOption(tryOpts));
+    const nonInteractiveTry = nonInteractiveHost || tryOpts['--no-wait'] === true;
     // Reporting the parent's TTY must not implicitly start an agent on captured output,
     // nor in headless/CI/agent environments unless explicit --interactive/--wait/--shell is set.
     if ((!process.stdout.isTTY || nonInteractiveTry) && tryOpts['--agent'] === undefined) {
@@ -3997,7 +3999,6 @@ async function main() {
     }
     if (nonInteractiveTry) {
       ports.interactive = false;
-      ports.skipSavedWatch = true;
     } else if (hasExplicitInteractiveOption(tryOpts)) {
       ports.interactive = true;
     }

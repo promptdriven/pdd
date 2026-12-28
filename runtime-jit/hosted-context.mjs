@@ -89,9 +89,32 @@ export function storyLabel(word) {
   return last.replace(/\.(md|json)$/i, '').replace(/[^A-Za-z0-9_. -]/g, '').slice(0, 80);
 }
 
+const BILLING_GUARD_ENV_VARS = [
+  'CI',
+  'CODEX_THREAD_ID',
+  'CLAUDECODE',
+  'ANTIGRAVITY_AGENT',
+  'GEMINI_CLI_SESSION',
+  'GEMINI_CLI_SESSION_ID',
+  'PDD_NO_OPEN',
+  'PDD_NONINTERACTIVE',
+];
+const FALSY_ENV_VALUES = new Set(['', '0', 'false', 'no', 'off']);
+
+function isTruthyEnvValue(value) {
+  return !FALSY_ENV_VALUES.has(String(value ?? '').trim().toLowerCase());
+}
+
+function hasNonInteractiveBillingEnv(env) {
+  if (BILLING_GUARD_ENV_VARS.some((key) => isTruthyEnvValue(env[key]))) return true;
+  return Object.keys(env).some(
+    (key) => key.toUpperCase().startsWith('GEMINI_CLI_SESSION') && isTruthyEnvValue(env[key]),
+  );
+}
+
 export function billingOpenUrl(url, { stdoutIsTTY, stderrIsTTY, options, env }) {
   if (!stdoutIsTTY || !stderrIsTTY || options?.['--json'] || options?.['--no-open']
-    || !env || env.CI || env.CODEX_THREAD_ID || env.CLAUDECODE || env.PDD_NO_OPEN || env.PDD_NONINTERACTIVE) {
+    || !env || hasNonInteractiveBillingEnv(env)) {
     return null;
   }
   return url === 'https://promptdriven.ai/account?tab=billing' ? url : null;

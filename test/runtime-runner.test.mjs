@@ -3711,17 +3711,34 @@ test('runtime-runner respects headless/agent env vars and forwards --no-wait unl
     hasNonInteractiveEnv,
     shouldAutoForwardNoWait,
   } = await import('../runtime-jit/runtime-runner.mjs');
-  const envVars = ['CI', 'CODEX_THREAD_ID', 'CLAUDECODE', 'PDD_NO_OPEN', 'PDD_NONINTERACTIVE'];
+  const envVars = [
+    'CI',
+    'CODEX_THREAD_ID',
+    'CLAUDECODE',
+    'ANTIGRAVITY_AGENT',
+    'GEMINI_CLI_SESSION',
+    'GEMINI_CLI_SESSION_ID',
+    'PDD_NO_OPEN',
+    'PDD_NONINTERACTIVE',
+  ];
 
   assert.equal(hasNonInteractiveEnv({}), false);
-  assert.equal(hasNonInteractiveEnv({ CI: '0', PDD_NONINTERACTIVE: 'false' }), false);
+  assert.equal(
+    hasNonInteractiveEnv({
+      CI: '0',
+      PDD_NONINTERACTIVE: 'false',
+      ANTIGRAVITY_AGENT: 'no',
+      GEMINI_CLI_SESSION_ID: 'off',
+    }),
+    false,
+  );
 
   for (const key of envVars) {
     const env = { [key]: '1' };
     assert.equal(hasNonInteractiveEnv(env), true, key);
     const ports = buildHostPorts({ env, terminalOutput: true, payloadOptions: { '--page': true } });
     assert.equal(ports.interactive, false, key);
-    assert.equal(ports.skipSavedWatch, true, key);
+    assert.notEqual(ports.skipSavedWatch, true, `${key} must keep single non-blocking saved-case pass`);
     assert.equal(ports.agentBridge, false, key);
     assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true }, env), true, key);
     assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true, '--interactive': true }, env), false, key);
@@ -3771,8 +3788,19 @@ test('runtime-runner respects headless/agent env vars and forwards --no-wait unl
   const headless = runSub({ CODEX_THREAD_ID: 'thread-123' }, { '--page': true });
   assert.equal(headless.options['--no-wait'], true);
   assert.equal(headless.interactive, false);
-  assert.equal(headless.skipSavedWatch, true);
+  assert.equal(headless.skipSavedWatch, null);
   assert.equal(headless.agentBridge, false);
+
+  const antigravity = runSub({ ANTIGRAVITY_AGENT: '1' }, { '--page': true });
+  assert.equal(antigravity.options['--no-wait'], true);
+  assert.equal(antigravity.interactive, false);
+  assert.equal(antigravity.skipSavedWatch, null);
+
+  // --no-open alone (e.g. Linux SSH without a display) must NOT force non-interactive mode or skip saved-case collection.
+  const noOpenHuman = runSub({}, { '--no-open': true });
+  assert.equal(noOpenHuman.options['--no-wait'], undefined);
+  assert.equal(noOpenHuman.interactive, null);
+  assert.equal(noOpenHuman.skipSavedWatch, null);
 
   const optedIn = runSub({ CODEX_THREAD_ID: 'thread-123' }, { '--page': true, '--interactive': true });
   assert.equal(optedIn.options['--no-wait'], undefined);

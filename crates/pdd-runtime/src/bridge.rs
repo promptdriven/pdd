@@ -773,21 +773,33 @@ const NON_INTERACTIVE_ENV_VARS: &[&str] = &[
     "CI",
     "CODEX_THREAD_ID",
     "CLAUDECODE",
+    "ANTIGRAVITY_AGENT",
+    "GEMINI_CLI_SESSION",
+    "GEMINI_CLI_SESSION_ID",
     "PDD_NO_OPEN",
     "PDD_NONINTERACTIVE",
 ];
 
+fn is_truthy_env_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && !trimmed.eq_ignore_ascii_case("false")
+        && !trimmed.eq_ignore_ascii_case("no")
+        && !trimmed.eq_ignore_ascii_case("off")
+}
+
 fn has_truthy_env(env: &BTreeMap<String, String>, key: &str) -> bool {
-    pdd_infra::subprocess::lookup_env_ci(env, key).is_some_and(|v| {
-        let trimmed = v.trim();
-        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
-    })
+    pdd_infra::subprocess::lookup_env_ci(env, key).is_some_and(is_truthy_env_value)
 }
 
 fn has_non_interactive_env(env: &BTreeMap<String, String>) -> bool {
     NON_INTERACTIVE_ENV_VARS
         .iter()
         .any(|key| has_truthy_env(env, key))
+        || env.iter().any(|(k, v)| {
+            k.to_ascii_uppercase().starts_with("GEMINI_CLI_SESSION") && is_truthy_env_value(v)
+        })
 }
 
 fn should_use_interactive_door(

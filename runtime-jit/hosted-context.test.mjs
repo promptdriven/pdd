@@ -59,15 +59,30 @@ test('billing requires both TTYs and every browser guard to permit opening', () 
     };
     assert.equal(billingOpenUrl(billingUrl, context), mask === 0 ? billingUrl : null, `mask ${mask}`);
   }
-  assert.equal(
-    billingOpenUrl(billingUrl, {
-      stdoutIsTTY: true,
-      stderrIsTTY: true,
-      options: {},
-      env: { PDD_NONINTERACTIVE: '1' },
-    }),
-    null,
-  );
+  for (const env of [
+    { PDD_NONINTERACTIVE: '1' },
+    { ANTIGRAVITY_AGENT: '1' },
+    { GEMINI_CLI_SESSION: 'sess-1' },
+    { GEMINI_CLI_SESSION_ID: 'sess-2' },
+  ]) {
+    assert.equal(
+      billingOpenUrl(billingUrl, { stdoutIsTTY: true, stderrIsTTY: true, options: {}, env }),
+      null,
+      JSON.stringify(env),
+    );
+  }
+  for (const falsy of ['', '0', 'false', 'FALSE', 'no', 'off']) {
+    assert.equal(
+      billingOpenUrl(billingUrl, {
+        stdoutIsTTY: true,
+        stderrIsTTY: true,
+        options: {},
+        env: { PDD_NONINTERACTIVE: falsy, CI: falsy, ANTIGRAVITY_AGENT: falsy, GEMINI_CLI_SESSION_ID: falsy },
+      }),
+      billingUrl,
+      `falsy=${falsy}`,
+    );
+  }
 });
 
 /** A minimal ustar archive holding `paths` (empty files). */
