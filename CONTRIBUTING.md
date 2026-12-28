@@ -65,7 +65,7 @@ Docs, issue/PR templates, CI workflows, lockfiles, and pure test upkeep have no 
 
 PDD is built with PDD: **prompts own behavior; code is verified output.**
 
-1. **Align on scope first.** Check [`PRD.md`](https://github.com/promptdriven/pdd/blob/main/PRD.md) and [`product/plan.md`](https://github.com/promptdriven/pdd/blob/main/product/plan.md#product-decisions) (`## Product Decisions`). Prefer extending an existing command or flag over adding a new top-level verb, flag, or file format. For new features, update `product/plan.md` first, and discuss new public contracts or breaking defaults with maintainers before writing code.
+1. **Align on scope first.** Check [`PRD.md`](https://github.com/promptdriven/pdd/blob/main/PRD.md) and [`product/plan.md`](https://github.com/promptdriven/pdd/blob/main/product/plan.md#product-decisions) (`## Product Decisions`). Prefer extending an existing command or flag over adding a new top-level verb, flag, or file format. For new features, update `product/plan.md` first *(if you want early feedback on a major breaking or public-contract change, an issue comment or optional staged Prompt Space PR is welcome, though not required)*.
 2. **Author in Prompt Space first.** Before reading or changing product code, read [`skills/pdd/references/prompting.md`](skills/pdd/references/prompting.md) and [`skills/pdd/references/stories.md`](skills/pdd/references/stories.md). Update or create:
    - Owning `prompts/*.prompt.md`
    - `user_stories/*.md`
@@ -79,12 +79,12 @@ PDD is built with PDD: **prompts own behavior; code is verified output.**
    ./target/debug/pdd test [STORY...]        # verify Stories on the Prompt Interpreter
    ./target/debug/pdd <PROMPT.md|STORY|.>    # run a live preview before writing code
    ```
-   Share the prompt diff, Story criteria, and real check results for maintainer contract approval before moving to Code Space. If Prompt Interpreter checks fail or access is unavailable, report the blocker and wait for an explicit maintainer opt-out before writing implementation code (see [`AGENTS.md`](AGENTS.md)).
-4. **Implement and verify in Code Space.**
-   - Write code that matches the approved prompt and keep `// Prompt:` ownership lines current.
+   Review the prompt diff, Story criteria, live preview, and passing Prompt Space results yourself — you do **not** need to pause and wait for maintainer approval before moving to Code Space. *(A staged Prompt Space PR is optional — useful only if you want early maintainer alignment on a large breaking or new public contract — never required.)* If Prompt Interpreter checks fail or access is unavailable, stop and report the blocker instead of skipping ahead without proof (see [`AGENTS.md`](AGENTS.md)).
+4. **Implement, verify in Code Space, and open one complete PR.**
+   - Write code that matches your verified prompt and keep `// Prompt:` ownership lines current.
    - Take expected test values from the prompt and Story — **never** copy what your code happens to print.
    - Exercise changed CLI behavior on the real built `./target/debug/pdd` binary, run the offline suite (`npm test`), and run `./target/debug/pdd prove --base origin/main`.
-   - Keep prompts, `.prompt.svg` cards, Stories, tests, and code together in one PR (unless a staged Prompt Space PR was agreed).
+   - Keep prompts, `.prompt.svg` cards, Stories, tests, and code together in **one complete, verified PR** for maintainers to review.
 
 ### D. Rust CLI development from source
 

@@ -22,7 +22,7 @@ Closes #
 
 ## Checklist
 
-- [ ] For behavior changes, the owning `prompts/*.prompt.md`, `.prompt.svg` cards (`pdd draw --check`), Stories, and tests are updated in this PR (and expected values come from the prompt/Story, not copied from code output).
+- [ ] For behavior changes, Prompt Space was proved first (`prompts/*.prompt.md`, `.prompt.svg` cards via `pdd draw --check`, Stories, and tests updated and confirmed with `pdd lint` / `pdd test` before Code Space, with expected values taken from the prompt/Story rather than copied from code output).
 - [ ] No existing tests, assertions, lint rules, or security checks were weakened or skipped.
 - [ ] No tokens, credentials, private runtime/session links (`.../s/...`), internal repository names, or personal data appear in the diff, fixtures, or PR description.
 - [ ] Ready for review against [CONTRIBUTING.md](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md) and [REVIEW.md](https://github.com/promptdriven/pdd/blob/main/REVIEW.md).
