@@ -11,6 +11,7 @@
 use crate::rules::config::LintPolicy;
 use crate::rules::diff_spotlight::find_conflict_markers;
 use crate::rules::prompt_rules::{find_exact_case_on_disk, relative_posix_path};
+use crate::rules::SparseCardFilter;
 use pdd_core::prompt_meta::{
     extract_relative_markdown_links, scan_markdown_lines_and_fences,
     strip_frontmatter_preserving_lines,
@@ -233,6 +234,8 @@ pub(crate) fn apply_safe_lint_fixes(
     all_visible_files: &[String],
     lint_policy: &LintPolicy,
     workspace_policy: &WorkspacePolicy,
+    sync_prompt_cards: bool,
+    sparse_card_filter: &SparseCardFilter,
 ) -> Result<Vec<LintFixApplied>, String> {
     let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut index = RepoIndex::build(&real_root, all_visible_files, workspace_policy);
@@ -300,18 +303,62 @@ pub(crate) fn apply_safe_lint_fixes(
     }
 
     // 4. Sync missing or stale .pdd/cards/*.prompt.svg cards via pdd-draw AFTER prompt edits.
-    if !draw_targets.is_empty() {
-        let report = draw_paths_in(&real_root, &draw_targets, &DrawOptions::default())
-            .map_err(|e| e.message)?;
-        for card in report.cards {
-            if card.status == CardStatus::Written {
-                let svg_rel = repo_rel_posix(&real_root, &card.svg_path);
-                let prompt_rel = repo_rel_posix(&real_root, &card.prompt_path);
-                applied.push(LintFixApplied::new(
-                    svg_rel,
-                    "prompt-card-sync",
-                    format!("Synced prompt card for {prompt_rel}"),
-                ));
+    // Single-writer rule: scoped slice workers and sparse checkouts excluding `.pdd/cards` never write cards.
+    if sync_prompt_cards && !draw_targets.is_empty() {
+        let filtered_targets: Vec<PathBuf> = if sparse_card_filter.is_empty() {
+            draw_targets
+        } else {
+            let check_opts = DrawOptions {
+                check: true,
+                ..DrawOptions::default()
+            };
+            let filter_preview = |preview: pdd_draw::DrawReport| -> Vec<PathBuf> {
+                preview
+                    .cards
+                    .into_iter()
+                    .filter_map(|card| {
+                        if !matches!(card.status, CardStatus::Missing | CardStatus::Stale) {
+                            return None;
+                        }
+                        let svg_rel = repo_rel_posix(&real_root, &card.svg_path);
+                        if sparse_card_filter.excludes_card(&svg_rel) {
+                            None
+                        } else {
+                            Some(PathBuf::from(repo_rel_posix(&real_root, &card.prompt_path)))
+                        }
+                    })
+                    .collect()
+            };
+            match draw_paths_in(&real_root, &draw_targets, &check_opts) {
+                Ok(preview) => filter_preview(preview),
+                Err(_) => {
+                    // Fail closed on sparse-checkout preview errors: retry individually
+                    // and only write targets whose card destination is proven non-excluded.
+                    let mut safe_targets = Vec::new();
+                    for target in &draw_targets {
+                        if let Ok(preview) =
+                            draw_paths_in(&real_root, std::slice::from_ref(target), &check_opts)
+                        {
+                            safe_targets.extend(filter_preview(preview));
+                        }
+                    }
+                    safe_targets
+                }
+            }
+        };
+        if !filtered_targets.is_empty() {
+            let report = draw_paths_in(&real_root, &filtered_targets, &DrawOptions::default())
+                .map_err(|e| e.message)?;
+            for card in report.cards {
+                if card.status == CardStatus::Written {
+                    let svg_rel = repo_rel_posix(&real_root, &card.svg_path);
+                    let prompt_rel = repo_rel_posix(&real_root, &card.prompt_path);
+                    applied.push(LintFixApplied::new(
+                        svg_rel,
+                        "prompt-card-sync",
+                        format!("Synced prompt card for {prompt_rel}"),
+                    ));
+                }
             }
         }
     }
@@ -751,6 +798,8 @@ mod tests {
             &visible,
             &policy,
             &ws,
+            true,
+            &SparseCardFilter::default(),
         )
         .unwrap();
 
@@ -788,6 +837,8 @@ mod tests {
             &visible2,
             &policy,
             &ws,
+            true,
+            &SparseCardFilter::default(),
         )
         .unwrap();
         assert!(
@@ -830,6 +881,8 @@ mod tests {
             &visible,
             &LintPolicy::default(),
             &WorkspacePolicy::default(),
+            true,
+            &SparseCardFilter::default(),
         )
         .unwrap();
         assert!(fixes.is_empty(), "{fixes:?}");
@@ -884,6 +937,8 @@ mod tests {
             &visible,
             &LintPolicy::default(),
             &WorkspacePolicy::default(),
+            true,
+            &SparseCardFilter::default(),
         )
         .unwrap();
         assert!(
@@ -897,5 +952,62 @@ mod tests {
             .unwrap();
         let close_pos = text.find("</details>").unwrap();
         assert!(deps_pos < link_pos && link_pos < close_pos, "{text}");
+    }
+
+    #[test]
+    fn autofix_sparse_preview_failure_fails_closed_and_never_writes_excluded_cards() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let drawable = concat!(
+            "# Alpha\n\nHandles alpha.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n",
+            "## Interface\n\n| Operation | Takes | Returns | Errors |\n|---|---|---|---|\n",
+            "| `run` | `{ id: text }` | `{ ok: bool }` | `invalid` |\n\n</details>\n"
+        );
+        write(root, "prompts/alpha.prompt.md", drawable);
+        write(
+            root,
+            "prompts/beta.prompt.md",
+            &drawable.replace("Alpha", "Beta").replace("alpha", "beta"),
+        );
+        write(
+            root,
+            "prompts/broken.prompt.md",
+            &drawable
+                .replace("Alpha", "Broken")
+                .replace("alpha", "broken"),
+        );
+        // Induce CardStatus::Failed on broken's destination (directory instead of regular SVG file).
+        fs::create_dir_all(root.join(".pdd/cards/broken.prompt.svg")).unwrap();
+
+        let visible = vec![
+            "prompts/alpha.prompt.md".to_string(),
+            "prompts/beta.prompt.md".to_string(),
+            "prompts/broken.prompt.md".to_string(),
+        ];
+        let fixes = apply_safe_lint_fixes(
+            root,
+            &[
+                "prompts/alpha.prompt.md".to_string(),
+                "prompts/beta.prompt.md".to_string(),
+                "prompts/broken.prompt.md".to_string(),
+            ],
+            &visible,
+            &LintPolicy::default(),
+            &WorkspacePolicy::default(),
+            true,
+            &SparseCardFilter {
+                excluded_paths: vec![".pdd/cards/alpha.prompt.svg".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !root.join(".pdd/cards/alpha.prompt.svg").exists(),
+            "sparse-excluded card must never be written"
+        );
+        assert!(
+            root.join(".pdd/cards/beta.prompt.svg").is_file(),
+            "non-excluded card must still be synced: {fixes:?}"
+        );
     }
 }

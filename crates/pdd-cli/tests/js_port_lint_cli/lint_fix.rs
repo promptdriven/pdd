@@ -27,11 +27,18 @@ fn lint_fix_syncs_missing_and_stale_prompt_cards_and_is_idempotent() {
     s.init("main");
     s.commit("prompt with missing card");
 
-    // Before --fix: plain lint warns prompt-card-missing and --fail-on-warning exits 1.
+    // Before --fix: missing card is non-blocking Info excluded from --fail-on-warning,
+    // while per-file details stay preserved in --json.
     let before = s.run(&["lint", "--local", "--fail-on-warning", "--json"]);
-    assert_eq!(before.code, 1, "{before:?}");
+    assert_eq!(before.code, 0, "{before:?}");
     let before_doc = before.json();
     assert!(before_doc.get("fixes_applied").is_none(), "{before_doc}");
+    assert_eq!(before_doc["warnings"], json!([]), "{before_doc}");
+    assert_eq!(
+        before_doc["infos"],
+        json!(["Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."]),
+        "{before_doc}"
+    );
     assert!(
         has_finding(
             &before_doc,
@@ -335,5 +342,431 @@ fn lint_fix_rejects_incompatible_modes_and_documents_flag_in_help() {
     assert_eq!(
         fs::read_to_string(s.repo.join("prompts/a.prompt.md")).unwrap(),
         "# A"
+    );
+}
+
+#[test]
+fn prompt_cards_collapse_missing_and_stale_to_one_info_line_and_suppress_for_slice_workers() {
+    let s = Sandbox::new();
+    s.write(
+        "prompts/alpha.prompt.md",
+        &drawable_order_prompt().replace("order.prompt.svg", "alpha.prompt.svg"),
+    );
+    s.write(
+        "prompts/beta.prompt.md",
+        &drawable_order_prompt().replace("order.prompt.svg", "beta.prompt.svg"),
+    );
+    s.init("main");
+    s.commit("two drawable prompts");
+
+    // Generate cards, then delete alpha's card and make beta's card stale.
+    assert_eq!(s.run(&["draw"]).code, 0);
+    fs::remove_file(s.repo.join(".pdd/cards/alpha.prompt.svg")).unwrap();
+    s.write(".pdd/cards/beta.prompt.svg", "<svg>stale</svg>\n");
+
+    // 1. Plain local `pdd lint --fail-on-warning` exits 0 with 1 collapsed Info summary line and 0 warnings.
+    let plain = s.run(&["lint", "--fail-on-warning"]);
+    assert_eq!(plain.code, 0, "{plain:?}");
+    let summary_lines: Vec<&str> = plain
+        .stdout
+        .lines()
+        .filter(|l| {
+            l.contains("prompt cards are missing/stale. Run pdd lint --fix. CI checks this.")
+        })
+        .collect();
+    assert_eq!(
+        summary_lines,
+        vec!["Info: 2 prompt cards are missing/stale. Run pdd lint --fix. CI checks this."],
+        "{plain:?}"
+    );
+    assert!(
+        !plain.stdout.contains("[prompt-card-missing]")
+            && !plain.stdout.contains("[prompt-card-stale]"),
+        "plain output must not spam per-file card lines: {plain:?}"
+    );
+    assert!(
+        plain.stdout.contains("(0 errors, 0 warnings, 1 info)"),
+        "{plain:?}"
+    );
+
+    // 2. `--json` preserves full per-file details (`prompt-card-missing` + `prompt-card-stale`) at `info` severity.
+    let json_run = s.run(&["lint", "--fail-on-warning", "--json"]);
+    assert_eq!(json_run.code, 0, "{json_run:?}");
+    let doc = json_run.json();
+    assert_eq!(doc["ok"], json!(true), "{doc:#}");
+    assert_eq!(doc["warnings"], json!([]), "{doc:#}");
+    assert_eq!(
+        doc["infos"],
+        json!(["Info: 2 prompt cards are missing/stale. Run pdd lint --fix. CI checks this."]),
+        "{doc:#}"
+    );
+    let findings = doc["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{doc:#}");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["path"] == "prompts/alpha.prompt.md"
+                && f["code"] == "prompt-card-missing"
+                && f["severity"] == "info"),
+        "{doc:#}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["path"] == "prompts/beta.prompt.md"
+                && f["code"] == "prompt-card-stale"
+                && f["severity"] == "info"),
+        "{doc:#}"
+    );
+
+    // 3. Scoped slice worker (product/plan.md ## Runs with Owns) suppresses card drift completely.
+    s.write(
+        "product/plan.md",
+        "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-alpha | alpha | Alpha | S01 | — | prompts/alpha.prompt.md |\n",
+    );
+    let scoped_worker = s.run(&[
+        "lint",
+        "prompts/alpha.prompt.md",
+        "--fail-on-warning",
+        "--json",
+    ]);
+    assert_eq!(scoped_worker.code, 0, "{scoped_worker:?}");
+    let sw_doc = scoped_worker.json();
+    assert!(sw_doc.get("infos").is_none(), "{sw_doc:#}");
+    assert_eq!(sw_doc["findings"], json!([]), "{sw_doc:#}");
+
+    // 4. Full-repo coordinator lint in the same multi-slice repo STILL surfaces the 1-line Info summary!
+    let coord = s.run(&["lint", "--fail-on-warning", "--json"]);
+    assert_eq!(coord.code, 0, "{coord:?}");
+    let coord_doc = coord.json();
+    assert_eq!(
+        coord_doc["infos"],
+        json!(["Info: 2 prompt cards are missing/stale. Run pdd lint --fix. CI checks this."]),
+        "{coord_doc:#}"
+    );
+
+    // 5. Explicit `pdd.json` rule promotion to `"warn"` still honors `--fail-on-warning`
+    // while keeping non-promoted stale cards in the 1-line Info summary.
+    s.write_json(
+        "pdd.json",
+        &json!({"lint": {"rules": {"prompt-card-missing": "warn"}}}),
+    );
+    let promoted = s.run(&["lint", "--fail-on-warning", "--json"]);
+    assert_eq!(promoted.code, 1, "{promoted:?}");
+    let promo_doc = promoted.json();
+    assert_eq!(
+        promo_doc["warnings"].as_array().unwrap().len(),
+        1,
+        "{promo_doc:#}"
+    );
+    assert_eq!(
+        promo_doc["infos"],
+        json!(["Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."]),
+        "{promo_doc:#}"
+    );
+    let promo_findings = promo_doc["findings"].as_array().unwrap();
+    assert!(
+        promo_findings
+            .iter()
+            .any(|f| f["path"] == "prompts/alpha.prompt.md"
+                && f["code"] == "prompt-card-missing"
+                && f["severity"] == "warn"),
+        "{promo_doc:#}"
+    );
+    assert!(
+        promo_findings
+            .iter()
+            .any(|f| f["path"] == "prompts/beta.prompt.md"
+                && f["code"] == "prompt-card-stale"
+                && f["severity"] == "info"),
+        "{promo_doc:#}"
+    );
+
+    // 6. Explicit `"off"` / `"error"` overrides on card rules + `"info"` on a non-card rule (`slice-overloaded`).
+    s.write(
+        "product/plan.md",
+        "# App: plan
+
+## Runs
+
+| Run | Part | Slice | Stories | Needs | Owns |
+|---|---|---|---|---|---|
+| R1-alpha | alpha | Alpha | S01, S02, S03, S04, S05, S06 | — | prompts/alpha.prompt.md |
+",
+    );
+    s.write_json(
+        "pdd.json",
+        &json!({
+            "lint": {
+                "rules": {
+                    "prompt-card-missing": "off",
+                    "prompt-card-stale": "error",
+                    "slice-overloaded": "info"
+                }
+            }
+        }),
+    );
+    let err_run = s.run(&["lint", "--json"]);
+    assert_eq!(err_run.code, 1, "{err_run:?}");
+    let edoc = err_run.json();
+    assert!(
+        !edoc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "prompt-card-missing"),
+        "off rule must be suppressed: {edoc:#}"
+    );
+    assert!(
+        edoc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "prompt-card-stale" && f["severity"] == "error"),
+        "error override must escalate severity: {edoc:#}"
+    );
+    assert!(
+        edoc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "slice-overloaded" && f["severity"] == "info"),
+        "non-card rule info override must emit info severity: {edoc:#}"
+    );
+
+    // 7. Scoped `--diff` in a planned repo suppresses card drift for slice workers.
+    s.write_json("pdd.json", &json!({}));
+    s.write(
+        "product/plan.md",
+        "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-alpha | alpha | Alpha | S01 | — | prompts/alpha.prompt.md |\n",
+    );
+    s.commit("commit plan and card drift");
+    s.write(
+        "prompts/alpha.prompt.md",
+        &format!(
+            "{}\n",
+            drawable_order_prompt().replace("order.prompt.svg", "alpha.prompt.svg")
+        ),
+    );
+    let diff_worker = s.run(&["lint", "--diff", "HEAD", "--fail-on-warning", "--json"]);
+    assert_eq!(diff_worker.code, 0, "{diff_worker:?}");
+    let dw_doc = diff_worker.json();
+    assert!(dw_doc.get("infos").is_none(), "{dw_doc:#}");
+    assert!(
+        !dw_doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "prompt-card-missing" || f["code"] == "prompt-card-stale"),
+        "{dw_doc:#}"
+    );
+}
+
+#[test]
+fn prompt_cards_fresh_repo_distinct_counting_and_slice_worker_fix_guard() {
+    // 1. Fresh repo with drawable prompt, NO `.pdd/cards/` dir and NO `.prompt.svg` link:
+    // ordinary local lint still detects the missing card via renderer eligibility.
+    let fresh = Sandbox::new();
+    let no_link_prompt = drawable_order_prompt()
+        .lines()
+        .filter(|l| !l.contains(".prompt.svg"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fresh.write("prompts/fresh.prompt.md", &no_link_prompt);
+    fresh.init("main");
+    fresh.commit("fresh drawable prompt without card dir or link");
+
+    let fresh_res = fresh.run(&["lint", "--fail-on-warning", "--json"]);
+    assert_eq!(fresh_res.code, 0, "{fresh_res:?}");
+    let fresh_doc = fresh_res.json();
+    assert_eq!(fresh_doc["warnings"], json!([]), "{fresh_doc:#}");
+    assert_eq!(
+        fresh_doc["infos"],
+        json!(["Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."]),
+        "{fresh_doc:#}"
+    );
+    assert!(
+        fresh_doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "prompts/fresh.prompt.md"
+                && f["code"] == "prompt-card-missing"
+                && f["severity"] == "info"),
+        "{fresh_doc:#}"
+    );
+
+    // 2. Duplicate references to the SAME missing card count as 1 distinct card in summary
+    // while preserving both per-line findings in `--json`.
+    let dup = Sandbox::new();
+    let dup_prompt = format!(
+        "{}\nSee again: ![Order](../.pdd/cards/order.prompt.svg)\n",
+        drawable_order_prompt()
+    );
+    dup.write("prompts/order.prompt.md", &dup_prompt);
+    dup.init("main");
+    dup.commit("duplicate card links");
+
+    let dup_res = dup.run(&["lint", "--fail-on-warning", "--json"]);
+    assert_eq!(dup_res.code, 0, "{dup_res:?}");
+    let dup_doc = dup_res.json();
+    assert_eq!(
+        dup_doc["infos"],
+        json!(["Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."]),
+        "{dup_doc:#}"
+    );
+    let dup_missing: Vec<&Value> = dup_doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "prompt-card-missing" && f["severity"] == "info")
+        .collect();
+    assert_eq!(dup_missing.len(), 2, "{dup_doc:#}");
+
+    // 3. Single-writer guard: `PDD_SLICE_WORKER=1 pdd lint --fix` fixes prompt-local hygiene
+    // (trailing newline) but NEVER creates or writes `.pdd/cards/*.svg`.
+    let worker = Sandbox::new();
+    let no_newline = no_link_prompt.trim_end_matches('\n');
+    worker.write("prompts/worker.prompt.md", no_newline);
+    worker.init("main");
+    worker.commit("worker prompt without trailing newline or card");
+
+    let worker_fix = worker.run_env(
+        &["lint", "--fix", "--fail-on-warning", "--json"],
+        &[("PDD_SLICE_WORKER", "1")],
+    );
+    assert_eq!(worker_fix.code, 0, "{worker_fix:?}");
+    assert!(
+        !worker.repo.join(".pdd/cards/worker.prompt.svg").exists(),
+        "slice worker must never write .pdd/cards/"
+    );
+    assert!(
+        fs::read_to_string(worker.repo.join("prompts/worker.prompt.md"))
+            .unwrap()
+            .ends_with('\n'),
+        "prompt-local autofix should still run"
+    );
+
+    // Coordinator `pdd lint --fix` (without PDD_SLICE_WORKER) DOES create `.pdd/cards/worker.prompt.svg`.
+    let coord_fix = worker.run(&["lint", "--fix", "--fail-on-warning", "--json"]);
+    assert_eq!(coord_fix.code, 0, "{coord_fix:?}");
+    assert!(
+        worker.repo.join(".pdd/cards/worker.prompt.svg").is_file(),
+        "coordinator lint --fix must sync .pdd/cards/"
+    );
+}
+
+#[test]
+fn real_git_sparse_checkout_suppresses_card_drift_and_blocks_fix_writes_and_prove_surfaces_infos() {
+    // 1. Real `git sparse-checkout` excluding `.pdd/cards/`:
+    //    - Both tracked-excluded cards AND brand-new untracked prompts suppress card drift on `pdd lint`.
+    //    - `pdd lint --fix` does NOT write `.pdd/cards/` into the excluded directory.
+    let s = Sandbox::new();
+    s.write(
+        "prompts/api/orders.prompt.md",
+        &drawable_order_prompt().replace(
+            "../.pdd/cards/order.prompt.svg",
+            "../../.pdd/cards/api/orders.prompt.svg",
+        ),
+    );
+    s.write(
+        "prompts/web/home.prompt.md",
+        &drawable_order_prompt().replace("Order", "Home").replace(
+            "../.pdd/cards/order.prompt.svg",
+            "../../.pdd/cards/web/home.prompt.svg",
+        ),
+    );
+    s.init("main");
+    assert_eq!(s.run(&["draw"]).code, 0);
+    s.commit("initial prompts and cards");
+
+    // Enable real cone sparse checkout including ONLY prompts/api (excluding .pdd/cards/).
+    let sc_init = std::process::Command::new("git")
+        .args(["sparse-checkout", "init", "--cone"])
+        .current_dir(&s.repo)
+        .output()
+        .unwrap();
+    assert!(sc_init.status.success(), "{sc_init:?}");
+    let sc_set = std::process::Command::new("git")
+        .args(["sparse-checkout", "set", "prompts/api"])
+        .current_dir(&s.repo)
+        .output()
+        .unwrap();
+    assert!(sc_set.status.success(), "{sc_set:?}");
+    assert!(!s.repo.join(".pdd/cards").exists());
+
+    // Add a brand-new untracked drawable prompt inside prompts/api with no card.
+    let new_no_link = drawable_order_prompt()
+        .lines()
+        .filter(|l| !l.contains(".prompt.svg"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    s.write("prompts/api/new_endpoint.prompt.md", &new_no_link);
+
+    let sparse_lint = s.run(&["lint", "--fail-on-warning", "--json"]);
+    assert_eq!(sparse_lint.code, 0, "{sparse_lint:?}");
+    let sdoc = sparse_lint.json();
+    assert!(
+        sdoc.get("infos").is_none(),
+        "sparse checkout excluding .pdd/cards must suppress card Info: {sdoc:#}"
+    );
+    assert!(
+        !sdoc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| matches!(
+                f["code"].as_str(),
+                Some("prompt-card-missing" | "prompt-card-stale" | "prompt-card-check-failed")
+            )),
+        "{sdoc:#}"
+    );
+
+    // Even if a leftover untracked `.pdd/cards/` directory exists on disk, cone exclusion still blocks writes!
+    fs::create_dir_all(s.repo.join(".pdd/cards")).unwrap();
+    let sparse_fix = s.run(&["lint", "--fix", "--fail-on-warning", "--json"]);
+    assert_eq!(sparse_fix.code, 0, "{sparse_fix:?}");
+    assert!(
+        !s.repo.join(".pdd/cards/api/new_endpoint.prompt.svg").exists(),
+        "real cone sparse checkout excluding .pdd/cards/ must never write cards even if leftover dir exists"
+    );
+
+    // Partial cone including `.pdd/cards/api` allows api cards while still excluding web cards!
+    let sc_partial = std::process::Command::new("git")
+        .args(["sparse-checkout", "set", "prompts/api", ".pdd/cards/api"])
+        .current_dir(&s.repo)
+        .output()
+        .unwrap();
+    assert!(sc_partial.status.success(), "{sc_partial:?}");
+    let partial_lint = s.run(&["lint", "--fail-on-warning", "--json"]);
+    assert_eq!(partial_lint.code, 0, "{partial_lint:?}");
+    let pdoc_sc = partial_lint.json();
+    assert_eq!(
+        pdoc_sc["infos"],
+        json!(["Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."]),
+        "partial cone .pdd/cards/api must still report api missing card: {pdoc_sc:#}"
+    );
+
+    // 2. `pdd prove` surfaces the collapsed 1-line Info summary in both JSON (`lint.infos`) and human output.
+    let p = Sandbox::new();
+    p.write("README.md", "# Demo\n");
+    p.init("main");
+    p.commit("base");
+    p.write("prompts/order.prompt.md", drawable_order_prompt());
+    let prove_json = p.run(&["prove", "--base", "main", "--include-untracked", "--json"]);
+    let pdoc = prove_json.json();
+    assert_eq!(
+        pdoc["lint"]["infos"],
+        json!(["Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."]),
+        "{pdoc:#}"
+    );
+    let prove_plain = p.run(&["prove", "--base", "main", "--include-untracked"]);
+    assert!(
+        prove_plain
+            .stdout
+            .contains("Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."),
+        "{prove_plain:?}"
     );
 }

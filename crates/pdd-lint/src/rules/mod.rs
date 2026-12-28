@@ -36,11 +36,13 @@ use crate::rules::scope::{
 use crate::story::{is_candidate_scenario_json, is_lintable_story_path, lint_story};
 use crate::ui::{collect_svg_layout_findings_with_drawings, SvgLayoutRequest, SvgLayoutStats};
 use pdd_core::discovery::match_tests_for_lint;
+use pdd_core::discovery::slice_plan::plan_slices;
 use pdd_core::graph::product::PLAN_PATH;
 use pdd_core::ownership::header_entries;
 use pdd_core::project_entry::{resolve_project_entry, resolve_project_entry_in_dir};
 use pdd_core::prompt_meta::count_file_lines;
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
+use pdd_draw::{draw_paths_in, CardStatus, DrawOptions};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_exec, git_files, split_null_tokens, walk_workspace_files};
 use pdd_infra::path::{is_canonical_repo_path, is_secret_path};
@@ -316,6 +318,8 @@ pub(crate) struct PromptMetrics {
 pub struct ProjectLintResult {
     ok: bool,
     configured: bool,
+    infos: Vec<String>,
+    info_entries: Vec<(String, String)>,
     warnings: Vec<String>,
     errors: Vec<String>,
     findings: Vec<LintFinding>,
@@ -332,6 +336,14 @@ impl ProjectLintResult {
 
     pub fn configured(&self) -> bool {
         self.configured
+    }
+
+    pub fn infos(&self) -> &[String] {
+        &self.infos
+    }
+
+    pub(crate) fn info_entries(&self) -> &[(String, String)] {
+        &self.info_entries
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -632,6 +644,16 @@ pub fn lint_repo_project_with_svg(
             .filter(|path| policy.allows(path))
             .cloned()
             .collect()
+    });
+    let sparse_card_filter = req
+        .scope
+        .as_deref()
+        .map(|s| SparseCardFilter::from_repo(&real_root, s.sparse_exclusions()))
+        .unwrap_or_default();
+    let scope_targets_pdd_dir = req.scope.as_deref().is_some_and(|s| {
+        s.direct_files()
+            .iter()
+            .any(|p| p == ".pdd" || p.starts_with(".pdd/"))
     });
     let caches: &mut ScopeCaches = match req.scope.as_deref_mut() {
         Some(sc) => sc.caches_mut(),
@@ -1128,6 +1150,40 @@ pub fn lint_repo_project_with_svg(
         }
     }
 
+    let suppress_card_drift = is_scoped_slice_worker(
+        &real_root,
+        has_explicit_scope,
+        sparse_card_filter.exclude_all,
+        scope_targets_pdd_dir,
+        &scoped_set,
+    );
+    if suppress_card_drift {
+        raw_findings.retain(|f| {
+            !matches!(
+                f.code.as_str(),
+                "prompt-card-missing" | "prompt-card-stale" | "prompt-card-check-failed"
+            )
+        });
+    } else {
+        if !sparse_card_filter.is_empty() {
+            raw_findings.retain(|f| {
+                if !matches!(f.code.as_str(), "prompt-card-missing" | "prompt-card-stale") {
+                    return true;
+                }
+                extract_prompt_card_path(&f.detail)
+                    .is_none_or(|svg| !sparse_card_filter.excludes_card(svg))
+            });
+        }
+        if !target_prompts.is_empty() {
+            collect_prompt_card_drift_findings(
+                &real_root,
+                &target_prompts,
+                &sparse_card_filter,
+                &mut raw_findings,
+            );
+        }
+    }
+
     raw_findings.sort_by(|a, b| {
         js_locale_cmp(&a.file_path, &b.file_path)
             .then_with(|| a.line.cmp(&b.line))
@@ -1135,6 +1191,8 @@ pub fn lint_repo_project_with_svg(
             .then_with(|| js_locale_cmp(&a.code, &b.code))
     });
 
+    let mut infos = Vec::new();
+    let mut info_entries = Vec::new();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     let mut findings = Vec::new();
@@ -1173,6 +1231,7 @@ pub fn lint_repo_project_with_svg(
         if !seen.insert(formatted.clone()) {
             continue;
         }
+        let code_for_info = item.code.clone();
         findings.push(LintFinding {
             path: item.file_path,
             line: item.line,
@@ -1184,6 +1243,9 @@ pub fn lint_repo_project_with_svg(
         });
         if severity == "error" {
             errors.push(formatted);
+        } else if severity == "info" {
+            info_entries.push((code_for_info, formatted.clone()));
+            infos.push(formatted);
         } else {
             warnings.push(formatted);
         }
@@ -1210,6 +1272,8 @@ pub fn lint_repo_project_with_svg(
     ProjectLintResult {
         ok: errors.is_empty(),
         configured: lint_config.is_configured(),
+        infos,
+        info_entries,
         warnings,
         errors,
         findings,
@@ -1217,6 +1281,413 @@ pub fn lint_repo_project_with_svg(
         policy: lint_policy,
         counts,
         prompt_metrics,
+    }
+}
+
+pub(crate) fn extract_prompt_card_path(message: &str) -> Option<&str> {
+    let prefix = "Generated prompt card \"";
+    let start = message.find(prefix)? + prefix.len();
+    let rest = &message[start..];
+    let end = rest.find('"')?;
+    let path = &rest[..end];
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SparseCardFilter {
+    pub(crate) exclude_all: bool,
+    pub(crate) excluded_paths: Vec<String>,
+    /// When cone sparse-checkout explicitly includes only specific `.pdd/cards/<sub...>` subtrees,
+    /// cards outside those prefixes are excluded even if `.pdd/cards/` exists on disk.
+    pub(crate) cone_allowed_prefixes: Option<Vec<String>>,
+    pub(crate) cone_ignore_case: bool,
+}
+
+impl SparseCardFilter {
+    pub(crate) fn from_repo(real_root: &Path, sparse_exclusions: &BTreeSet<String>) -> Self {
+        let excluded_paths: Vec<String> = sparse_exclusions
+            .iter()
+            .map(|p| p.trim_end_matches('/').to_string())
+            .filter(|p| p.starts_with(".pdd/cards/"))
+            .collect();
+        if sparse_exclusions
+            .iter()
+            .any(|p| matches!(p.trim_end_matches('/'), ".pdd" | ".pdd/cards"))
+        {
+            return Self {
+                exclude_all: true,
+                excluded_paths,
+                cone_allowed_prefixes: None,
+                cone_ignore_case: false,
+            };
+        }
+        // In real Git cone sparse checkouts (`core.sparseCheckout=true` and `core.sparseCheckoutCone=true`),
+        // evaluate cone rules directly without short-circuiting on `.pdd/cards/` directory existence
+        // (leftover untracked directories do not grant cone ownership, and partial cones like `.pdd/cards/api`
+        // allow only cards under those prefixes). Non-cone checkouts filter per tracked excluded path.
+        let sc_enabled =
+            pdd_infra::git::git_exec(real_root, &["config", "--bool", "core.sparseCheckout"]);
+        let sc_cone =
+            pdd_infra::git::git_exec(real_root, &["config", "--bool", "core.sparseCheckoutCone"]);
+        if sc_enabled.ok()
+            && sc_enabled.stdout_utf8().trim() == "true"
+            && sc_cone.ok()
+            && sc_cone.stdout_utf8().trim() == "true"
+        {
+            let list = pdd_infra::git::git_exec(
+                real_root,
+                &["-c", "core.quotePath=false", "sparse-checkout", "list"],
+            );
+            if !list.ok() {
+                return Self {
+                    exclude_all: true,
+                    excluded_paths,
+                    cone_allowed_prefixes: None,
+                    cone_ignore_case: false,
+                };
+            }
+            let list_out = list.stdout_utf8();
+            let entries: Vec<String> = list_out
+                .lines()
+                .map(|l| l.trim().trim_matches('/').to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if entries.is_empty() {
+                // Empty cone selection includes top-level files only (excludes `.pdd/cards/`).
+                return Self {
+                    exclude_all: true,
+                    excluded_paths,
+                    cone_allowed_prefixes: None,
+                    cone_ignore_case: false,
+                };
+            }
+            let ignore_case =
+                pdd_infra::git::git_exec(real_root, &["config", "--bool", "core.ignoreCase"]).ok()
+                    && pdd_infra::git::git_exec(
+                        real_root,
+                        &["config", "--bool", "core.ignoreCase"],
+                    )
+                    .stdout_utf8()
+                    .trim()
+                        == "true";
+            let norm_entry = |s: &str| {
+                if ignore_case {
+                    s.to_ascii_lowercase()
+                } else {
+                    s.to_string()
+                }
+            };
+            let includes_all_cards = entries
+                .iter()
+                .any(|e| matches!(norm_entry(e).as_str(), ".pdd" | ".pdd/cards"));
+            if includes_all_cards {
+                return Self {
+                    exclude_all: false,
+                    excluded_paths,
+                    cone_allowed_prefixes: None,
+                    cone_ignore_case: false,
+                };
+            }
+            let card_subcones: Vec<String> = entries
+                .into_iter()
+                .filter(|e| norm_entry(e).starts_with(".pdd/cards/"))
+                .collect();
+            if card_subcones.is_empty() {
+                return Self {
+                    exclude_all: true,
+                    excluded_paths,
+                    cone_allowed_prefixes: None,
+                    cone_ignore_case: false,
+                };
+            }
+            return Self {
+                exclude_all: false,
+                excluded_paths,
+                cone_allowed_prefixes: Some(card_subcones),
+                cone_ignore_case: ignore_case,
+            };
+        }
+        Self {
+            exclude_all: false,
+            excluded_paths,
+            cone_allowed_prefixes: None,
+            cone_ignore_case: false,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.exclude_all && self.excluded_paths.is_empty() && self.cone_allowed_prefixes.is_none()
+    }
+
+    pub(crate) fn excludes_card(&self, svg_rel: &str) -> bool {
+        if self.exclude_all {
+            return true;
+        }
+        let norm = svg_rel.replace('\\', "/");
+        let norm = norm.trim_start_matches("./");
+        if self.excluded_paths.iter().any(|ex| {
+            let ex_clean = ex.trim_end_matches('/');
+            norm == ex_clean || norm.starts_with(&format!("{ex_clean}/"))
+        }) {
+            return true;
+        }
+        if let Some(ref allowed) = self.cone_allowed_prefixes {
+            let cmp_norm = if self.cone_ignore_case {
+                norm.to_ascii_lowercase()
+            } else {
+                norm.to_string()
+            };
+            let parent_dir = cmp_norm.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+            let in_cone = allowed.iter().any(|prefix| {
+                let p_raw = prefix.trim_end_matches('/');
+                let p = if self.cone_ignore_case {
+                    p_raw.to_ascii_lowercase()
+                } else {
+                    p_raw.to_string()
+                };
+                cmp_norm == p
+                    || cmp_norm.starts_with(&format!("{p}/"))
+                    || (!parent_dir.is_empty() && p.starts_with(&format!("{parent_dir}/")))
+            });
+            if !in_cone {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn find_card_link_line(real_root: &Path, prompt_rel: &str, svg_rel: &str) -> usize {
+    let Some(text) = read_safe_utf8(real_root, prompt_rel, DEFAULT_MAX_FILE_BYTES) else {
+        return 1;
+    };
+    let target_norm = svg_rel.replace('\\', "/");
+    for link in pdd_core::prompt_meta::extract_relative_markdown_links(&text, prompt_rel) {
+        let resolved = link.target().replace('\\', "/");
+        if resolved.trim_end_matches('/') == target_norm {
+            return link.line();
+        }
+    }
+    1
+}
+
+pub(crate) fn is_scoped_slice_worker(
+    real_root: &Path,
+    has_explicit_scope: bool,
+    sparse_excludes_all_cards: bool,
+    targets_pdd_dir: bool,
+    scoped_set: &HashSet<String>,
+) -> bool {
+    if std::env::var("PDD_SLICE_WORKER")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return true;
+    }
+    if sparse_excludes_all_cards {
+        return true;
+    }
+    if has_explicit_scope
+        && !targets_pdd_dir
+        && (scoped_set.contains(PLAN_PATH) || real_root.join(PLAN_PATH).is_file())
+    {
+        if let Some(plan_text) = read_safe_utf8(real_root, PLAN_PATH, DEFAULT_MAX_FILE_BYTES) {
+            if plan_slices(Some(&plan_text), Some(PLAN_PATH)).has_owns {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expected_project_card_rel(prompt_rel: &str) -> String {
+    let clean = prompt_rel.trim_start_matches("./");
+    let without_prompts = clean.strip_prefix("prompts/").unwrap_or(clean);
+    let stem_path = without_prompts
+        .strip_suffix(".prompt.md")
+        .unwrap_or(without_prompts);
+    format!(".pdd/cards/{stem_path}.prompt.svg")
+}
+
+fn sanitize_root_in_message(msg: &str, norm_root: &Path, real_root: &Path) -> String {
+    let mut out = msg.to_string();
+    for root in [norm_root, real_root] {
+        let root_str = root.to_string_lossy();
+        if !root_str.is_empty() && root_str != "." {
+            let with_slash = format!("{}/", root_str.trim_end_matches('/'));
+            out = out.replace(&with_slash, "");
+            out = out.replace(root_str.as_ref(), ".");
+        }
+    }
+    out
+}
+
+fn collect_prompt_card_drift_findings(
+    real_root: &Path,
+    target_prompts: &[String],
+    sparse_card_filter: &SparseCardFilter,
+    raw_findings: &mut Vec<RawFinding>,
+) {
+    let mut draw_targets: Vec<std::path::PathBuf> = Vec::new();
+    for prompt in target_prompts {
+        if is_fixture_dir(prompt) || prompt.starts_with(".pdd/") {
+            continue;
+        }
+        if real_root.join(prompt).is_file() {
+            draw_targets.push(std::path::PathBuf::from(prompt));
+        }
+    }
+    if draw_targets.is_empty() {
+        return;
+    }
+    let mut already_reported: HashSet<(String, String)> = raw_findings
+        .iter()
+        .filter(|f| matches!(f.code.as_str(), "prompt-card-missing" | "prompt-card-stale"))
+        .filter_map(|f| {
+            extract_prompt_card_path(&f.detail)
+                .map(|svg| (f.file_path.clone(), svg.replace('\\', "/")))
+        })
+        .collect();
+    let opts = DrawOptions {
+        check: true,
+        ..DrawOptions::default()
+    };
+
+    let push_cards = |cards: Vec<pdd_draw::CardReport>,
+                      already_reported: &mut HashSet<(String, String)>,
+                      raw_findings: &mut Vec<RawFinding>| {
+        let norm_root = fs::canonicalize(real_root).unwrap_or_else(|_| real_root.to_path_buf());
+        for card in cards {
+            let prompt_rel = card
+                .prompt_path
+                .strip_prefix(&norm_root)
+                .or_else(|_| card.prompt_path.strip_prefix(real_root))
+                .unwrap_or(&card.prompt_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let svg_rel = card
+                .svg_path
+                .strip_prefix(&norm_root)
+                .or_else(|_| card.svg_path.strip_prefix(real_root))
+                .unwrap_or(&card.svg_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if sparse_card_filter.excludes_card(&svg_rel) {
+                continue;
+            }
+            match card.status {
+                CardStatus::Missing | CardStatus::Stale => {
+                    if !already_reported.insert((prompt_rel.clone(), svg_rel.clone())) {
+                        continue;
+                    }
+                    let line = find_card_link_line(real_root, &prompt_rel, &svg_rel);
+                    let (code, state_word) = if card.status == CardStatus::Missing {
+                        ("prompt-card-missing", "missing")
+                    } else {
+                        ("prompt-card-stale", "stale")
+                    };
+                    raw_findings.push(RawFinding::new(
+                        prompt_rel,
+                        line,
+                        2,
+                        code,
+                        "prompt card",
+                        "info",
+                        format_teaching_detail(
+                            &format!("Generated prompt card \"{svg_rel}\" is {state_word}"),
+                            "Run pdd lint --fix or run pdd draw",
+                            "pdd lint",
+                        ),
+                        None,
+                    ));
+                }
+                CardStatus::Failed => {
+                    // Verification failure supersedes any provisional link-based missing/stale finding.
+                    raw_findings.retain(|f| {
+                        !(matches!(f.code.as_str(), "prompt-card-missing" | "prompt-card-stale")
+                            && extract_prompt_card_path(&f.detail)
+                                .is_some_and(|p| p.replace('\\', "/") == svg_rel))
+                    });
+                    already_reported.insert((prompt_rel.clone(), svg_rel.clone()));
+                    let line = find_card_link_line(real_root, &prompt_rel, &svg_rel);
+                    let raw_reason = card
+                        .problems
+                        .first()
+                        .map(|s| s.as_str())
+                        .unwrap_or("card freshness check failed");
+                    let reason = sanitize_root_in_message(raw_reason, &norm_root, real_root);
+                    raw_findings.push(RawFinding::new(
+                        prompt_rel,
+                        line,
+                        2,
+                        "prompt-card-check-failed",
+                        "prompt card",
+                        "info",
+                        format_teaching_detail(
+                            &format!(
+                                "Generated prompt card \"{svg_rel}\" could not be verified ({reason})"
+                            ),
+                            "Run pdd draw --check to inspect the failure",
+                            "pdd draw --check",
+                        ),
+                        None,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let norm_root_for_err = fs::canonicalize(real_root).unwrap_or_else(|_| real_root.to_path_buf());
+    match draw_paths_in(real_root, &draw_targets, &opts) {
+        Ok(report) => push_cards(report.cards, &mut already_reported, raw_findings),
+        Err(_) => {
+            // Preserve healthy targets if any single prompt fails batch collection.
+            for target in &draw_targets {
+                match draw_paths_in(real_root, std::slice::from_ref(target), &opts) {
+                    Ok(report) => push_cards(report.cards, &mut already_reported, raw_findings),
+                    Err(err) => {
+                        let prompt_rel = target.to_string_lossy().replace('\\', "/");
+                        let svg_rel = expected_project_card_rel(&prompt_rel);
+                        if sparse_card_filter.excludes_card(&svg_rel) {
+                            continue;
+                        }
+                        // Verification failure supersedes any provisional link-based missing/stale finding.
+                        raw_findings.retain(|f| {
+                            !(matches!(
+                                f.code.as_str(),
+                                "prompt-card-missing" | "prompt-card-stale"
+                            ) && extract_prompt_card_path(&f.detail)
+                                .is_some_and(|p| p.replace('\\', "/") == svg_rel))
+                        });
+                        already_reported.insert((prompt_rel.clone(), svg_rel.clone()));
+                        let line = find_card_link_line(real_root, &prompt_rel, &svg_rel);
+                        let reason =
+                            sanitize_root_in_message(&err.message, &norm_root_for_err, real_root);
+                        raw_findings.push(RawFinding::new(
+                            prompt_rel,
+                            line,
+                            2,
+                            "prompt-card-check-failed",
+                            "prompt card",
+                            "info",
+                            format_teaching_detail(
+                                &format!(
+                                    "Generated prompt card \"{svg_rel}\" could not be verified ({reason})"
+                                ),
+                                "Run pdd draw --check to inspect the failure",
+                                "pdd draw --check",
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1255,5 +1726,291 @@ pub fn js_locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
         }
+    }
+}
+
+#[cfg(test)]
+mod card_drift_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn drawable_prompt(name: &str) -> String {
+        format!(
+            "# {name}\n\nHandles {name}.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors |\n|---|---|---|---|\n| `run` | `{{ id: text }}` | `{{ ok: bool }}` | `invalid` |\n\n</details>\n"
+        )
+    }
+
+    #[test]
+    fn partial_sparse_exclusion_filters_only_excluded_card() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::write(
+            root.join("prompts/alpha.prompt.md"),
+            drawable_prompt("Alpha"),
+        )
+        .unwrap();
+        fs::write(root.join("prompts/beta.prompt.md"), drawable_prompt("Beta")).unwrap();
+
+        let mut findings = Vec::new();
+        collect_prompt_card_drift_findings(
+            root,
+            &[
+                "prompts/alpha.prompt.md".to_string(),
+                "prompts/beta.prompt.md".to_string(),
+            ],
+            &SparseCardFilter {
+                excluded_paths: vec![".pdd/cards/alpha.prompt.svg".to_string()],
+                ..Default::default()
+            },
+            &mut findings,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].file_path, "prompts/beta.prompt.md");
+        assert_eq!(findings[0].code, "prompt-card-missing");
+    }
+
+    #[test]
+    fn draw_check_failure_preserves_healthy_targets_and_reports_bounded_diagnostic() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::create_dir_all(root.join(".pdd/cards")).unwrap();
+        fs::write(
+            root.join("prompts/alpha.prompt.md"),
+            drawable_prompt("Alpha"),
+        )
+        .unwrap();
+        fs::write(root.join("prompts/beta.prompt.md"), drawable_prompt("Beta")).unwrap();
+        // Make alpha's expected card path a directory so draw check fails on alpha,
+        // while beta's card is a normal stale file.
+        fs::create_dir_all(root.join(".pdd/cards/alpha.prompt.svg")).unwrap();
+        fs::write(
+            root.join(".pdd/cards/beta.prompt.svg"),
+            "<svg>stale</svg>\n",
+        )
+        .unwrap();
+
+        let mut findings = Vec::new();
+        collect_prompt_card_drift_findings(
+            root,
+            &[
+                "prompts/alpha.prompt.md".to_string(),
+                "prompts/beta.prompt.md".to_string(),
+            ],
+            &SparseCardFilter::default(),
+            &mut findings,
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.file_path == "prompts/beta.prompt.md" && f.code == "prompt-card-stale"),
+            "healthy stale card must still be reported: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.file_path == "prompts/alpha.prompt.md"
+                    && f.code == "prompt-card-check-failed"
+                    && f.detail.contains("could not be verified")),
+            "failed target must surface distinct prompt-card-check-failed diagnostic: {findings:?}"
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.file_path == "prompts/alpha.prompt.md" && f.code == "prompt-card-stale"),
+            "verification failures must never be counted as prompt-card-stale: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn batch_draw_error_fallback_preserves_healthy_cards_and_honors_sparse_exclusion() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::create_dir_all(root.join(".pdd/cards")).unwrap();
+        // A prompt with an unclosed fence or broken target + symlink escaping root forces batch Err,
+        // while beta has a normal stale card.
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            let ext = outside.path().join("outside.prompt.md");
+            fs::write(&ext, drawable_prompt("Outside")).unwrap();
+            std::os::unix::fs::symlink(&ext, root.join("prompts/escape.prompt.md")).unwrap();
+            fs::write(root.join("prompts/beta.prompt.md"), drawable_prompt("Beta")).unwrap();
+            fs::write(
+                root.join(".pdd/cards/beta.prompt.svg"),
+                "<svg>stale</svg>
+",
+            )
+            .unwrap();
+
+            // 1. Without sparse exclusion: healthy beta stale card AND bounded check-failed for escape.
+            let mut findings = Vec::new();
+            collect_prompt_card_drift_findings(
+                root,
+                &[
+                    "prompts/escape.prompt.md".to_string(),
+                    "prompts/beta.prompt.md".to_string(),
+                ],
+                &SparseCardFilter::default(),
+                &mut findings,
+            );
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.file_path == "prompts/beta.prompt.md"
+                        && f.code == "prompt-card-stale"),
+                "{findings:?}"
+            );
+            let fail = findings
+                .iter()
+                .find(|f| {
+                    f.file_path == "prompts/escape.prompt.md"
+                        && f.code == "prompt-card-check-failed"
+                })
+                .expect("expected prompt-card-check-failed for escaping symlink");
+            assert!(
+                !fail.detail.contains(&root.to_string_lossy().to_string()),
+                "error message must not leak absolute repo root path: {}",
+                fail.detail
+            );
+
+            // 2. With sparse exclusion on escape's card: escape check-failed is suppressed while beta remains!
+            let mut filtered = Vec::new();
+            collect_prompt_card_drift_findings(
+                root,
+                &[
+                    "prompts/escape.prompt.md".to_string(),
+                    "prompts/beta.prompt.md".to_string(),
+                ],
+                &SparseCardFilter {
+                    excluded_paths: vec![".pdd/cards/escape.prompt.svg".to_string()],
+                    ..Default::default()
+                },
+                &mut filtered,
+            );
+            assert_eq!(filtered.len(), 1, "{filtered:?}");
+            assert_eq!(filtered[0].file_path, "prompts/beta.prompt.md");
+        }
+    }
+
+    #[test]
+    fn verification_failure_supersedes_provisional_missing_link_and_stale_preserves_link_line() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::create_dir_all(root.join(".pdd/cards")).unwrap();
+        let linked_alpha = format!(
+            "# Alpha
+
+Intro.
+
+![Alpha](../.pdd/cards/alpha.prompt.svg)
+
+{}",
+            drawable_prompt("Alpha")
+                .strip_prefix(
+                    "# Alpha
+
+"
+                )
+                .unwrap()
+        );
+        let linked_beta = format!(
+            "# Beta
+
+Intro.
+
+![Beta](../.pdd/cards/beta.prompt.svg)
+
+{}",
+            drawable_prompt("Beta")
+                .strip_prefix(
+                    "# Beta
+
+"
+                )
+                .unwrap()
+        );
+        fs::write(root.join("prompts/alpha.prompt.md"), linked_alpha).unwrap();
+        fs::write(root.join("prompts/beta.prompt.md"), linked_beta).unwrap();
+        // Make alpha's destination a directory (verification failure) and beta stale.
+        fs::create_dir_all(root.join(".pdd/cards/alpha.prompt.svg")).unwrap();
+        fs::write(
+            root.join(".pdd/cards/beta.prompt.svg"),
+            "<svg>stale</svg>
+",
+        )
+        .unwrap();
+
+        // Seed provisional link-based prompt-card-missing findings for alpha from BOTH alpha and a referring prompt.
+        let mut findings = vec![
+            RawFinding::new(
+                "prompts/alpha.prompt.md",
+                5,
+                2,
+                "prompt-card-missing",
+                "prompt card",
+                "info",
+                "Generated prompt card \".pdd/cards/alpha.prompt.svg\" is missing",
+                None,
+            ),
+            RawFinding::new(
+                "prompts/beta.prompt.md",
+                9,
+                2,
+                "prompt-card-missing",
+                "prompt card",
+                "info",
+                "Generated prompt card \".pdd/cards/alpha.prompt.svg\" is missing",
+                None,
+            ),
+        ];
+        collect_prompt_card_drift_findings(
+            root,
+            &[
+                "prompts/alpha.prompt.md".to_string(),
+                "prompts/beta.prompt.md".to_string(),
+            ],
+            &SparseCardFilter::default(),
+            &mut findings,
+        );
+        assert!(
+            !findings.iter().any(|f| f.code == "prompt-card-missing"),
+            "verification failure must supersede provisional missing-link findings across all referring prompts: {findings:?}"
+        );
+        let fail = findings
+            .iter()
+            .find(|f| {
+                f.file_path == "prompts/alpha.prompt.md" && f.code == "prompt-card-check-failed"
+            })
+            .expect("expected prompt-card-check-failed");
+        assert_eq!(fail.line, 5, "should preserve link line: {fail:?}");
+        let stale = findings
+            .iter()
+            .find(|f| f.file_path == "prompts/beta.prompt.md" && f.code == "prompt-card-stale")
+            .expect("expected prompt-card-stale");
+        assert_eq!(
+            stale.line, 5,
+            "stale card should preserve link line: {stale:?}"
+        );
+    }
+
+    #[test]
+    fn sparse_card_filter_cone_includes_ancestor_siblings_and_excludes_sibling_subtrees() {
+        let filter = SparseCardFilter {
+            exclude_all: false,
+            excluded_paths: Vec::new(),
+            cone_allowed_prefixes: Some(vec![".pdd/cards/api".to_string()]),
+            cone_ignore_case: false,
+        };
+        assert!(!filter.excludes_card(".pdd/cards/api/orders.prompt.svg"));
+        assert!(
+            !filter.excludes_card(".pdd/cards/root.prompt.svg"),
+            "Git cone mode includes immediate files inside ancestor directory .pdd/cards/"
+        );
+        assert!(filter.excludes_card(".pdd/cards/web/home.prompt.svg"));
     }
 }

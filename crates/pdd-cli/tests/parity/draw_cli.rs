@@ -622,17 +622,25 @@ fn missing_generated_card_is_a_lint_warning_and_untracked_card_is_visible() {
         .iter()
         .find(|f| f["code"].as_str() == Some("prompt-card-missing"))
         .unwrap_or_else(|| panic!("expected prompt-card-missing in {}", missing.stdout));
-    assert_eq!(card_finding["severity"].as_str(), Some("warn"));
+    assert_eq!(card_finding["severity"].as_str(), Some("info"));
+    assert_eq!(missing_json["warnings"], serde_json::json!([]));
     assert!(
         missing.stdout.contains("run pdd draw"),
         "{}",
         missing.stdout
     );
-    let plain = pdd(root, home.path(), &["lint"]);
+    let plain = pdd(root, home.path(), &["lint", "--fail-on-warning"]);
     assert_eq!(plain.code, 0, "{}{}", plain.stdout, plain.stderr);
     assert!(
-        plain.stdout.contains("[prompt-card-missing]") && plain.stdout.contains("run pdd draw"),
+        plain
+            .stdout
+            .contains("Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."),
         "{}",
+        plain.stdout
+    );
+    assert!(
+        !plain.stdout.contains("[prompt-card-missing]"),
+        "local plain lint must collapse per-file card drift into 1 Info line: {}",
         plain.stdout
     );
     let broken = fs::read_to_string(root.join("prompts/a.prompt.md")).unwrap()

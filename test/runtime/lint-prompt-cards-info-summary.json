@@ -1,0 +1,101 @@
+{
+  "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md",
+  "initial_world": {
+    "peer_calls": [],
+    "files": {
+      "/local-cards/prompts/alpha.prompt.md": {
+        "kind": "file",
+        "content": "# Alpha\n\nComputes alpha.\n\n![Alpha](../.pdd/cards/alpha.prompt.svg)\n"
+      },
+      "/local-cards/prompts/beta.prompt.md": {
+        "kind": "file",
+        "content": "# Beta\n\nComputes beta.\n\n![Beta](../.pdd/cards/beta.prompt.svg)\n"
+      },
+      "/slice-worker/product/plan.md": {
+        "kind": "file",
+        "content": "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-api | api | Orders | S01 | — | prompts/api/** |\n"
+      },
+      "/slice-worker/prompts/api/orders.prompt.md": {
+        "kind": "file",
+        "content": "# Orders\n\nHandles orders.\n\n![Orders](../../.pdd/cards/api/orders.prompt.svg)\n"
+      }
+    }
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "git.exec": "port.write(/peer_calls)",
+    "lint_files.walk": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": { "path": "/local-cards" },
+          "result": {
+            "paths": [
+              "/local-cards/prompts/alpha.prompt.md",
+              "/local-cards/prompts/beta.prompt.md"
+            ]
+          }
+        },
+        {
+          "args": { "path": "/slice-worker" },
+          "result": {
+            "paths": [
+              "/slice-worker/product/plan.md",
+              "/slice-worker/prompts/api/orders.prompt.md"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "local-cards-json-and-summary",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/local-cards",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "one-line-info-summary-excluded-from-fail-on-warning": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/ok", "=", true],
+          ["result", "/warnings", "count", 0],
+          ["result", "/infos", "count", 1],
+          ["result", "/infos/0", "contains", "2 prompt cards are missing/stale. Run pdd lint --fix. CI checks this."]
+        ],
+        "preserve-per-file-json-details": [
+          ["result", "/findings", "count", 2],
+          ["result", "/findings/0/code", "=", "prompt-card-missing"],
+          ["result", "/findings/0/severity", "=", "info"],
+          ["result", "/findings/1/code", "=", "prompt-card-missing"],
+          ["result", "/findings/1/severity", "=", "info"]
+        ]
+      }
+    },
+    {
+      "id": "slice-worker-suppresses-card-drift",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/slice-worker",
+        "targets": ["prompts/api/orders.prompt.md"],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "suppress-for-scoped-slice-workers": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/ok", "=", true],
+          ["result", "/warnings", "count", 0],
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    }
+  ]
+}
