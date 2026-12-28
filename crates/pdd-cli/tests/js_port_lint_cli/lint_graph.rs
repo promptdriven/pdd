@@ -32,6 +32,8 @@ fn pdd(cwd: &Path, args: &[&str]) -> Output {
         .current_dir(cwd)
         .env("HOME", cwd)
         .env("PDD_NO_UPDATE_CHECK", "1")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .output()
         .expect("run pdd")
 }
@@ -175,6 +177,8 @@ fn run_ai(root: &Path, home: &Path, path_env: &str, args: &[&str]) -> (i32, Stri
         .env("PDD_CACHE_DIR", home.join("cache"))
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("PATH", path_env)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .env_remove("PDD_AI_LINT_MODE")
         .env_remove("PDD_AI_LINT_PROVIDER")
         .env_remove("PDD_LINT_AGENT")

@@ -469,8 +469,16 @@ pub fn lint_repo_project(req: ProjectLintRequest<'_>) -> ProjectLintResult {
 }
 
 pub fn lint_repo_project_with_svg(
+    req: ProjectLintRequest<'_>,
+    include_svg: bool,
+) -> ProjectLintResult {
+    lint_repo_project_with_options(req, include_svg, false)
+}
+
+pub(crate) fn lint_repo_project_with_options(
     mut req: ProjectLintRequest<'_>,
     include_svg: bool,
+    is_ci: bool,
 ) -> ProjectLintResult {
     let Ok(real_root) = fs::canonicalize(req.root) else {
         return ProjectLintResult {
@@ -1156,6 +1164,7 @@ pub fn lint_repo_project_with_svg(
         sparse_card_filter.exclude_all,
         scope_targets_pdd_dir,
         &scoped_set,
+        is_ci,
     );
     if suppress_card_drift {
         raw_findings.retain(|f| {
@@ -1181,6 +1190,16 @@ pub fn lint_repo_project_with_svg(
                 &sparse_card_filter,
                 &mut raw_findings,
             );
+        }
+        if is_ci {
+            for item in &mut raw_findings {
+                if matches!(
+                    item.code.as_str(),
+                    "prompt-card-missing" | "prompt-card-stale"
+                ) {
+                    item.default_severity = "error".to_string();
+                }
+            }
         }
     }
 
@@ -1475,12 +1494,22 @@ fn find_card_link_line(real_root: &Path, prompt_rel: &str, svg_rel: &str) -> usi
     1
 }
 
+pub fn is_ci_env() -> bool {
+    ["CI", "GITHUB_ACTIONS"].iter().any(|name| {
+        std::env::var(name).ok().is_some_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
 pub(crate) fn is_scoped_slice_worker(
     real_root: &Path,
     has_explicit_scope: bool,
     sparse_excludes_all_cards: bool,
     targets_pdd_dir: bool,
     scoped_set: &HashSet<String>,
+    is_ci: bool,
 ) -> bool {
     if std::env::var("PDD_SLICE_WORKER")
         .ok()
@@ -1491,7 +1520,8 @@ pub(crate) fn is_scoped_slice_worker(
     if sparse_excludes_all_cards {
         return true;
     }
-    if has_explicit_scope
+    if !is_ci
+        && has_explicit_scope
         && !targets_pdd_dir
         && (scoped_set.contains(PLAN_PATH) || real_root.join(PLAN_PATH).is_file())
     {

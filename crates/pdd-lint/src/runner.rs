@@ -12,8 +12,9 @@ use crate::rules::negative_probes::{
 use crate::rules::scenario_compile_lint::collect_planned_scenario_findings;
 use crate::rules::scope::{is_fixture_dir, resolve_lint_scope, LintScope, LintScopeRequest};
 use crate::rules::{
-    extract_prompt_card_path, is_scoped_slice_worker, lint_repo_project_with_svg, LintFinding,
-    ProjectLintCounts, ProjectLintRequest, ProjectLintResult, PromptMetrics, SparseCardFilter,
+    extract_prompt_card_path, is_ci_env, is_scoped_slice_worker, lint_repo_project_with_options,
+    lint_repo_project_with_svg, LintFinding, ProjectLintCounts, ProjectLintRequest,
+    ProjectLintResult, PromptMetrics, SparseCardFilter,
 };
 use pdd_core::discovery::preflight::{standalone_prompt_problems, PreflightCache};
 use pdd_core::discovery::story_plan::{plan_for_lint, PlanOptions, NAMED_CRITERIA_WARNING};
@@ -63,7 +64,14 @@ pub struct LocalLintOptions {
     pub metrics: bool,
     pub max_warnings: Option<usize>,
     pub fix: bool,
+    pub no_fix: bool,
+    /// When `true`, enables default safe local auto-fix (`prompt-card-sync`, `trailing-newline`,
+    /// and unambiguous relative link path/case normalization) outside CI, scoped slice workers,
+    /// sparse checkouts, and `--no-fix`.
+    pub auto_fix_default: bool,
     pub contracts_only: bool,
+    /// Explicit CI override (from CLI `opts.env` or tests); `None` checks process `CI`/`GITHUB_ACTIONS`.
+    pub ci: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -211,8 +219,7 @@ pub fn run_local_lint_with_warning_limit(
             no_git,
             metrics,
             max_warnings,
-            fix: false,
-            contracts_only: false,
+            ..LocalLintOptions::default()
         },
     )
 }
@@ -306,8 +313,16 @@ fn run_lint(
         metrics,
         max_warnings,
         fix,
+        no_fix,
+        auto_fix_default,
         contracts_only,
+        ci,
     } = opts;
+    let is_ci = ci.unwrap_or_else(is_ci_env);
+    if fix && no_fix {
+        let msg = "Use either --fix or --no-fix with pdd lint, not both.";
+        return write_lint_failure(req.json, metrics, msg, stdout_buf, stderr_buf);
+    }
     let is_diff_requested = req.diff.is_some();
     if no_git && is_diff_requested {
         let msg = "pdd lint --no-git cannot be used with --diff; --diff requires a Git repository.";
@@ -506,91 +521,121 @@ fn run_lint(
     }
 
     let mut applied_fixes: Vec<LintFixApplied> = Vec::new();
-    if fix {
+    let mut autofix_notes: Vec<String> = Vec::new();
+    let wants_fix_pass = !no_fix && !is_ci && !contracts_only && (fix || auto_fix_default);
+    if fix && !wants_fix_pass {
+        if is_ci {
+            autofix_notes.push("Note: --fix is ignored in CI (read-only mode).".to_string());
+        } else if contracts_only {
+            autofix_notes
+                .push("Note: --fix is ignored with --contracts (read-only mode).".to_string());
+        }
+    }
+    if wants_fix_pass {
         let lint_config = load_project_lint_config(&root);
         if lint_config.config_errors().is_empty() && lint_config.json_errors().is_empty() {
             if let Ok(workspace_policy) = load_workspace_policy(&root) {
-                let lint_policy = lint_config.effective_policy(None);
-                let include_fixtures = !scope.is_full_repo()
-                    && scope.direct_files().iter().any(|path| is_fixture_dir(path));
-                let target_prompts: Vec<String> = if scope.is_full_repo() {
-                    scope
-                        .allowed_files()
-                        .iter()
-                        .filter(|p| p.ends_with(".prompt.md") && !is_fixture_dir(p))
-                        .cloned()
-                        .collect()
-                } else {
-                    scope
-                        .prompts()
-                        .iter()
-                        .filter(|p| include_fixtures || !is_fixture_dir(p))
-                        .cloned()
-                        .collect()
-                };
                 let sparse_card_filter =
                     SparseCardFilter::from_repo(&root, scope.sparse_exclusions());
+                let is_sparse_checkout =
+                    !scope.sparse_exclusions().is_empty() || !sparse_card_filter.is_empty();
                 let scope_targets_pdd_dir = scope
                     .direct_files()
                     .iter()
                     .any(|p| p == ".pdd" || p.starts_with(".pdd/"));
                 let scoped_set: HashSet<String> = scope.allowed_files().iter().cloned().collect();
-                let sync_prompt_cards = !is_scoped_slice_worker(
+                let scoped_slice_worker = is_scoped_slice_worker(
                     &root,
                     !scope.is_full_repo(),
                     sparse_card_filter.exclude_all,
                     scope_targets_pdd_dir,
                     &scoped_set,
+                    is_ci,
                 );
-                match apply_safe_lint_fixes(
-                    &root,
-                    &target_prompts,
-                    scope.allowed_files(),
-                    &lint_policy,
-                    &workspace_policy,
-                    sync_prompt_cards,
-                    &sparse_card_filter,
-                ) {
-                    Ok(fixes) => {
-                        applied_fixes = fixes;
-                        if !applied_fixes.is_empty() {
-                            if let Ok(refreshed_files) = list_repo_files(&root, is_git_repo) {
-                                if is_diff_requested {
-                                    let refreshed_dr = run_diff_spotlight_with_options(
-                                        &root,
-                                        resolved_diff_base,
-                                        None,
-                                        false,
-                                    );
-                                    if refreshed_dr.base_available() {
-                                        diff_result = Some(refreshed_dr);
+                // Plain local `pdd lint` stays strictly read-only in sparse checkouts and scoped slice workers;
+                // explicit `--fix` still runs prompt-local fixes and non-excluded card sync (single-writer guarded).
+                let should_apply = fix || (!is_sparse_checkout && !scoped_slice_worker);
+                if should_apply {
+                    let lint_policy = lint_config.effective_policy(None);
+                    let include_fixtures = !scope.is_full_repo()
+                        && scope.direct_files().iter().any(|path| is_fixture_dir(path));
+                    let target_prompts: Vec<String> = if scope.is_full_repo() {
+                        scope
+                            .allowed_files()
+                            .iter()
+                            .filter(|p| p.ends_with(".prompt.md") && !is_fixture_dir(p))
+                            .cloned()
+                            .collect()
+                    } else {
+                        scope
+                            .prompts()
+                            .iter()
+                            .filter(|p| include_fixtures || !is_fixture_dir(p))
+                            .cloned()
+                            .collect()
+                    };
+                    let sync_prompt_cards = !scoped_slice_worker;
+                    match apply_safe_lint_fixes(
+                        &root,
+                        &target_prompts,
+                        scope.allowed_files(),
+                        &lint_policy,
+                        &workspace_policy,
+                        sync_prompt_cards,
+                        &sparse_card_filter,
+                        fix,
+                    ) {
+                        Ok(fixes) => {
+                            applied_fixes = fixes;
+                            if !applied_fixes.is_empty() {
+                                if let Ok(refreshed_files) = list_repo_files(&root, is_git_repo) {
+                                    if is_diff_requested {
+                                        let refreshed_dr = run_diff_spotlight_with_options(
+                                            &root,
+                                            resolved_diff_base,
+                                            None,
+                                            false,
+                                        );
+                                        if refreshed_dr.base_available() {
+                                            diff_result = Some(refreshed_dr);
+                                        }
                                     }
+                                    scope = resolve_lint_scope(&LintScopeRequest {
+                                        root: &root,
+                                        cwd: req.cwd,
+                                        files: &refreshed_files.files,
+                                        words: req.words,
+                                        diff_base_sha: diff_result
+                                            .as_ref()
+                                            .and_then(|d| d.base_sha()),
+                                        touched_files: diff_result
+                                            .as_ref()
+                                            .map(|d| d.touched_files()),
+                                        diff_entries: diff_result
+                                            .as_ref()
+                                            .map(|d| d.changed_entries()),
+                                        extra_deleted_paths: diff_result
+                                            .as_ref()
+                                            .map(|d| d.deleted_paths()),
+                                        workspace_policy: None,
+                                    });
+                                    scope.set_sparse_exclusions(refreshed_files.sparse_exclusions);
                                 }
-                                scope = resolve_lint_scope(&LintScopeRequest {
-                                    root: &root,
-                                    cwd: req.cwd,
-                                    files: &refreshed_files.files,
-                                    words: req.words,
-                                    diff_base_sha: diff_result.as_ref().and_then(|d| d.base_sha()),
-                                    touched_files: diff_result.as_ref().map(|d| d.touched_files()),
-                                    diff_entries: diff_result.as_ref().map(|d| d.changed_entries()),
-                                    extra_deleted_paths: diff_result
-                                        .as_ref()
-                                        .map(|d| d.deleted_paths()),
-                                    workspace_policy: None,
-                                });
-                                scope.set_sparse_exclusions(refreshed_files.sparse_exclusions);
                             }
                         }
-                    }
-                    Err(msg) => {
-                        return write_lint_failure(
-                            req.json,
-                            metrics,
-                            &format!("Local lint --fix failed. Reason: {msg}"),
-                            stdout_buf,
-                            stderr_buf,
-                        );
+                        Err(msg) if fix => {
+                            return write_lint_failure(
+                                req.json,
+                                metrics,
+                                &format!("Local lint --fix failed. Reason: {msg}"),
+                                stdout_buf,
+                                stderr_buf,
+                            );
+                        }
+                        Err(msg) => {
+                            autofix_notes
+                                .push(format!("Note: automatic lint fixes skipped ({msg})."));
+                        }
                     }
                 }
             }
@@ -626,7 +671,7 @@ fn run_lint(
     } else {
         scope.effective_files().to_vec()
     };
-    let project = lint_repo_project_with_svg(
+    let project = lint_repo_project_with_options(
         ProjectLintRequest {
             root: &root,
             files: Some(&effective_files),
@@ -643,6 +688,7 @@ fn run_lint(
             enforce_base_trust: false,
         },
         req.include_svg && !contracts_only,
+        is_ci,
     );
 
     let disabled = project.effective_disabled();
@@ -786,6 +832,7 @@ fn run_lint(
         .collect();
 
     let mut notes = project.notes().to_vec();
+    notes.extend(autofix_notes);
     let selected_scope = match scope.mode() {
         "diff" => "checked the selected diff and its dependencies",
         "targets" => "checked the requested targets and their dependencies",
@@ -879,7 +926,8 @@ fn run_lint(
             findings,
             notes,
             diff: diff_result.as_ref(),
-            fixes_applied: fix.then_some(applied_fixes),
+            fixes_applied: ((fix && wants_fix_pass) || !applied_fixes.is_empty())
+                .then_some(applied_fixes),
         };
         stdout_buf.push_str(&format!(
             "{}\n",

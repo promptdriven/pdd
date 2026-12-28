@@ -22,6 +22,8 @@ fn pdd(cwd: &Path, home: &Path, args: &[&str]) -> Out {
         .env("PDD_RUNTIME_URL", "http://127.0.0.1:9")
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .output()
         .unwrap();
     Out {
@@ -613,8 +615,12 @@ fn missing_generated_card_is_a_lint_warning_and_untracked_card_is_visible() {
     );
 
     fs::remove_file(root.join(".pdd/cards/a.prompt.svg")).unwrap();
-    let missing = pdd(root, home.path(), &["lint", "--json"]);
+    let missing = pdd(root, home.path(), &["lint", "--no-fix", "--json"]);
     assert_eq!(missing.code, 0, "{}{}", missing.stdout, missing.stderr);
+    assert!(
+        !root.join(".pdd/cards/a.prompt.svg").exists(),
+        "read-only --no-fix must not write missing card"
+    );
     let missing_json: Value = serde_json::from_str(&missing.stdout).unwrap();
     let card_finding = missing_json["findings"]
         .as_array()
@@ -629,7 +635,11 @@ fn missing_generated_card_is_a_lint_warning_and_untracked_card_is_visible() {
         "{}",
         missing.stdout
     );
-    let plain = pdd(root, home.path(), &["lint", "--fail-on-warning"]);
+    let plain = pdd(
+        root,
+        home.path(),
+        &["lint", "--no-fix", "--fail-on-warning"],
+    );
     assert_eq!(plain.code, 0, "{}{}", plain.stdout, plain.stderr);
     assert!(
         plain
@@ -640,9 +650,30 @@ fn missing_generated_card_is_a_lint_warning_and_untracked_card_is_visible() {
     );
     assert!(
         !plain.stdout.contains("[prompt-card-missing]"),
-        "local plain lint must collapse per-file card drift into 1 Info line: {}",
+        "local --no-fix lint must collapse per-file card drift into 1 Info line: {}",
         plain.stdout
     );
+    // Plain local `pdd lint` auto-restores the missing card cleanly by default.
+    let auto_fixed = pdd(root, home.path(), &["lint", "--json"]);
+    assert_eq!(
+        auto_fixed.code, 0,
+        "{}{}",
+        auto_fixed.stdout, auto_fixed.stderr
+    );
+    assert!(
+        root.join(".pdd/cards/a.prompt.svg").is_file(),
+        "default local lint must restore missing card"
+    );
+    let auto_json: Value = serde_json::from_str(&auto_fixed.stdout).unwrap();
+    assert!(
+        auto_json["fixes_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "prompt-card-sync"),
+        "{auto_json:#}"
+    );
+    fs::remove_file(root.join(".pdd/cards/a.prompt.svg")).unwrap();
     let broken = fs::read_to_string(root.join("prompts/a.prompt.md")).unwrap()
         + "\n[Other](missing.prompt.md)\n";
     put(root, "prompts/a.prompt.md", &broken);

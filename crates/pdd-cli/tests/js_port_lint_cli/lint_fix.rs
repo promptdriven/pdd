@@ -27,9 +27,9 @@ fn lint_fix_syncs_missing_and_stale_prompt_cards_and_is_idempotent() {
     s.init("main");
     s.commit("prompt with missing card");
 
-    // Before --fix: missing card is non-blocking Info excluded from --fail-on-warning,
-    // while per-file details stay preserved in --json.
-    let before = s.run(&["lint", "--local", "--fail-on-warning", "--json"]);
+    // With --no-fix: read-only check leaves disk untouched and emits non-blocking Info excluded
+    // from --fail-on-warning, while preserving per-file details in --json.
+    let before = s.run(&["lint", "--local", "--no-fix", "--fail-on-warning", "--json"]);
     assert_eq!(before.code, 0, "{before:?}");
     let before_doc = before.json();
     assert!(before_doc.get("fixes_applied").is_none(), "{before_doc}");
@@ -135,8 +135,8 @@ fn lint_fix_adds_ui_design_link_and_normalizes_mechanical_links() {
     s.init("main");
     s.commit("ui prompt with mechanical link issues");
 
-    // Before --fix: fails on case-mismatch & repo-root broken dependency links.
-    let before = s.run(&["lint", "--local", "--json"]);
+    // With --no-fix: fails read-only on case-mismatch & repo-root broken dependency links.
+    let before = s.run(&["lint", "--local", "--no-fix", "--json"]);
     assert_eq!(before.code, 1, "{before:?}");
     let before_doc = before.json();
     assert!(
@@ -327,11 +327,16 @@ fn lint_fix_rejects_incompatible_modes_and_documents_flag_in_help() {
     let help = s.run(&["lint", "--help"]);
     assert_eq!(help.code, 0, "{help:?}");
     assert!(help.stdout.contains("--fix"), "{help:?}");
+    assert!(help.stdout.contains("--no-fix"), "{help:?}");
 
     for args in [
+        &["lint", "--fix", "--no-fix"][..],
         &["lint", "--remote", "--fix"][..],
+        &["lint", "--remote", "--no-fix"][..],
         &["lint", "--graph", "--fix"][..],
+        &["lint", "--graph", "--no-fix"][..],
         &["lint", "--ai", "--fix"][..],
+        &["lint", "--ai", "--no-fix"][..],
     ] {
         let out = s.run(args);
         assert_eq!(out.code, 2, "{args:?}: {out:?}");
@@ -364,8 +369,8 @@ fn prompt_cards_collapse_missing_and_stale_to_one_info_line_and_suppress_for_sli
     fs::remove_file(s.repo.join(".pdd/cards/alpha.prompt.svg")).unwrap();
     s.write(".pdd/cards/beta.prompt.svg", "<svg>stale</svg>\n");
 
-    // 1. Plain local `pdd lint --fail-on-warning` exits 0 with 1 collapsed Info summary line and 0 warnings.
-    let plain = s.run(&["lint", "--fail-on-warning"]);
+    // 1. Read-only local `pdd lint --no-fix --fail-on-warning` writes 0 files, exits 0 with 1 collapsed Info summary line and 0 warnings.
+    let plain = s.run(&["lint", "--no-fix", "--fail-on-warning"]);
     assert_eq!(plain.code, 0, "{plain:?}");
     let summary_lines: Vec<&str> = plain
         .stdout
@@ -389,8 +394,8 @@ fn prompt_cards_collapse_missing_and_stale_to_one_info_line_and_suppress_for_sli
         "{plain:?}"
     );
 
-    // 2. `--json` preserves full per-file details (`prompt-card-missing` + `prompt-card-stale`) at `info` severity.
-    let json_run = s.run(&["lint", "--fail-on-warning", "--json"]);
+    // 2. `--no-fix --json` preserves full per-file details (`prompt-card-missing` + `prompt-card-stale`) at `info` severity without touching disk.
+    let json_run = s.run(&["lint", "--no-fix", "--fail-on-warning", "--json"]);
     assert_eq!(json_run.code, 0, "{json_run:?}");
     let doc = json_run.json();
     assert_eq!(doc["ok"], json!(true), "{doc:#}");
@@ -435,8 +440,8 @@ fn prompt_cards_collapse_missing_and_stale_to_one_info_line_and_suppress_for_sli
     assert!(sw_doc.get("infos").is_none(), "{sw_doc:#}");
     assert_eq!(sw_doc["findings"], json!([]), "{sw_doc:#}");
 
-    // 4. Full-repo coordinator lint in the same multi-slice repo STILL surfaces the 1-line Info summary!
-    let coord = s.run(&["lint", "--fail-on-warning", "--json"]);
+    // 4. Full-repo coordinator read-only lint (`--no-fix`) in the same multi-slice repo STILL surfaces the 1-line Info summary!
+    let coord = s.run(&["lint", "--no-fix", "--fail-on-warning", "--json"]);
     assert_eq!(coord.code, 0, "{coord:?}");
     let coord_doc = coord.json();
     assert_eq!(
@@ -451,7 +456,7 @@ fn prompt_cards_collapse_missing_and_stale_to_one_info_line_and_suppress_for_sli
         "pdd.json",
         &json!({"lint": {"rules": {"prompt-card-missing": "warn"}}}),
     );
-    let promoted = s.run(&["lint", "--fail-on-warning", "--json"]);
+    let promoted = s.run(&["lint", "--no-fix", "--fail-on-warning", "--json"]);
     assert_eq!(promoted.code, 1, "{promoted:?}");
     let promo_doc = promoted.json();
     assert_eq!(
@@ -506,7 +511,7 @@ fn prompt_cards_collapse_missing_and_stale_to_one_info_line_and_suppress_for_sli
             }
         }),
     );
-    let err_run = s.run(&["lint", "--json"]);
+    let err_run = s.run(&["lint", "--no-fix", "--json"]);
     assert_eq!(err_run.code, 1, "{err_run:?}");
     let edoc = err_run.json();
     assert!(
@@ -577,7 +582,7 @@ fn prompt_cards_fresh_repo_distinct_counting_and_slice_worker_fix_guard() {
     fresh.init("main");
     fresh.commit("fresh drawable prompt without card dir or link");
 
-    let fresh_res = fresh.run(&["lint", "--fail-on-warning", "--json"]);
+    let fresh_res = fresh.run(&["lint", "--no-fix", "--fail-on-warning", "--json"]);
     assert_eq!(fresh_res.code, 0, "{fresh_res:?}");
     let fresh_doc = fresh_res.json();
     assert_eq!(fresh_doc["warnings"], json!([]), "{fresh_doc:#}");
@@ -608,7 +613,7 @@ fn prompt_cards_fresh_repo_distinct_counting_and_slice_worker_fix_guard() {
     dup.init("main");
     dup.commit("duplicate card links");
 
-    let dup_res = dup.run(&["lint", "--fail-on-warning", "--json"]);
+    let dup_res = dup.run(&["lint", "--no-fix", "--fail-on-warning", "--json"]);
     assert_eq!(dup_res.code, 0, "{dup_res:?}");
     let dup_doc = dup_res.json();
     assert_eq!(
@@ -768,5 +773,286 @@ fn real_git_sparse_checkout_suppresses_card_drift_and_blocks_fix_writes_and_prov
             .stdout
             .contains("Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."),
         "{prove_plain:?}"
+    );
+}
+
+#[test]
+fn local_lint_autofixes_cards_and_safe_hygiene_by_default_while_guarding_no_fix_ci_and_slice_workers(
+) {
+    // 1. Plain local `pdd lint` auto-creates missing card and auto-refreshes stale card by default,
+    // prints concise Fixed: note, exits 0, and second run is completely clean with 0 writes.
+    let s = Sandbox::new();
+    s.write("prompts/order.prompt.md", drawable_order_prompt());
+    s.init("main");
+    s.commit("prompt with missing card");
+
+    // 1a. `--no-fix` stays strictly read-only and prints the 1-line non-blocking Info summary.
+    let ro = s.run(&["lint", "--no-fix", "--fail-on-warning"]);
+    assert_eq!(ro.code, 0, "{ro:?}");
+    assert!(
+        !s.repo.join(".pdd/cards/order.prompt.svg").exists(),
+        "--no-fix must never create missing cards on disk"
+    );
+    assert!(
+        ro.stdout
+            .contains("Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."),
+        "{ro:?}"
+    );
+
+    // 1b. `CI=true` and `GITHUB_ACTIONS=true` stay strictly read-only AND fail with blocking error (exit 1).
+    for (env_k, env_v) in [("CI", "true"), ("GITHUB_ACTIONS", "true")] {
+        let ci_res = s.run_env(&["lint", "--json"], &[(env_k, env_v)]);
+        assert_eq!(ci_res.code, 1, "{env_k}={env_v}: {ci_res:?}");
+        assert!(
+            !s.repo.join(".pdd/cards/order.prompt.svg").exists(),
+            "{env_k}={env_v} must never write files to disk"
+        );
+        let ci_doc = ci_res.json();
+        assert_eq!(ci_doc["ok"], json!(false), "{ci_doc:#}");
+        assert!(ci_doc.get("fixes_applied").is_none(), "{ci_doc:#}");
+        assert!(
+            ci_doc["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "prompt-card-missing" && f["severity"] == "error"),
+            "{env_k}={env_v} must emit blocking error severity: {ci_doc:#}"
+        );
+    }
+
+    // 1c. `PDD_SLICE_WORKER=1 pdd lint` stays strictly read-only and silent on `.pdd/cards/`.
+    let sw_res = s.run_env(&["lint", "--json"], &[("PDD_SLICE_WORKER", "1")]);
+    assert_eq!(sw_res.code, 0, "{sw_res:?}");
+    assert!(
+        !s.repo.join(".pdd/cards/order.prompt.svg").exists(),
+        "PDD_SLICE_WORKER=1 must never write .pdd/cards/"
+    );
+    let sw_doc = sw_res.json();
+    assert!(sw_doc.get("fixes_applied").is_none(), "{sw_doc:#}");
+    assert!(sw_doc.get("infos").is_none(), "{sw_doc:#}");
+    assert_eq!(sw_doc["findings"], json!([]), "{sw_doc:#}");
+
+    // 1d. Plain local `pdd lint` (text mode) auto-creates the missing card and exits 0!
+    let first = s.run(&["lint"]);
+    assert_eq!(first.code, 0, "{first:?}");
+    assert!(
+        s.repo.join(".pdd/cards/order.prompt.svg").is_file(),
+        "plain local pdd lint must auto-create missing card"
+    );
+    assert!(
+        first
+            .stdout
+            .contains("Fixed: .pdd/cards/order.prompt.svg [prompt-card-sync]"),
+        "{first:?}"
+    );
+    assert!(first.stdout.contains("Lint OK:"), "{first:?}");
+    assert_eq!(s.run(&["draw", "--check"]).code, 0);
+
+    // 1e. Second plain local `pdd lint` run is completely clean (zero Fixed: lines, exit 0).
+    let second = s.run(&["lint"]);
+    assert_eq!(second.code, 0, "{second:?}");
+    assert!(!second.stdout.contains("Fixed:"), "{second:?}");
+    assert!(second.stdout.contains("Lint OK:"), "{second:?}");
+
+    // 1f. Make card stale: verify `--no-fix`, `CI=true`, and `PDD_SLICE_WORKER=1` leave stale content untouched,
+    // then plain `pdd lint --json` auto-refreshes it with clean JSON stdout & `fixes_applied`!
+    let stale_svg = "<svg>stale-card</svg>\n";
+    s.write(".pdd/cards/order.prompt.svg", stale_svg);
+
+    let ro_stale = s.run(&["lint", "--no-fix"]);
+    assert_eq!(ro_stale.code, 0, "{ro_stale:?}");
+    assert_eq!(
+        fs::read_to_string(s.repo.join(".pdd/cards/order.prompt.svg")).unwrap(),
+        stale_svg
+    );
+    assert!(
+        ro_stale
+            .stdout
+            .contains("Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this."),
+        "{ro_stale:?}"
+    );
+
+    let ci_stale = s.run_env(&["lint"], &[("CI", "true")]);
+    assert_eq!(ci_stale.code, 1, "{ci_stale:?}");
+    assert_eq!(
+        fs::read_to_string(s.repo.join(".pdd/cards/order.prompt.svg")).unwrap(),
+        stale_svg
+    );
+
+    let sw_stale = s.run_env(&["lint"], &[("PDD_SLICE_WORKER", "1")]);
+    assert_eq!(sw_stale.code, 0, "{sw_stale:?}");
+    assert_eq!(
+        fs::read_to_string(s.repo.join(".pdd/cards/order.prompt.svg")).unwrap(),
+        stale_svg
+    );
+
+    let json_refresh = s.run(&["lint", "--json"]);
+    assert_eq!(json_refresh.code, 0, "{json_refresh:?}");
+    assert!(
+        !json_refresh.stdout.contains("Fixed:"),
+        "--json stdout must never contain stray text lines: {}",
+        json_refresh.stdout
+    );
+    let jr_doc = json_refresh.json();
+    assert_eq!(jr_doc["ok"], json!(true), "{jr_doc:#}");
+    assert!(
+        jr_doc["fixes_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "prompt-card-sync" && f["path"] == ".pdd/cards/order.prompt.svg"),
+        "{jr_doc:#}"
+    );
+    assert_ne!(
+        fs::read_to_string(s.repo.join(".pdd/cards/order.prompt.svg")).unwrap(),
+        stale_svg
+    );
+    assert_eq!(s.run(&["draw", "--check"]).code, 0);
+}
+
+#[test]
+fn local_default_lint_keeps_ui_design_link_behind_explicit_fix_and_fixes_newlines_and_link_case() {
+    let s = Sandbox::new();
+    s.write(
+        "product/design.md",
+        "# Design\n\nPalette: #111827, #2563eb.\n",
+    );
+    s.write(
+        "contracts/orders.md",
+        "# Orders\n\n## Order\n\n| Field | Type | Req | Rules |\n|---|---|---|---|\n| id | text | yes | Unique id |\n",
+    );
+    s.write(
+        "prompts/views/home.ui.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 600\"></svg>\n",
+    );
+    // CRLF prompt without trailing newline, with ./ prefix, unambiguous wrong-case link, and missing product/design.md.
+    s.write(
+        "prompts/home.prompt.md",
+        concat!(
+            "# Home\r\n\r\n",
+            "Displays the main screen.\r\n\r\n",
+            "## Appearance\r\n\r\n",
+            "![Home](./views/home.ui.svg)\r\n\r\n",
+            "<details>\r\n",
+            "<summary>Inputs, outputs &amp; dependencies</summary>\r\n\r\n",
+            "## Controls\r\n\r\n",
+            "| Control | Takes | Returns |\r\n",
+            "|---|---|---|\r\n",
+            "| `Refresh` | `{}` | `{ ok: bool }` |\r\n\r\n",
+            "## Dependencies\r\n\r\n",
+            "- [Order](../contracts/Orders.md#order)\r\n\r\n",
+            "</details>"
+        ),
+    );
+    // LF prompt without trailing newline.
+    s.write(
+        "prompts/note.prompt.md",
+        "# Note\n\nPlain note without newline",
+    );
+    s.init("main");
+    s.commit("prompts with safe hygiene and missing ui design link");
+
+    // Plain local `pdd lint --json` auto-fixes card, trailing-newline (preserving CRLF/LF), link-path-normalize,
+    // and unambiguous link-case-fix — while leaving `ui-design-link` untouched!
+    let default_run = s.run(&["lint", "--json"]);
+    assert_eq!(default_run.code, 0, "{default_run:?}");
+    let doc = default_run.json();
+    let codes: Vec<&str> = doc["fixes_applied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"prompt-card-sync"), "{doc:#}");
+    assert!(codes.contains(&"link-path-normalize"), "{doc:#}");
+    assert!(codes.contains(&"link-case-fix"), "{doc:#}");
+    assert!(codes.contains(&"trailing-newline"), "{doc:#}");
+    assert!(
+        !codes.contains(&"ui-design-link"),
+        "default pdd lint must NOT apply ui-design-link without explicit --fix: {doc:#}"
+    );
+    assert!(
+        has_finding(&doc, "ui-missing-design-link", "prompts/home.prompt.md"),
+        "ui-missing-design-link warning must remain until explicit --fix: {doc:#}"
+    );
+
+    let home_after_default = fs::read_to_string(s.repo.join("prompts/home.prompt.md")).unwrap();
+    assert!(
+        !home_after_default.contains("product/design.md"),
+        "{home_after_default}"
+    );
+    assert!(
+        home_after_default.ends_with("\r\n"),
+        "CRLF must be preserved: {home_after_default:?}"
+    );
+    assert!(
+        home_after_default.contains("![Home](views/home.ui.svg)"),
+        "{home_after_default}"
+    );
+    assert!(
+        home_after_default.contains("- [Order](../contracts/orders.md#order)"),
+        "{home_after_default}"
+    );
+
+    let note_after_default = fs::read_to_string(s.repo.join("prompts/note.prompt.md")).unwrap();
+    assert!(
+        note_after_default.ends_with('\n') && !note_after_default.ends_with("\r\n"),
+        "LF must be preserved: {note_after_default:?}"
+    );
+
+    // Explicit `pdd lint --fix --json` DOES insert `ui-design-link` and clears all warnings!
+    let explicit = s.run(&["lint", "--fix", "--fail-on-warning", "--json"]);
+    assert_eq!(explicit.code, 0, "{explicit:?}");
+    let edoc = explicit.json();
+    assert!(
+        edoc["fixes_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["code"] == "ui-design-link"),
+        "{edoc:#}"
+    );
+    assert_eq!(edoc["warnings"], json!([]), "{edoc:#}");
+    let home_after_fix = fs::read_to_string(s.repo.join("prompts/home.prompt.md")).unwrap();
+    assert!(
+        home_after_fix.contains("- [product/design.md](../product/design.md)"),
+        "{home_after_fix}"
+    );
+}
+
+#[test]
+fn ci_diff_lint_in_planned_multi_slice_repo_still_fails_read_only_on_missing_card() {
+    let s = Sandbox::new();
+    s.write(
+        "product/plan.md",
+        "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-api | api | Orders | S01 | — | prompts/api/** |\n",
+    );
+    s.init("main");
+    s.commit("base plan");
+    s.write(
+        "prompts/api/orders.prompt.md",
+        &drawable_order_prompt().replace(
+            "../.pdd/cards/order.prompt.svg",
+            "../../.pdd/cards/api/orders.prompt.svg",
+        ),
+    );
+
+    // Locally (without CI): scoped diff in a planned repo is treated as a slice worker -> silent & read-only.
+    let local_worker = s.run(&["lint", "--diff", "main", "--json"]);
+    assert_eq!(local_worker.code, 0, "{local_worker:?}");
+    assert!(!s.repo.join(".pdd/cards/api/orders.prompt.svg").exists());
+
+    // In CI (`CI=true`): `--diff main` MUST NOT masquerade as a slice worker — it fails read-only on missing card!
+    let ci_diff = s.run_env(&["lint", "--diff", "main", "--json"], &[("CI", "true")]);
+    assert_eq!(ci_diff.code, 1, "{ci_diff:?}");
+    assert!(!s.repo.join(".pdd/cards/api/orders.prompt.svg").exists());
+    let doc = ci_diff.json();
+    assert!(
+        doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "prompt-card-missing" && f["severity"] == "error"),
+        "{doc:#}"
     );
 }
