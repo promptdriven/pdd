@@ -526,3 +526,65 @@ fn retired_recipes_warn_without_disabling_active_checks_or_accepting_typos() {
     let typo = parse_verify_config(Some(&json!({"verify":{"test_path":[]}})), "pdd.json");
     assert_eq!(typo.load_status(), &VerifyLoadStatus::Invalid);
 }
+
+#[test]
+fn verify_required_tiers_parses_validates_and_formats_tiers_line() {
+    let valid = parse_verify_config(
+        Some(&json!({
+            "verify": {
+                "test": "cargo test",
+                "required_tiers": ["Real-Host", "adversarial"]
+            }
+        })),
+        "pdd.json",
+    );
+    assert!(valid.errors().is_empty(), "{:?}", valid.errors());
+    assert_eq!(
+        valid.required_tiers(),
+        &["real-host".to_string(), "adversarial".to_string()]
+    );
+
+    for bad in [
+        json!({"verify": {"required_tiers": []}}),
+        json!({"verify": {"required_tiers": "real-host"}}),
+        json!({"verify": {"required_tiers": ["unknown-tier"]}}),
+        json!({"verify": {"required_tiers": ["real-host", "real-host"]}}),
+    ] {
+        let cfg = parse_verify_config(Some(&bad), "pdd.json");
+        assert!(
+            cfg.errors().iter().any(|e| e.contains("required_tiers")),
+            "{bad:?}: {:?}",
+            cfg.errors()
+        );
+    }
+
+    let with_local_live = summarize_proof_tiers(
+        Some(&ProofTierTestInput {
+            command: "cargo test",
+            ok: true,
+            timed_out: false,
+        }),
+        &[
+            ProofTierPathInput {
+                id: "sandbox-live",
+                tier: Some("local-live"),
+                scope: None,
+                status: "proved",
+            },
+            ProofTierPathInput {
+                id: "api-real",
+                tier: Some("real-host"),
+                scope: None,
+                status: "proved",
+            },
+        ],
+    );
+    assert_eq!(with_local_live.status_for("simulated"), "Proved");
+    assert_eq!(with_local_live.status_for("local-live"), "Proved");
+    assert_eq!(with_local_live.status_for("real-host"), "Proved");
+    assert_eq!(with_local_live.status_for("adversarial"), "Not proved");
+    assert_eq!(
+        format_proof_tiers_line(&with_local_live),
+        "Proof tiers: simulated=Proved, local-live=Proved, real-host run=Proved, adversarial run=Not proved"
+    );
+}
