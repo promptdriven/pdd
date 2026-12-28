@@ -780,6 +780,11 @@ impl Executor {
                 &self.binding().build,
                 &self.binding().start,
             )
+            || is_go_door_binary(
+                &self.binding().kind,
+                &self.binding().build,
+                &self.binding().start,
+            )
     }
     pub fn usage(&self) -> Use {
         self.usage
@@ -1326,6 +1331,44 @@ fn is_rust_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
         || trimmed.ends_with("/target/pdd-door/target/debug/pdd_door.exe")
         || trimmed.ends_with("/target/pdd-door/target/release/pdd_door")
         || trimmed.ends_with("/target/pdd-door/target/release/pdd_door.exe")
+}
+
+fn is_go_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
+    if kind != "door" {
+        return false;
+    }
+    if !build.is_empty() {
+        if let Ok(build_cmd_idx) = unwrap_command_wrappers(build) {
+            if build
+                .get(build_cmd_idx)
+                .is_some_and(|exe| is_pdd_executable_name(exe))
+                && build.get(build_cmd_idx + 1).map(String::as_str)
+                    == Some(crate::code_jit::DOOR_BUILD_GO_ARG)
+            {
+                return true;
+            }
+        }
+    }
+    let Ok(cmd_idx) = unwrap_command_wrappers(args) else {
+        return false;
+    };
+    let Some(program) = args.get(cmd_idx) else {
+        return false;
+    };
+    let norm = program.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    let segs: Vec<&str> = trimmed.split('/').collect();
+    if segs.len() >= 4 {
+        let n = segs.len();
+        if segs[n - 4] == "target"
+            && (segs[n - 3] == "pdd-door-go" || segs[n - 3].starts_with("pdd-door-go-"))
+            && segs[n - 2] == "bin"
+            && matches!(segs[n - 1], "pdd_door" | "pdd_door.exe")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Strictly parses launch-side arguments after a bundled JS/Python door script (before the Host
@@ -2932,5 +2975,34 @@ mod versioned_python_stem_tests {
             ];
             assert_eq!(artifact_index_for(&args), Some(2), "exe={exe}");
         }
+    }
+
+    #[test]
+    fn go_door_binary_detection() {
+        assert!(is_go_door_binary(
+            "door",
+            &["pdd".into(), crate::code_jit::DOOR_BUILD_GO_ARG.into()],
+            &["./custom_bin".into()]
+        ));
+        assert!(is_go_door_binary(
+            "door",
+            &[],
+            &["./target/pdd-door-go/bin/pdd_door".into()]
+        ));
+        assert!(is_go_door_binary(
+            "door",
+            &[],
+            &[r"target\pdd-door-go\bin\pdd_door.exe".into()]
+        ));
+        assert!(!is_go_door_binary(
+            "door",
+            &["python3".into(), crate::code_jit::DOOR_BUILD_GO_ARG.into()],
+            &["python3".into(), "legacy.py".into()]
+        ));
+        assert!(!is_go_door_binary(
+            "cli",
+            &["pdd".into(), crate::code_jit::DOOR_BUILD_GO_ARG.into()],
+            &["./target/pdd-door-go/bin/pdd_door".into()]
+        ));
     }
 }
