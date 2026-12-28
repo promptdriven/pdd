@@ -2082,7 +2082,8 @@ fn accounts_next_pause_and_unpause_agy_parity_via_cli_binary() {
         },
     );
 
-    let state_path = fx.state_dir.join("accounts-state.json");
+    let state_dir = std::path::PathBuf::from(fx.env.get("PDD_STATE_DIR").expect("PDD_STATE_DIR"));
+    let state_path = state_dir.join("accounts-state.json");
     fs::write(
         &state_path,
         serde_json::to_string_pretty(&json!({
@@ -2100,7 +2101,7 @@ fn accounts_next_pause_and_unpause_agy_parity_via_cli_binary() {
         .unwrap(),
     )
     .unwrap();
-    let shared_dir = fx.state_dir.join("agy-runtime");
+    let shared_dir = state_dir.join("agy-runtime");
     fs::create_dir_all(&shared_dir).unwrap();
     let shared_file = shared_dir.join("shared.json");
     fs::write(&shared_file, r#"{"account_id":"acc_agy_1"}"#).unwrap();
