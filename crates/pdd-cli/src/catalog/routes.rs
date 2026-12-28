@@ -750,8 +750,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::value("--provider", CHOICES_5)],
-        forms: &[HelpForm { form: "pdd accounts next [--provider codex|claude]", description: "Skip the active login and switch to the next ready account sorted by soonest weekly reset." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS)],
+        forms: &[HelpForm { form: "pdd accounts next [--provider codex|claude|agy]", description: "Skip the active seat and switch to the next ready account sorted by soonest weekly reset." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -800,8 +800,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::value("--provider", CHOICES_5)],
-        forms: &[HelpForm { form: "pdd accounts pause LABEL [--provider codex|claude]", description: "Pause automatic leasing for LABEL." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS)],
+        forms: &[HelpForm { form: "pdd accounts pause LABEL [--provider codex|claude|agy]", description: "Pause automatic leasing for LABEL." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -814,8 +814,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::value("--provider", CHOICES_5)],
-        forms: &[HelpForm { form: "pdd accounts unpause LABEL [--provider codex|claude]", description: "Resume automatic leasing for LABEL." }],
+        options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS)],
+        forms: &[HelpForm { form: "pdd accounts unpause LABEL [--provider codex|claude|agy]", description: "Resume automatic leasing for LABEL." }],
         hidden_forms: &[],
     },
     RouteSpec {

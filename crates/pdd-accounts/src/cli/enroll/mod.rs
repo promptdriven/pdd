@@ -381,6 +381,32 @@ pub fn apply_materialized_lease_with_selection(
         .pointer("/account/provider")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if provider == "agy" {
+        let reply_cow: std::borrow::Cow<'_, Value> = if lease_reply
+            .get("lease")
+            .and_then(Value::as_object)
+            .is_some()
+        {
+            std::borrow::Cow::Borrowed(lease_reply)
+        } else {
+            let mut synthetic = lease_reply.clone();
+            if let Some(obj) = synthetic.as_object_mut() {
+                obj.insert("lease".to_string(), json!({}));
+            }
+            std::borrow::Cow::Owned(synthetic)
+        };
+        save(
+            reply_cow.as_ref(),
+            env,
+            selection,
+            SaveLeaseMetadataOptions {
+                materialized_local: Some(false),
+                now_ms,
+                ..Default::default()
+            },
+        );
+        return Ok(());
+    }
     let Some(lease) = lease_reply.get("lease") else {
         return Ok(());
     };

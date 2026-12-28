@@ -2017,5 +2017,159 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     }
 }
 
+#[test]
+fn accounts_next_pause_and_unpause_agy_parity_via_cli_binary() {
+    let fx = TableFixture::new(vec![
+        seat("agy-one", json!({ "provider": "agy" })),
+        seat("agy-two", json!({ "provider": "agy" })),
+    ]);
+    let paused = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let paused_for_server = std::sync::Arc::clone(&paused);
+    let cloud = FakeCloud::start(
+        move |req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts") => {
+                let state = if *paused_for_server.lock().unwrap() {
+                    "paused"
+                } else {
+                    "ready"
+                };
+                (
+                    200,
+                    json!({
+                        "accounts": [
+                            { "account_id": "acc_agy_1", "label": "agy-one", "provider": "agy", "state": "ready", "is_owner": true },
+                            { "account_id": "acc_agy_2", "label": "agy-two", "provider": "agy", "state": state, "is_owner": true },
+                        ],
+                        "pending_invites": []
+                    }),
+                )
+            }
+            ("POST", "/v1/accounts/lease") => {
+                let skip: Vec<&str> = req
+                    .body
+                    .get("skip_account_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let picked = if skip.contains(&"acc_agy_1") {
+                    json!({ "account_id": "acc_agy_2", "label": "agy-two", "provider": "agy", "state": "ready", "is_owner": true })
+                } else {
+                    json!({ "account_id": "acc_agy_1", "label": "agy-one", "provider": "agy", "state": "ready", "is_owner": true })
+                };
+                (
+                    200,
+                    json!({
+                        "state": "leased",
+                        "account": picked,
+                        "lease": {
+                            "lease_id": "lse_agy_next",
+                            "delivery_mode": "gateway_grant",
+                            "expires_at": "2030-01-01T23:59:59.000Z",
+                            "auto_rotate": true
+                        }
+                    }),
+                )
+            }
+            ("POST", "/v1/accounts/acc_agy_2/pause") => {
+                *paused_for_server.lock().unwrap() = true;
+                (200, json!({}))
+            }
+            ("POST", "/v1/accounts/acc_agy_2/unpause") => {
+                *paused_for_server.lock().unwrap() = false;
+                (200, json!({}))
+            }
+            _ => (404, json!({ "detail": "not_found" })),
+        },
+    );
+
+    let state_path = fx.state_dir.join("accounts-state.json");
+    fs::write(
+        &state_path,
+        serde_json::to_string_pretty(&json!({
+            "enrolled": true,
+            "providers": ["agy"],
+            "active": {
+                "agy": {
+                    "account_id": "acc_agy_1",
+                    "label": "agy-one",
+                    "provider": "agy",
+                    "materialized_local": false
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let shared_dir = fx.state_dir.join("agy-runtime");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let shared_file = shared_dir.join("shared.json");
+    fs::write(&shared_file, r#"{"account_id":"acc_agy_1"}"#).unwrap();
+
+    let mut env = fx.env.clone();
+    env.insert("PDD_ACCOUNTS_URL".into(), cloud.origin.clone());
+    env.insert("PDD_TOKEN".into(), "fixture-cloud-bearer".into());
+
+    // Focused help advertises codex|claude|agy across next, pause, and unpause.
+    for sub in ["next", "pause", "unpause"] {
+        let help = run(&["accounts", sub, "--help"], &fx.cwd, &env);
+        assert_eq!(help.code, 0, "accounts {sub} --help: {}", help.stderr);
+        assert!(
+            help.stdout.contains("codex|claude|agy"),
+            "accounts {sub} --help missing agy: {}",
+            help.stdout
+        );
+    }
+
+    // `pdd accounts next --provider agy` rotates from agy-one to agy-two.
+    let next_out = run(&["accounts", "next", "--provider", "agy"], &fx.cwd, &env);
+    assert_eq!(next_out.code, 0, "next stderr={}", next_out.stderr);
+    assert!(
+        next_out
+            .stdout
+            .contains("Switched agy account to \"agy-two\""),
+        "stdout={}",
+        next_out.stdout
+    );
+    assert!(!shared_file.exists());
+    let state_after_next: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state_after_next["active"]["agy"]["account_id"], "acc_agy_2");
+    assert_eq!(
+        state_after_next["active"]["agy"]["materialized_local"],
+        false
+    );
+
+    // `pdd accounts pause agy-two --provider agy` pauses and clears active.agy.
+    fs::write(&shared_file, r#"{"account_id":"acc_agy_2"}"#).unwrap();
+    let pause_out = run(
+        &["accounts", "pause", "agy-two", "--provider", "agy"],
+        &fx.cwd,
+        &env,
+    );
+    assert_eq!(pause_out.code, 0, "pause stderr={}", pause_out.stderr);
+    assert!(pause_out.stdout.contains("Paused account \"agy-two\"."));
+    assert!(!shared_file.exists());
+    let state_after_pause: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert!(state_after_pause["active"].get("agy").is_none());
+
+    // `pdd accounts unpause agy-two --provider agy` unpauses and clears shared cache.
+    fs::write(&shared_file, r#"{"account_id":"acc_agy_1"}"#).unwrap();
+    let unpause_out = run(
+        &["accounts", "unpause", "agy-two", "--provider", "agy"],
+        &fx.cwd,
+        &env,
+    );
+    assert_eq!(unpause_out.code, 0, "unpause stderr={}", unpause_out.stderr);
+    assert!(unpause_out.stdout.contains("Unpaused account \"agy-two\"."));
+    assert!(!shared_file.exists());
+
+    // Unknown provider fails at CLI parsing with exit 2 and zero HTTP requests.
+    let before_bad = cloud.requests().len();
+    let bad = run(&["accounts", "next", "--provider", "gemini"], &fx.cwd, &env);
+    assert_eq!(bad.code, 2, "bad provider should exit 2");
+    assert_eq!(cloud.requests().len(), before_bad);
+}
+
 #[path = "parity/accounts/accounts_policy_why.rs"]
 mod accounts_policy_why;
