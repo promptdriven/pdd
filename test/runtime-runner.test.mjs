@@ -3606,4 +3606,102 @@ export async function runTry(input) {
   assert.deepEqual(runBridge('try', unverifiedHandoff, { realCodeDev: true }), { kind: 'try', realCode: unverifiedHandoff });
   assert.deepEqual(runBridge('check', { ...validHandoff, units: {} }), { kind: 'check', realCode: null });
   assert.deepEqual(runBridge('try', undefined), { kind: 'try', realCode: null });
+
+  // Bundled Python door (`door-v2-py.py`) handoff validation: out-of-worktree runner allowed with
+  // matching `--root <worktree>` and `.`, contained directory, pinned file, or omitted target;
+  // malformed `--root`, duplicate `--root`, stray flags, escaped dirs, and unpinned files fail closed.
+  const externalRunnerDir = mkdtempSync(join(tmpdir(), 'pdd-py-door-runner-'));
+  t.after(() => rmSync(externalRunnerDir, { recursive: true, force: true }));
+  const pyDoorScript = join(externalRunnerDir, 'door-v2-py.py');
+  writeFileSync(pyDoorScript, '#!/usr/bin/env python3\n');
+  writeFileSync(join(worktree, 'shop/unpinned.py'), 'def nope():\n    return 0\n');
+  const makePyHandoff = (program, setupOverride = undefined) => {
+    const h = structuredClone(validHandoff);
+    h.units['prompts/basket.prompt.md'].program = program;
+    h.units['prompts/basket.prompt.md'].files = ['shop/basket.py'];
+    h.units['prompts/basket.prompt.md'].file_hashes = { 'shop/basket.py': basketHash };
+    if (setupOverride === undefined) {
+      h.units['prompts/basket.prompt.md'].setup = {
+        file: 'shop/basket.py',
+        file_hashes: { 'shop/basket.py': basketHash },
+      };
+    } else if (setupOverride !== null) {
+      h.units['prompts/basket.prompt.md'].setup = setupOverride;
+    }
+    return h;
+  };
+  // Directory-target or omitted-target Python door without setup.file_hashes must fail closed!
+  for (const unpinnedProg of [
+    ['python3', pyDoorScript, '--root', worktree, '.'],
+    ['python3', pyDoorScript, `--root=${worktree}`, 'shop'],
+    ['python3', pyDoorScript, '--root', worktree],
+  ]) {
+    assert.equal(
+      sanitizeRealCodeHandoff(makePyHandoff(unpinnedProg, null), { allowUnverified: true }),
+      undefined,
+      `directory/omitted Python target without setup must fail closed: ${JSON.stringify(unpinnedProg)}`,
+    );
+    assert.equal(
+      sanitizeRealCodeHandoff(makePyHandoff(unpinnedProg, { file: 'shop/basket.py' }), { allowUnverified: true }),
+      undefined,
+      `directory/omitted Python target without setup.file_hashes must fail closed: ${JSON.stringify(unpinnedProg)}`,
+    );
+    assert.equal(
+      sanitizeRealCodeHandoff(
+        makePyHandoff(unpinnedProg, { file: 'shop/unpinned.py', file_hashes: { 'shop/basket.py': basketHash } }),
+        { allowUnverified: true },
+      ),
+      undefined,
+      `directory/omitted Python target with unpinned setup.file must fail closed: ${JSON.stringify(unpinnedProg)}`,
+    );
+  }
+  for (const goodProg of [
+    ['python3', pyDoorScript, '--root', worktree, '.'],
+    ['python3', pyDoorScript, `--root=${worktree}`, 'shop'],
+    ['python3', pyDoorScript, '--root', worktree, 'shop/basket.py'],
+    ['python3', pyDoorScript, '--root', worktree],
+    ['python3.12.exe', pyDoorScript, '--root', worktree, 'shop/basket.py'],
+  ]) {
+    const h = makePyHandoff(goodProg);
+    assert.deepEqual(
+      sanitizeRealCodeHandoff(h, { allowUnverified: false }),
+      h,
+      `should accept ${JSON.stringify(goodProg)}`,
+    );
+  }
+  // Relative Python targets resolve against `--root` (worktree), not unit `cwd`!
+  {
+    const subCwdHandoff = makePyHandoff(['python3', pyDoorScript, '--root', worktree, 'shop/basket.py']);
+    subCwdHandoff.units['prompts/basket.prompt.md'].cwd = join(worktree, 'shop');
+    assert.deepEqual(
+      sanitizeRealCodeHandoff(subCwdHandoff, { allowUnverified: false }),
+      subCwdHandoff,
+      'relative Python target under --root must succeed when unit cwd is a subdirectory',
+    );
+    const wrongRelHandoff = makePyHandoff(['python3', pyDoorScript, '--root', worktree, 'basket.py']);
+    wrongRelHandoff.units['prompts/basket.prompt.md'].cwd = join(worktree, 'shop');
+    assert.equal(
+      sanitizeRealCodeHandoff(wrongRelHandoff, { allowUnverified: true }),
+      undefined,
+      'relative Python target only existing under cwd (not --root) must fail closed',
+    );
+  }
+  for (const badProg of [
+    ['python3', pyDoorScript, '.'],
+    ['python3', pyDoorScript, '--root', outsideDir, '.'],
+    ['python3', pyDoorScript, '--root', worktree, '--root', worktree, '.'],
+    ['python3', pyDoorScript, '--root', worktree, '--bogus'],
+    ['python3', pyDoorScript, '--root', worktree, '.', '--bogus'],
+    ['python3', pyDoorScript, '--root', worktree, 'shop', 'shop/basket.py'],
+    ['python3', pyDoorScript, '--root', worktree, '../outside'],
+    ['python3', pyDoorScript, '--root', worktree, 'escape-link'],
+    ['python3', pyDoorScript, '--root', worktree, 'shop/unpinned.py'],
+  ]) {
+    const h = makePyHandoff(badProg);
+    assert.equal(
+      sanitizeRealCodeHandoff(h, { allowUnverified: true }),
+      undefined,
+      `should reject ${JSON.stringify(badProg)}`,
+    );
+  }
 });
