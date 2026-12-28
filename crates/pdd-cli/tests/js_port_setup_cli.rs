@@ -848,14 +848,14 @@ fn setup_terminal_consent_covers_only_the_previewed_worktree_changes() {
             for text in [
                 "Prompt Space",
                 "Story cases",
-                "pdd draw",
-                "pdd lint",
-                "pdd test",
+                "pdd lint --fix",
+                "pdd test --no-open",
+                "Passing Stories finish Prompt Space when headless",
                 "pdd <PROMPT.md|STORY>",
                 "write zero implementation code until the user asks to move to Code Space",
-                "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker.",
+                "If a check fails, fix the prompt or test and re-run.",
+                "If checks still fail or cannot run, stop and report the blocker",
                 "unless the person explicitly opts out",
-                "If the Interpreter is unavailable, help the person check",
                 "pdd request-access --status",
                 "Code Space",
                 "repo checks",
@@ -1418,5 +1418,93 @@ fn doctor_fails_closed_on_non_utf8_pdd_accounts_url_without_falling_back() {
             .iter()
             .any(|f| f["code"] == "cloud-accounts-url-invalid"),
         "expected cloud-accounts-url-invalid finding: {stdout}"
+    );
+}
+
+#[test]
+fn binary_status_instruction_files_and_draw_card_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        dir.path().join("CLAUDE.md"),
+        format!("{}\n", pdd_core::status::PDD_BLOCK),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("AGENTS.md"),
+        "<!-- pdd:start -->\nStale block\n<!-- pdd:end -->\n",
+    )
+    .unwrap();
+    let status_out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(["status", "--json"])
+        .current_dir(dir.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .expect("run pdd status --json");
+    assert_eq!(status_out.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&status_out.stdout).expect("status json");
+    let files = parsed["instruction_files"]
+        .as_array()
+        .expect("instruction_files");
+    assert_eq!(files[0]["file"], "CLAUDE.md");
+    assert_eq!(files[0]["status"], "current");
+    assert_eq!(files[1]["file"], "AGENTS.md");
+    assert_eq!(files[1]["status"], "outdated");
+
+    // Nested prompt with broken flat `.pdd/cards/` link + unrelated `.ui.svg` under `.pdd/cards/`.
+    let nested_dir = dir.path().join("prompts/orders");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let prompt_path = nested_dir.join("create.prompt.md");
+    fs::write(
+        &prompt_path,
+        concat!(
+            "# Create order\n\n",
+            "Creates an order.\n\n",
+            "![Preview](../.pdd/cards/demo.ui.svg)\n\n",
+            "![Broken flat](../.pdd/cards/create.prompt.svg)\n\n",
+            "<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n",
+            "## Interface\n\n",
+            "| Operation | Takes | Returns | Errors | Calls |\n",
+            "|---|---|---|---|---|\n",
+            "| `create` | `id: text` | `ok: bool` | none | none |\n\n",
+            "</details>\n",
+        ),
+    )
+    .unwrap();
+    let draw_out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(["draw", "prompts/orders/create.prompt.md"])
+        .current_dir(dir.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .expect("run pdd draw");
+    assert_eq!(
+        draw_out.status.code(),
+        Some(0),
+        "pdd draw failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&draw_out.stdout),
+        String::from_utf8_lossy(&draw_out.stderr)
+    );
+    let updated = fs::read_to_string(&prompt_path).unwrap();
+    assert!(
+        updated.contains("![Preview](../.pdd/cards/demo.ui.svg)"),
+        "must preserve .ui.svg under .pdd/cards/: {updated}"
+    );
+    assert!(
+        updated.contains("(../../.pdd/cards/orders/create.prompt.svg)"),
+        "must rewrite broken flat card link to canonical nested path: {updated}"
+    );
+    assert!(
+        !updated.contains("(../.pdd/cards/create.prompt.svg)"),
+        "stale flat card link must be removed: {updated}"
+    );
+    assert_eq!(
+        updated.matches("![").count(),
+        2,
+        "must not duplicate card links: {updated}"
     );
 }

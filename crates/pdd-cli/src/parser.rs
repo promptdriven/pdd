@@ -760,6 +760,23 @@ fn tail_activates_call_mode(direct: &RouteSpec, tail: &[String]) -> bool {
     false
 }
 
+fn direct_help_tail_show_all(tail: &[String]) -> Option<bool> {
+    match tail {
+        [a] if HELP_WORDS.contains(&a.as_str()) => Some(false),
+        [a, b] if HELP_WORDS.contains(&a.as_str()) && b == "--all" => Some(true),
+        [a, b] if a == "--all" && HELP_WORDS.contains(&b.as_str()) => Some(true),
+        _ => None,
+    }
+}
+
+fn direct_help_prefix(direct: &RouteSpec) -> Vec<String> {
+    if direct.prefix.is_empty() {
+        vec![".".to_string()]
+    } else {
+        direct.prefix.iter().map(|s| (*s).to_string()).collect()
+    }
+}
+
 fn parse_direct_file(
     direct: &RouteSpec,
     file: &str,
@@ -790,11 +807,17 @@ fn parse_direct_file(
             show_all: false,
         });
     }
+    if let Some(show_all) = direct_help_tail_show_all(tail) {
+        return Ok(help_plan_ext(&direct_help_prefix(direct), None, show_all));
+    }
     let call_mode = prefix_options.contains_key("--call") || tail_activates_call_mode(direct, tail);
     if call_mode {
         let mut merged = prefix_options;
         let mut i = 0usize;
         while i < tail.len() {
+            if let Some(show_all) = direct_help_tail_show_all(&tail[i..]) {
+                return Ok(help_plan_ext(&direct_help_prefix(direct), None, show_all));
+            }
             let word = &tail[i];
             if !word.starts_with('-') {
                 return Err(CommandInputError::new(format!(
@@ -822,11 +845,16 @@ fn parse_direct_file(
     let trailing_set: HashSet<&str> = DIRECT_TRAILING_OPTIONS.iter().copied().collect();
     let mut trailing = BTreeMap::new();
     let mut all_trailing = true;
+    let mut help_show_all: Option<bool> = None;
     // A removed option or a refused `--serve` port only says no when every trailing word is a
     // pdd option; any program word keeps the whole tail as program arguments.
     let mut refused = None;
     let mut i = 0usize;
     while i < tail.len() {
+        if let Some(show_all) = direct_help_tail_show_all(&tail[i..]) {
+            help_show_all = Some(show_all);
+            break;
+        }
         let word = &tail[i];
         let (opt_name, inline_val) = split_option_token(word);
         if RETIRED_DIRECT_TRAILING_OPTIONS.contains(&opt_name) {
@@ -834,10 +862,15 @@ fn parse_direct_file(
             i += if inline_val.is_some() { 1 } else { 2 };
             continue;
         }
+        let is_repeat = direct
+            .options
+            .iter()
+            .find(|o| o.name == opt_name)
+            .is_some_and(|o| matches!(o.kind, OptionKind::RepeatText));
         if !word.starts_with('-')
             || !trailing_set.contains(opt_name)
-            || prefix_options.contains_key(opt_name)
-            || trailing.contains_key(opt_name)
+            || (!is_repeat
+                && (prefix_options.contains_key(opt_name) || trailing.contains_key(opt_name)))
         {
             all_trailing = false;
             break;
@@ -859,8 +892,20 @@ fn parse_direct_file(
         if let Some(err) = refused {
             return Err(err);
         }
+        if let Some(show_all) = help_show_all {
+            return Ok(help_plan_ext(&direct_help_prefix(direct), None, show_all));
+        }
         let mut merged = prefix_options;
-        merged.extend(trailing);
+        for (key, value) in trailing {
+            match (merged.get_mut(&key), value) {
+                (Some(OptionValue::List(existing)), OptionValue::List(extra)) => {
+                    existing.extend(extra);
+                }
+                (_, val) => {
+                    merged.insert(key, val);
+                }
+            }
+        }
         return Ok(ParsedPlan {
             command_id: direct.id.to_string(),
             local: direct.local.to_string(),
@@ -1471,4 +1516,145 @@ where
         )));
     }
     Err(fail())
+}
+
+#[cfg(test)]
+mod direct_help_tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_string()).collect()
+    }
+
+    fn resolve(word: &str) -> Option<ResolvedDirectTarget> {
+        match word {
+            "todo" => Some(ResolvedDirectTarget {
+                kind: "prompt".into(),
+                operand: "prompts/todo.prompt.md".into(),
+            }),
+            "my-story" => Some(ResolvedDirectTarget {
+                kind: "story".into(),
+                operand: "my-story".into(),
+            }),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn prompt_and_story_help_before_double_dash_dispatches_to_cli_help() {
+        for (words, expect_all) in [
+            (&["prompts/app.prompt.md", "--help"][..], false),
+            (&["prompts/app.prompt.md", "-h"][..], false),
+            (&["prompts/app.prompt.md", "-help"][..], false),
+            (&["prompts/app.prompt.md", "--help", "--all"][..], true),
+            (&["prompts/app.prompt.md", "--all", "--help"][..], true),
+            (&["--fresh", "prompts/app.prompt.md", "--help"][..], false),
+            (&["prompts/app.prompt.md", "--page", "--help"][..], false),
+            (
+                &["prompts/app.prompt.md", "--call", "main", "--help"][..],
+                false,
+            ),
+            (&["todo", "--help"][..], false),
+            (&["todo", "-h"][..], false),
+            (&["my-story", "--help"][..], false),
+            (&["my-story", "-h"][..], false),
+            (&["my-story", "--help", "--all"][..], true),
+            (
+                &[
+                    "prompts/app.prompt.md",
+                    "--live-local",
+                    "--real",
+                    "a",
+                    "--real",
+                    "b",
+                    "--help",
+                ][..],
+                false,
+            ),
+            (
+                &[
+                    "--real",
+                    "a",
+                    "prompts/app.prompt.md",
+                    "--live-local",
+                    "--real",
+                    "b",
+                    "--help",
+                ][..],
+                false,
+            ),
+        ] {
+            let plan = parse_argv(&args(words), resolve)
+                .unwrap_or_else(|e| panic!("{words:?} failed: {}", e.message));
+            assert_eq!(plan.local, "help", "{words:?}");
+            assert_eq!(plan.help_prefix, vec![".".to_string()], "{words:?}");
+            assert_eq!(plan.show_all, expect_all, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn help_after_double_dash_forwards_to_program_and_refused_opts_never_hide_behind_help() {
+        for (words, expected_operands) in [
+            (
+                &["prompts/app.prompt.md", "--", "--help"][..],
+                vec!["prompts/app.prompt.md", "--help"],
+            ),
+            (
+                &["prompts/app.prompt.md", "--", "-h"][..],
+                vec!["prompts/app.prompt.md", "-h"],
+            ),
+            (
+                &["--fresh", "prompts/app.prompt.md", "--", "--help"][..],
+                vec!["prompts/app.prompt.md", "--help"],
+            ),
+            (
+                &["todo", "--", "--help"][..],
+                vec!["prompts/todo.prompt.md", "--help"],
+            ),
+            (
+                &["my-story", "--", "--help"][..],
+                vec!["my-story", "--help"],
+            ),
+        ] {
+            let plan = parse_argv(&args(words), resolve)
+                .unwrap_or_else(|e| panic!("{words:?} failed: {}", e.message));
+            assert_eq!(plan.local, "runtime-try", "{words:?}");
+            assert_eq!(plan.operands, expected_operands, "{words:?}");
+        }
+
+        // Retired or invalid PDD options before `--help` still exit 2 instead of silently showing help.
+        for bad in [
+            &["prompts/app.prompt.md", "--agent", "codex", "--help"][..],
+            &["prompts/app.prompt.md", "--serve", "070", "--help"][..],
+        ] {
+            let err = parse_argv(&args(bad), resolve).expect_err(&format!("{bad:?} must fail"));
+            assert_eq!(err.exit_code, 2, "{bad:?}");
+        }
+
+        // Repeatable `--real` options merge cleanly across prefix and trailing positions.
+        let plan = parse_argv(
+            &args(&[
+                "--real",
+                "a",
+                "prompts/app.prompt.md",
+                "--live-local",
+                "--real",
+                "b",
+                "--real",
+                "c",
+            ]),
+            resolve,
+        )
+        .expect("repeatable --real options must merge");
+        assert_eq!(plan.local, "runtime-try");
+        assert_eq!(plan.operands, vec!["prompts/app.prompt.md"]);
+        assert_eq!(
+            plan.options.get("--real"),
+            Some(&OptionValue::List(vec![
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+            ]))
+        );
+    }
 }
