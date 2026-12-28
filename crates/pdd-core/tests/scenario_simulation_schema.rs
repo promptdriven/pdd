@@ -1417,3 +1417,746 @@ fn indexed_fixture_story_preserves_authored_cases_and_rejects_missing_numbers() 
         }
     }
 }
+
+#[test]
+fn mixed_simulation_binding_story_enforces_shared_prefix_resource_kind_rules() {
+    let story: Value = serde_json::from_str(include_str!(
+        "../../../test/runtime/mixed-simulation-binding.json"
+    ))
+    .unwrap();
+    for step in story["steps"].as_array().unwrap() {
+        let id = step["id"].as_str().unwrap();
+        let doc = &step["input"]["doc"];
+        let source = step["input"]["storySource"].as_str();
+        let compiled =
+            compile_scenario_text(&doc.to_string(), "tests/mixed-store.json", None, source)
+                .unwrap();
+        let value_compiled = compile_scenario(doc, "tests/mixed-store.json", None, source);
+        match id {
+            "mixed-indexed-and-port-write" => {
+                assert!(compiled.refusal().is_none(), "{:?}", compiled.refusal());
+                assert!(compiled.changed());
+                assert!(value_compiled.refusal().is_none());
+                assert_eq!(
+                    compiled.doc()["simulation"]["remote_store.read_doc"]["world_pointer"],
+                    "/read_doc_calls"
+                );
+                assert_eq!(
+                    compiled.doc()["simulation"]["remote_store.read_doc"]["cases"],
+                    doc["simulation"]["remote_store.read_doc"]["cases"]
+                );
+                assert_eq!(
+                    compiled.doc()["simulation"]["remote_store.revoke_tokens"]["action"],
+                    "port.write"
+                );
+                assert_eq!(
+                    compiled.doc()["simulation"]["remote_store.revoke_tokens"]["world_pointer"],
+                    "/revocation_log"
+                );
+                assert_eq!(
+                    compiled.doc()["steps"][0]["entry_path"],
+                    "prompts/router.prompt.md"
+                );
+                assert_eq!(compiled.doc()["steps"][0]["checks"][1]["target"], "calls");
+                assert_eq!(
+                    compiled.doc()["steps"][0]["checks"][1]["path"],
+                    "/resources/router-remote_store-revoke_tokens"
+                );
+                assert_eq!(compiled.doc()["steps"][0]["checks"][1]["op"], "equals");
+                assert_eq!(compiled.doc()["steps"][0]["checks"][1]["value"], 0);
+                assert_eq!(
+                    compiled.doc()["steps"][1]["entry_path"],
+                    "prompts/gate.prompt.md"
+                );
+                let sim_errs = validate_scenario_simulation(compiled.doc());
+                assert!(
+                    sim_errs.is_empty(),
+                    "expected 0 validation errors for indexed fixture + port.write, got {sim_errs:?}"
+                );
+            }
+            "allow-separate-prefixes-unindexed" => {
+                assert!(compiled.refusal().is_none(), "{:?}", compiled.refusal());
+                assert!(compiled.changed());
+                assert!(value_compiled.refusal().is_none());
+                assert_eq!(
+                    compiled.doc()["simulation"]["remote_docs.read_doc"]["action"],
+                    "fixture.lookup"
+                );
+                assert_eq!(
+                    compiled.doc()["simulation"]["remote_store.revoke_tokens"]["action"],
+                    "port.write"
+                );
+                let sim_errs = validate_scenario_simulation(compiled.doc());
+                assert!(sim_errs.is_empty(), "unexpected errs: {sim_errs:?}");
+            }
+            "refuse-unindexed-fixture-with-port-write" | "canonical-v1-mixed-conflict" => {
+                let refusal = compiled
+                    .refusal()
+                    .unwrap_or_else(|| panic!("{id} unexpectedly compiled: {:?}", compiled.doc()));
+                assert!(!compiled.changed());
+                assert_eq!(compiled.doc(), doc);
+                assert_eq!(refusal.code(), "invalid-simulation-binding");
+                assert_eq!(refusal.section(), "simulation.remote_store.read_doc");
+                assert!(
+                    refusal.message().contains("remote_store.revoke_tokens")
+                        && refusal.message().contains("remote_store")
+                        && refusal.message().contains("world_pointer")
+                        && refusal.message().contains("call_index"),
+                    "{id}: unexpected refusal message: {}",
+                    refusal.message()
+                );
+                assert_eq!(
+                    value_compiled.refusal().map(|r| r.section()),
+                    Some(refusal.section())
+                );
+                let sim_errs = validate_scenario_simulation(doc);
+                assert!(
+                    sim_errs.iter().any(|e| {
+                        e.code() == "invalid-simulation-binding"
+                            && e.section() == "simulation.remote_store.read_doc"
+                            && e.message().contains("world_pointer")
+                            && e.message().contains("call_index")
+                    }),
+                    "{id}: expected validate_scenario_simulation refusal, got {sim_errs:?}"
+                );
+            }
+            "refuse-disjoint-non-fixture-kinds" => {
+                let refusal = compiled
+                    .refusal()
+                    .unwrap_or_else(|| panic!("{id} unexpectedly compiled: {:?}", compiled.doc()));
+                assert!(!compiled.changed());
+                assert_eq!(compiled.doc(), doc);
+                assert_eq!(refusal.code(), "invalid-simulation-binding");
+                assert_eq!(refusal.section(), "simulation.remote_store.read_doc");
+                assert!(
+                    refusal.message().contains("remote_store")
+                        && refusal.message().contains("remote_store.revoke_tokens")
+                        && refusal.message().contains("blob.read")
+                        && refusal.message().contains("port.write")
+                        && refusal.message().contains("separate resource prefixes"),
+                    "{id}: incomplete non-fixture refusal message: {}",
+                    refusal.message()
+                );
+                assert!(
+                    !refusal.message().contains("call_index"),
+                    "{id}: must not suggest call_index for non-fixture conflict: {}",
+                    refusal.message()
+                );
+                assert_eq!(
+                    value_compiled.refusal().map(|r| r.section()),
+                    Some(refusal.section())
+                );
+            }
+            other => panic!("unhandled story step {other}"),
+        }
+    }
+}
+
+#[test]
+fn mixed_simulation_binding_precedence_reverse_order_and_full_kind_grid() {
+    // 1. Reverse alphabetical order: port.write op sorts before unindexed fixture.lookup op,
+    //    yet indexed-fixture guidance still points specifically at the fixture.lookup operation.
+    let reverse = json!({
+        "entry_path": "prompts/router.prompt.md",
+        "initial_world": {"revocation_log": []},
+        "simulation": {
+            "remote_store.audit_write": {
+                "action": "port.write",
+                "world_pointer": "/revocation_log",
+                "result_template": {"ok": true}
+            },
+            "remote_store.read_doc": {
+                "action": "fixture.lookup",
+                "cases": [{"args": {"doc_id": "doc-1"}, "result": {"status": "ok"}}],
+                "result_template": null,
+                "result_value_pointer": ""
+            }
+        },
+        "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]
+    });
+    let rev_res = compile_scenario(&reverse, "tests/reverse.json", None, None);
+    let rev_ref = rev_res.refusal().expect("reverse conflict refusal");
+    assert_eq!(rev_ref.code(), "invalid-simulation-binding");
+    assert_eq!(rev_ref.section(), "simulation.remote_store.audit_write");
+    assert!(
+        rev_ref
+            .message()
+            .contains("use indexed fixture.lookup on simulation.remote_store.read_doc")
+            && rev_ref.message().contains("world_pointer")
+            && rev_ref.message().contains("call_index"),
+        "unexpected reverse message: {}",
+        rev_ref.message()
+    );
+
+    // 2. Missing call_index precedence: fires BEFORE cross-op resource-kind conflicts.
+    let missing_idx_and_conflict = json!({
+        "entry_path": "prompts/router.prompt.md",
+        "initial_world": {"files": {"a": "b"}, "read_doc_calls": 0},
+        "simulation": {
+            "remote_store.a_blob": "blob.read(/files)",
+            "remote_store.z_read": {
+                "action": "fixture.lookup",
+                "world_pointer": "/read_doc_calls",
+                "cases": [{"args": {"doc_id": "doc-1"}, "result": {"status": "ok"}}],
+                "result_template": null,
+                "result_value_pointer": ""
+            }
+        },
+        "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]
+    });
+    let prec_res = compile_scenario(&missing_idx_and_conflict, "tests/prec.json", None, None);
+    let prec_ref = prec_res.refusal().expect("missing call_index refusal");
+    assert_eq!(prec_ref.code(), "invalid-simulation-binding");
+    assert_eq!(
+        prec_ref.section(),
+        "simulation.remote_store.z_read.cases[0].call_index"
+    );
+
+    // 3. Valid canonical v1 scenario mixing indexed fixture.lookup + port.write passes unchanged.
+    let valid_v1 = json!({
+        "schema_version": V1_SCENARIO_SCHEMA,
+        "criteria": [{"id": "AC1", "text": "Reads doc and revokes tokens."}],
+        "initial_world": {"revocation_log": [], "read_doc_calls": 0},
+        "simulation": {
+            "remote_store.read_doc": {
+                "action": "fixture.lookup",
+                "world_pointer": "/read_doc_calls",
+                "cases": [{"call_index": 1, "args": {"doc_id": "doc-1"}, "result": {"status": "ok"}}],
+                "result_template": null,
+                "result_value_pointer": ""
+            },
+            "remote_store.revoke_tokens": {
+                "action": "port.write",
+                "world_pointer": "/revocation_log",
+                "result_template": {"status": "revoked", "count": 1}
+            }
+        },
+        "steps": [{
+            "step_id": "read-plan-ok",
+            "entry_path": "prompts/router.prompt.md",
+            "operation": "invoke_read",
+            "input": {"doc_id": "doc-1"},
+            "checks": []
+        }]
+    });
+    assert!(!needs_scenario_compile(&valid_v1));
+    let v1_res = compile_scenario(&valid_v1, "tests/valid-v1.json", None, None);
+    assert!(v1_res.refusal().is_none(), "{:?}", v1_res.refusal());
+    assert!(!v1_res.changed());
+    assert!(validate_scenario_simulation(&valid_v1).is_empty());
+
+    // 4. Exhaustive 12x12 finite-domain formal grid across all resource-kind action families:
+    //    verifies compile_scenario and validate_scenario_simulation agree 100% on every pair,
+    //    overlapping kinds pass, disjoint kinds fail with invalid-simulation-binding, and
+    //    call_index advice is emitted iff unindexed fixture.lookup conflicts with a port-only op.
+    let families: Vec<(&str, &[&str], bool, bool, Value)> = vec![
+        (
+            "world.read",
+            &["key-value"],
+            false,
+            false,
+            json!({
+                "action": "world.read",
+                "world_pointer": "/kv",
+                "key_argument_pointer": null,
+                "value_argument_pointer": null,
+                "item_key_pointer": null,
+                "item_value_pointer": null,
+                "result_template": null,
+                "result_value_pointer": ""
+            }),
+        ),
+        (
+            "world.write",
+            &["key-value"],
+            false,
+            false,
+            json!({
+                "action": "world.write",
+                "world_pointer": "/kv",
+                "key_argument_pointer": null,
+                "value_argument_pointer": null,
+                "item_key_pointer": null,
+                "item_value_pointer": null,
+                "result_template": {"ok": true},
+                "result_value_pointer": null
+            }),
+        ),
+        (
+            "clock.now",
+            &["port"],
+            false,
+            true,
+            json!({
+                "action": "clock.now",
+                "result_template": {"now": null},
+                "result_value_pointer": "/now"
+            }),
+        ),
+        (
+            "port.write",
+            &["port"],
+            false,
+            true,
+            json!({
+                "action": "port.write",
+                "world_pointer": "/events",
+                "result_template": {"ok": true}
+            }),
+        ),
+        (
+            "port.prompt",
+            &["port"],
+            false,
+            true,
+            base_adapter(
+                "prompts/peer.prompt.md",
+                "op",
+                json!(null),
+                json!([{"from": "", "to": ""}]),
+                json!(null),
+                json!([{"from": "", "to": ""}]),
+            )
+            .as_object()
+            .map(|o| {
+                let mut m = o.clone();
+                m.insert("action".into(), json!("port.prompt"));
+                Value::Object(m)
+            })
+            .unwrap(),
+        ),
+        (
+            "blob.read",
+            &["blob"],
+            false,
+            false,
+            json!({
+                "action": "blob.read",
+                "world_pointer": "/files",
+                "path_argument_pointer": "/path",
+                "content_argument_pointer": null,
+                "result_template": null,
+                "result_value_pointer": ""
+            }),
+        ),
+        (
+            "sql.execute",
+            &["sql"],
+            false,
+            false,
+            json!({
+                "action": "sql.execute",
+                "world_pointer": "/db",
+                "statement": "SELECT 1",
+                "result_template": null,
+                "result_value_pointer": ""
+            }),
+        ),
+        (
+            "http.prompt",
+            &["http"],
+            false,
+            false,
+            base_adapter(
+                "prompts/peer.prompt.md",
+                "op",
+                json!(null),
+                json!([{"from": "", "to": ""}]),
+                json!(null),
+                json!([{"from": "", "to": ""}]),
+            )
+            .as_object()
+            .map(|o| {
+                let mut m = o.clone();
+                m.insert("action".into(), json!("http.prompt"));
+                Value::Object(m)
+            })
+            .unwrap(),
+        ),
+        (
+            "service.prompt",
+            &["command", "http", "model", "port"],
+            false,
+            false,
+            json!({
+                "action": "service.prompt"
+            }),
+        ),
+        (
+            "prompt.mapping-required",
+            &["http", "port"],
+            false,
+            false,
+            json!({
+                "action": "prompt.mapping-required",
+                "message": "Explicit mapping required."
+            }),
+        ),
+        (
+            "fixture.lookup(indexed)",
+            &["command", "port"],
+            false,
+            false,
+            json!({
+                "action": "fixture.lookup",
+                "world_pointer": "/counter",
+                "cases": [{"call_index": 1, "args": {}, "result": {"ok": true}}],
+                "result_template": null,
+                "result_value_pointer": ""
+            }),
+        ),
+        (
+            "fixture.lookup(unindexed)",
+            &["blob", "command", "http", "model"],
+            true,
+            false,
+            json!({
+                "action": "fixture.lookup",
+                "cases": [{"args": {}, "result": {"ok": true}}],
+                "result_template": null,
+                "result_value_pointer": ""
+            }),
+        ),
+    ];
+
+    let world = json!({
+        "kv": {},
+        "clock": {"now": "2026-01-01T00:00:00Z"},
+        "events": [],
+        "files": {},
+        "db": {"schema": ["CREATE TABLE t(id INTEGER PRIMARY KEY);"], "rows": {"t": []}},
+        "counter": 0
+    });
+
+    for (left_name, left_kinds, left_unidx, left_port_only, left_binding) in &families {
+        for (right_name, right_kinds, right_unidx, right_port_only, right_binding) in &families {
+            let doc = json!({
+                "schema_version": V1_SCENARIO_SCHEMA,
+                "criteria": [{"id": "AC1", "text": "Grid check."}],
+                "initial_world": world,
+                "simulation": {
+                    "shared.a_op": left_binding,
+                    "shared.b_op": right_binding
+                },
+                "steps": [{
+                    "step_id": "s1",
+                    "entry_path": "prompts/router.prompt.md",
+                    "operation": "run",
+                    "input": {},
+                    "checks": []
+                }]
+            });
+            let overlaps = left_kinds.iter().any(|k| right_kinds.contains(k));
+            let expect_fixture_port_advice =
+                (*left_unidx && *right_port_only) || (*right_unidx && *left_port_only);
+            let comp = compile_scenario(&doc, "tests/grid.json", None, None);
+            let val_errs = validate_scenario_simulation(&doc);
+            if overlaps {
+                assert!(
+                    comp.refusal().is_none(),
+                    "pair ({left_name}, {right_name}) should pass compile, got {:?}",
+                    comp.refusal()
+                );
+                assert!(
+                    val_errs.is_empty(),
+                    "pair ({left_name}, {right_name}) should pass validate, got {val_errs:?}"
+                );
+            } else {
+                let comp_ref = comp.refusal().unwrap_or_else(|| {
+                    panic!("pair ({left_name}, {right_name}) should fail compile")
+                });
+                assert!(!comp.changed());
+                assert_eq!(comp.doc(), &doc);
+                assert_eq!(comp_ref.code(), "invalid-simulation-binding");
+                assert_eq!(comp_ref.section(), "simulation.shared.a_op");
+                assert_eq!(
+                    comp_ref.message().contains("call_index"),
+                    expect_fixture_port_advice,
+                    "pair ({left_name}, {right_name}) advice mismatch: {}",
+                    comp_ref.message()
+                );
+                assert_eq!(
+                    val_errs.len(),
+                    1,
+                    "pair ({left_name}, {right_name}) expected 1 validate error, got {val_errs:?}"
+                );
+                assert_eq!(val_errs[0].code(), comp_ref.code());
+                assert_eq!(val_errs[0].section(), comp_ref.section());
+                assert_eq!(val_errs[0].message(), comp_ref.message());
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_simulation_binding_edge_cases_null_pointer_override_precedence_3way_and_seeds() {
+    // 1. P1 #1: fixture.lookup with "world_pointer": null must NOT be misclassified as unindexed.
+    //    With call_index present, compile_scenario does not emit a misleading unindexed-fixture
+    //    conflict and validate_scenario_simulation reports the real invalid-pointer error.
+    let null_wp_with_index = json!({
+        "schema_version": V1_SCENARIO_SCHEMA,
+        "criteria": [{"id": "AC1", "text": "Reads doc and revokes tokens."}],
+        "initial_world": {"revocation_log": []},
+        "simulation": {
+            "remote_store.read_doc": {
+                "action": "fixture.lookup",
+                "world_pointer": null,
+                "cases": [{"call_index": 1, "args": {"doc_id": "doc-1"}, "result": {"status": "ok"}}],
+                "result_template": null,
+                "result_value_pointer": ""
+            },
+            "remote_store.revoke_tokens": {
+                "action": "port.write",
+                "world_pointer": "/revocation_log",
+                "result_template": {"status": "revoked", "count": 1}
+            }
+        },
+        "steps": [{
+            "step_id": "s1",
+            "entry_path": "prompts/router.prompt.md",
+            "operation": "invoke_read",
+            "input": {"doc_id": "doc-1"},
+            "checks": []
+        }]
+    });
+    let comp_null = compile_scenario(&null_wp_with_index, "tests/null-wp.json", None, None);
+    assert!(
+        comp_null.refusal().is_none(),
+        "world_pointer: null must not be misclassified as unindexed conflict: {:?}",
+        comp_null.refusal()
+    );
+    let val_null = validate_scenario_simulation(&null_wp_with_index);
+    assert!(
+        val_null.iter().any(|e| {
+            e.code() == "invalid-pointer"
+                && e.section() == "simulation.remote_store.read_doc.world_pointer"
+        }),
+        "expected invalid-pointer on world_pointer: null, got {val_null:?}"
+    );
+    assert!(
+        !val_null
+            .iter()
+            .any(|e| e.message().contains("conflicts with")),
+        "must not emit bogus conflict on world_pointer: null, got {val_null:?}"
+    );
+
+    // Without call_index, missing_call_index still fires on world_pointer: null.
+    let null_wp_no_index = json!({
+        "entry_path": "prompts/router.prompt.md",
+        "initial_world": {"revocation_log": []},
+        "simulation": {
+            "remote_store.read_doc": {
+                "action": "fixture.lookup",
+                "world_pointer": null,
+                "cases": [{"args": {"doc_id": "doc-1"}, "result": {"status": "ok"}}],
+                "result_template": null,
+                "result_value_pointer": ""
+            },
+            "remote_store.revoke_tokens": {
+                "action": "port.write",
+                "world_pointer": "/revocation_log",
+                "result_template": {"status": "revoked", "count": 1}
+            }
+        },
+        "steps": [{"id": "s1", "op": "invoke_read", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]
+    });
+    let comp_null_no_idx = compile_scenario(&null_wp_no_index, "tests/null-wp2.json", None, None);
+    assert_eq!(
+        comp_null_no_idx.refusal().map(|r| r.section()),
+        Some("simulation.remote_store.read_doc.cases[0].call_index")
+    );
+
+    // 2. P1 #2: Step-level simulation_overrides missing call_index fires BEFORE top-level
+    //    resource-kind conflict in BOTH Short JSON and canonical v1 (even when simulation precedes steps).
+    let short_override_prec = json!({
+        "entry_path": "prompts/router.prompt.md",
+        "initial_world": {"revocation_log": [], "clock_calls": 0},
+        "simulation": {
+            "remote_store.read_doc": {
+                "action": "fixture.lookup",
+                "cases": [{"args": {"doc_id": "doc-1"}, "result": {"status": "ok"}}],
+                "result_template": null,
+                "result_value_pointer": ""
+            },
+            "remote_store.revoke_tokens": {
+                "action": "port.write",
+                "world_pointer": "/revocation_log",
+                "result_template": {"status": "revoked", "count": 1}
+            }
+        },
+        "steps": [{
+            "id": "s1",
+            "op": "invoke_read",
+            "input": {},
+            "simulation_overrides": [{
+                "operation": "clock.now_ms",
+                "criterion_id": "1",
+                "failure_quote": "Reads clock.",
+                "reason": "test",
+                "binding": {
+                    "action": "fixture.lookup",
+                    "world_pointer": "/clock_calls",
+                    "cases": [{"args": {}, "result": {"now_ms": 100}}]
+                }
+            }],
+            "checks": {"1": [["result", "/ok", "=", true]]}
+        }]
+    });
+    let short_ov_res = compile_scenario(
+        &short_override_prec,
+        "tests/short-ov.json",
+        None,
+        Some("# Test\n\n## Acceptance criteria\n\n1. Reads clock.\n"),
+    );
+    assert_eq!(
+        short_ov_res.refusal().map(|r| r.section()),
+        Some("steps[0].simulation_overrides[0].binding.cases[0].call_index")
+    );
+
+    let v1_override_prec = json!({
+        "schema_version": V1_SCENARIO_SCHEMA,
+        "criteria": [{"id": "AC1", "text": "Reads clock."}],
+        "initial_world": {"revocation_log": [], "clock_calls": 0},
+        "simulation": {
+            "remote_store.read_doc": {
+                "action": "fixture.lookup",
+                "cases": [{"args": {"doc_id": "doc-1"}, "result": {"status": "ok"}}],
+                "result_template": null,
+                "result_value_pointer": ""
+            },
+            "remote_store.revoke_tokens": {
+                "action": "port.write",
+                "world_pointer": "/revocation_log",
+                "result_template": {"status": "revoked", "count": 1}
+            }
+        },
+        "steps": [{
+            "step_id": "s1",
+            "entry_path": "prompts/router.prompt.md",
+            "operation": "invoke_read",
+            "input": {},
+            "simulation_overrides": [{
+                "operation": "clock.now_ms",
+                "criterion_id": "AC1",
+                "failure_quote": "Reads clock.",
+                "reason": "test",
+                "binding": {
+                    "action": "fixture.lookup",
+                    "world_pointer": "/clock_calls",
+                    "cases": [{"args": {}, "result": {"now_ms": 100}}],
+                    "result_template": null,
+                    "result_value_pointer": ""
+                }
+            }],
+            "checks": []
+        }]
+    });
+    let v1_ov_res = compile_scenario(&v1_override_prec, "tests/v1-ov.json", None, None);
+    assert_eq!(
+        v1_ov_res.refusal().map(|r| r.section()),
+        Some("steps[0].simulation_overrides[0].binding.cases[0].call_index")
+    );
+
+    // 3. P2 #5: 3-way conflict mixing unindexed fixture.lookup + port.write + blob.stat must NOT
+    //    suggest impossible indexed fixture.lookup advice because blob.stat cannot share kind 'port'.
+    let three_way = json!({
+        "entry_path": "prompts/router.prompt.md",
+        "initial_world": {"files": {}, "revocation_log": []},
+        "simulation": {
+            "remote_store.a_read": {
+                "action": "fixture.lookup",
+                "cases": [{"args": {}, "result": {"ok": true}}],
+                "result_template": null,
+                "result_value_pointer": ""
+            },
+            "remote_store.b_revoke": {
+                "action": "port.write",
+                "world_pointer": "/revocation_log",
+                "result_template": {"ok": true}
+            },
+            "remote_store.c_stat": "blob.stat(/files)"
+        },
+        "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]
+    });
+    let tw_res = compile_scenario(&three_way, "tests/three-way.json", None, None);
+    let tw_ref = tw_res.refusal().expect("3-way conflict refusal");
+    assert_eq!(tw_ref.code(), "invalid-simulation-binding");
+    assert!(
+        !tw_ref.message().contains("call_index"),
+        "3-way conflict with blob.stat must not give impossible call_index advice: {}",
+        tw_ref.message()
+    );
+
+    // 4. P2 #6: seeds/$use inside simulation expands before conflict validation, and canonical v1
+    //    combining a compact shorthand with a conflicting port.write refuses cleanly.
+    let seeded_ok = json!({
+        "entry_path": "prompts/router.prompt.md",
+        "seeds": {
+            "read_binding": {
+                "action": "fixture.lookup",
+                "world_pointer": "/read_doc_calls",
+                "cases": [{"call_index": 1, "args": {"doc_id": "doc-1"}, "result": {"status": "ok"}}]
+            }
+        },
+        "initial_world": {"revocation_log": [], "read_doc_calls": 0},
+        "simulation": {
+            "remote_store.read_doc": {"$use": "read_binding"},
+            "remote_store.revoke_tokens": "port.write(/revocation_log)"
+        },
+        "steps": [{"id": "s1", "op": "invoke_read", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]
+    });
+    let seeded_ok_res = compile_scenario(&seeded_ok, "tests/seeded-ok.json", None, None);
+    assert!(
+        seeded_ok_res.refusal().is_none(),
+        "seeded indexed fixture + port.write should pass: {:?}",
+        seeded_ok_res.refusal()
+    );
+
+    let seeded_conflict = json!({
+        "entry_path": "prompts/router.prompt.md",
+        "seeds": {
+            "read_binding": {
+                "action": "fixture.lookup",
+                "cases": [{"args": {"doc_id": "doc-1"}, "result": {"status": "ok"}}]
+            }
+        },
+        "initial_world": {"revocation_log": []},
+        "simulation": {
+            "remote_store.read_doc": {"$use": "read_binding"},
+            "remote_store.revoke_tokens": "port.write(/revocation_log)"
+        },
+        "steps": [{"id": "s1", "op": "invoke_read", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]
+    });
+    let seeded_bad_res = compile_scenario(&seeded_conflict, "tests/seeded-bad.json", None, None);
+    let seeded_bad_ref = seeded_bad_res.refusal().expect("seeded conflict refusal");
+    assert_eq!(seeded_bad_ref.code(), "invalid-simulation-binding");
+    assert!(seeded_bad_ref.message().contains("world_pointer"));
+    assert!(seeded_bad_ref.message().contains("call_index"));
+
+    let v1_shorthand_conflict = json!({
+        "schema_version": V1_SCENARIO_SCHEMA,
+        "criteria": [{"id": "AC1", "text": "Reads plan."}],
+        "initial_world": {"files": {"plan.md": "# Plan"}, "revocation_log": []},
+        "simulation": {
+            "remote_store.read_doc": "blob.read(/files)",
+            "remote_store.revoke_tokens": {
+                "action": "port.write",
+                "world_pointer": "/revocation_log",
+                "result_template": {"status": "revoked", "count": 1}
+            }
+        },
+        "steps": [{
+            "step_id": "s1",
+            "entry_path": "prompts/router.prompt.md",
+            "operation": "invoke_read",
+            "input": {},
+            "checks": []
+        }]
+    });
+    let v1_sh_res = compile_scenario(&v1_shorthand_conflict, "tests/v1-sh.json", None, None);
+    let v1_sh_ref = v1_sh_res.refusal().expect("v1 shorthand conflict refusal");
+    assert_eq!(v1_sh_ref.code(), "invalid-simulation-binding");
+    assert_eq!(v1_sh_ref.section(), "simulation.remote_store.read_doc");
+    assert!(!v1_sh_ref.message().contains("call_index"));
+    assert!(!v1_sh_res.changed());
+}

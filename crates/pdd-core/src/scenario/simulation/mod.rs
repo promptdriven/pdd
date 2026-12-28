@@ -12,6 +12,7 @@ pub(crate) use normalize::{
     normalize_simulation_map_exact, normalize_simulation_overrides_exact,
     simulation_needs_normalization_exact, simulation_needs_normalization_val,
 };
+pub(crate) use validate::check_simulation_resource_kind_conflicts_exact;
 pub use validate::{
     validate_scenario_simulation, validate_scenario_simulation_with_context,
     validate_scenario_simulation_with_files,
