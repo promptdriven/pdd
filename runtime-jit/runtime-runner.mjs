@@ -30,6 +30,7 @@ import {
   withJobContextHeaders,
 } from './hosted-context.mjs';
 import { redactHostedString, runHeadlessCall } from './headless-call.mjs';
+import { prepareManagedServeRun } from './managed-serve.mjs';
 import { maybeServePlainUiTry } from './plain-ui-serve.mjs';
 import {
   RuntimeScopeError,
@@ -109,7 +110,14 @@ export function shouldAutoForwardNoWait(words, options, env) {
   const opts = options && typeof options === 'object' ? options : {};
   if (!hasNonInteractiveEnv(env) || hasExplicitInteractiveOption(opts)) return false;
   if (opts['--no-wait'] !== undefined) return false;
-  if (opts['--stop'] || opts['--save-last'] || opts['--live-local'] || opts['--agent'] !== undefined) {
+  if (
+    opts['--stop']
+    || opts['--save-last']
+    || opts['--live-local']
+    || opts['--host-mode'] !== undefined
+    || opts['--surfaces'] !== undefined
+    || opts['--agent'] !== undefined
+  ) {
     return false;
   }
   return !isDirectCliPromptTarget(words, opts);
@@ -3979,44 +3987,62 @@ async function main() {
 
   if (command === 'try') {
     const root = findGitRoot(payload.cwd ?? process.cwd()) ?? (payload.cwd ?? process.cwd());
-    const plainUiCode = await maybeServePlainUiTry({
+    const managedServe = prepareManagedServeRun({
       mod,
       located,
       payload: { ...payload, root },
       ports,
       env: runEnv,
     });
-    if (plainUiCode !== null) {
-      return typeof plainUiCode === 'number' ? plainUiCode : 0;
+    if (!managedServe.ok) {
+      (ports.stderr ?? process.stderr).write(`${managedServe.message}\n`);
+      return managedServe.exitCode;
     }
-    const tryOpts = payload.options ?? {};
-    const nonInteractiveHost = hasNonInteractiveEnv(runEnv) && !hasExplicitInteractiveOption(tryOpts);
-    const nonInteractiveTry = nonInteractiveHost || tryOpts['--no-wait'] === true;
+    if (!managedServe.managed) {
+      const plainUiCode = await maybeServePlainUiTry({
+        mod,
+        located,
+        payload: { ...payload, root },
+        ports,
+        env: runEnv,
+      });
+      if (plainUiCode !== null) {
+        return typeof plainUiCode === 'number' ? plainUiCode : 0;
+      }
+    }
+    const rawTryOpts = payload.options ?? {};
+    const effectiveOptions = managedServe.options ?? rawTryOpts;
+    const effectivePorts = managedServe.ports ?? ports;
+    const nonInteractiveHost = hasNonInteractiveEnv(runEnv) && !hasExplicitInteractiveOption(effectiveOptions);
+    const nonInteractiveTry = nonInteractiveHost || effectiveOptions['--no-wait'] === true;
     // Reporting the parent's TTY must not implicitly start an agent on captured output,
     // nor in headless/CI/agent environments unless explicit --interactive/--wait/--shell is set.
-    if ((!process.stdout.isTTY || nonInteractiveTry) && tryOpts['--agent'] === undefined) {
-      ports.agentBridge = false;
+    if ((!process.stdout.isTTY || nonInteractiveTry) && effectiveOptions['--agent'] === undefined) {
+      effectivePorts.agentBridge = false;
     }
     if (nonInteractiveTry) {
-      ports.interactive = false;
-    } else if (hasExplicitInteractiveOption(tryOpts)) {
-      ports.interactive = true;
+      effectivePorts.interactive = false;
+    } else if (hasExplicitInteractiveOption(effectiveOptions)) {
+      effectivePorts.interactive = true;
     }
-    const forwardedTryOpts = shouldAutoForwardNoWait(payload.words ?? [], tryOpts, runEnv)
-      ? { ...tryOpts, '--no-wait': true }
-      : tryOpts;
-    const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
-    if (websiteClose) ports.fetch = websiteClose.fetch;
+    const forwardedTryOpts = (!managedServe.managed && shouldAutoForwardNoWait(payload.words ?? [], effectiveOptions, runEnv))
+      ? { ...effectiveOptions, '--no-wait': true }
+      : effectiveOptions;
+    const websiteClose = typeof effectivePorts.fetch === 'function' ? watchTryClosedFromWebsite(effectivePorts.fetch) : null;
+    if (websiteClose) effectivePorts.fetch = websiteClose.fetch;
     const archGraphPath = typeof payload.arch_graph_path === 'string' && payload.arch_graph_path.trim()
       ? payload.arch_graph_path.trim()
       : undefined;
     const tryPorts = archGraphPath
-      ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
-      : ports;
+      ? { ...effectivePorts, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
+      : effectivePorts;
     const tryRealCodeBlocked = Boolean(
       forwardedTryOpts['--no-jit']
       || forwardedTryOpts['--interpreter-only']
       || forwardedTryOpts['--live-local']
+      || managedServe.managed
+      || rawTryOpts['--host-mode'] !== undefined
+      || rawTryOpts['--surfaces'] !== undefined
       || forwardedTryOpts['--target'] !== undefined
       || forwardedTryOpts['--stop']
       || forwardedTryOpts['--save-last'],
@@ -4034,8 +4060,8 @@ async function main() {
         ...(archGraphPath ? { archGraphPath } : {}),
         ...(realCode ? { realCode } : {}),
         client: {
-          version: ports.clientVersion,
-          pddVersion: ports.clientVersion,
+          version: effectivePorts.clientVersion,
+          pddVersion: effectivePorts.clientVersion,
           runtimeClientVersion: located.version,
         },
       },

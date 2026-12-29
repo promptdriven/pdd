@@ -361,6 +361,39 @@ fn try_options_forward_budget_above_1000_and_auto_rollover() {
 }
 
 #[test]
+fn try_options_forward_host_mode_and_surfaces() {
+    let ext = TryOptionsExt {
+        base: TryOptions {
+            serve: Some(4317),
+            no_open: true,
+            ..TryOptions::default()
+        },
+        serve_options: ServeOptions {
+            explicit_port: true,
+            host_mode: Some("mcp-app".to_string()),
+            surfaces: Some("player".to_string()),
+            ..ServeOptions::default()
+        },
+        ..TryOptionsExt::default()
+    };
+    let map = build_try_options_json(&ext, &words(&["."]), &display_env(true));
+    assert_eq!(map.get("--serve"), Some(&json!("4317")));
+    assert_eq!(map.get("--host-mode"), Some(&json!("mcp-app")));
+    assert_eq!(map.get("--surfaces"), Some(&json!("player")));
+
+    let plain = TryOptionsExt {
+        base: TryOptions {
+            serve: Some(0),
+            ..TryOptions::default()
+        },
+        ..TryOptionsExt::default()
+    };
+    let plain_map = build_try_options_json(&plain, &words(&["."]), &display_env(true));
+    assert!(!plain_map.contains_key("--host-mode"));
+    assert!(!plain_map.contains_key("--surfaces"));
+}
+
+#[test]
 fn non_interactive_env_auto_forwards_no_wait_and_disables_interactive_door() {
     let clean = display_env(false);
     let cli_ext = TryOptionsExt {
@@ -491,6 +524,22 @@ fn non_interactive_env_auto_forwards_no_wait_and_disables_interactive_door() {
             (
                 words(&["prompts/calc.prompt.md", "add", "1"]),
                 TryOptionsExt::default(),
+            ),
+            (
+                words(&["."]),
+                TryOptionsExt {
+                    base: TryOptions {
+                        serve: Some(4317),
+                        ..TryOptions::default()
+                    },
+                    serve_options: ServeOptions {
+                        explicit_port: true,
+                        host_mode: Some("mcp-app".to_string()),
+                        surfaces: Some("player".to_string()),
+                        ..ServeOptions::default()
+                    },
+                    ..TryOptionsExt::default()
+                },
             ),
             (words(&["prompts/calc.prompt.md"]), TryOptionsExt::default()),
         ] {

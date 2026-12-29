@@ -64,6 +64,8 @@ const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--cli",
     "--shell",
     "--serve",
+    "--host-mode",
+    "--surfaces",
     "--allow-origins",
     "--trust-proxy",
     "--serve-token",
