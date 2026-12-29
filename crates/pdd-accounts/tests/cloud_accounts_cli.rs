@@ -933,25 +933,21 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
     assert_eq!(code_next, 0, "next failed: {msg_next}");
     assert!(msg_next.contains("Switched codex account to \"bob-pro\""));
 
-    // 5. `sync`: fresh cache hit makes zero new HTTP requests!
+    // 5. `sync`, `auto`, and `codex` subcommands are removed (exit 2, zero new HTTP requests).
     let before_reqs = server.state.lock().unwrap().requests.len();
-    let (code_sync, msg_sync) = run_cmd(
-        "accounts.sync",
-        &[],
-        vec![
-            ("--provider", AccountsOptionValue::Text("codex".to_string())),
-            ("--print-codex-home", AccountsOptionValue::Flag(true)),
-        ],
-        tmp.path(),
-        &env,
-        None,
-    );
-    assert_eq!(code_sync, 0);
-    assert!(!msg_sync.trim().is_empty());
+    for (cmd_id, needle) in [
+        ("accounts.sync", "pdd accounts sync was removed"),
+        ("accounts.auto", "pdd accounts auto was removed"),
+        ("accounts.codex", "pdd accounts codex was removed"),
+    ] {
+        let (code_rem, msg_rem) = run_cmd(cmd_id, &[], vec![], tmp.path(), &env, None);
+        assert_eq!(code_rem, 2, "{cmd_id}: {msg_rem}");
+        assert!(msg_rem.contains(needle), "{cmd_id}: {msg_rem}");
+    }
     assert_eq!(
         server.state.lock().unwrap().requests.len(),
         before_reqs,
-        "fresh sync must be a 0ms cache hit with 0 HTTP calls"
+        "removed commands must make 0 HTTP calls"
     );
 
     // 6. `share`, `accept`, `unshare`, `leave`
@@ -1140,14 +1136,15 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
     env.insert("PDD_ACCOUNTS_URL".to_string(), server.origin.clone());
     env.insert("PDD_TOKEN".to_string(), "ghp_tok".to_string());
 
-    let (c0, m0) = run_cmd("accounts.auto", &["status"], vec![], tmp.path(), &env, None);
-    assert_eq!(c0, 0);
-    assert!(m0.contains("off (default)"));
-
-    // `pdd accounts auto on` is removed and makes zero profile mutations.
-    let (c1, m1) = run_cmd("accounts.auto", &["on"], vec![], tmp.path(), &env, None);
-    assert_eq!(c1, 2);
-    assert!(m1.contains("pdd-codex") && m1.contains("pdd-claude"));
+    // `pdd accounts auto` is removed and makes zero profile mutations.
+    for arg in ["status", "on", "off"] {
+        let (c1, m1) = run_cmd("accounts.auto", &[arg], vec![], tmp.path(), &env, None);
+        assert_eq!(c1, 2, "auto {arg}: {m1}");
+        assert!(
+            m1.contains("pdd accounts auto was removed"),
+            "auto {arg}: {m1}"
+        );
+    }
     assert!(fs::symlink_metadata(home.join(".zshrc"))
         .unwrap()
         .file_type()
@@ -1190,18 +1187,14 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
     let cleaned_bash = fs::read_to_string(home.join(".bashrc")).unwrap();
     assert_eq!(cleaned_bash, "export KEEP=1\nexport AFTER=2\n");
 
-    // Pre-seed again to verify explicit `accounts.auto status` + `accounts.auto off`.
+    // Pre-seed again and verify direct cleanup helper removes legacy block while preserving Stow symlink and 0600 mode.
     fs::write(
         &target_zshrc,
         format!("export USER_ZSH=1\n\n{AUTO_BEGIN}\ncodex() {{ :; }}\n{AUTO_END}\n"),
     )
     .unwrap();
-    let (cs, ms) = run_cmd("accounts.auto", &["status"], vec![], tmp.path(), &env, None);
-    assert_eq!(cs, 0);
-    assert!(ms.contains("Terminal auto-switch: on ("));
-
-    let (c2, _m2) = run_cmd("accounts.auto", &["off"], vec![], tmp.path(), &env, None);
-    assert_eq!(c2, 0);
+    let removed = pdd_accounts::cli::auto_switch::cleanup_installed_auto_switch_blocks(&env);
+    assert_eq!(removed.len(), 1);
     let after_off = fs::read_to_string(&target_zshrc).unwrap();
     assert!(after_off.contains("export USER_ZSH=1"));
     assert!(!after_off.contains(AUTO_BEGIN));
