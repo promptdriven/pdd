@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/blind-build.prompt.md
 
-//! Pure-Rust port of `src/core/blind-build.mjs` (`#3626`):
+//! Blind-build runner:
 //! Builds CLI or HTTP code from prompts alone with fresh agents in isolated temp folders
 //! outside the repository, evaluates Story cases against each build, and with `--builds 2`
 //! compares both builds across cases, builder decisions, and prober inputs using exact BigInt JSON.
@@ -138,12 +138,6 @@ fn default_agent_definitions() -> Vec<AgentDef> {
                 "-p".to_string(),
                 "--dangerously-skip-permissions".to_string(),
             ],
-            env: BTreeMap::new(),
-        },
-        AgentDef {
-            name: "gemini".to_string(),
-            id: "gemini".to_string(),
-            command: vec!["gemini".to_string(), "-p".to_string(), "-".to_string()],
             env: BTreeMap::new(),
         },
     ]

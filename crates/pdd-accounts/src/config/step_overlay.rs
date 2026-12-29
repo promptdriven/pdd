@@ -1,7 +1,6 @@
 // Prompt: prompts/cli/login-pool.prompt.md
 
-//! Isolated per-step Codex/Claude overlays and `prepare_cloud_step_execution`
-//! matching `src/accounts/step-overlay.mjs`.
+//! Isolated per-step Codex/Claude overlays and `prepare_cloud_step_execution`.
 
 use super::claude_gateway::{
     build_claude_step_env, create_claude_step_settings_overlay, OverlayCleanupGuard,

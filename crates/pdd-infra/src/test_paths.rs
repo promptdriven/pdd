@@ -1,8 +1,7 @@
 // Prompt: prompts/cli/test-selection.prompt.md
 
 //! Single source of truth for test-directory and test-file path classification
-//! across Core, Lint, and Prove (matching `src/shared/test-paths.mjs` in `pdd@0.1.54`,
-//! plus the C1 exemption for production Rust modules under `src/`).
+//! across Core, Lint, and Prove (including the exemption for production Rust modules under `src/`).
 
 use crate::fs_safe::{read_regular_bytes, ReadStatus};
 use crate::git::git_exec;

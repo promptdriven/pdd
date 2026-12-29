@@ -128,7 +128,7 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
             "mode": "skill",
             "skill": "/autopilot",
             "codex_skill": "$autopilot",
-            "agents": ["antigravity", "claude-code", "codex", "gemini"],
+            "agents": ["antigravity", "claude-code", "codex"],
             "default_runner": "subagents",
             "mission_control_runner": "herdr",
             "herdr_detected": herdr_detected,
@@ -167,7 +167,7 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
         "Autopilot runs as the /autopilot skill inside your coding agent.\n\
          \n\
          Start Autopilot in any repository:\n\
-         \x20 • Antigravity, Claude Code, Gemini:  /autopilot\n\
+         \x20 • Antigravity, Claude Code:          /autopilot\n\
          \x20 • Codex:                             $autopilot\n\
          \n\
          Runners:\n\

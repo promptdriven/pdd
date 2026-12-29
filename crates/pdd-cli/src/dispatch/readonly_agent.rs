@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
-pub const READONLY_PROVIDERS: &[&str] = &["codex", "claude", "gemini", "agy"];
+pub const READONLY_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 pub const CODEX_DISABLED_FEATURES: &[&str] = &[
     "hooks",
     "plugins",
@@ -30,13 +30,8 @@ pub const CODEX_DISABLED_FEATURES: &[&str] = &[
 fn stripped_env_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:GH_.*|GITHUB_(?:.*TOKEN.*|PAT|APP_.*)|PDD_.*TOKEN.*|NPM_TOKEN|NODE_AUTH_TOKEN|HF_TOKEN|SLACK_.*TOKEN.*|AWS_SECRET.*|AWS_SESSION_TOKEN|AWS_ACCESS_KEY_ID|OPENAI_API_KEY|AZURE_OPENAI_API_KEY|CODEX_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|GOOGLE_APPLICATION_CREDENTIALS|SSH_AUTH_SOCK|DATABASE_PASSWORD|PDD_AUTOPILOT_CONTEXT|PDD_AGENT_SESSION|HERDR_.*|CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_PID|CODEX_THREAD_ID|CODEX_SANDBOX.*|GEMINI_CLI_SESSION.*|AGY_SESSION.*|BASH_ENV)$").expect("re")
+        Regex::new(r"(?i)^(?:GH_.*|GITHUB_(?:.*TOKEN.*|PAT|APP_.*)|PDD_.*TOKEN.*|NPM_TOKEN|NODE_AUTH_TOKEN|HF_TOKEN|SLACK_.*TOKEN.*|AWS_SECRET.*|AWS_SESSION_TOKEN|AWS_ACCESS_KEY_ID|OPENAI_API_KEY|AZURE_OPENAI_API_KEY|CODEX_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|SSH_AUTH_SOCK|DATABASE_PASSWORD|PDD_AUTOPILOT_CONTEXT|PDD_AGENT_SESSION|HERDR_.*|CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_PID|CODEX_THREAD_ID|CODEX_SANDBOX.*|GEMINI_CLI_SESSION.*|AGY_SESSION.*|BASH_ENV)$").expect("re")
     })
-}
-
-fn gemini_key_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^(?:GEMINI_API_KEY|GOOGLE_API_KEY)$").expect("re"))
 }
 
 pub fn normalize_readonly_provider(provider: &str) -> Result<&'static str, String> {
@@ -44,7 +39,6 @@ pub fn normalize_readonly_provider(provider: &str) -> Result<&'static str, Strin
     match low.as_str() {
         "" | "codex" => Ok("codex"),
         "claude" => Ok("claude"),
-        "gemini" => Ok("gemini"),
         "agy" => Ok("agy"),
         _ => Err(format!(
             "Unsupported read-only agent provider \"{provider}\". Choose one of: {}.",
@@ -55,15 +49,11 @@ pub fn normalize_readonly_provider(provider: &str) -> Result<&'static str, Strin
 
 pub fn scrub_readonly_env(
     env: &BTreeMap<String, String>,
-    provider: &str,
+    _provider: &str,
 ) -> BTreeMap<String, String> {
-    let keep_gemini = provider.eq_ignore_ascii_case("gemini");
     let mut out = BTreeMap::new();
     for (k, v) in env {
         if stripped_env_re().is_match(k) {
-            continue;
-        }
-        if !keep_gemini && gemini_key_re().is_match(k) {
             continue;
         }
         out.insert(k.clone(), v.clone());
@@ -76,7 +66,6 @@ pub fn build_readonly_agent_args(
     model: Option<&str>,
     disable_tools: bool,
     output_file: Option<&Path>,
-    admin_policy: Option<&Path>,
 ) -> Result<(String, Vec<String>), String> {
     let kind = normalize_readonly_provider(provider)?;
     if let Some(m) = model.filter(|s| !s.is_empty()) {
@@ -146,30 +135,6 @@ pub fn build_readonly_agent_args(
                 "--output-format".to_string(),
                 "json".to_string(),
             ];
-            if let Some(m) = clean_model {
-                a.push("--model".to_string());
-                a.push(m.to_string());
-            }
-            a
-        }
-        "gemini" => {
-            let mut a = vec![
-                "-p".to_string(),
-                String::new(),
-                "--output-format".to_string(),
-                "json".to_string(),
-                "--sandbox".to_string(),
-                "--approval-mode".to_string(),
-                "plan".to_string(),
-                "--extensions".to_string(),
-                "none".to_string(),
-                "--allowed-mcp-server-names".to_string(),
-                "pdd-disabled-none".to_string(),
-            ];
-            if let Some(pol) = admin_policy {
-                a.push("--admin-policy".to_string());
-                a.push(pol.to_string_lossy().into_owned());
-            }
             if let Some(m) = clean_model {
                 a.push("--model".to_string());
                 a.push(m.to_string());
@@ -335,8 +300,7 @@ mod tests {
     use super::*;
     #[test]
     fn audit_agy_print_mode() {
-        let (bin, args) =
-            build_readonly_agent_args("agy", Some("example"), false, None, None).unwrap();
+        let (bin, args) = build_readonly_agent_args("agy", Some("example"), false, None).unwrap();
         assert_eq!(bin, "agy");
         assert_eq!(
             args,
@@ -362,7 +326,7 @@ mod tests {
     #[test]
     #[ignore = "requires the installed Antigravity CLI"]
     fn agy_help_supports_review_flags() {
-        let (bin, args) = build_readonly_agent_args("agy", None, false, None, None).unwrap();
+        let (bin, args) = build_readonly_agent_args("agy", None, false, None).unwrap();
         let output = std::process::Command::new(bin)
             .arg("--help")
             .output()
@@ -381,5 +345,26 @@ mod tests {
             );
         }
         assert!(help.contains("stream-json"));
+    }
+
+    #[test]
+    fn rejects_retired_gemini_provider_and_scrubs_api_keys() {
+        let err = normalize_readonly_provider("gemini").unwrap_err();
+        assert_eq!(
+            err,
+            "Unsupported read-only agent provider \"gemini\". Choose one of: codex, claude, agy."
+        );
+        assert!(build_readonly_agent_args("gemini", None, false, None).is_err());
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), "/usr/bin".to_string());
+        env.insert("GEMINI_API_KEY".to_string(), "secret-g".to_string());
+        env.insert("GOOGLE_API_KEY".to_string(), "secret-goog".to_string());
+        env.insert("GEMINI_CLI_SESSION_ID".to_string(), "sess-1".to_string());
+        let scrubbed = scrub_readonly_env(&env, "agy");
+        assert_eq!(scrubbed.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert!(!scrubbed.contains_key("GEMINI_API_KEY"));
+        assert!(!scrubbed.contains_key("GOOGLE_API_KEY"));
+        assert!(!scrubbed.contains_key("GEMINI_CLI_SESSION_ID"));
     }
 }
