@@ -108,6 +108,7 @@ pub struct CheckOptions {
     pub scenario_only: bool,
     pub steps: Vec<String>,
     pub poll_ms: Option<u64>,
+    pub exclude_fixture_projects: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1231,7 +1232,10 @@ pub fn run_check_ext(
 ) -> i32 {
     let verification = if !ext.suppress_stdout && is_verification(ext) {
         git_root(cwd).and_then(|root| {
-            let exclude_fixture_projects = words.is_empty();
+            let exclude_fixture_projects = ext
+                .base
+                .exclude_fixture_projects
+                .unwrap_or(words.is_empty());
             let runtime_policy = load_runtime_upload_policy(&root).ok()?;
             let found = discover_project_with_runtime_policy(
                 &root,
@@ -1264,6 +1268,10 @@ pub fn run_check_ext(
                 .unwrap_or_default();
             verification.save_passed(VerificationScope::Prompt, &tests);
         }
+    } else if code == 1 {
+        if let Some(verification) = verification {
+            verification.save_failed(VerificationScope::Prompt, &BTreeSet::new());
+        }
     }
     code
 }
@@ -1278,7 +1286,10 @@ pub fn run_check_ext_captured(
 ) -> (i32, Option<String>) {
     let verification = if is_verification(ext) {
         git_root(cwd).and_then(|root| {
-            let exclude_fixture_projects = words.is_empty();
+            let exclude_fixture_projects = ext
+                .base
+                .exclude_fixture_projects
+                .unwrap_or(words.is_empty());
             let runtime_policy = load_runtime_upload_policy(&root).ok()?;
             let found = discover_project_with_runtime_policy(
                 &root,
@@ -1320,6 +1331,10 @@ pub fn run_check_ext_captured(
                 .and_then(|raw| serde_json::from_slice(&raw).ok())
                 .unwrap_or_default();
             verification.save_passed(VerificationScope::Prompt, &tests);
+        }
+    } else if code == 1 {
+        if let Some(verification) = verification {
+            verification.save_failed(VerificationScope::Prompt, &BTreeSet::new());
         }
     }
     let captured = Arc::into_inner(output)

@@ -112,7 +112,7 @@ struct LoadedTestState {
     raw_had_non_v1_schema: bool,
     story_source: Option<String>,
     legacy: bool,
-    documents: Option<(String, String)>,
+    documents: Option<(String, Option<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -305,7 +305,7 @@ pub struct StreamedTestInspection {
     patch_warnings: Vec<PatchNullWarning>,
     prompt_only_steps: Vec<String>,
     legacy: bool,
-    documents: Option<(String, String)>,
+    documents: Option<(String, Option<String>)>,
     entry_paths: Vec<String>,
     refusals: Vec<PreflightProblem>,
     warnings: Vec<String>,
@@ -1311,12 +1311,14 @@ fn load_test_state_from_disk_cached(
     let error = refusal
         .as_ref()
         .map(|problem| format!("{test_path}: {}: {}", problem.section(), problem.message()));
-    let documents = (retain_documents && error.is_none()).then(|| {
-        let compiled_text = if changed {
-            format!("{}\n", stringify_scenario_exact_json(&compiled, Some(2)))
-        } else {
-            raw_text.clone()
-        };
+    let documents = retain_documents.then(|| {
+        let compiled_text = error.is_none().then(|| {
+            if changed {
+                format!("{}\n", stringify_scenario_exact_json(&compiled, Some(2)))
+            } else {
+                raw_text.clone()
+            }
+        });
         (raw_text, compiled_text)
     });
     LoadedTestState {

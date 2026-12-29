@@ -66,7 +66,7 @@
           ["result", "/stdout#json:/slices/valid", "=", true],
           ["result", "/stdout#json:/slices/has_owns", "=", true],
           ["result", "/stdout#json:/slices/waves", "count", 2],
-          ["result", "/stdout#json:/slices/waves/0/runs", "count", 2],
+          ["result", "/stdout#json:/slices/waves/0/slices", "count", 2],
           ["result", "/stdout#json:/slices/rollup_commands", "=", ["pdd draw", "pdd lint", "pdd test --no-open", "pdd test --journeys --no-open"]]
         ]
       }

@@ -107,4 +107,4 @@ Returns the canonical everyday verb map `{ test: "test", lint: "lint", draw: "dr
 
 The longest route prefix routes `prove contrast` to contrast-specific flags and help before the `prove` branch-verification route. Branch help describes merge-base configuration as the default (`--trust-base`) and requires `--trust-worktree` for working-tree configuration or a custom focused command. The branch route retains the legacy contrast flags for the compatibility form.
 
-**Full test help lists `--base REF` on both affected test forms.** It appears on `pdd test --affected` and `pdd test --affected --files`.
+**Full test help lists `--base REF` on both affected test forms** (`pdd test --affected` and `pdd test --affected --files`), lists `pdd test --stale [--files] [--target code|both] [PATH|STORY...] [--json]` on the `test` route, and documents all four slice planner modes (`serial/split/slices/invalid`) under `pdd status --help`.

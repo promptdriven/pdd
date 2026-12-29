@@ -51,6 +51,8 @@ pub struct CodeTestOptions {
     pub affected_mode: Option<AffectedCiMode>,
     pub selected_code_scenarios: Option<Vec<String>>,
     pub affected_fallback_reason: Option<String>,
+    pub exclude_fixture_projects: Option<bool>,
+    pub stale_summary: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -132,6 +134,22 @@ pub struct CodeTestExecution {
     pub found: Option<DiscoveredProject>,
     pub selected: Vec<MatchedTest>,
     verification: Option<VerificationRun>,
+}
+
+pub(crate) fn merge_json_extra(raw_json: &str, extra: &Value) -> String {
+    if let (Ok(mut base), Some(extra_map)) =
+        (serde_json::from_str::<Value>(raw_json), extra.as_object())
+    {
+        if let Some(base_map) = base.as_object_mut() {
+            for (k, v) in extra_map {
+                base_map.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            if let Ok(out) = serde_json::to_string(&base) {
+                return out;
+            }
+        }
+    }
+    raw_json.to_string()
 }
 
 pub fn parse_safe_cli_command(command: &str) -> Option<Vec<String>> {
@@ -995,7 +1013,7 @@ fn execute_code_test(
         };
     }
 
-    let exclude_fixture_projects = words.is_empty();
+    let exclude_fixture_projects = opts.exclude_fixture_projects.unwrap_or(words.is_empty());
     let found = match discover_project(&real_root, exclude_fixture_projects) {
         Ok(f) => f,
         Err(err) => return fail(err.message().to_string()),
@@ -1571,6 +1589,10 @@ pub fn run_compiled_test_captured(
         if let Some(verification) = exec.verification {
             verification.save_passed(VerificationScope::Code, &checked_scenarios(&report));
         }
+    } else if exec.exit == 1 {
+        if let Some(verification) = exec.verification {
+            verification.save_failed(VerificationScope::Code, &checked_scenarios(&report));
+        }
     }
     (exec.exit, Some(stringify_exact_json(&report)))
 }
@@ -1608,9 +1630,18 @@ pub fn run_compiled_test_with_options(
         if let Some(verification) = exec.verification {
             verification.save_passed(VerificationScope::Code, &checked_scenarios(&report));
         }
+    } else if exec.exit == 1 {
+        if let Some(verification) = exec.verification {
+            verification.save_failed(VerificationScope::Code, &checked_scenarios(&report));
+        }
     }
     if json {
-        let _ = write_stdout_epipe_safe(&format!("{}\n", stringify_exact_json(&report)));
+        let rendered = if let Some(ref extra) = opts.stale_summary {
+            merge_json_extra(&stringify_exact_json(&report), extra)
+        } else {
+            stringify_exact_json(&report)
+        };
+        let _ = write_stdout_epipe_safe(&format!("{rendered}\n"));
     } else {
         let raw_commit = report.get("commit").and_then(ExactValue::as_str);
         let commit_lbl = match raw_commit {

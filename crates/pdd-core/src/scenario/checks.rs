@@ -20,6 +20,51 @@ pub struct ScenarioRefusal {
     step: Option<usize>,
 }
 
+fn default_refusal_hint(code: &str, section: &str) -> String {
+    let at = if section.is_empty() {
+        String::new()
+    } else {
+        format!(" at {section}")
+    };
+    match code {
+        "invalid-pointer" => format!(
+            "Use a valid RFC 6901 JSON Pointer starting with \"/\" (escape \"~\" as \"~0\" and \"/\" as \"~1\"){at}."
+        ),
+        "invalid-simulation-binding" => format!(
+            "Update the simulation binding{at} to use a supported action and required fields (see story-harnesses.md)."
+        ),
+        "invalid-check" => format!(
+            "Update the check assertion{at} to use a valid target, JSON Pointer, operator, and expected value."
+        ),
+        "invalid-calls-syntax" => format!(
+            "Use [\"calls\", \"<port>.<op>\", \"=\", <count>]{at}."
+        ),
+        "invalid-document" => format!(
+            "Update the scenario field{at} to match the Short JSON or v1 scenario schema."
+        ),
+        "unknown-criterion" => format!(
+            "Match the criterion key{at} to a criterion in the paired Story's ## Acceptance criteria."
+        ),
+        "seed-file-missing" => format!(
+            "Create the referenced seed JSON file or update{at} to an existing repository-relative JSON file."
+        ),
+        "impossible-result-value-pointer" => format!(
+            "Align result_value_pointer with a path present in result_template{at}."
+        ),
+        "scalar-input" => {
+            "Pass a JSON object for step \"input\" whose named fields hold the value or \"$step\" reference."
+                .to_string()
+        }
+        _ => {
+            if section.is_empty() {
+                "Update the scenario JSON to satisfy the scenario schema.".to_string()
+            } else {
+                format!("Update {section} to satisfy the scenario schema.")
+            }
+        }
+    }
+}
+
 impl ScenarioRefusal {
     pub fn new(
         code: impl Into<String>,
@@ -28,13 +73,14 @@ impl ScenarioRefusal {
         hint: Option<String>,
         step: Option<usize>,
     ) -> Self {
+        let code = code.into();
+        let section = section.into();
+        let hint = hint.unwrap_or_else(|| default_refusal_hint(&code, &section));
         Self {
-            code: code.into(),
-            section: section.into(),
+            code,
+            section,
             message: message.into(),
-            hint: hint.unwrap_or_else(|| {
-                "Fix the compact scenario syntax, then run pdd lint.".to_string()
-            }),
+            hint,
             step,
         }
     }
