@@ -322,18 +322,22 @@ fn parse_verified_ai_findings(
     out
 }
 
-fn invoke_blind_ai_oracle(
-    provider_req: &str,
-    model: Option<&str>,
-    effort: Option<&str>,
+struct BlindAiOracleRequest<'a> {
+    provider_req: &'a str,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
     timeout_min: u64,
-    sandbox_dir: &Path,
-    prompt_text: &str,
-    valid_sources: &BTreeSet<String>,
-    raw_canaries: &[String],
+    sandbox_dir: &'a Path,
+    prompt_text: &'a str,
+    valid_sources: &'a BTreeSet<String>,
+    raw_canaries: &'a [String],
+}
+
+fn invoke_blind_ai_oracle(
+    req: &BlindAiOracleRequest<'_>,
     opts: &RunCliOptions<'_>,
 ) -> Result<(String, Vec<BlindAuditFinding>), String> {
-    let (kind, bin, mut prefix_args) = resolve_blind_provider(provider_req, opts)?;
+    let (kind, bin, mut prefix_args) = resolve_blind_provider(req.provider_req, opts)?;
     let out_tmp = if kind == "codex" {
         tempfile::NamedTempFile::new().ok()
     } else {
@@ -341,33 +345,33 @@ fn invoke_blind_ai_oracle(
     };
     let out_file = out_tmp.as_ref().map(|t| t.path());
     let (_, agent_args) =
-        build_readonly_agent_args_with_effort(&kind, model, effort, false, out_file)?;
+        build_readonly_agent_args_with_effort(&kind, req.model, req.effort, false, out_file)?;
     prefix_args.extend(agent_args);
 
     let scrubbed = scrub_readonly_env(opts.env, &kind);
-    let timeout_ms = timeout_min.saturating_mul(60_000);
+    let timeout_ms = req.timeout_min.saturating_mul(60_000);
     let stdin_payload = if kind == "agy" {
         serde_json::json!({
             "event": "user",
-            "message": prompt_text,
+            "message": req.prompt_text,
         })
         .to_string()
             + "\n"
     } else {
-        prompt_text.to_string()
+        req.prompt_text.to_string()
     };
 
     // CRITICAL ISOLATION BOUNDARY: `cwd` is strictly the read-only isolated blind temp sandbox!
     let res = run_command_with_stdin(
         &bin,
         &prefix_args,
-        sandbox_dir,
+        req.sandbox_dir,
         &scrubbed,
         Some(stdin_payload.as_bytes()),
         timeout_ms,
     );
     if !res.ok() {
-        let secrets = known_secret_values(opts.env, raw_canaries);
+        let secrets = known_secret_values(opts.env, req.raw_canaries);
         let err_msg = redact_secrets(
             if res.stderr().trim().is_empty() {
                 res.stdout()
@@ -394,7 +398,7 @@ fn invoke_blind_ai_oracle(
             if !obj.contains_key("event") && obj.contains_key("findings") {
                 return Ok((
                     kind,
-                    parse_verified_ai_findings(&obj, valid_sources, raw_canaries),
+                    parse_verified_ai_findings(&obj, req.valid_sources, req.raw_canaries),
                 ));
             }
         }
@@ -412,7 +416,7 @@ fn invoke_blind_ai_oracle(
 
     let obj = extract_json_object(&extracted_text, |m| m.contains_key("findings"))
         .ok_or_else(|| format!("AI blind oracle ({kind}) returned non-JSON output."))?;
-    let findings = parse_verified_ai_findings(&obj, valid_sources, raw_canaries);
+    let findings = parse_verified_ai_findings(&obj, req.valid_sources, req.raw_canaries);
     Ok((kind, findings))
 }
 
@@ -632,17 +636,17 @@ pub fn dispatch_blind_audit(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             &discovery.discovered_files,
             &redacted_canaries,
         );
-        match invoke_blind_ai_oracle(
-            prov_req,
-            model_opt,
-            effort_opt,
+        let ai_req = BlindAiOracleRequest {
+            provider_req: prov_req,
+            model: model_opt,
+            effort: effort_opt,
             timeout_min,
-            sandbox.path(),
-            &prompt_text,
-            &valid_sources,
-            &canaries,
-            opts,
-        ) {
+            sandbox_dir: sandbox.path(),
+            prompt_text: &prompt_text,
+            valid_sources: &valid_sources,
+            raw_canaries: &canaries,
+        };
+        match invoke_blind_ai_oracle(&ai_req, opts) {
             Ok((resolved_kind, ai_findings)) => {
                 findings.extend(ai_findings);
                 sort_and_number_findings(&mut findings);

@@ -368,7 +368,7 @@ fn lock_dir_readonly(dir: &Path) -> std::io::Result<()> {
         }
     }
     // Lock subdirectories deepest-first, then the root sandbox directory.
-    dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    dirs.sort_by_key(|a| std::cmp::Reverse(a.components().count()));
     for d in dirs {
         set_readonly_dir(&d)?;
     }
