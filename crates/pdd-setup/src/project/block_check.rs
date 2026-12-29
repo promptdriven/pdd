@@ -2,6 +2,7 @@
 
 use super::{END, PDD_BLOCK, START};
 use crate::skills::{parse_abs_env_path, RETIRED_SKILL_NAMES};
+use pdd_core::status::{scan_pdd_block_bytes, PddBlockSpan};
 use pdd_infra::git::git_root;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -104,31 +105,11 @@ pub fn find_deprecated_refs(span: &str) -> Vec<String> {
 
 /// Inspect raw instruction file bytes for a managed `<!-- pdd:start -->`...`<!-- pdd:end -->` span.
 pub fn inspect_pdd_block_bytes(raw: &[u8]) -> BlockState {
-    let mut start = None;
-    let mut end = None;
-    let mut offset = 0;
-    for raw_line in raw.split_inclusive(|&byte| byte == b'\n') {
-        let line = match raw_line.strip_suffix(b"\n") {
-            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
-            None => raw_line,
-        };
-        let duplicate = if line == START.as_bytes() {
-            start.replace(offset).is_some()
-        } else if line == END.as_bytes() {
-            end.replace(offset + line.len()).is_some()
-        } else {
-            false
-        };
-        if duplicate {
-            return BlockState::Malformed;
-        }
-        offset += raw_line.len();
-    }
-
-    match (start, end) {
-        (None, None) => BlockState::Absent,
-        (Some(s), Some(e)) if s < e => {
-            let span = String::from_utf8_lossy(&raw[s..e]).replace("\r\n", "\n");
+    match scan_pdd_block_bytes(raw) {
+        PddBlockSpan::Absent => BlockState::Absent,
+        PddBlockSpan::Malformed => BlockState::Malformed,
+        PddBlockSpan::Present { start, end } => {
+            let span = String::from_utf8_lossy(&raw[start..end]).replace("\r\n", "\n");
             if span == PDD_BLOCK {
                 BlockState::Current
             } else {
@@ -136,7 +117,6 @@ pub fn inspect_pdd_block_bytes(raw: &[u8]) -> BlockState {
                 BlockState::Stale { deprecated_refs }
             }
         }
-        _ => BlockState::Malformed,
     }
 }
 

@@ -45,7 +45,7 @@ Loads the drawing and live URL in isolated headless Chrome at CSS device scale `
 
 **`passed` is `true` only when every required row has status `pass`.**
 
-Browser setup finds Chrome in order: explicit `chrome_path`, then `PDD_CHROME_PATH`, then installed Chrome or Chromium. It launches with a mock keychain and a disposable profile removed on exit or error, rendering both the drawing and the page at the drawing's CSS-pixel viewport within a 60-second cap.
+Browser setup finds Chrome in order: explicit `chrome_path`, then `PDD_CHROME_PATH`, then installed Chrome or Chromium. It launches with a mock keychain and a disposable profile removed on exit or error, rendering both the drawing and the page at the drawing's CSS-pixel viewport within a 60-second cap. Pipe creation owns descriptors cleanly without leaking on partial failure, non-blocking configuration retries `EINTR` and fails closed before launching Chrome, `setsid()` is checked in `pre_exec`, each CDP command computes its deadline before writing to the non-blocking command pipe so stalled writes respect both per-command and 60-second browser deadlines, and teardown signals the confirmed isolated process group before reaping its leader and removing the disposable profile.
 
 Every visible reference `id` and `<text>` (excluding metadata, hidden nodes, and `context-only`) is required. Matching checks these rules:
 

@@ -19,12 +19,39 @@ Mock each external operation under top-level `simulation`. Unspecified or `null`
 | SQL / tables | `"sql.rows(/db)"`, `"sql.exec(/db)"` *(shorthands for `sql.execute`)* | `world_pointer`, `statement_argument_pointer` (`statement=/sql`), `parameters_argument_pointer` (`params=/params`), `result_mode: "rows"\|"empty"` *(in-memory SQLite; also `"native"`, `"json-rows"`, `"json-row"`, `"json-value"`, `"boolean"`)* |
 | Clock | `"clock.now"` *(or `"clock.now(result=/now)"`)* | Deterministic ISO-8601 timestamp from `initial_world.clock` |
 | Blob / UTF-8 files | `"blob.read(/files)"` / `"blob.write(/files)"` / `"blob.stat(/files)"` | `world_pointer`, `path_argument_pointer` (+ `content_argument_pointer` on `write`) |
-| Varying service | `fixture.lookup` | `world_pointer` *(counter starting at `0`)*, `cases: [{args, call_index, result}]` |
+| Varying service | `fixture.lookup` | Stateless: `cases: [{args, result}]` · Indexed: `world_pointer` *(counter starting at `0`)* + `cases: [{args, call_index, result}]` *(`call_index` starts at `1`)* |
 | Write / error fake | `"port.write(/events)"` | `world_pointer`, `result_template` *(records args, returns fixed reply)* |
 | Peer / adapter prompt | `"fake.prompt(prompts/svc.prompt.md#op)"`, `"http.prompt(target#op)"`, `"port.prompt(target#op)"` | Optional `, max_calls=10` (target under `## Dependencies`; full object form supports `request_mapping`/`response_mapping`) |
 | Deterministic hash | `compute` (`compute.hash_utf8`, `compute.hash_json`) | Built-in `compute.*` ops are auto-bound *(keep keyed crypto/HMAC native)* |
 
 For example, `"simulation": {"clock.now": "clock.now", "mail.send": "port.write(/events)", "svc.get": "fake.prompt(prompts/svc.prompt.md#get)"}` binds a clock, a write log, and a peer prompt. To combine exact-argument reads (`fixture.lookup`) with `port.write` (or `port.prompt` / `clock.now`) on the same `<resource>.*` prefix across one or more directly entered modules, use indexed `fixture.lookup` (a `0`-seeded counter at `world_pointer` plus explicit one-based `call_index` per case) so both operations share kind `port` without renaming prefixes.
+
+### Binding rules (`invalid-simulation-binding`)
+
+- **One resource kind per prefix:** All top-level `simulation` keys sharing the prefix before the first `.` (`<resource>.<op>`) must share a compatible resource kind:
+  - `world.read` / `world.write` → `key-value`
+  - `clock.now` / `port.write` / `port.prompt` → `port`
+  - `blob.read` / `blob.write` / `blob.stat` → `blob`
+  - `sql.execute` → `sql`; `http.prompt` → `http`; `service.prompt` → `command|http|model|port`
+  - `fixture.lookup` **with** `world_pointer` → `command|port`; **without** `world_pointer` → `blob|command|http|model`
+  - Mixing incompatible kinds under one prefix (for example stateless `fixture.lookup` on `api.get` with `port.write` on `api.post`) fails `invalid-simulation-binding`. Either add `world_pointer` + `call_index` to make `fixture.lookup` a `port`, or use separate resource prefixes.
+- **Both `fixture.lookup` case shapes:**
+  - **Stateless** (no `world_pointer`): each row has exact keys `{"args": {...}, "result": ...}` with unique `args` objects (`call_index` is forbidden).
+  - **Indexed** (with `world_pointer` pointing to a `0`-based integer counter in `initial_world`): each row has exact keys `{"args": {...}, "call_index": 1, "result": ...}` where `call_index` is **1-based** (`1..1024`, unique); the counter starts at `0` in `initial_world` and increments before matching call `1`, `2`, etc.
+
+### Multi-prompt steps (`entry_path`) and closure narrowing (`pdd-boundary`)
+
+- **Per-step `entry_path`:** Set `"entry_path"` on an individual step to override the scenario's top-level `"entry_path"` when chaining multiple prompts or parts in one Story or Journey:
+  ```json
+  {"id": "notify", "entry_path": "prompts/notify.prompt.md", "op": "send", "input": {"order_id": {"$step": "create#/id"}}}
+  ```
+- **Story `pdd-boundary` block:** If a Story triggers a large-closure warning, narrow its runtime prompt closure by adding one top-level `pdd-boundary` fenced block (surrounded by blank lines, one repo-relative `.prompt.md` path per line, no `.` or `..` segments, and no raw HTML outside fences) inside `user_stories/<slug>.md`:
+  ````markdown
+  ```pdd-boundary
+  prompts/orders.prompt.md
+  prompts/pricing.prompt.md
+  ```
+  ````
 
 ### Call counts
 
@@ -108,7 +135,7 @@ Pair this scenario with the [task Story](stories.md#2-story-structure).
 
 ## Live-local proof (`pdd.json`)
 
-**Draft and maintain `pdd.json` automatically from the user's request or PRD—never ask the user to edit `pdd.json` by hand.** Run `pdd doctor` to check readiness and surface any required `You need to do once:` action (repo approval, missing tool install, Linux `bwrap` AppArmor fix, `pdd connect <need>` for human credentials/limits) or manual `--real <need>` step.
+**When a request or PRD requires real services, tools, or test APIs, draft and maintain `pdd.json` automatically — never ask the user to edit `pdd.json` by hand.** Run `pdd doctor` only when using `pdd.json` `needs` to surface any `You need to do once:` action (repo approval, tool install, Linux `bwrap` AppArmor fix, `pdd connect <need>`) or manual `--real <need>` step.
 
 ```json
 {

@@ -25,14 +25,8 @@ const END: &str = "<!-- pdd:end -->";
 
 const GITATTRIBUTES_PROMPT_SVG_RULE: &str = "*.prompt.svg linguist-generated=true eol=lf";
 
-pub const PDD_BLOCK: &str = concat!(
-    "<!-- pdd:start -->\n",
-    "Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.\n",
-    "Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\n",
-    "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\n",
-    "Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code and Antigravity).\n",
-    "<!-- pdd:end -->",
-);
+pub use pdd_core::status::PDD_BLOCK;
+use pdd_core::status::{scan_pdd_block_bytes, PddBlockSpan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectStack {
@@ -229,29 +223,13 @@ fn plan_instruction_content(file: &Path, old: &[u8]) -> Result<Vec<u8>, String> 
 }
 
 fn instruction_content(old: &[u8]) -> Option<Vec<u8>> {
-    let mut start = None;
-    let mut end = None;
-    let mut offset = 0;
-    for raw_line in old.split_inclusive(|&byte| byte == b'\n') {
-        let line = match raw_line.strip_suffix(b"\n") {
-            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
-            None => raw_line,
-        };
-        let duplicate = if line == START.as_bytes() {
-            start.replace(offset).is_some()
-        } else if line == END.as_bytes() {
-            end.replace(offset + line.len()).is_some()
-        } else {
-            false
-        };
-        if duplicate {
-            return None;
-        }
-        offset += raw_line.len();
+    let span = scan_pdd_block_bytes(old);
+    if matches!(span, PddBlockSpan::Malformed) {
+        return None;
     }
     // Appending after a lone final CR completes it as CRLF. Use that
     // line ending for the new block so a subsequent init is a no-op.
-    let complete_crlf = start.is_none() && end.is_none() && old.ends_with(b"\r");
+    let complete_crlf = matches!(span, PddBlockSpan::Absent) && old.ends_with(b"\r");
     let eol = if complete_crlf || old.windows(2).any(|pair| pair == b"\r\n") {
         "\r\n"
     } else {
@@ -259,8 +237,8 @@ fn instruction_content(old: &[u8]) -> Option<Vec<u8>> {
     };
     let block = PDD_BLOCK.replace('\n', eol);
     let mut text = Vec::new();
-    match (start, end) {
-        (None, None) => {
+    match span {
+        PddBlockSpan::Absent => {
             text.extend(old);
             if !old.is_empty() {
                 if complete_crlf {
@@ -273,12 +251,12 @@ fn instruction_content(old: &[u8]) -> Option<Vec<u8>> {
             text.extend(block.as_bytes());
             text.extend(eol.as_bytes());
         }
-        (Some(start), Some(end)) if start < end => {
+        PddBlockSpan::Present { start, end } => {
             text.extend(&old[..start]);
             text.extend(block.as_bytes());
             text.extend(&old[end..]);
         }
-        _ => return None,
+        PddBlockSpan::Malformed => return None,
     }
     Some(text)
 }

@@ -85,7 +85,7 @@ Writer: prompts/cli/agent-mcp-setup.prompt.md. Per-agent stdio MCP server entry 
 | tools | array | yes | `try_open`, `try_state`, `try_run`, `try_observe`, `try_check`, `try_save_case`. |
 
 ### RepoInstructionBlock
-Writer: prompts/cli/project-setup.prompt.md. Four instruction lines shared with machine-wide setup between `<!-- pdd:start -->` and `<!-- pdd:end -->`. The shared block directs agents to stop and report failed or unavailable Prompt Interpreter checks, proceed past that blocker only with the person’s explicit opt-out, and help the person finish access when the Interpreter is unavailable. Repository setup leaves the root `.gitignore` alone.
+Writer: prompts/cli/project-setup.prompt.md. Four instruction lines shared with machine-wide setup between `<!-- pdd:start -->` and `<!-- pdd:end -->`. The shared block directs agents to run `pdd lint --fix` and `pdd test --no-open` (passing Stories finish Prompt Space when headless; offer `pdd <PROMPT.md|STORY>` when a person is present), fix failing checks and re-run, stop and report if checks still fail or cannot run unless the person explicitly opts out, and help finish access with `pdd request-access --status`, `gh auth login`, and `pdd request-access`. Repository setup leaves the root `.gitignore` alone.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
