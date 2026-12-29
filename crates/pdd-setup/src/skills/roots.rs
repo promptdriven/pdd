@@ -73,7 +73,7 @@ const PROJECT_SKILL_SPECS: &[(&str, SkillAgent, bool)] = &[
     (".claude/skills", SkillAgent::Claude, true),
 ];
 
-/// Relative user-level Antigravity/Gemini skill roots under `$HOME`.
+/// Relative user-level Antigravity skill roots under `$HOME`.
 ///
 /// `~/.gemini/skills` is loaded by Antigravity CLI (`agy`) on macOS/newer builds;
 /// `~/.gemini/config/skills` is Antigravity's global discovery path on Linux/IDE.
@@ -169,7 +169,7 @@ pub fn user_skill_roots(
         roots.push(UserSkillRoot {
             agent: SkillAgent::Codex,
             path: home.join(".agents/skills"),
-            doctor_label: "Codex / Gemini",
+            doctor_label: "Codex",
             install_policy: InstallPolicy::Always,
             primary_read: true,
             doctor_primary: true,

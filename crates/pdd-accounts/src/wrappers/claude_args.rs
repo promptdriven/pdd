@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/pdd-claude.prompt.md
 
 //! Claude CLI flag tables, `--settings` extraction/merging, `--` arg splicing,
-//! and invocation classification matching `src/accounts/claude-args.mjs` and `src/pdd-claude.mjs`.
+//! and invocation classification.
 
 use super::session::{parse_wrapper_leading_args, WrapperInvocation};
 use crate::core::types::CloudAccountsError;

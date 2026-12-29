@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Run your prompts before code exists.</strong><br>
-  Use Prompt Space in Codex, Claude Code, Gemini CLI, or Antigravity to program and verify behavior in plain English.
+  Use Prompt Space in Codex, Claude Code, or Antigravity to program and verify behavior in plain English.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 
 ## How it works
 
-- **Runs inside your coding agent:** Keep working in Codex, Claude Code, Gemini CLI, or Antigravity with `/pdd` (`$pdd` in Codex) and `/autopilot` (`$autopilot` in Codex).
+- **Runs inside your coding agent:** Keep working in Codex, Claude Code, or Antigravity with `/pdd` (`$pdd` in Codex) and `/autopilot` (`$autopilot` in Codex).
 - **Test behavior before writing code:** Run live previews on the Prompt Interpreter (`pdd .`, `pdd test`) and adjust prompts until every Story passes.
 - **Ship verified code:** Once your prompts feel right, build the code, run `pdd lint`, `pdd draw --check`, and `pdd prove`, and open a PR when ready.
 
@@ -41,7 +41,7 @@
 
 2. **Sign in for live previews:** Run `gh auth login`, then run `pdd request-access` to apply for PDD Cloud access. Check your approval with `pdd request-access --status`. Offline PDD commands need no account.
 
-3. **Open a new chat in Codex, Claude Code, Gemini CLI, or Antigravity and run:**
+3. **Open a new chat in Codex, Claude Code, or Antigravity and run:**
 
    ```text
    /pdd Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button
