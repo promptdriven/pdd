@@ -880,8 +880,20 @@ fn formal_property_grid_zero_bucket_b_and_claude_statusline_invariants() {
                         is_json_output: false,
                     });
                     assert_eq!(
-                        res.features_apps, expect_leased,
+                        res.features_apps,
+                        expect_leased && is_owner,
                         "argv={argv:?} is_owner={is_owner} auto_rotate={auto_rotate}"
+                    );
+                    let expected_apps_notice = (res.route == "leased_interactive"
+                        && !is_owner
+                        && !res.suppress_seat_notice)
+                        .then_some(
+                            pdd_accounts::config::wrapper_native_parity::CODEX_BORROWED_APPS_DISABLED_NOTICE,
+                        );
+                    assert_eq!(
+                        res.apps_disabled_notice.as_deref(),
+                        expected_apps_notice,
+                        "argv={argv:?} is_owner={is_owner} auto_rotate={auto_rotate} is_tty={is_tty}"
                     );
                     checked += 1;
                 }
