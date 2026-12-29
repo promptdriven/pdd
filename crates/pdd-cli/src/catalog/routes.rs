@@ -13,7 +13,6 @@ const ACCOUNT_ENROLL_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 const ON_OFF_CHOICES: &[&str] = &["on", "off"];
 const RESET_CREDITS_MODES: &[&str] = &["auto", "expiring", "expiring_only", "manual"];
 const RESET_TYPE_CHOICES: &[&str] = &["general", "fable_opus", "fable", "opus"];
-const CHOICES_6: &[&str] = &["off", "status"];
 const CHOICES_10: &[&str] = &["bash", "zsh"];
 const CHOICES_12: &[&str] = &["day", "week"];
 const CHOICES_13: &[&str] = &["autopilot", "all"];
@@ -734,45 +733,6 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--credit-id"), OptionSpec::value("--reset-type", RESET_TYPE_CHOICES), OptionSpec::flag("--dry-run"), OptionSpec::flag("--yes"), OptionSpec::flag("--json")],
         forms: &[HelpForm { form: "pdd accounts reset LABEL [--provider codex|claude] [--credit-id ID] [--reset-type general|fable_opus|fable|opus] [--dry-run] [--yes] [--json]", description: "Inspect (--dry-run) or spend a Codex or Claude usage-limit reset credit for LABEL (works on cooling seats)." }],
-        hidden_forms: &[],
-    },
-    RouteSpec {
-        id: "accounts.codex",
-        prefix: &["accounts", "codex"],
-        local: "accounts",
-        quiet: &[],
-        implies: &[],
-        passthrough: true,
-        topics: &[],
-        operands: &[OperandSpec { name: "arg", ty: OperandType::Text, optional: true, repeat: true }],
-        options: &[],
-        forms: &[HelpForm { form: "pdd accounts codex [ARGS...]", description: "Launch an interactive Codex session with live Cloud account quota monitoring and automatic mid-session resume rotation." }],
-        hidden_forms: &[],
-    },
-    RouteSpec {
-        id: "accounts.sync",
-        prefix: &["accounts", "sync"],
-        local: "accounts",
-        quiet: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[],
-        options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::flag("--quiet"), OptionSpec::hidden_flag("--print-codex-home"), OptionSpec::integer("--timeout-ms", 50, 60000)],
-        forms: &[HelpForm { form: "pdd accounts sync [--provider codex|claude] [--quiet] [--timeout-ms MS]", description: "Refresh the PDD-managed login from PDD Cloud when near expiry or at 100% usage; no-op when cached and healthy; fail-open when offline." }],
-        hidden_forms: &[],
-    },
-    RouteSpec {
-        id: "accounts.auto",
-        prefix: &["accounts", "auto"],
-        local: "accounts",
-        quiet: &[],
-        implies: &[],
-        passthrough: false,
-        topics: &[],
-        operands: &[OperandSpec { name: "mode", ty: OperandType::Choice(CHOICES_6), optional: false, repeat: false }],
-        options: &[],
-        forms: &[HelpForm { form: "pdd accounts auto off|status", description: "Remove any shell auto-switch block from ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish, or check whether one is present." }],
         hidden_forms: &[],
     },
     RouteSpec {

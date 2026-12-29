@@ -1,11 +1,11 @@
 //! Dedicated regression tests for issue #4092:
 //! PDD stops taking over stock `codex` and `claude` commands (`accounts auto on` removed,
-//! legacy blocks automatically removed on upgrade, `auto off`/`auto status` kept,
+//! legacy blocks automatically removed on upgrade, `accounts auto` removed,
 //! zero `unalias`/`functions -e` emission).
 
 use pdd_accounts::cli::auto_switch::{
     cleanup_installed_auto_switch_blocks, format_auto_switch_cleanup_notice, has_auto_switch_block,
-    remove_auto_switch_block, run_auto_command, AUTO_BEGIN, AUTO_END,
+    remove_auto_switch_block, AUTO_BEGIN, AUTO_END,
 };
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use std::collections::BTreeMap;
@@ -36,10 +36,22 @@ fn auto_on_is_removed_points_to_pdd_wrappers_and_never_touches_profiles() {
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
 
-    let (code, msg) = run_auto_command(Some("on"), &env);
-    assert_eq!(code, 2, "auto on must exit 2: {msg}");
-    assert!(msg.contains("pdd-codex"), "must mention pdd-codex: {msg}");
-    assert!(msg.contains("pdd-claude"), "must mention pdd-claude: {msg}");
+    let res = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.auto",
+        operands: &["on".to_string()],
+        options: &BTreeMap::new(),
+        cwd: tmp.path(),
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(res.exit_code(), 2, "auto on must exit 2: {}", res.message());
+    assert!(
+        res.message().contains("pdd codex") && res.message().contains("pdd claude"),
+        "must mention pdd codex & pdd claude: {}",
+        res.message()
+    );
     assert_eq!(
         fs::read_to_string(home.join(".zshrc")).unwrap(),
         "alias claude='echo mine'\n"

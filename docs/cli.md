@@ -261,9 +261,6 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts policy LABEL [--provider codex\|claude\|agy] [--extra-credits on\|off] [--shared-extra-credits on\|off] [--reset-credits auto\|expiring\|manual] [--free-credits-until WHEN] [--json]` | View or update extra-credits and reset-credits policy for LABEL. |
 | `pdd accounts policy --all --reset-credits auto\|expiring\|manual [--json]` | Set the saved-reset mode once for every Codex account that you own. |
 | `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--reset-type general\|fable_opus\|fable\|opus] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex or Claude usage-limit reset credit for LABEL (works on cooling seats). |
-| `pdd accounts codex [ARGS...]` | Launch an interactive Codex session with live Cloud account quota monitoring and automatic mid-session resume rotation. |
-| `pdd accounts sync [--provider codex\|claude] [--quiet] [--timeout-ms MS]` | Refresh the PDD-managed login from PDD Cloud when near expiry or at 100% usage; no-op when cached and healthy; fail-open when offline. |
-| `pdd accounts auto off\|status` | Remove any shell auto-switch block from ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish, or check whether one is present. |
 | `pdd accounts pause LABEL [--provider codex\|claude]` | Pause automatic leasing for LABEL. |
 | `pdd accounts unpause LABEL [--provider codex\|claude]` | Resume automatic leasing for LABEL. |
 | `pdd accounts interpreter on\|off LABEL [--provider codex] [--json]` | Enable or disable Prompt Interpreter use of a Codex account (owner or authorized org admin). |
