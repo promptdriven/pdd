@@ -208,12 +208,7 @@ impl<'a> MarkdownSections<'a> {
         self.select(selectors, include_h1, false)
     }
 
-    fn select(
-        &self,
-        selectors: &[String],
-        include_h1: bool,
-        preserve_boundaries: bool,
-    ) -> SectionSelection {
+    fn match_sections(&self, selectors: &[String]) -> (Vec<&Heading<'a>>, Vec<String>) {
         let mut matched = BTreeSet::new();
         let mut unmatched = Vec::new();
         for selector in selectors.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -261,6 +256,53 @@ impl<'a> MarkdownSections<'a> {
                 sections.push(heading);
             }
         }
+        (sections, unmatched)
+    }
+
+    /// Return sorted, merged 0-indexed half-open `(start, end)` line ranges in the original
+    /// document matching `selectors` (plus the H1 heading line when `include_h1` is true).
+    pub fn section_line_ranges(
+        &self,
+        selectors: &[String],
+        include_h1: bool,
+    ) -> Vec<(usize, usize)> {
+        let (sections, _) = self.match_sections(selectors);
+        if sections.is_empty() {
+            return Vec::new();
+        }
+        let mut raw_ranges: Vec<(usize, usize)> = Vec::with_capacity(sections.len() + 1);
+        if include_h1 {
+            if let Some(h1) = self.headings.iter().find(|h| h.level == 1) {
+                raw_ranges.push((h1.start, (h1.start + 1).min(self.lines.len())));
+            }
+        }
+        for section in sections {
+            raw_ranges.push((section.start, section.end.min(self.lines.len())));
+        }
+        raw_ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in raw_ranges {
+            if start >= end {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        merged
+    }
+
+    fn select(
+        &self,
+        selectors: &[String],
+        include_h1: bool,
+        preserve_boundaries: bool,
+    ) -> SectionSelection {
+        let (sections, unmatched) = self.match_sections(selectors);
         if sections.is_empty() {
             return SectionSelection {
                 unmatched,

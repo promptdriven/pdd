@@ -19,7 +19,7 @@ pub const MAX_AI_LINT_FINDINGS: usize = 7;
 
 pub const CHECKLIST_CONTRACTS_MD: &str = r####"# Contracts review checklist (`contracts`)
 
-Check target prompts, shared contracts, boundaries, and `kind: native-only` adapters for internal soundness and cross-file contract parity. Read linked files on disk before reporting any cross-file conflict; never guess.
+Check target prompts, shared contracts, boundaries, and `kind: native-only` adapters for internal soundness and cross-file contract parity. Inspect linked files (from the inline linked-file excerpts below, or on disk when read-only tools are available) before reporting any cross-file conflict; never guess.
 
 ## What to flag
 
@@ -37,7 +37,7 @@ Check target prompts, shared contracts, boundaries, and `kind: native-only` adap
 
 pub const CHECKLIST_COVERAGE_MD: &str = r####"# Coverage review checklist (`coverage`)
 
-Check alignment across requirements/product docs, Stories, prompts, and scenarios or native tests. Read paired Stories, `tests/*.json`, product docs, and owned code files (including inline Rust `#[cfg(test)]` or doctests) on disk before reporting a gap.
+Check alignment across requirements/product docs, Stories, prompts, and scenarios or native tests. Inspect paired Stories, `tests/*.json`, product docs, and owned code files (including inline Rust `#[cfg(test)]` or doctests) from the inline linked-file excerpts below (or on disk when read-only tools are available) before reporting a gap.
 
 ## What to flag
 
@@ -49,7 +49,7 @@ Check alignment across requirements/product docs, Stories, prompts, and scenario
 ## Reporting rules
 
 - Use `"checklist": "coverage"`. Quote exact verbatim text (`file`, `line`, `quote`) from the uncovered rule, Story, or scenario.
-- Cite paired files only after reading them on disk.
+- Cite paired files only from the inline excerpts below or after reading them on disk.
 - Report concrete coverage and alignment gaps only; return empty `findings` when coverage is strong."####;
 
 pub const CHECKLIST_SECURITY_MD: &str = r####"# Security review checklist (`security`)
