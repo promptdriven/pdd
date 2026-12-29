@@ -164,7 +164,13 @@ fn has_strong_project_marker(dir: &Path) -> bool {
         ".npmrc",
         "Makefile",
     ];
-    STRONG_PROJECT_MARKERS.iter().any(|m| dir.join(m).exists())
+    STRONG_PROJECT_MARKERS.iter().any(|m| {
+        match fs::symlink_metadata(dir.join(m)) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => true, // fail closed on unreadable markers
+        }
+    })
 }
 
 fn is_go_toolchain_root(dir: &Path) -> bool {
@@ -3201,6 +3207,18 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
             assert!(
                 looks_like_project_root(&sib_link),
                 "symlinked src/ MUST fail closed as a project root"
+            );
+            // Verify a dangling `.git` symlink also fails closed as a project root!
+            let sib_dangling_git = home.join("sib-dangling-git");
+            fs::create_dir_all(sib_dangling_git.join("bin")).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("nonexistent-git-dir"),
+                sib_dangling_git.join(".git"),
+            )
+            .unwrap();
+            assert!(
+                looks_like_project_root(&sib_dangling_git),
+                "dangling .git symlink MUST fail closed as a project root"
             );
         }
 

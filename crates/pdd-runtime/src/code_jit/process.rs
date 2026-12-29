@@ -1606,15 +1606,23 @@ fn extract_scenario_direct_prompts(
     prompts
 }
 
+struct PromptDependencyGraph {
+    deps: BTreeMap<String, BTreeSet<String>>,
+    malformed_prompts: Vec<(String, String)>,
+}
+
 /// Build the directed prompt dependency graph (`caller -> callees`) across Markdown prompt links,
 /// `## Dependencies`, `## Calls`, parsed interface `calls`, and `pdd.json` `invokes` declarations.
-/// Fails closed if `pdd.json` target bindings are unreadable or malformed.
+/// Fails closed if `pdd.json` target bindings or any visible prompt file are unreadable on disk,
+/// and returns any unparsable prompts alongside their raw text so the caller can fail closed if
+/// they reference the proof scope.
 fn build_prompt_dependency_graph(
     root: &Path,
     found: &pdd_core::discovery::DiscoveredProject,
-) -> io::Result<BTreeMap<String, BTreeSet<String>>> {
+) -> io::Result<PromptDependencyGraph> {
     let visible = found.visible_set();
     let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut malformed_prompts: Vec<(String, String)> = Vec::new();
     for path in found.visible() {
         if !path.ends_with(".prompt.md") {
             continue;
@@ -1648,23 +1656,29 @@ fn build_prompt_dependency_graph(
                         }
                     }
                 }
+                if pr.frontmatter_error().is_some()
+                    || pr.refusal().is_some()
+                    || pr.error().is_some_and(|e| e != "interface-missing")
+                {
+                    malformed_prompts.push((path.clone(), pr.text().to_owned()));
+                }
             }
             Err(_) => {
-                if let Ok(text) = fs::read_to_string(root.join(path)) {
-                    let entry = deps.entry(path.clone()).or_default();
-                    for target in pdd_core::discovery::prompt_markdown_targets(&text, path, visible)
-                    {
-                        if target.ends_with(".prompt.md") {
-                            entry.insert(target);
-                        }
-                    }
-                    for call in pdd_core::discovery::plain_prose_section_calls(&text, path, visible)
-                    {
-                        if call.target.ends_with(".prompt.md") {
-                            entry.insert(call.target);
-                        }
+                let text = fs::read_to_string(root.join(path)).map_err(|_| {
+                    io::Error::other(format!("unreadable prompt in dependency graph: {path}"))
+                })?;
+                let entry = deps.entry(path.clone()).or_default();
+                for target in pdd_core::discovery::prompt_markdown_targets(&text, path, visible) {
+                    if target.ends_with(".prompt.md") {
+                        entry.insert(target);
                     }
                 }
+                for call in pdd_core::discovery::plain_prose_section_calls(&text, path, visible) {
+                    if call.target.ends_with(".prompt.md") {
+                        entry.insert(call.target);
+                    }
+                }
+                malformed_prompts.push((path.clone(), text));
             }
         }
     }
@@ -1677,20 +1691,26 @@ fn build_prompt_dependency_graph(
             }
         }
     }
-    Ok(deps)
+    Ok(PromptDependencyGraph {
+        deps,
+        malformed_prompts,
+    })
 }
 
 /// Collect all scenarios and Stories that reach `owner` directly OR transitively through
 /// prompt links, `## Dependencies`, `## Calls`, interface calls, simulation bindings, or
 /// `pdd.json` `invokes`. Also includes all sibling scenarios belonging to any reaching Story,
-/// and fails closed on any malformed/unreadable scenario that references `owner`, a transitive
-/// caller of `owner`, or a reaching Story.
+/// and fails closed on any malformed/unreadable prompt or scenario that references `owner`,
+/// a transitive caller of `owner`, or a reaching Story.
 pub(crate) fn collect_owner_reaching_proof_scope(
     root: &Path,
     found: &pdd_core::discovery::DiscoveredProject,
     owner: &str,
 ) -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
-    let prompt_deps = build_prompt_dependency_graph(root, found)?;
+    let PromptDependencyGraph {
+        deps: prompt_deps,
+        malformed_prompts,
+    } = build_prompt_dependency_graph(root, found)?;
     let visible = found.visible_set();
 
     // Reverse closure: every prompt that can reach `owner` (including `owner` itself).
@@ -1712,6 +1732,22 @@ pub(crate) fn collect_owner_reaching_proof_scope(
                     rev_q.push_back(caller.clone());
                 }
             }
+        }
+    }
+
+    // Fail closed if any unparsable prompt is in `reaching_prompts` or mentions any reaching prompt
+    // in its raw text (so broken frontmatter/interface blocks can never silently drop a Story).
+    for (path, raw) in &malformed_prompts {
+        let mentions_reaching = reaching_prompts.contains(path)
+            || reaching_prompts.iter().any(|p| {
+                raw.contains(p)
+                    || p.strip_prefix("prompts/")
+                        .is_some_and(|short| raw.contains(short))
+            });
+        if mentions_reaching {
+            return Err(io::Error::other(format!(
+                "malformed prompt in proof scope: {path}"
+            )));
         }
     }
 
@@ -2748,6 +2784,20 @@ mod tests {
         );
         fs::remove_file(root.join("tests/broken.json")).unwrap();
         fs::remove_file(root.join("user_stories/broken.md")).unwrap();
+
+        // Malformed prompt with broken frontmatter or interface block mentioning `prompts/a.prompt.md` MUST fail closed!
+        fs::write(
+            root.join("prompts/bad.prompt.md"),
+            "---\nkind: native-only\n---\n# Bad\n\nCalls prompts/a.prompt.md.\n",
+        )
+        .unwrap();
+        let found_bad_prompt = pdd_core::discovery::discover_project(root, true).unwrap();
+        assert!(
+            collect_owner_reaching_proof_scope(root, &found_bad_prompt, "prompts/a.prompt.md")
+                .is_err(),
+            "malformed prompt mentioning owner MUST fail closed"
+        );
+        fs::remove_file(root.join("prompts/bad.prompt.md")).unwrap();
 
         // Caller-relative resolution and `#op` fragment stripping on `normalize_prompt_ref`.
         let vis: std::collections::HashSet<String> = [
