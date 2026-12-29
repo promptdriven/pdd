@@ -1896,6 +1896,13 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                 &all_passed_tests,
             );
         }
+    } else if exit_code == 1 && !is_interactive_try {
+        if let Some(verification) = pending_verification.take() {
+            verification.save_failed(
+                pdd_core::verification_records::VerificationScope::Prompt,
+                &BTreeSet::new(),
+            );
+        }
     }
 
     LiveLocalRunResult {

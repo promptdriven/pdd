@@ -105,6 +105,7 @@ pub struct CheckOptions {
     pub scenario_only: bool,
     pub steps: Vec<String>,
     pub poll_ms: Option<u64>,
+    pub exclude_fixture_projects: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -269,8 +270,63 @@ impl RealCodeHandoff {
             {
                 return false;
             }
+            let mut setup_referenced = BTreeSet::new();
             if let Some(setup) = &unit.setup {
                 if unit.kind != "door" || crate::code_jit::validate_door_setup(setup, None).is_err()
+                {
+                    return false;
+                }
+                if let Some(sf) = setup.file.as_deref() {
+                    setup_referenced.insert(sf.replace('\\', "/"));
+                }
+                for m in setup.modules.values() {
+                    if m.swap.is_none() {
+                        setup_referenced.insert(m.file.replace('\\', "/"));
+                    }
+                    for target_type in m.errors.values() {
+                        if let Some((err_file, _)) = target_type.split_once('#') {
+                            setup_referenced.insert(err_file.replace('\\', "/"));
+                        }
+                    }
+                }
+                if setup_referenced
+                    .iter()
+                    .any(|rf| !unique_files.contains(rf.as_str()))
+                {
+                    return false;
+                }
+                if let Some(setup_hashes) = &setup.file_hashes {
+                    for (fp, expected) in setup_hashes {
+                        let norm = fp.replace('\\', "/");
+                        if !unit
+                            .file_hashes
+                            .get(&norm)
+                            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if crate::code_jit::is_bundled_python_door_without_file_target(
+                worktree_path,
+                &unit.kind,
+                &unit.program,
+            ) {
+                let Some(setup) = &unit.setup else {
+                    return false;
+                };
+                let Some(setup_hashes) = &setup.file_hashes else {
+                    return false;
+                };
+                if setup_referenced.is_empty() || setup_hashes.is_empty() {
+                    return false;
+                }
+                let setup_hash_keys: BTreeSet<String> =
+                    setup_hashes.keys().map(|k| k.replace('\\', "/")).collect();
+                if setup_referenced
+                    .iter()
+                    .any(|rf| !setup_hash_keys.contains(rf.as_str()))
                 {
                     return false;
                 }
@@ -314,6 +370,8 @@ pub struct TryOptions {
     pub no_repo_metadata: bool,
     pub direct: bool,
     pub no_wait: bool,
+    pub interactive: bool,
+    pub wait: bool,
     pub data_file: Option<String>,
     pub show_data: bool,
     pub quiet: bool,
@@ -327,6 +385,8 @@ pub struct ServeOptions {
     pub serve_header: Option<String>,
     pub explicit_port: bool,
     pub auto_rollover: bool,
+    pub host_mode: Option<String>,
+    pub surfaces: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -454,6 +514,32 @@ pub fn locate_runtime_runner_on_disk(
         }
     }
     Ok(None)
+}
+
+pub fn verify_runner_supports_managed_serve(runner_path: &Path) -> Result<(), String> {
+    let Some(dir) = runner_path.parent() else {
+        return Err(
+            "The resolved runtime runner does not support --host-mode / --surfaces (missing managed-serve.mjs). Run `pdd update` or reinstall @promptdriven/pdd."
+                .to_string(),
+        );
+    };
+    if !dir.join("managed-serve.mjs").is_file() {
+        return Err(
+            "The resolved runtime runner does not support --host-mode / --surfaces (missing managed-serve.mjs). Run `pdd update` or reinstall @promptdriven/pdd."
+                .to_string(),
+        );
+    }
+    let source = fs::read_to_string(runner_path).map_err(|_| {
+        "The resolved runtime runner could not be read to verify managed preview support. Run `pdd update` or reinstall @promptdriven/pdd."
+            .to_string()
+    })?;
+    if !source.contains("./managed-serve.mjs") || !source.contains("prepareManagedServeRun") {
+        return Err(
+            "The resolved runtime runner is stale and does not wire managed-serve.mjs for --host-mode / --surfaces. Run `pdd update` or reinstall @promptdriven/pdd."
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 pub fn locate_runtime_runner(
@@ -712,6 +798,52 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     (map, extra_word)
 }
 
+const NON_INTERACTIVE_ENV_VARS: &[&str] = &[
+    "CI",
+    "CODEX_THREAD_ID",
+    "CLAUDECODE",
+    "ANTIGRAVITY_AGENT",
+    "GEMINI_CLI_SESSION",
+    "GEMINI_CLI_SESSION_ID",
+    "PDD_NO_OPEN",
+    "PDD_NONINTERACTIVE",
+];
+
+fn is_truthy_env_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && !trimmed.eq_ignore_ascii_case("false")
+        && !trimmed.eq_ignore_ascii_case("no")
+        && !trimmed.eq_ignore_ascii_case("off")
+}
+
+fn has_truthy_env(env: &BTreeMap<String, String>, key: &str) -> bool {
+    pdd_infra::subprocess::lookup_env_ci(env, key).is_some_and(is_truthy_env_value)
+}
+
+fn has_non_interactive_env(env: &BTreeMap<String, String>) -> bool {
+    NON_INTERACTIVE_ENV_VARS
+        .iter()
+        .any(|key| has_truthy_env(env, key))
+        || env.iter().any(|(k, v)| {
+            k.to_ascii_uppercase().starts_with("GEMINI_CLI_SESSION") && is_truthy_env_value(v)
+        })
+}
+
+fn should_use_interactive_door(
+    ext: &TryOptionsExt,
+    env: &BTreeMap<String, String>,
+    stdin_is_terminal: bool,
+) -> bool {
+    let o = &ext.base;
+    if !(o.cli || o.shell) || !stdin_is_terminal || o.no_wait {
+        return false;
+    }
+    let explicit_interactive = o.interactive || o.wait || o.shell;
+    !has_non_interactive_env(env) || explicit_interactive
+}
+
 fn build_try_options_json(
     ext: &TryOptionsExt,
     words: &[String],
@@ -816,7 +948,20 @@ fn build_try_options_json(
     if o.direct {
         map.insert("--direct".to_string(), Value::Bool(true));
     }
-    if o.no_wait {
+    if o.interactive {
+        map.insert("--interactive".to_string(), Value::Bool(true));
+    }
+    if o.wait {
+        map.insert("--wait".to_string(), Value::Bool(true));
+    }
+    let explicit_interactive = o.interactive || o.wait || o.shell;
+    let can_auto_no_wait = !o.stop
+        && !o.save_last
+        && !ext.live_local.enabled
+        && !is_direct_cli_prompt
+        && ext.serve_options.host_mode.is_none()
+        && ext.serve_options.surfaces.is_none();
+    if o.no_wait || (has_non_interactive_env(env) && !explicit_interactive && can_auto_no_wait) {
         map.insert("--no-wait".to_string(), Value::Bool(true));
     }
     if let Some(ref data_file) = o.data_file {
@@ -842,6 +987,12 @@ fn build_try_options_json(
     }
     if ext.serve_options.auto_rollover {
         map.insert("--auto-rollover".to_string(), Value::Bool(true));
+    }
+    if let Some(ref host_mode) = ext.serve_options.host_mode {
+        map.insert("--host-mode".to_string(), Value::String(host_mode.clone()));
+    }
+    if let Some(ref surfaces) = ext.serve_options.surfaces {
+        map.insert("--surfaces".to_string(), Value::String(surfaces.clone()));
     }
     if ext.live_local.enabled {
         map.insert("--live-local".to_string(), Value::Bool(true));
@@ -1225,10 +1376,11 @@ pub fn run_check_ext(
     let mut captured = run_check_ext_captured(cwd, words, ext, env);
     if captured.exit_code == 0 {
         captured.save_prompt_verification();
+    } else if captured.exit_code == 1 {
+        captured.save_prompt_failure();
     }
     captured.exit_code
 }
-
 fn run_check_command(
     cwd: &Path,
     words: &[String],
@@ -1740,6 +1892,12 @@ pub fn run_try_ext(
             return code;
         }
     };
+    if ext.serve_options.host_mode.is_some() || ext.serve_options.surfaces.is_some() {
+        if let Err(msg) = verify_runner_supports_managed_serve(&bridge.runner) {
+            write_err(&format!("{msg}\n"));
+            return 5;
+        }
+    }
     let options_map = build_try_options_json(ext, words, env);
     let overlay = collect_scenario_overlay(cwd);
     let repo_metadata = resolve_repo_metadata(cwd, env, ext.base.no_repo_metadata);
@@ -1781,7 +1939,7 @@ pub fn run_try_ext(
         }
     }
     let interactive_door =
-        (ext.base.cli || ext.base.shell) && io::IsTerminal::is_terminal(&io::stdin());
+        should_use_interactive_door(ext, env, io::IsTerminal::is_terminal(&io::stdin()));
     spawn_runner(
         &bridge,
         "try",

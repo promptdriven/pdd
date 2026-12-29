@@ -1,0 +1,180 @@
+{
+  "entry_path": "prompts/cli/ai-lint.prompt.md",
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": { "path": "/repo/prompts/ledger.prompt.md" },
+          "result": "# Ledger\n\n`get_balance` is strictly read-only and never mutates `/balances`.\n"
+        },
+        {
+          "args": { "path": "/repo/tests/ledger.json" },
+          "result": "{\"checks\": [[\"world\", \"/balances/alice\", \"=\", 999]]}\n"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "verify-categories-and-drops",
+      "op": "verify_candidate_findings",
+      "input": {
+        "root": "/repo",
+        "findings": [
+          {
+            "checklist": "coverage",
+            "severity": "high",
+            "file": "prompts/ledger.prompt.md",
+            "line": 3,
+            "quote": "`get_balance` is strictly read-only and never mutates `/balances`.",
+            "message": "Coverage mismatch.",
+            "suggestion": "Keep /balances/alice unchanged."
+          },
+          {
+            "checklist": "trace",
+            "severity": "medium",
+            "file": "prompts/ledger.prompt.md",
+            "line": 3,
+            "quote": "strictly read-only and never mutates",
+            "message": "Legacy trace category maps to coverage.",
+            "suggestion": "Add negative test."
+          },
+          {
+            "checklist": "abuse",
+            "severity": "high",
+            "file": "prompts/ledger.prompt.md",
+            "line": 3,
+            "quote": "`get_balance` is strictly read-only",
+            "message": "Legacy abuse category maps to security.",
+            "suggestion": "Enforce auth check.",
+            "test_idea": "Call without token and expect 401."
+          },
+          {
+            "checklist": "contracts",
+            "severity": "high",
+            "file": "prompts/ledger.prompt.md",
+            "line": 3,
+            "quote": "FABRICATED QUOTE NOT ON DISK",
+            "message": "Hallucination.",
+            "suggestion": "Drop me."
+          },
+          {
+            "checklist": "contracts",
+            "severity": "medium",
+            "file": "prompts/ledger.prompt.md",
+            "line": 3,
+            "quote": "strict",
+            "message": "Fragment too short.",
+            "suggestion": "Drop me."
+          },
+          {
+            "checklist": "contracts",
+            "severity": "high",
+            "file": "prompts/ledger.prompt.md",
+            "line": 3,
+            "quote": "`get_balance` is strictly read-only and never mutates `/balances`.",
+            "cross_file": "tests/ledger.json",
+            "cross_file_line": 1,
+            "cross_file_quote": "MISSING CROSS FILE QUOTE",
+            "message": "Bad cross-file quote.",
+            "suggestion": "Drop me."
+          }
+        ]
+      },
+      "checks": {
+        "preserves-coverage-and-security-categories": [
+          ["result", "/verified", "count", 3],
+          ["result", "/verified/0/checklist", "=", "coverage"],
+          ["result", "/verified/1/checklist", "=", "coverage"],
+          ["result", "/verified/2/checklist", "=", "security"]
+        ],
+        "drops-unverified-and-short-quotes": [
+          ["result", "/dropped", "=", 3]
+        ]
+      }
+    },
+    {
+      "id": "verify-valid-cross-file",
+      "op": "verify_candidate_findings",
+      "input": {
+        "root": "/repo",
+        "findings": [
+          {
+            "checklist": "coverage",
+            "severity": "high",
+            "file": "prompts/ledger.prompt.md",
+            "line": 3,
+            "quote": "`get_balance` is strictly read-only and never mutates `/balances`.",
+            "cross_file": "tests/ledger.json",
+            "cross_file_line": 1,
+            "cross_file_quote": "\"world\", \"/balances/alice\", \"=\", 999",
+            "message": "Scenario asserts unbacked mutation.",
+            "suggestion": "Remove balance mutation."
+          }
+        ]
+      },
+      "checks": {
+        "verifies-cross-file-quotes": [
+          ["result", "/verified", "count", 1],
+          ["result", "/verified/0/checklist", "=", "coverage"],
+          ["result", "/verified/0/cross_file", "=", "tests/ledger.json"],
+          ["result", "/dropped", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "gate-empty",
+      "op": "should_run_second_eyes_verifier",
+      "input": { "verified_findings": [] },
+      "checks": {
+        "skips-verifier-on-empty-or-single-high": [
+          ["result", "/run_verifier", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "gate-single-high",
+      "op": "should_run_second_eyes_verifier",
+      "input": {
+        "verified_findings": [
+          { "id": "C1", "checklist": "contracts", "severity": "high", "file": "prompts/ledger.prompt.md", "line": 3, "quote": "`get_balance` is strictly read-only", "message": "Real defect." }
+        ]
+      },
+      "checks": {
+        "skips-verifier-on-empty-or-single-high": [
+          ["result", "/run_verifier", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "gate-single-medium",
+      "op": "should_run_second_eyes_verifier",
+      "input": {
+        "verified_findings": [
+          { "id": "C1", "checklist": "coverage", "severity": "medium", "file": "prompts/ledger.prompt.md", "line": 3, "quote": "`get_balance` is strictly read-only", "message": "Medium defect." }
+        ]
+      },
+      "checks": {
+        "runs-verifier-on-medium-or-multiple": [
+          ["result", "/run_verifier", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "gate-two-high",
+      "op": "should_run_second_eyes_verifier",
+      "input": {
+        "verified_findings": [
+          { "id": "C1", "checklist": "contracts", "severity": "high", "file": "prompts/ledger.prompt.md", "line": 3, "quote": "`get_balance` is strictly read-only", "message": "Defect 1." },
+          { "id": "C2", "checklist": "security", "severity": "high", "file": "prompts/ledger.prompt.md", "line": 3, "quote": "`get_balance` is strictly read-only", "message": "Defect 2." }
+        ]
+      },
+      "checks": {
+        "runs-verifier-on-medium-or-multiple": [
+          ["result", "/run_verifier", "=", true]
+        ]
+      }
+    }
+  ]
+}

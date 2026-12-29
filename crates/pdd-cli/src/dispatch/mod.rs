@@ -21,7 +21,8 @@ use crate::completion::render_completion;
 pub use crate::dispatch::authoring::build_try_options;
 use crate::dispatch::authoring::{
     dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test,
-    dispatch_try, dispatch_vector_export, validate_scenario_only,
+    dispatch_try, dispatch_vector_export, maybe_emit_screen_json_parse_error,
+    validate_scenario_only,
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 pub use crate::dispatch::check_options::{
@@ -529,7 +530,9 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         match parse_argv(argv, |w| resolve_local_direct_target(w, opts.cwd)) {
             Ok(p) => p,
             Err(err) => {
-                write_stderr_safe(&format!("{}\n", err.message));
+                if !maybe_emit_screen_json_parse_error(argv, err.exit_code, &err.message) {
+                    write_stderr_safe(&format!("{}\n", err.message));
+                }
                 return err.exit_code;
             }
         }
@@ -578,18 +581,12 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
                 .is_some_and(OptionValue::is_flag)
                 || plan.options.get("-q").is_some_and(OptionValue::is_flag)))
         || (plan.local == "accounts"
-            && (plan
+            && plan
                 .options
                 .get("--quiet")
-                .is_some_and(OptionValue::is_flag)
-                || plan
-                    .options
-                    .get("--print-codex-home")
-                    .is_some_and(OptionValue::is_flag)
-                || opts.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")));
+                .is_some_and(OptionValue::is_flag));
     let allow_auto_switch_cleanup = !is_json
         && AUTO_SWITCH_CLEANUP_ROUTES.contains(&plan.local.as_str())
-        && plan.command_id != "accounts.auto"
         && !(plan.local == "accounts"
             && plan
                 .options
@@ -792,12 +789,6 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             .options
             .get("--quiet")
             .is_some_and(OptionValue::is_flag)
-            || plan
-                .options
-                .get("--print-codex-home")
-                .is_some_and(OptionValue::is_flag)
-            || opts.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1")
-            || plan.command_id == "accounts.codex"
             || (plan.command_id == "accounts.interpreter" && code == 2));
     let json_flag = plan.options.get("--json").is_some_and(OptionValue::is_flag)
         || argv.iter().any(|a| a == "--json");

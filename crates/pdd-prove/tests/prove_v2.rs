@@ -1729,3 +1729,766 @@ fn audit_local_python_works_in_all_trust_and_isolation_modes() {
         }
     }
 }
+
+#[test]
+fn native_only_boundary_enforces_real_host_floor_and_base_trust_guard() {
+    let native_prompt = "---\nkind: native-only\nreason: Talks directly to a real host DB.\n---\n\n# DB adapter\n\nReads and writes host storage.\n";
+    let repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"true","checks":[{"id":"unit-db","tier":"simulated","when":["src/**"],"run":"true"}]}}"#,
+        ),
+        ("prompts/db-adapter.prompt.md", native_prompt),
+        (
+            "src/db_adapter.py",
+            "# Prompt: prompts/db-adapter.prompt.md\ndef connect(): return 1\n",
+        ),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "feat"]);
+    write_file(
+        repo.path(),
+        "src/db_adapter.py",
+        "# Prompt: prompts/db-adapter.prompt.md\ndef connect(): return 2\n",
+    );
+    git(repo.path(), &["add", "src/db_adapter.py"]);
+    git(
+        repo.path(),
+        &["commit", "-q", "-m", "edit native-only adapter"],
+    );
+
+    // 1. Only simulated test + simulated check ran -> fails closed with exit 3.
+    let out = prove(repo.path(), ProveOptions::default());
+    assert_eq!(out.exit_code, EXIT_NOT_PROVED);
+    let rec = out.receipt.unwrap();
+    assert_eq!(rec["proofTiers"]["simulated"]["status"], json!("Proved"));
+    assert_eq!(rec["proofTiers"]["realHost"]["status"], json!("Not proved"));
+    assert_eq!(
+        rec["nativeOnlyBoundaries"],
+        json!([{"path": "src/db_adapter.py", "prompts": ["prompts/db-adapter.prompt.md"], "covered": false}])
+    );
+    assert_reason(&rec, "[native-only-real-host-required]");
+    assert_reason(&rec, "src/db_adapter.py");
+    assert_reason(&rec, "prompts/db-adapter.prompt.md");
+
+    // 2. Stripping `kind: native-only` and the `Prompt:` header on the branch still triggers
+    //    the merge-base real-host floor under default `--trust-base`.
+    write_file(
+        repo.path(),
+        "prompts/db-adapter.prompt.md",
+        "# DB adapter\n\nReads and writes host storage.\n",
+    );
+    write_file(
+        repo.path(),
+        "src/db_adapter.py",
+        "def connect(): return 3\n",
+    );
+    let stripped = prove(repo.path(), ProveOptions::default());
+    assert_eq!(stripped.exit_code, EXIT_NOT_PROVED);
+    assert_reason(
+        &stripped.receipt.unwrap(),
+        "[native-only-real-host-required]",
+    );
+
+    // Restore native-only prompt & header and bind a real-host check on worktree.
+    write_file(repo.path(), "prompts/db-adapter.prompt.md", native_prompt);
+    write_file(
+        repo.path(),
+        "src/db_adapter.py",
+        "# Prompt: prompts/db-adapter.prompt.md\ndef connect(): return 2\n",
+    );
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"true","checks":[{"id":"db-real","tier":"real-host","when":["src/db_adapter.py"],"run":"echo real-ok"}]}}"#,
+    );
+    let proved = prove(
+        repo.path(),
+        ProveOptions {
+            trust_worktree: true,
+            ..ProveOptions::default()
+        },
+    );
+    assert_eq!(proved.exit_code, EXIT_PROVED);
+    let rec = proved.receipt.unwrap();
+    assert_eq!(rec["proofTiers"]["realHost"]["status"], json!("Proved"));
+    assert_eq!(
+        rec["nativeOnlyBoundaries"],
+        json!([{"path": "src/db_adapter.py", "prompts": ["prompts/db-adapter.prompt.md"], "covered": true}])
+    );
+
+    // 3. A failing real-host check exits 1 (Failed) without adding a bogus missing-recipe reason.
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"true","checks":[{"id":"db-real","tier":"real-host","when":["src/db_adapter.py"],"run":"exit 1"}]}}"#,
+    );
+    let failed = prove(
+        repo.path(),
+        ProveOptions {
+            trust_worktree: true,
+            ..ProveOptions::default()
+        },
+    );
+    assert_eq!(failed.exit_code, EXIT_FAILED);
+    let failed_rec = failed.receipt.unwrap();
+    assert_eq!(failed_rec["outcome"], json!(OUTCOME_FAILED));
+    assert!(
+        !failed_rec["notProvedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|r| r.contains("[native-only-real-host-required]")),
+        "failing real-host check should not emit missing-recipe reason: {failed_rec}"
+    );
+}
+
+#[test]
+fn native_only_frontmatter_owns_and_prompt_only_shortcut() {
+    let native_prompt = "---\nkind: native-only\nreason: Manages native assets without source headers.\nowns:\n  - assets/native/**\n---\n\n# Native assets\n\nNative platform configuration.\n";
+    let repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"true","test_paths":["assets/**"]}}"#,
+        ),
+        ("prompts/native-assets.prompt.md", native_prompt),
+        ("assets/native/device.cfg", "mode=1\n"),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "prompt-only"]);
+    write_file(
+        repo.path(),
+        "prompts/native-assets.prompt.md",
+        &format!("{native_prompt}\nExtra clarification.\n"),
+    );
+    git(repo.path(), &["commit", "-qam", "prompt-only edit"]);
+
+    // Prompt-only edit on a `kind: native-only` prompt still takes the prompt-only shortcut.
+    let po = prove(repo.path(), ProveOptions::default());
+    assert_eq!(po.exit_code, EXIT_PROVED);
+    assert_eq!(
+        po.receipt.unwrap()["summary"],
+        json!("Lint clean · no code files changed")
+    );
+
+    // Editing a file claimed only via YAML `owns:` enforces the real-host floor.
+    write_file(repo.path(), "assets/native/device.cfg", "mode=2\n");
+    let blocked = prove(repo.path(), ProveOptions::default());
+    assert_eq!(blocked.exit_code, EXIT_NOT_PROVED);
+    let rec = blocked.receipt.unwrap();
+    assert_reason(&rec, "[native-only-real-host-required]");
+    assert_reason(&rec, "assets/native/device.cfg");
+}
+
+#[test]
+fn verify_required_tiers_enforces_declared_tier_floors() {
+    let repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"true","required_tiers":["real-host","adversarial"],"checks":[{"id":"real","tier":"real-host","when":["src/**"],"run":"true"}]}}"#,
+        ),
+        ("src/app.sh", "echo v1\n"),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "feat"]);
+    write_file(repo.path(), "src/app.sh", "echo v2\n");
+    git(repo.path(), &["commit", "-qam", "edit app"]);
+
+    let missing_adv = prove(repo.path(), ProveOptions::default());
+    assert_eq!(missing_adv.exit_code, EXIT_NOT_PROVED);
+    let rec = missing_adv.receipt.unwrap();
+    assert_reason(&rec, "[required-tier-not-proved]");
+    assert_reason(&rec, "adversarial");
+
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"true","required_tiers":["real-host","adversarial"],"checks":[{"id":"real","tier":"real-host","when":["src/**"],"run":"true"},{"id":"adv","tier":"adversarial","when":["src/**"],"run":"true"}]}}"#,
+    );
+    let ok = prove(
+        repo.path(),
+        ProveOptions {
+            trust_worktree: true,
+            ..ProveOptions::default()
+        },
+    );
+    assert_eq!(ok.exit_code, EXIT_PROVED);
+    let ok_rec = ok.receipt.unwrap();
+    assert_eq!(ok_rec["outcome"], json!(OUTCOME_PROVED));
+    assert_eq!(ok_rec["proofTiers"]["realHost"]["status"], json!("Proved"));
+    assert_eq!(
+        ok_rec["proofTiers"]["adversarial"]["status"],
+        json!("Proved")
+    );
+}
+
+#[test]
+fn native_only_snapshot_isolation_and_deleted_and_binary_files() {
+    // 1. Snapshot isolation: prompt is NOT native-only on base (with `owns: [src/legacy.sh]`),
+    //    becomes `kind: native-only` on head with `owns: [src/new_native.sh]`.
+    //    Editing `src/legacy.sh` must NOT inherit native-only status from head's different `owns:`.
+    let base_prompt = "---\nowns:\n  - src/legacy.sh\n---\n\n# Helper\n\nCheckable prompt.\n";
+    let head_prompt = "---\nkind: native-only\nreason: Native boundary.\nowns:\n  - src/new_native.sh\n---\n\n# Helper\n\nNative boundary.\n";
+    let repo = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("prompts/helper.prompt.md", base_prompt),
+        ("src/legacy.sh", "echo v1\n"),
+        ("src/new_native.sh", "echo n1\n"),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "feat"]);
+    write_file(repo.path(), "prompts/helper.prompt.md", head_prompt);
+    write_file(repo.path(), "src/legacy.sh", "echo v2\n");
+    git(repo.path(), &["commit", "-qam", "edit legacy only"]);
+    let iso = prove(repo.path(), ProveOptions::default());
+    assert_eq!(
+        iso.exit_code, EXIT_PROVED,
+        "non-native base owns must not leak across snapshots: {:?}",
+        iso.receipt
+    );
+
+    // 2. Deleted native-only file & non-UTF-8 binary file do not panic and still enforce floor.
+    let native_prompt =
+        "---\nkind: native-only\nreason: Real host adapter.\n---\n\n# Adapter\n\nHost boundary.\n";
+    let repo2 = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("prompts/adapter.prompt.md", native_prompt),
+        (
+            "src/adapter.sh",
+            "# Prompt: prompts/adapter.prompt.md\necho ok\n",
+        ),
+    ]);
+    git(repo2.path(), &["checkout", "-q", "-b", "del-and-bin"]);
+    fs::remove_file(repo2.path().join("src/adapter.sh")).unwrap();
+    fs::write(
+        repo2.path().join("src/blob.bin"),
+        [0xff_u8, 0x00, 0xfe, 0x01],
+    )
+    .unwrap();
+    git(repo2.path(), &["add", "-A"]);
+    git(
+        repo2.path(),
+        &["commit", "-qm", "delete adapter and add binary"],
+    );
+    let del = prove(repo2.path(), ProveOptions::default());
+    assert_eq!(del.exit_code, EXIT_NOT_PROVED);
+    let rec = del.receipt.unwrap();
+    assert_reason(&rec, "[native-only-real-host-required]");
+    assert_reason(&rec, "src/adapter.sh");
+}
+
+#[test]
+fn native_only_base_own_claim_scope_integration_and_owned_binary() {
+    // 1. Base prompt owns `src/own_adapter.sh` via opening `Own` prose claim; branch deletes the claim.
+    let base_prompt = "---\nkind: native-only\nreason: Host IO adapter.\n---\n\n# Own adapter\n\nOwn `src/own_adapter.sh` for host IO.\n";
+    let stripped_prompt = "---\nkind: native-only\nreason: Host IO adapter.\n---\n\n# Own adapter\n\nHost IO documentation.\n";
+    let repo = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("prompts/own-adapter.prompt.md", base_prompt),
+        ("src/own_adapter.sh", "echo v1\n"),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "strip-own"]);
+    write_file(
+        repo.path(),
+        "prompts/own-adapter.prompt.md",
+        stripped_prompt,
+    );
+    write_file(repo.path(), "src/own_adapter.sh", "echo v2\n");
+    git(
+        repo.path(),
+        &["commit", "-qam", "strip Own claim and edit adapter"],
+    );
+
+    let stripped = prove(repo.path(), ProveOptions::default());
+    assert_eq!(stripped.exit_code, EXIT_NOT_PROVED);
+    let rec = stripped.receipt.unwrap();
+    assert_reason(&rec, "[native-only-real-host-required]");
+    assert_reason(&rec, "src/own_adapter.sh");
+
+    // 2. A check classified as real-host via `scope: "integration"` (no `tier`) satisfies the floor.
+    write_file(repo.path(), "prompts/own-adapter.prompt.md", base_prompt);
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"verify":{"test":"true","checks":[{"id":"own-int","scope":"integration","when":["src/own_adapter.sh"],"run":"sh src/own_adapter.sh"}]}}"#,
+    );
+    let via_scope = prove(
+        repo.path(),
+        ProveOptions {
+            trust_worktree: true,
+            ..ProveOptions::default()
+        },
+    );
+    assert_eq!(via_scope.exit_code, EXIT_PROVED);
+    let via_scope_rec = via_scope.receipt.unwrap();
+    assert_eq!(
+        via_scope_rec["proofTiers"]["realHost"]["status"],
+        json!("Proved")
+    );
+    assert_eq!(
+        via_scope_rec["nativeOnlyBoundaries"],
+        json!([{"path": "src/own_adapter.sh", "prompts": ["prompts/own-adapter.prompt.md"], "covered": true}])
+    );
+
+    // 3. Owned non-UTF-8 binary file triggers the native-only floor cleanly without panicking.
+    let bin_prompt = "---\nkind: native-only\nreason: Native firmware image.\nowns:\n  - firmware/image.bin\n---\n\n# Firmware\n\nBinary firmware.\n";
+    let repo_bin = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("prompts/firmware.prompt.md", bin_prompt),
+        ("firmware/image.bin", "v1"),
+    ]);
+    git(repo_bin.path(), &["checkout", "-q", "-b", "bin-edit"]);
+    fs::write(
+        repo_bin.path().join("firmware/image.bin"),
+        [0xff_u8, 0x00, 0xfe, 0x80, 0x01],
+    )
+    .unwrap();
+    git(repo_bin.path(), &["add", "firmware/image.bin"]);
+    git(repo_bin.path(), &["commit", "-qm", "update binary"]);
+    let bin_out = prove(repo_bin.path(), ProveOptions::default());
+    assert_eq!(bin_out.exit_code, EXIT_NOT_PROVED);
+    let bin_rec = bin_out.receipt.unwrap();
+    assert_eq!(
+        bin_rec["nativeOnlyBoundaries"],
+        json!([{"path": "firmware/image.bin", "prompts": ["prompts/firmware.prompt.md"], "covered": false}])
+    );
+    assert_reason(&bin_rec, "[native-only-real-host-required]");
+}
+
+#[cfg(unix)]
+#[test]
+fn unrelated_symlink_prompt_never_blocks_native_only_discovery() {
+    use std::os::unix::fs::symlink;
+
+    let repo = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("src/app.sh", "echo v1\n"),
+        ("notes/target.txt", "plain notes\n"),
+    ]);
+    // Commit a tracked symlink ending in `.prompt.md` on main so BOTH merge-base and working-tree
+    // snapshots encounter a mode-120000 symlink entry during native-only discovery.
+    symlink("target.txt", repo.path().join("notes/link.prompt.md")).unwrap();
+    git(repo.path(), &["add", "notes/link.prompt.md"]);
+    git(
+        repo.path(),
+        &["commit", "-qm", "add tracked symlink prompt"],
+    );
+
+    git(repo.path(), &["checkout", "-q", "-b", "symlink-test"]);
+    write_file(repo.path(), "src/app.sh", "echo v2\n");
+    git(repo.path(), &["add", "src/app.sh"]);
+    git(repo.path(), &["commit", "-qm", "edit app"]);
+
+    let out = prove(repo.path(), ProveOptions::default());
+    assert_eq!(out.exit_code, EXIT_PROVED, "{:?}", out.receipt);
+}
+
+#[test]
+fn native_only_detected_past_4kb_in_both_snapshots() {
+    // 1. Prompt with >5 KiB of prose before its `## Runtime interface` JSON block (`"kind": "native-only"`).
+    let padding = "Detailed runtime design note explaining behavior and limits.\n".repeat(100);
+    let runtime_iface_prompt = format!(
+        "# Runtime Seam\n\nOwns the runtime seam.\n\n{padding}\n## Runtime interface\n\n```json\n{{\"kind\":\"native-only\",\"reason\":\"Spawns local processes.\"}}\n```\n"
+    );
+    assert!(runtime_iface_prompt.len() > 5000);
+    let repo = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("prompts/seam.prompt.md", &runtime_iface_prompt),
+        ("src/seam.sh", "# Prompt: prompts/seam.prompt.md\necho v1\n"),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "past-4kb"]);
+    write_file(
+        repo.path(),
+        "src/seam.sh",
+        "# Prompt: prompts/seam.prompt.md\necho v2\n",
+    );
+    git(repo.path(), &["commit", "-qam", "edit seam"]);
+
+    let out = prove(repo.path(), ProveOptions::default());
+    assert_eq!(out.exit_code, EXIT_NOT_PROVED);
+    let rec = out.receipt.unwrap();
+    assert_reason(&rec, "[native-only-real-host-required]");
+    assert_reason(&rec, "src/seam.sh");
+
+    // Stripping the >4 KiB Runtime interface block on the branch still enforces merge-base floor!
+    write_file(
+        repo.path(),
+        "prompts/seam.prompt.md",
+        "# Runtime Seam\n\nPlain checkable prompt.\n",
+    );
+    let stripped = prove(repo.path(), ProveOptions::default());
+    assert_eq!(stripped.exit_code, EXIT_NOT_PROVED);
+    assert_reason(
+        &stripped.receipt.unwrap(),
+        "[native-only-real-host-required]",
+    );
+
+    // 2. Prompt with >5 KiB of YAML `owns:` before `kind: native-only`.
+    let many_owns = (0..180)
+        .map(|i| format!("  - assets/item_{i:03}_extra_long_segment_path.bin"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let long_fm_prompt = format!(
+        "---\nowns:\n{many_owns}\n  - src/deep_native.sh\nkind: native-only\nreason: Large native owns list.\n---\n\n# Deep native\n\nNative assets.\n"
+    );
+    assert!(long_fm_prompt.find("kind: native-only").unwrap() > 5000);
+    let repo2 = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("prompts/deep.prompt.md", &long_fm_prompt),
+        ("src/deep_native.sh", "echo v1\n"),
+    ]);
+    git(repo2.path(), &["checkout", "-q", "-b", "long-fm"]);
+    write_file(repo2.path(), "src/deep_native.sh", "echo v2\n");
+    git(repo2.path(), &["commit", "-qam", "edit deep native"]);
+
+    let out2 = prove(repo2.path(), ProveOptions::default());
+    assert_eq!(out2.exit_code, EXIT_NOT_PROVED);
+    assert_reason(&out2.receipt.unwrap(), "[native-only-real-host-required]");
+
+    // 3. Working-tree-only >5 KiB native-only prompt added on branch (absent at merge base).
+    let repo3 = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("src/new_native.sh", "echo v1\n"),
+    ]);
+    git(repo3.path(), &["checkout", "-q", "-b", "wt-only-past-4kb"]);
+    write_file(
+        repo3.path(),
+        "prompts/wt_seam.prompt.md",
+        &runtime_iface_prompt,
+    );
+    write_file(
+        repo3.path(),
+        "src/new_native.sh",
+        "# Prompt: prompts/wt_seam.prompt.md\necho v2\n",
+    );
+    git(
+        repo3.path(),
+        &["add", "prompts/wt_seam.prompt.md", "src/new_native.sh"],
+    );
+    git(
+        repo3.path(),
+        &["commit", "-qm", "add >4kb native-only prompt on branch"],
+    );
+
+    let out3 = prove(repo3.path(), ProveOptions::default());
+    assert_eq!(out3.exit_code, EXIT_NOT_PROVED);
+    let rec3 = out3.receipt.unwrap();
+    assert_reason(&rec3, "[native-only-real-host-required]");
+    assert_reason(&rec3, "src/new_native.sh");
+
+    // 4. Oversized merge-base `.prompt.md` (>2 MiB) fails closed with `[native-only-discovery-failed]`
+    // even if shrunk on the branch so working-tree `pdd lint` passes.
+    let oversized = format!("# Huge\n\n{}\n", "x".repeat(2 * 1024 * 1024 + 64));
+    let repo4 = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("prompts/huge.prompt.md", &oversized),
+        ("src/app.sh", "echo v1\n"),
+    ]);
+    git(
+        repo4.path(),
+        &["checkout", "-q", "-b", "oversized-base-prompt"],
+    );
+    write_file(
+        repo4.path(),
+        "prompts/huge.prompt.md",
+        "# Huge\n\nShrunk on branch.\n",
+    );
+    write_file(repo4.path(), "src/app.sh", "echo v2\n");
+    git(
+        repo4.path(),
+        &["add", "prompts/huge.prompt.md", "src/app.sh"],
+    );
+    git(
+        repo4.path(),
+        &["commit", "-qm", "shrink oversized prompt and edit app"],
+    );
+
+    let out4 = prove(repo4.path(), ProveOptions::default());
+    assert_eq!(out4.exit_code, EXIT_NOT_PROVED);
+    assert_reason(&out4.receipt.unwrap(), "[native-only-discovery-failed]");
+
+    // 5. Invalid UTF-8 merge-base `.prompt.md` (with ASCII native-only frontmatter) fails closed
+    // even if replaced with clean Markdown on the branch so working-tree `pdd lint` passes.
+    let repo5 = make_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("src/app.sh", "echo v1\n"),
+    ]);
+    let mut bad_prompt = b"---\nkind: native-only\n---\n# Native\n\nOwns src/app.sh.\n".to_vec();
+    bad_prompt.push(0xff);
+    fs::create_dir_all(repo5.path().join("prompts")).unwrap();
+    fs::write(repo5.path().join("prompts/bad.prompt.md"), bad_prompt).unwrap();
+    git(repo5.path(), &["add", "prompts/bad.prompt.md"]);
+    git(
+        repo5.path(),
+        &["commit", "-qm", "add non-utf8 prompt on main"],
+    );
+    git(
+        repo5.path(),
+        &["checkout", "-q", "-b", "replace-bad-prompt"],
+    );
+    write_file(
+        repo5.path(),
+        "prompts/bad.prompt.md",
+        "# Native\n\nReplaced with plain Markdown.\n",
+    );
+    write_file(repo5.path(), "src/app.sh", "echo v2\n");
+    git(
+        repo5.path(),
+        &["add", "prompts/bad.prompt.md", "src/app.sh"],
+    );
+    git(
+        repo5.path(),
+        &["commit", "-qm", "replace prompt and edit app"],
+    );
+
+    let out5 = prove(repo5.path(), ProveOptions::default());
+    assert_eq!(out5.exit_code, EXIT_NOT_PROVED);
+    assert_reason(&out5.receipt.unwrap(), "[native-only-discovery-failed]");
+}
+
+#[test]
+fn native_only_partial_coverage_trust_worktree_delete_required_tiers_base_and_midrun_mutation() {
+    // 1. Two native-only files with real-host check covering ONLY one -> still Not proved, naming only uncovered.
+    let repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"true","checks":[{"id":"usb-real","tier":"real-host","when":["native/usb.sh"],"run":"true"}]}}"#,
+        ),
+        (
+            "prompts/hw.prompt.md",
+            "---\nkind: native-only\nreason: Hardware devices.\n---\n\n# Hardware\n\nOwns native/usb.sh and native/ble.sh.\n",
+        ),
+        ("native/usb.sh", "# Prompt: prompts/hw.prompt.md\necho usb1\n"),
+        ("native/ble.sh", "# Prompt: prompts/hw.prompt.md\necho ble1\n"),
+    ]);
+    git(repo.path(), &["checkout", "-q", "-b", "partial-cov"]);
+    write_file(
+        repo.path(),
+        "native/usb.sh",
+        "# Prompt: prompts/hw.prompt.md\necho usb2\n",
+    );
+    write_file(
+        repo.path(),
+        "native/ble.sh",
+        "# Prompt: prompts/hw.prompt.md\necho ble2\n",
+    );
+    git(repo.path(), &["commit", "-qam", "edit both native files"]);
+    let out = prove(repo.path(), ProveOptions::default());
+    assert_eq!(out.exit_code, EXIT_NOT_PROVED);
+    let rec = out.receipt.unwrap();
+    assert_reason(&rec, "[native-only-real-host-required]");
+    assert_reason(&rec, "native/ble.sh");
+    let reasons = rec["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !reasons.contains("native/usb.sh"),
+        "covered file must not be listed: {reasons}"
+    );
+
+    // 2. Deleting a native-only file under --trust-worktree still enforces merge-base ownership.
+    git(repo.path(), &["checkout", "-q", "main"]);
+    git(repo.path(), &["checkout", "-q", "-b", "delete-under-wt"]);
+    git(repo.path(), &["rm", "-q", "native/ble.sh"]);
+    git(repo.path(), &["commit", "-qm", "delete native ble"]);
+    let del_wt = prove(
+        repo.path(),
+        ProveOptions {
+            trust_worktree: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(del_wt.exit_code, EXIT_NOT_PROVED);
+    assert_reason(&del_wt.receipt.unwrap(), "[native-only-real-host-required]");
+
+    // 3. Removing verify.required_tiers on a branch triggers [trust-base-verify-config] and blocks
+    // commands; native-only discovery (even with a discoverable native-only owner AND an oversized
+    // merge-base prompt) and required_tiers checks must both be skipped cleanly.
+    let oversized_base = format!("# Huge\n\n{}\n", "x".repeat(2 * 1024 * 1024 + 64));
+    let repo_rt = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"true","required_tiers":["simulated","real-host"]}}"#,
+        ),
+        (
+            "prompts/native.prompt.md",
+            "---\nkind: native-only\nowns:\n  - src/app.sh\n---\n# Native\n",
+        ),
+        ("prompts/huge_base.prompt.md", &oversized_base),
+        ("src/app.sh", "echo v1\n"),
+    ]);
+    git(
+        repo_rt.path(),
+        &["checkout", "-q", "-b", "strip-required-tiers"],
+    );
+    write_file(repo_rt.path(), "pdd.json", r#"{"verify":{"test":"true"}}"#);
+    write_file(
+        repo_rt.path(),
+        "prompts/huge_base.prompt.md",
+        "# Huge\n\nShrunk on branch so working-tree lint passes.\n",
+    );
+    write_file(repo_rt.path(), "src/app.sh", "echo v2\n");
+    git(
+        repo_rt.path(),
+        &["commit", "-qam", "try stripping required_tiers"],
+    );
+    let rt_out = prove(repo_rt.path(), ProveOptions::default());
+    assert_eq!(rt_out.exit_code, EXIT_NOT_PROVED);
+    let rt_rec = rt_out.receipt.unwrap();
+    assert_reason(&rt_rec, "[trust-base-verify-config]");
+    assert!(
+        rt_rec.get("nativeOnlyBoundaries").is_none(),
+        "blocked commands must omit nativeOnlyBoundaries: {rt_rec}"
+    );
+    let rt_reasons = rt_rec["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!rt_reasons.contains("[required-tier-not-proved]"));
+    assert!(!rt_reasons.contains("[native-only-discovery-failed]"));
+
+    // 4. A verification command mutating ownership headers mid-run cannot bypass the pre-command snapshot.
+    let repo_mut = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"verify":{"test":"printf 'echo stripped\n' > native/driver.sh"}}"#,
+        ),
+        (
+            "prompts/driver.prompt.md",
+            "---\nkind: native-only\nreason: Kernel driver.\n---\n\n# Driver\n\nKernel driver.\n",
+        ),
+        (
+            "native/driver.sh",
+            "# Prompt: prompts/driver.prompt.md\necho v1\n",
+        ),
+    ]);
+    git(repo_mut.path(), &["checkout", "-q", "-b", "midrun-mutate"]);
+    write_file(
+        repo_mut.path(),
+        "native/driver.sh",
+        "# Prompt: prompts/driver.prompt.md\necho v2\n",
+    );
+    git(repo_mut.path(), &["commit", "-qam", "edit driver"]);
+    let mut_out = prove(
+        repo_mut.path(),
+        ProveOptions {
+            trust_worktree: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(mut_out.exit_code, EXIT_NOT_PROVED);
+    assert_reason(
+        &mut_out.receipt.unwrap(),
+        "[native-only-real-host-required]",
+    );
+}
+
+#[test]
+fn native_only_ignores_fixture_prompts_and_honors_base_trusted_lint_ignore_paths() {
+    let real_native_prompt =
+        "---\nkind: native-only\nreason: Real host boundary.\n---\n\n# Real host\n\nReal native adapter.\n";
+    let fixture_native_prompt =
+        "---\nkind: native-only\nreason: Fixture adapter.\nowns:\n  - src/worker.mjs\n---\n\n# Fixture worker\n\nThin native-only adapter implemented in `src/worker.mjs`.\n";
+    let custom_leak_prompt =
+        "---\nkind: native-only\nreason: Ignored sample.\nowns:\n  - src/plain.sh\n---\n\n# Custom sample\n";
+    let repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"lint":{"ignore_paths":["custom_samples/**"]},"verify":{"test":"true"}}"#,
+        ),
+        ("prompts/real.prompt.md", real_native_prompt),
+        ("src/real.sh", "# Prompt: prompts/real.prompt.md\necho v1\n"),
+        ("src/worker.mjs", "export const v = 1;\n"),
+        ("src/plain.sh", "echo plain v1\n"),
+        (
+            "test/fixtures/evidence/native-ports/prompts/worker.prompt.md",
+            fixture_native_prompt,
+        ),
+        (
+            "test/fixtures/bad/prompts/bad_owns.prompt.md",
+            "---\nkind: native-only\nowns:\n  - ../escape.sh\n---\n# Bad owns\n",
+        ),
+        ("custom_samples/leak.prompt.md", custom_leak_prompt),
+    ]);
+    // Commit a genuine non-UTF-8 fixture prompt (matching prompt-runtime's unreadable lint fixture)
+    // and an unreadable prompt under lint.ignore_paths.
+    fs::create_dir_all(
+        repo.path()
+            .join("tests/parity/cases/ws12/fixtures/lint-scenario-unreadable"),
+    )
+    .unwrap();
+    fs::write(
+        repo.path()
+            .join("tests/parity/cases/ws12/fixtures/lint-scenario-unreadable/helper.prompt.md"),
+        [0xffu8, 0xfe, b'#', b' ', b'H', b'\n'],
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("custom_samples/unreadable.prompt.md"),
+        [0xffu8, 0xfe],
+    )
+    .unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-qm", "add unreadable fixtures"]);
+
+    // 1. Editing src/worker.mjs and src/plain.sh must succeed (exit 0): fixtures and base-trusted
+    //    lint.ignore_paths must neither error discovery nor leak native-only ownership.
+    git(repo.path(), &["checkout", "-q", "-b", "ordinary-edit"]);
+    write_file(repo.path(), "src/worker.mjs", "export const v = 2;\n");
+    write_file(repo.path(), "src/plain.sh", "echo plain v2\n");
+    git(repo.path(), &["commit", "-qam", "edit ordinary files"]);
+
+    let out_ok = prove(repo.path(), ProveOptions::default());
+    assert_eq!(out_ok.exit_code, EXIT_PROVED, "{:?}", out_ok.receipt);
+    let rec_ok = out_ok.receipt.unwrap();
+    assert_eq!(rec_ok["outcome"], "Proved");
+    assert!(
+        rec_ok.get("nativeOnlyBoundaries").is_none(),
+        "fixture/ignored prompts must not populate nativeOnlyBoundaries: {rec_ok}"
+    );
+
+    // 2. Editing the real native-only boundary file still enforces exit 3.
+    write_file(
+        repo.path(),
+        "src/real.sh",
+        "# Prompt: prompts/real.prompt.md\necho v2\n",
+    );
+    git(
+        repo.path(),
+        &["commit", "-qam", "edit real native boundary"],
+    );
+
+    let out_native = prove(repo.path(), ProveOptions::default());
+    assert_eq!(
+        out_native.exit_code, EXIT_NOT_PROVED,
+        "{:?}",
+        out_native.receipt
+    );
+    let rec_native = out_native.receipt.unwrap();
+    assert_reason(&rec_native, "[native-only-real-host-required]");
+    assert_eq!(
+        rec_native["nativeOnlyBoundaries"],
+        json!([{"path": "src/real.sh", "prompts": ["prompts/real.prompt.md"], "covered": false}])
+    );
+
+    // 3. A branch adding prompts/real.prompt.md to lint.ignore_paths cannot bypass under --trust-base.
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"lint":{"ignore_paths":["custom_samples/**","prompts/real.prompt.md"]},"verify":{"test":"true"}}"#,
+    );
+    git(repo.path(), &["commit", "-qam", "try ignore_paths bypass"]);
+
+    let out_bypass = prove(repo.path(), ProveOptions::default());
+    assert_eq!(
+        out_bypass.exit_code, EXIT_NOT_PROVED,
+        "{:?}",
+        out_bypass.receipt
+    );
+    let rec_bypass = out_bypass.receipt.unwrap();
+    assert_reason(&rec_bypass, "[lint-config-untrusted]");
+}

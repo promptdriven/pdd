@@ -3,7 +3,7 @@
 pub use crate::rules::negative_probes::{
     check_negative_probe_retention, DROPPED_NEGATIVE_PROBES_CODE,
 };
-use crate::rules::scenario_parity::collect_scenario_parity_findings;
+use crate::rules::scenario_parity::collect_scenario_parity_findings_with_lines;
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
@@ -19,7 +19,378 @@ use pdd_infra::path::{
     is_canonical_repo_path, is_secret_path, join_posix, normalize_posix_path, posix_dirname,
 };
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum JsonPathSeg {
+    Key(String),
+    Index(usize),
+}
+
+/// Lightweight 1-based JSON line locator for authored scenario files.
+/// Indexes decoded JSON path segments (`Key` / `Index`) and per-node `(start, end)` line spans
+/// so literal keys containing dots (e.g. `payments.charge`, `a.b`) never collide with nested
+/// paths (`a` -> `b`), and needle searches stay strictly scoped to the resolved section span.
+#[derive(Debug, Default)]
+pub(crate) struct JsonLineMap {
+    spans: HashMap<Vec<JsonPathSeg>, (usize, usize)>,
+    object_keys: HashMap<Vec<JsonPathSeg>, Vec<String>>,
+    step_id_to_idx: HashMap<String, usize>,
+    raw_lines: Vec<String>,
+}
+
+impl JsonLineMap {
+    pub(crate) fn from_source(src: &str) -> Self {
+        let mut map = Self {
+            spans: HashMap::new(),
+            object_keys: HashMap::new(),
+            step_id_to_idx: HashMap::new(),
+            raw_lines: src.lines().map(str::to_string).collect(),
+        };
+        let mut parser = JsonLineScanner::new(src, &mut map);
+        let mut path = Vec::new();
+        parser.parse_value(&mut path);
+        map
+    }
+
+    pub(crate) fn has_path(&self, segs: &[JsonPathSeg]) -> bool {
+        self.spans.contains_key(segs)
+    }
+
+    pub(crate) fn line_for_path(&self, segs: &[JsonPathSeg]) -> Option<usize> {
+        self.spans.get(segs).map(|(start, _)| *start)
+    }
+
+    pub(crate) fn step_index_for_section(&self, section: &str) -> Option<usize> {
+        let normalized = self.normalize_section(section);
+        let rest = normalized.strip_prefix("steps[")?;
+        let end = rest.find(']')?;
+        rest[..end].parse::<usize>().ok()
+    }
+
+    pub(crate) fn line_for_section(&self, section: &str, needle: Option<&str>) -> usize {
+        let normalized = self.normalize_section(section);
+        let resolved = self.resolve_section_path(&normalized);
+
+        // Find the deepest existing ancestor span along the resolved typed path.
+        let mut matched_span: Option<(usize, usize)> = None;
+        for len in (1..=resolved.len()).rev() {
+            if let Some(&span) = self.spans.get(&resolved[..len]) {
+                matched_span = Some(span);
+                break;
+            }
+        }
+
+        if let Some(target) = needle.filter(|s| !s.is_empty()) {
+            let quoted = serde_json::to_string(target).unwrap_or_else(|_| format!("\"{target}\""));
+            if let Some((start, end)) = matched_span {
+                if let Some(line) = self.find_in_range(&quoted, start, end) {
+                    return line;
+                }
+            }
+        }
+
+        if let Some((start, _)) = matched_span {
+            return start;
+        }
+
+        if let Some(target) = needle.filter(|s| !s.is_empty()) {
+            let quoted = serde_json::to_string(target).unwrap_or_else(|_| format!("\"{target}\""));
+            if let Some(line) = self.find_in_range(&quoted, 1, self.raw_lines.len().max(1)) {
+                return line;
+            }
+        }
+
+        1
+    }
+
+    fn normalize_section(&self, section: &str) -> String {
+        if let Some(rest) = section.strip_prefix("steps.") {
+            let (id, tail) = match rest.find('.') {
+                Some(pos) => (&rest[..pos], &rest[pos..]),
+                None => (rest, ""),
+            };
+            if let Some(&idx) = self.step_id_to_idx.get(id) {
+                return format!("steps[{idx}]{tail}");
+            }
+        }
+        section.to_string()
+    }
+
+    /// Resolve a dotted/bracketed section string into typed `JsonPathSeg` components using
+    /// the indexed object key tree so literal keys containing `.` (like `payments.charge` or
+    /// `a.b`) match unambiguously before falling back to dot-splitting.
+    fn resolve_section_path(&self, section: &str) -> Vec<JsonPathSeg> {
+        let mut out = Vec::new();
+        let mut rest = section.trim();
+        while !rest.is_empty() {
+            if let Some(after_dot) = rest.strip_prefix('.') {
+                rest = after_dot;
+                continue;
+            }
+            if let Some(after_bracket) = rest.strip_prefix('[') {
+                if after_bracket.starts_with('"') {
+                    // Parse a JSON-quoted key inside brackets (e.g. `checks["1"][0]`).
+                    let bytes = after_bracket.as_bytes();
+                    let mut i = 1;
+                    let mut end_quote = None;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'\\' => i += 2,
+                            b'"' => {
+                                end_quote = Some(i);
+                                break;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    if let Some(eq) = end_quote {
+                        if after_bracket.as_bytes().get(eq + 1) == Some(&b']') {
+                            if let Ok(key) = serde_json::from_str::<String>(&after_bracket[..=eq]) {
+                                out.push(JsonPathSeg::Key(key));
+                                rest = &after_bracket[eq + 2..];
+                                continue;
+                            }
+                        }
+                    }
+                } else if let Some(close) = after_bracket.find(']') {
+                    if let Ok(idx) = after_bracket[..close].parse::<usize>() {
+                        out.push(JsonPathSeg::Index(idx));
+                        rest = &after_bracket[close + 1..];
+                        continue;
+                    }
+                }
+            }
+            // Prefer the longest known object key at the current path node that matches a
+            // segment boundary (`.` or `[` or end-of-string).
+            if let Some(keys) = self.object_keys.get(&out) {
+                let mut best: Option<&str> = None;
+                for key in keys {
+                    if let Some(rem) = rest.strip_prefix(key.as_str()) {
+                        let boundary =
+                            rem.is_empty() || rem.starts_with('.') || rem.starts_with('[');
+                        if boundary && best.is_none_or(|b| key.len() > b.len()) {
+                            best = Some(key.as_str());
+                        }
+                    }
+                }
+                if let Some(k) = best {
+                    out.push(JsonPathSeg::Key(k.to_string()));
+                    rest = &rest[k.len()..];
+                    continue;
+                }
+            }
+            // Fallback: consume up to next `.` or `[`.
+            let next_sep = rest.find(['.', '[']).unwrap_or(rest.len());
+            if next_sep == 0 {
+                break;
+            }
+            out.push(JsonPathSeg::Key(rest[..next_sep].to_string()));
+            rest = &rest[next_sep..];
+        }
+        out
+    }
+
+    fn find_in_range(&self, needle: &str, start_line: usize, end_line: usize) -> Option<usize> {
+        let start = start_line.saturating_sub(1);
+        let end = end_line.min(self.raw_lines.len());
+        for (idx, line) in self.raw_lines.iter().enumerate().take(end).skip(start) {
+            if line.contains(needle) {
+                return Some(idx + 1);
+            }
+        }
+        None
+    }
+}
+
+struct JsonLineScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+    map: &'a mut JsonLineMap,
+}
+
+impl<'a> JsonLineScanner<'a> {
+    fn new(src: &'a str, map: &'a mut JsonLineMap) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+            line: 1,
+            map,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'\n' => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                b' ' | b'\t' | b'\r' => {
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'\\' => {
+                    self.pos += 1;
+                    if self.pos < self.bytes.len() {
+                        if self.bytes[self.pos] == b'\n' {
+                            self.line += 1;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                b'"' => {
+                    self.pos += 1;
+                    let raw = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+                    return serde_json::from_str::<String>(raw).ok();
+                }
+                b'\n' => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_value(&mut self, path: &mut Vec<JsonPathSeg>) -> (usize, usize) {
+        self.skip_ws();
+        let start_line = self.line;
+        match self.peek() {
+            Some(b'{') => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        break;
+                    }
+                    let key_line = self.line;
+                    let Some(key) = self.parse_string() else {
+                        break;
+                    };
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        break;
+                    }
+                    self.pos += 1;
+                    self.map
+                        .object_keys
+                        .entry(path.clone())
+                        .or_default()
+                        .push(key.clone());
+                    let step_idx = match path.as_slice() {
+                        [JsonPathSeg::Key(k), JsonPathSeg::Index(idx)] if k == "steps" => {
+                            Some(*idx)
+                        }
+                        _ => None,
+                    };
+                    if let Some(sidx) = step_idx {
+                        if key == "id" || key == "step_id" {
+                            let saved_pos = self.pos;
+                            let saved_line = self.line;
+                            if let Some(step_id) = self.parse_string() {
+                                self.map.step_id_to_idx.entry(step_id).or_insert(sidx);
+                            }
+                            self.pos = saved_pos;
+                            self.line = saved_line;
+                        }
+                    }
+                    path.push(JsonPathSeg::Key(key));
+                    let (_, val_end) = self.parse_value(path);
+                    self.map
+                        .spans
+                        .entry(path.clone())
+                        .and_modify(|(s, e)| {
+                            *s = key_line;
+                            *e = (*e).max(val_end);
+                        })
+                        .or_insert((key_line, val_end));
+                    path.pop();
+                    self.skip_ws();
+                    if self.peek() == Some(b',') {
+                        self.pos += 1;
+                    } else if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                let mut elem_idx = 0usize;
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        break;
+                    }
+                    path.push(JsonPathSeg::Index(elem_idx));
+                    let (elem_start, elem_end) = self.parse_value(path);
+                    self.map
+                        .spans
+                        .entry(path.clone())
+                        .or_insert((elem_start, elem_end));
+                    path.pop();
+                    elem_idx += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b',') {
+                        self.pos += 1;
+                    } else if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Some(b'"') => {
+                let _ = self.parse_string();
+            }
+            Some(_) => {
+                while self.pos < self.bytes.len() {
+                    let b = self.bytes[self.pos];
+                    if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+            }
+            None => {}
+        }
+        let end_line = self.line;
+        if !path.is_empty() {
+            self.map
+                .spans
+                .entry(path.clone())
+                .or_insert((start_line, end_line));
+        }
+        (start_line, end_line)
+    }
+}
 
 fn push_entry_seed(seeds: &mut Vec<String>, raw: &str) {
     let trimmed = raw.trim();
@@ -112,6 +483,7 @@ where
 fn push_simulation_findings<F>(
     doc: &Value,
     authored_doc: Option<&Value>,
+    line_map: Option<&JsonLineMap>,
     rel_path: &str,
     visible_set: &HashSet<String>,
     read_file: &mut F,
@@ -119,6 +491,9 @@ fn push_simulation_findings<F>(
 ) where
     F: FnMut(&str) -> Option<String>,
 {
+    let lookup_line = |section: &str, needle: Option<&str>| -> usize {
+        line_map.map_or(1, |m| m.line_for_section(section, needle))
+    };
     let resolved_doc;
     let doc = if let Some(world) = doc
         .get("initial_world")
@@ -138,17 +513,18 @@ fn push_simulation_findings<F>(
                 resolved_doc = resolved;
                 &resolved_doc
             }
-            Err((code, detail)) => {
+            Err(seed_err) => {
+                let line = lookup_line(&seed_err.section, seed_err.needle.as_deref());
                 findings.push(
                     RawFinding::new(
                         rel_path,
-                        1,
+                        line,
                         10,
-                        code,
+                        seed_err.code,
                         "scenario",
                         "error",
-                        format!("(initial_world.$seed) {detail}"),
-                        Some("Provide a readable seed object and valid set overrides.".into()),
+                        format!("({}) {}", seed_err.section, seed_err.detail),
+                        Some(seed_err.hint),
                     )
                     .with_rerun("pdd lint"),
                 );
@@ -181,10 +557,11 @@ fn push_simulation_findings<F>(
             format!("({}) ", r.section())
         };
         let fix = (!r.hint().is_empty()).then(|| r.hint().to_string());
+        let line = lookup_line(r.section(), None);
         findings.push(
             RawFinding::new(
                 rel_path,
-                1,
+                line,
                 10,
                 r.code(),
                 "scenario",
@@ -215,11 +592,10 @@ fn push_simulation_findings<F>(
     } else {
         doc
     };
-    collect_scenario_parity_findings(
+    collect_scenario_parity_findings_with_lines(
         doc_for_parity,
         rel_path,
-        visible_set,
-        declared_deps.as_ref(),
+        line_map,
         read_file,
         findings,
     );
@@ -295,6 +671,7 @@ fn collect_file_seed_refs(val: &Value, section: &str, out: &mut Vec<(String, Opt
 
 fn push_file_seed_findings<F>(
     doc: &Value,
+    line_map: Option<&JsonLineMap>,
     rel_path: &str,
     visible_set: &HashSet<String>,
     read_file: &mut F,
@@ -324,10 +701,11 @@ fn push_file_seed_findings<F>(
             continue;
         }
         let Some(raw_seed) = raw_opt else {
+            let line = line_map.map_or(1, |m| m.line_for_section(&section, None));
             findings.push(
                 RawFinding::new(
                     rel_path,
-                    1,
+                    line,
                     10,
                     "seed-file-missing",
                     "scenario",
@@ -347,10 +725,11 @@ fn push_file_seed_findings<F>(
         if !seen.insert((section.clone(), raw_seed.clone())) {
             continue;
         }
+        let line = line_map.map_or(1, |m| m.line_for_section(&section, Some(&raw_seed)));
         findings.push(
             RawFinding::new(
                 rel_path,
-                1,
+                line,
                 10,
                 "seed-file-missing",
                 "scenario",
@@ -367,10 +746,18 @@ fn push_file_seed_findings<F>(
     }
 }
 
+struct SeedResolveError {
+    code: &'static str,
+    section: String,
+    detail: String,
+    hint: String,
+    needle: Option<String>,
+}
+
 fn resolve_initial_world(
     mut world: Value,
     mut read_seed: impl FnMut(&str) -> Option<String>,
-) -> Result<Value, (&'static str, String)> {
+) -> Result<Value, SeedResolveError> {
     let mut visited = HashSet::new();
     let mut overrides = Vec::new();
     while let Some(raw) = world.get("$seed") {
@@ -379,16 +766,22 @@ fn resolve_initial_world(
             .as_object()
             .is_some_and(|fields| fields.keys().any(|key| key != "$seed" && key != "set"))
         {
-            return Err((
-                "invalid-document",
-                "An external seed wrapper accepts only $seed and set.".into(),
-            ));
+            return Err(SeedResolveError {
+                code: "invalid-document",
+                section: "initial_world".into(),
+                detail: "An external seed wrapper accepts only $seed and set.".into(),
+                hint: "Keep only \"$seed\" and optional \"set\" keys in the initial_world seed wrapper, moving field overrides under \"set\" with leading-\"/\" JSON Pointers.".into(),
+                needle: None,
+            });
         }
         let Some(raw) = raw.as_str() else {
-            return Err((
-                "seed-file-missing",
-                "$seed must name a repository JSON file.".into(),
-            ));
+            return Err(SeedResolveError {
+                code: "seed-file-missing",
+                section: "initial_world.$seed".into(),
+                detail: "$seed must name a repository JSON file.".into(),
+                hint: "Set initial_world.$seed to a repository-relative JSON file path string (for example \"fixtures/seed.json\").".into(),
+                needle: None,
+            });
         };
         if !is_canonical_repo_path(raw)
             || !raw.ends_with(".json")
@@ -399,53 +792,89 @@ fn resolve_initial_world(
                 .next()
                 .is_some_and(|segment| segment.contains(':'))
         {
-            return Err((
-                "seed-file-missing",
-                format!("Use a repository-root JSON path without a fragment for $seed, found \"{raw}\"."),
-            ));
+            return Err(SeedResolveError {
+                code: "seed-file-missing",
+                section: "initial_world.$seed".into(),
+                detail: format!("Use a repository-root JSON path without a fragment for $seed, found \"{raw}\"."),
+                hint: format!("Replace initial_world.$seed (\"{raw}\") with a canonical repository-relative `.json` path without leading `/` or `#` fragment."),
+                needle: Some(raw.to_string()),
+            });
         }
         let path = raw.to_owned();
         let Some(text) = read_seed(&path) else {
-            return Err((
-                "seed-file-missing",
-                format!("Referenced $seed file \"{path}\" does not exist in this repository."),
-            ));
+            return Err(SeedResolveError {
+                code: "seed-file-missing",
+                section: "initial_world.$seed".into(),
+                detail: format!("Referenced $seed file \"{path}\" does not exist in this repository."),
+                hint: format!("Create \"{path}\" in the repository or update initial_world.$seed to an existing seed JSON file."),
+                needle: Some(path.clone()),
+            });
         };
         if !visited.insert(path.clone()) {
-            return Err((
-                "invalid-document",
-                format!("Seed \"{path}\" contains a reference cycle."),
-            ));
+            return Err(SeedResolveError {
+                code: "invalid-document",
+                section: "initial_world.$seed".into(),
+                detail: format!("Seed \"{path}\" contains a reference cycle."),
+                hint: format!("Remove the circular `$seed` reference in \"{path}\" so seed files form an acyclic chain."),
+                needle: Some(path.clone()),
+            });
         }
         if let Some(set) = world.get("set") {
             let Some(set) = set.as_object() else {
-                return Err((
-                    "invalid-document",
-                    format!("Seed set overrides for \"{path}\" must be a JSON object."),
-                ));
+                return Err(SeedResolveError {
+                    code: "invalid-document",
+                    section: "initial_world.set".into(),
+                    detail: format!("Seed set overrides for \"{path}\" must be a JSON object."),
+                    hint: "Set initial_world.set to a JSON object mapping RFC 6901 JSON Pointers (starting with \"/\") to replacement values.".into(),
+                    needle: None,
+                });
             };
             overrides.push(set.clone());
         }
-        world = serde_json::from_str(&text).map_err(|err| {
-            (
-                "invalid-document",
-                format!("Seed file \"{path}\" contains invalid JSON: {err}."),
-            )
+        world = serde_json::from_str(&text).map_err(|err| SeedResolveError {
+            code: "invalid-document",
+            section: "initial_world.$seed".into(),
+            detail: format!("Seed file \"{path}\" contains invalid JSON: {err}."),
+            hint: format!("Repair the JSON syntax error in \"{path}\"."),
+            needle: Some(path.clone()),
         })?;
         if !world.is_object() {
-            return Err((
-                "invalid-document",
-                format!("Seed file \"{path}\" must contain a JSON object."),
-            ));
+            return Err(SeedResolveError {
+                code: "invalid-document",
+                section: "initial_world.$seed".into(),
+                detail: format!("Seed file \"{path}\" must contain a JSON object."),
+                hint: format!("Wrap the root of \"{path}\" in a JSON object (`{{...}}`)."),
+                needle: Some(path.clone()),
+            });
         }
     }
     for set in overrides.into_iter().rev() {
         for (pointer, value) in set {
             if set_seed_pointer(&mut world, &pointer, value).is_none() {
-                return Err((
-                    "invalid-pointer",
-                    format!("Invalid seed override pointer \"{pointer}\"."),
-                ));
+                let hint = if !pointer.is_empty() && !pointer.starts_with('/') {
+                    let suggested = format!("/{pointer}");
+                    format!(
+                        "Use \"{suggested}\" instead of \"{pointer}\" in initial_world.set (RFC 6901 JSON Pointers must start with \"/\")."
+                    )
+                } else if !is_valid_rfc6901_pointer(&pointer) {
+                    format!(
+                        "Escape literal \"~\" as \"~0\" and \"/\" as \"~1\" in RFC 6901 pointer \"{pointer}\" under initial_world.set."
+                    )
+                } else if pointer.is_empty() {
+                    "Replacing the root pointer \"\" in initial_world.set requires a JSON object value."
+                        .to_string()
+                } else {
+                    format!(
+                        "Ensure the parent container for \"{pointer}\" exists in the loaded seed JSON file, or set an existing parent pointer in initial_world.set."
+                    )
+                };
+                return Err(SeedResolveError {
+                    code: "invalid-pointer",
+                    section: format!("initial_world.set.{pointer}"),
+                    detail: format!("Invalid seed override pointer \"{pointer}\"."),
+                    hint,
+                    needle: Some(pointer),
+                });
             }
         }
     }
@@ -475,6 +904,7 @@ fn set_seed_pointer(world: &mut Value, pointer: &str, replacement: Value) -> Opt
 
 fn push_compiled_html_selector_findings(
     doc: &Value,
+    line_map: Option<&JsonLineMap>,
     rel_path: &str,
     findings: &mut Vec<RawFinding>,
 ) {
@@ -490,15 +920,17 @@ fn push_compiled_html_selector_findings(
                 continue;
             };
             if let Err(detail) = validate_html_selector(selector) {
+                let sec = format!("steps[{step}].checks[{index}].html.selector");
+                let line = line_map.map_or(1, |m| m.line_for_section(&sec, selector.as_str()));
                 findings.push(
                     RawFinding::new(
                         rel_path,
-                        1,
+                        line,
                         10,
                         "invalid-check",
                         "scenario",
                         "error",
-                        format!("(steps[{step}].checks[{index}].html.selector) {detail}"),
+                        format!("({sec}) {detail}"),
                         Some("Use a tag-prefixed HTML selector such as button#ready.".into()),
                     )
                     .with_rerun("pdd lint"),
@@ -551,12 +983,20 @@ pub(crate) fn collect_planned_scenario_findings(
     mut read_file: impl FnMut(&str) -> Option<String>,
 ) -> Vec<RawFinding> {
     let path = file.test.path();
+    let line_map = file
+        .authored
+        .as_deref()
+        .or(file.compiled.as_deref())
+        .map(JsonLineMap::from_source);
     let mut findings = Vec::new();
     for warning in file.inspection.patch_warnings() {
         let detail = warning.message().trim_start_matches("Warning: ");
+        let line = line_map.as_ref().map_or(1, |m| {
+            m.line_for_section(warning.field_path(), Some(warning.pointer()))
+        });
         findings.push(RawFinding::new(
             path,
-            1,
+            line,
             11,
             warning.code(),
             "scenario",
@@ -571,8 +1011,11 @@ pub(crate) fn collect_planned_scenario_findings(
         .and_then(|text| serde_json::from_str::<Value>(text).ok());
     if let Some(ref doc) = authored_doc {
         if doc["schema_version"] == V1_SCENARIO_SCHEMA && doc.get("entry_path").is_some() {
+            let line = line_map
+                .as_ref()
+                .map_or(1, |m| m.line_for_section("entry_path", None));
             findings.push(RawFinding::with_fix(
-                path, 1, 10, "invalid-document", "scenario", "error",
+                path, line, 10, "invalid-document", "scenario", "error",
                 format!("Top-level \"entry_path\" is a compact Short JSON field and is not valid in \"{V1_SCENARIO_SCHEMA}\" scenarios."),
                 "Move the entry path into each step or use entry_paths.",
             ).with_rerun("pdd lint"));
@@ -584,10 +1027,13 @@ pub(crate) fn collect_planned_scenario_findings(
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
     {
         if let Some(refusal) = validate_scenario_integer_relations(&doc) {
+            let line = line_map
+                .as_ref()
+                .map_or(1, |m| m.line_for_section(refusal.section(), None));
             findings.push(
                 RawFinding::with_fix(
                     path,
-                    1,
+                    line,
                     10,
                     refusal.code(),
                     "scenario",
@@ -598,16 +1044,24 @@ pub(crate) fn collect_planned_scenario_findings(
                 .with_rerun("pdd lint"),
             );
         }
-        push_file_seed_findings(&doc, path, visible, &mut read_file, &mut findings);
-        push_simulation_findings(
+        push_file_seed_findings(
             &doc,
-            authored_doc.as_ref(),
+            line_map.as_ref(),
             path,
             visible,
             &mut read_file,
             &mut findings,
         );
-        push_compiled_html_selector_findings(&doc, path, &mut findings);
+        push_simulation_findings(
+            &doc,
+            authored_doc.as_ref(),
+            line_map.as_ref(),
+            path,
+            visible,
+            &mut read_file,
+            &mut findings,
+        );
+        push_compiled_html_selector_findings(&doc, line_map.as_ref(), path, &mut findings);
         let step_count = doc
             .get("steps")
             .and_then(Value::as_array)

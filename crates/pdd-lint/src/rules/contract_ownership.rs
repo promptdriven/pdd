@@ -8,11 +8,10 @@
 //!   frozen Stage 0 claims, and concurrent file/contract Owns overlaps.
 //! - Cross-contract shared port, record, and state-key owner collisions
 //!   (`contract-owner-collision`).
-//! - Port-prefix resource kind collisions (`port-kind-collision`), such as
-//!   mixing `port` and `fixture` or `kv` under one `<prefix>`.
 
 use crate::rules::RawFinding;
-use pdd_core::discovery::slice_plan::plan_slices;
+use crate::story::is_lintable_story_path;
+use pdd_core::discovery::slice_plan::plan_slices_with_options;
 use pdd_core::graph::product::PLAN_PATH;
 use std::collections::{BTreeMap, HashSet};
 
@@ -88,36 +87,6 @@ fn clean_cell(raw: &str) -> String {
     s.trim().to_string()
 }
 
-fn normalize_port_kind(raw: &str) -> Option<&'static str> {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() || matches!(lower.as_str(), "-" | "—" | "none" | "n/a") {
-        return None;
-    }
-    if lower.contains("fixture") {
-        Some("fixture")
-    } else if lower.contains("key-value") || lower == "kv" || lower.starts_with("kv.") {
-        Some("kv")
-    } else if lower.contains("world") {
-        Some("world")
-    } else if lower.contains("collection") {
-        Some("collection")
-    } else if lower.contains("blob") {
-        Some("blob")
-    } else if lower.contains("sql") {
-        Some("sql")
-    } else if lower.contains("http") {
-        Some("http")
-    } else if lower.contains("command") || lower.contains("exec") {
-        Some("command")
-    } else if lower.contains("model") {
-        Some("model")
-    } else if lower.contains("port") {
-        Some("port")
-    } else {
-        None
-    }
-}
-
 fn is_port_name(name: &str) -> bool {
     if let Some((prefix, op)) = name.split_once('.') {
         !prefix.is_empty()
@@ -149,7 +118,6 @@ struct OwnershipClaim {
     namespace: &'static str, // "port" | "record" | "state" | "name"
     name: String,
     owner: String,
-    port_kind: Option<&'static str>,
 }
 
 fn extract_contract_claims(rel_path: &str, text: &str) -> Vec<OwnershipClaim> {
@@ -201,7 +169,6 @@ fn extract_contract_claims(rel_path: &str, text: &str) -> Vec<OwnershipClaim> {
                 let mut col_name = None;
                 let mut col_name_ns = heading_ns.unwrap_or("name");
                 let mut col_owner = None;
-                let mut col_kind = None;
 
                 for (ci, cell) in header.iter().enumerate() {
                     let lc = cell.trim().to_ascii_lowercase();
@@ -238,14 +205,6 @@ fn extract_contract_claims(rel_path: &str, text: &str) -> Vec<OwnershipClaim> {
                     {
                         col_owner = Some(ci);
                     }
-                    if col_kind.is_none()
-                        && matches!(
-                            lc.as_str(),
-                            "kind" | "port kind" | "resource kind" | "binding" | "binding kind"
-                        )
-                    {
-                        col_kind = Some(ci);
-                    }
                 }
 
                 idx += 2;
@@ -258,10 +217,6 @@ fn extract_contract_claims(rel_path: &str, text: &str) -> Vec<OwnershipClaim> {
                                 clean_cell(cells.get(ni).map(String::as_str).unwrap_or(""));
                             let raw_owner = col_owner
                                 .and_then(|oi| cells.get(oi))
-                                .map(|s| clean_cell(s))
-                                .unwrap_or_default();
-                            let raw_kind = col_kind
-                                .and_then(|ki| cells.get(ki))
                                 .map(|s| clean_cell(s))
                                 .unwrap_or_default();
 
@@ -280,19 +235,13 @@ fn extract_contract_claims(rel_path: &str, text: &str) -> Vec<OwnershipClaim> {
                                     } else {
                                         (col_name_ns, raw_name.clone())
                                     };
-                                let port_kind = if ns == "port" || is_port_name(&norm_name) {
-                                    normalize_port_kind(&raw_kind)
-                                } else {
-                                    None
-                                };
-                                if !is_none_owner(&raw_owner) || port_kind.is_some() {
+                                if !is_none_owner(&raw_owner) {
                                     claims.push(OwnershipClaim {
                                         file: rel_path.to_string(),
                                         line: row_line,
                                         namespace: ns,
                                         name: norm_name,
                                         owner: raw_owner,
-                                        port_kind,
                                     });
                                 }
                             }
@@ -310,9 +259,25 @@ fn extract_contract_claims(rel_path: &str, text: &str) -> Vec<OwnershipClaim> {
 }
 
 /// Collect offline findings for `product/plan.md ## Runs` slice planning AND
-/// cross-contract shared name / port-kind ownership (`contracts/*.md`).
+/// cross-contract shared name ownership (`contracts/*.md`).
 pub fn collect_contract_and_slice_findings<F>(
     allowed_files: &[String],
+    read_file: F,
+) -> Vec<RawFinding>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let existing_stories: Vec<String> = allowed_files
+        .iter()
+        .filter(|p| is_lintable_story_path(p))
+        .cloned()
+        .collect();
+    collect_contract_and_slice_findings_with_stories(allowed_files, &existing_stories, read_file)
+}
+
+pub fn collect_contract_and_slice_findings_with_stories<F>(
+    allowed_files: &[String],
+    existing_stories: &[String],
     mut read_file: F,
 ) -> Vec<RawFinding>
 where
@@ -321,14 +286,52 @@ where
     let mut findings = Vec::new();
     let allowed_set: HashSet<&str> = allowed_files.iter().map(String::as_str).collect();
 
-    // 1. Validate `product/plan.md ## Runs` via pure `plan_slices`
+    // 1. Validate `product/plan.md ## Runs` via pure `plan_slices_with_options`
     if allowed_set.contains(PLAN_PATH) {
         if let Some(plan_text) = read_file(PLAN_PATH) {
-            let plan = plan_slices(Some(&plan_text), Some(PLAN_PATH));
+            let plan = plan_slices_with_options(
+                Some(&plan_text),
+                Some(PLAN_PATH),
+                None,
+                Some(existing_stories),
+            );
             for f in plan.findings {
                 if is_suppressed_in_markdown(&plan_text, &f.code) {
                     continue;
                 }
+                let fix_hint = match f.code.as_str() {
+                    "slice-duplicate-run" => {
+                        "Rename or remove the duplicate `Run` row in `product/plan.md ## Runs`."
+                    }
+                    "slice-unknown-need" => {
+                        "Replace the unknown `Needs` entry with a declared `Run` ID or a Stage 0 placeholder (`plan PR`, `—`)."
+                    }
+                    "slice-dependency-cycle" => {
+                        "Break the `Needs` dependency cycle in `product/plan.md ## Runs` so runs form an acyclic DAG."
+                    }
+                    "slice-empty-owns" => {
+                        "Populate the `Owns` cell with exclusive repo-relative path patterns for this slice."
+                    }
+                    "slice-invalid-owns-path" => {
+                        "Rewrite the `Owns` pattern as a safe repo-relative POSIX glob without `..`, leading `/`, `?`, `[]`, `{}`, `!`, whitespace, or bare `*`/`**`."
+                    }
+                    "slice-claims-frozen-stage0" => {
+                        "Remove the frozen Stage 0 path (`product/`, `contracts/`, `pdd.json`, `AGENTS.md`, `CLAUDE.md`, `.gitattributes`, `.pdd/`) from `Owns`; only the coordinator edits Stage 0 files."
+                    }
+                    "slice-owns-overlap" => {
+                        "Give concurrent slices disjoint `Owns` patterns or order one slice after the other via `Needs`."
+                    }
+                    "contract-owner-collision" => {
+                        "Assign each `port:`, `record:`, or `state:` contract name to a single slice in `Owns`."
+                    }
+                    "slice-overloaded" => {
+                        "Split overloaded slices in `product/plan.md ## Runs` into balanced disjoint slices (<= 4 pending Stories each) with explicit `Owns` paths."
+                    }
+                    "slice-stories-unparseable" => {
+                        "Use explicit Story IDs or inclusive ranges (such as `S01-S04`) in `product/plan.md ## Runs`."
+                    }
+                    _ => "Update `product/plan.md ## Runs` to satisfy the slice plan contract.",
+                };
                 findings.push(
                     RawFinding::new(
                         f.path,
@@ -338,10 +341,7 @@ where
                         "slices",
                         f.severity,
                         f.message,
-                        Some(
-                            "Fix `product/plan.md ## Runs` so every wave has disjoint `Owns`, no Stage 0 overlap, and an acyclic `Needs` DAG."
-                                .to_string(),
-                        ),
+                        Some(fix_hint.to_string()),
                     )
                     .with_rerun("pdd lint --contracts"),
                 );
@@ -349,7 +349,7 @@ where
         }
     }
 
-    // 2. Validate contract-name ownership & port-prefix kind uniformity across `contracts/*.md`
+    // 2. Validate cross-contract shared name ownership across `contracts/*.md`
     let mut contract_files: Vec<&str> = allowed_files
         .iter()
         .map(String::as_str)
@@ -358,9 +358,7 @@ where
     contract_files.sort();
 
     let mut owner_by_key: BTreeMap<(String, String), (String, usize, String)> = BTreeMap::new();
-    let mut kind_by_prefix: BTreeMap<String, (String, String, usize, String)> = BTreeMap::new();
     let mut file_suppressed_owner: HashSet<String> = HashSet::new();
-    let mut file_suppressed_kind: HashSet<String> = HashSet::new();
 
     for rel in contract_files {
         let Some(text) = read_file(rel) else {
@@ -368,9 +366,6 @@ where
         };
         if is_suppressed_in_markdown(&text, "contract-owner-collision") {
             file_suppressed_owner.insert(rel.to_string());
-        }
-        if is_suppressed_in_markdown(&text, "port-kind-collision") {
-            file_suppressed_kind.insert(rel.to_string());
         }
         let claims = extract_contract_claims(rel, &text);
         for claim in claims {
@@ -403,47 +398,6 @@ where
                     owner_by_key.insert(key, (claim.file.clone(), claim.line, norm_owner));
                 }
             }
-
-            if let Some(kind) = claim.port_kind {
-                if let Some((prefix, _op)) = claim.name.split_once('.') {
-                    if let Some((first_kind, first_file, first_line, first_port)) =
-                        kind_by_prefix.get(prefix)
-                    {
-                        // Mixing compatible read/write storage kinds on same prefix (e.g. kv/world) is same kind;
-                        // mixing different kinds (e.g. `port` vs `fixture`) collides!
-                        if first_kind != kind && !file_suppressed_kind.contains(&claim.file) {
-                            findings.push(
-                                RawFinding::new(
-                                    claim.file.clone(),
-                                    claim.line,
-                                    17,
-                                    "port-kind-collision",
-                                    "contracts",
-                                    "error",
-                                    format!(
-                                        "Port `{}` declares kind `{kind}`, conflicting with `{first_port}` (kind `{first_kind}` at {}:{first_line}) on shared prefix `{prefix}`.",
-                                        claim.name, first_file
-                                    ),
-                                    Some(format!(
-                                        "Use distinct prefixes or a single consistent resource kind for `{prefix}.*` ports."
-                                    )),
-                                )
-                                .with_rerun("pdd lint --contracts"),
-                            );
-                        }
-                    } else {
-                        kind_by_prefix.insert(
-                            prefix.to_string(),
-                            (
-                                kind.to_string(),
-                                claim.file.clone(),
-                                claim.line,
-                                claim.name.clone(),
-                            ),
-                        );
-                    }
-                }
-            }
         }
     }
 
@@ -455,7 +409,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catches_cross_contract_owner_and_port_kind_collisions() {
+    fn catches_cross_contract_owner_collision_without_guessing_port_kinds() {
         let c1 = r#"# Ports
 
 | Port | Kind | Owner |
@@ -477,8 +431,8 @@ mod tests {
             _ => None,
         });
         let codes: Vec<&str> = findings.iter().map(|f| f.code()).collect();
-        assert!(codes.contains(&"port-kind-collision"), "{codes:?}");
-        assert!(codes.contains(&"contract-owner-collision"), "{codes:?}");
+        assert!(!codes.contains(&"port-kind-collision"), "{codes:?}");
+        assert_eq!(codes, vec!["contract-owner-collision"], "{codes:?}");
     }
 
     #[test]

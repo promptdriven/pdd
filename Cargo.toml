@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.12"
+version = "0.2.13"
 edition = "2021"
 license = "MIT"
 
@@ -34,6 +34,9 @@ libc = "0.2.191"
 url = "2.5.9"
 dirs = "5.0.1"
 toml = "0.8.23"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "parsing", "printing", "visit-mut"] }
 chrono = "0.4.45"
 uuid = { version = "1.29.3", features = ["v4"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip", "http2"] }

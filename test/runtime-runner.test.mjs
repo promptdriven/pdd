@@ -3606,4 +3606,204 @@ export async function runTry(input) {
   assert.deepEqual(runBridge('try', unverifiedHandoff, { realCodeDev: true }), { kind: 'try', realCode: unverifiedHandoff });
   assert.deepEqual(runBridge('check', { ...validHandoff, units: {} }), { kind: 'check', realCode: null });
   assert.deepEqual(runBridge('try', undefined), { kind: 'try', realCode: null });
+
+  // Bundled Python door (`door-v2-py.py`) handoff validation: out-of-worktree runner allowed with
+  // matching `--root <worktree>` and `.`, contained directory, pinned file, or omitted target;
+  // malformed `--root`, duplicate `--root`, stray flags, escaped dirs, and unpinned files fail closed.
+  const externalRunnerDir = mkdtempSync(join(tmpdir(), 'pdd-py-door-runner-'));
+  t.after(() => rmSync(externalRunnerDir, { recursive: true, force: true }));
+  const pyDoorScript = join(externalRunnerDir, 'door-v2-py.py');
+  writeFileSync(pyDoorScript, '#!/usr/bin/env python3\n');
+  writeFileSync(join(worktree, 'shop/unpinned.py'), 'def nope():\n    return 0\n');
+  const makePyHandoff = (program, setupOverride = undefined) => {
+    const h = structuredClone(validHandoff);
+    h.units['prompts/basket.prompt.md'].program = program;
+    h.units['prompts/basket.prompt.md'].files = ['shop/basket.py'];
+    h.units['prompts/basket.prompt.md'].file_hashes = { 'shop/basket.py': basketHash };
+    if (setupOverride === undefined) {
+      h.units['prompts/basket.prompt.md'].setup = {
+        file: 'shop/basket.py',
+        file_hashes: { 'shop/basket.py': basketHash },
+      };
+    } else if (setupOverride !== null) {
+      h.units['prompts/basket.prompt.md'].setup = setupOverride;
+    }
+    return h;
+  };
+  // Directory-target or omitted-target Python door without setup.file_hashes must fail closed!
+  for (const unpinnedProg of [
+    ['python3', pyDoorScript, '--root', worktree, '.'],
+    ['python3', pyDoorScript, `--root=${worktree}`, 'shop'],
+    ['python3', pyDoorScript, '--root', worktree],
+  ]) {
+    assert.equal(
+      sanitizeRealCodeHandoff(makePyHandoff(unpinnedProg, null), { allowUnverified: true }),
+      undefined,
+      `directory/omitted Python target without setup must fail closed: ${JSON.stringify(unpinnedProg)}`,
+    );
+    assert.equal(
+      sanitizeRealCodeHandoff(makePyHandoff(unpinnedProg, { file: 'shop/basket.py' }), { allowUnverified: true }),
+      undefined,
+      `directory/omitted Python target without setup.file_hashes must fail closed: ${JSON.stringify(unpinnedProg)}`,
+    );
+    assert.equal(
+      sanitizeRealCodeHandoff(
+        makePyHandoff(unpinnedProg, { file: 'shop/unpinned.py', file_hashes: { 'shop/basket.py': basketHash } }),
+        { allowUnverified: true },
+      ),
+      undefined,
+      `directory/omitted Python target with unpinned setup.file must fail closed: ${JSON.stringify(unpinnedProg)}`,
+    );
+  }
+  for (const goodProg of [
+    ['python3', pyDoorScript, '--root', worktree, '.'],
+    ['python3', pyDoorScript, `--root=${worktree}`, 'shop'],
+    ['python3', pyDoorScript, '--root', worktree, 'shop/basket.py'],
+    ['python3', pyDoorScript, '--root', worktree],
+    ['python3.12.exe', pyDoorScript, '--root', worktree, 'shop/basket.py'],
+  ]) {
+    const h = makePyHandoff(goodProg);
+    assert.deepEqual(
+      sanitizeRealCodeHandoff(h, { allowUnverified: false }),
+      h,
+      `should accept ${JSON.stringify(goodProg)}`,
+    );
+  }
+  // Relative Python targets resolve against `--root` (worktree), not unit `cwd`!
+  {
+    const subCwdHandoff = makePyHandoff(['python3', pyDoorScript, '--root', worktree, 'shop/basket.py']);
+    subCwdHandoff.units['prompts/basket.prompt.md'].cwd = join(worktree, 'shop');
+    assert.deepEqual(
+      sanitizeRealCodeHandoff(subCwdHandoff, { allowUnverified: false }),
+      subCwdHandoff,
+      'relative Python target under --root must succeed when unit cwd is a subdirectory',
+    );
+    const wrongRelHandoff = makePyHandoff(['python3', pyDoorScript, '--root', worktree, 'basket.py']);
+    wrongRelHandoff.units['prompts/basket.prompt.md'].cwd = join(worktree, 'shop');
+    assert.equal(
+      sanitizeRealCodeHandoff(wrongRelHandoff, { allowUnverified: true }),
+      undefined,
+      'relative Python target only existing under cwd (not --root) must fail closed',
+    );
+  }
+  for (const badProg of [
+    ['python3', pyDoorScript, '.'],
+    ['python3', pyDoorScript, '--root', outsideDir, '.'],
+    ['python3', pyDoorScript, '--root', worktree, '--root', worktree, '.'],
+    ['python3', pyDoorScript, '--root', worktree, '--bogus'],
+    ['python3', pyDoorScript, '--root', worktree, '.', '--bogus'],
+    ['python3', pyDoorScript, '--root', worktree, 'shop', 'shop/basket.py'],
+    ['python3', pyDoorScript, '--root', worktree, '../outside'],
+    ['python3', pyDoorScript, '--root', worktree, 'escape-link'],
+    ['python3', pyDoorScript, '--root', worktree, 'shop/unpinned.py'],
+  ]) {
+    const h = makePyHandoff(badProg);
+    assert.equal(
+      sanitizeRealCodeHandoff(h, { allowUnverified: true }),
+      undefined,
+      `should reject ${JSON.stringify(badProg)}`,
+    );
+  }
+});
+
+test('runtime-runner respects headless/agent env vars and forwards --no-wait unless explicit interactive flag is set', async t => {
+  const {
+    hasNonInteractiveEnv,
+    shouldAutoForwardNoWait,
+  } = await import('../runtime-jit/runtime-runner.mjs');
+  const envVars = [
+    'CI',
+    'CODEX_THREAD_ID',
+    'CLAUDECODE',
+    'ANTIGRAVITY_AGENT',
+    'GEMINI_CLI_SESSION',
+    'GEMINI_CLI_SESSION_ID',
+    'PDD_NO_OPEN',
+    'PDD_NONINTERACTIVE',
+  ];
+
+  assert.equal(hasNonInteractiveEnv({}), false);
+  assert.equal(
+    hasNonInteractiveEnv({
+      CI: '0',
+      PDD_NONINTERACTIVE: 'false',
+      ANTIGRAVITY_AGENT: 'no',
+      GEMINI_CLI_SESSION_ID: 'off',
+    }),
+    false,
+  );
+
+  for (const key of envVars) {
+    const env = { [key]: '1' };
+    assert.equal(hasNonInteractiveEnv(env), true, key);
+    const ports = buildHostPorts({ env, terminalOutput: true, payloadOptions: { '--page': true } });
+    assert.equal(ports.interactive, false, key);
+    assert.notEqual(ports.skipSavedWatch, true, `${key} must keep single non-blocking saved-case pass`);
+    assert.equal(ports.agentBridge, false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true }, env), true, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true, '--interactive': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true, '--wait': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--shell': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['prompts/tool.prompt.md', 'arg1'], {}, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--stop': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--save-last': true }, env), false, key);
+  }
+
+  const tmp = makeTmp(t);
+  const clientDir = join(tmp, 'client');
+  writeFakeClient(clientDir, '2.6.3');
+  const logFile = join(tmp, 'try-call.json');
+  writeFileSync(join(clientDir, 'src/runtime/index.mjs'), `
+    import { writeFileSync } from 'node:fs';
+    export async function runTry(req, ports) {
+      writeFileSync(${JSON.stringify(logFile)}, JSON.stringify({
+        options: req.options,
+        interactive: ports.interactive ?? null,
+        skipSavedWatch: ports.skipSavedWatch ?? null,
+        agentBridge: ports.agentBridge ?? null,
+      }));
+      return 0;
+    }
+  `);
+
+  const runSub = (extraEnv, options, words = ['my-story']) => {
+    const cleanEnv = { ...process.env };
+    for (const k of envVars) delete cleanEnv[k];
+    const res = spawnSync(process.execPath, [RUNNER_PATH, 'try'], {
+      cwd: tmp,
+      encoding: 'utf8',
+      timeout: 15000,
+      env: {
+        ...cleanEnv,
+        ...extraEnv,
+        PDD_RUNTIME_CLIENT_PATH: clientDir,
+        PDD_RUNTIME_PAYLOAD: JSON.stringify({ cwd: tmp, words, options, terminal_output: true }),
+        PDD_NO_BACKGROUND_REFRESH: '1',
+      },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(readFileSync(logFile, 'utf8'));
+  };
+
+  const headless = runSub({ CODEX_THREAD_ID: 'thread-123' }, { '--page': true });
+  assert.equal(headless.options['--no-wait'], true);
+  assert.equal(headless.interactive, false);
+  assert.equal(headless.skipSavedWatch, null);
+  assert.equal(headless.agentBridge, false);
+
+  const antigravity = runSub({ ANTIGRAVITY_AGENT: '1' }, { '--page': true });
+  assert.equal(antigravity.options['--no-wait'], true);
+  assert.equal(antigravity.interactive, false);
+  assert.equal(antigravity.skipSavedWatch, null);
+
+  // --no-open alone (e.g. Linux SSH without a display) must NOT force non-interactive mode or skip saved-case collection.
+  const noOpenHuman = runSub({}, { '--no-open': true });
+  assert.equal(noOpenHuman.options['--no-wait'], undefined);
+  assert.equal(noOpenHuman.interactive, null);
+  assert.equal(noOpenHuman.skipSavedWatch, null);
+
+  const optedIn = runSub({ CODEX_THREAD_ID: 'thread-123' }, { '--page': true, '--interactive': true });
+  assert.equal(optedIn.options['--no-wait'], undefined);
+  assert.equal(optedIn.options['--interactive'], true);
+  assert.equal(optedIn.interactive, true);
 });

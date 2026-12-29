@@ -8,7 +8,9 @@ pub use crate::detect::{
     detect_repo_test_command_with_probe, resolve_local_venv_pytest,
 };
 use crate::exec::{exec_shell, format_tail_snippet, CommandResult, ExecConfig};
-use crate::gates::{shadow_binary_errors, untrusted_lint_config_reason};
+use crate::gates::{
+    collect_native_only_boundaries, shadow_binary_errors, untrusted_lint_config_reason,
+};
 use crate::lock::WorktreeLock;
 use crate::types::{
     format_require_clean_reason, inspect_worktree_status, list_untracked_files, resolve_timeout_ms,
@@ -25,8 +27,9 @@ use pdd_core::live_local::{
 };
 use pdd_core::test_runner::is_test_runner_input;
 use pdd_core::verify_paths::{
-    classify_verify_path_tier, detect_host_capabilities, load_verify_config, summarize_proof_tiers,
-    ProofTierPathInput, ProofTierTestInput, VerifyLoadStatus, VerifyPathRecipe,
+    classify_verify_path_tier, detect_host_capabilities, format_proof_tiers_line,
+    load_verify_config, summarize_proof_tiers, ProofTierPathInput, ProofTierTestInput,
+    VerifyLoadStatus, VerifyPathRecipe,
 };
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{
@@ -736,28 +739,38 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         workspace_policy: None,
     });
     lint_scope.set_sparse_exclusions(listing.sparse_exclusions);
-    let (lint_ok, lint_errors, lint_warnings, untrusted_lint_overrides) =
-        match run_offline_lint_gate(
-            &root,
-            &mut lint_scope,
-            Some(&base_sha),
-            trust_base,
-            true,
+    let (
+        lint_ok,
+        lint_errors,
+        lint_warnings,
+        lint_infos,
+        untrusted_lint_overrides,
+        lint_ignore_paths,
+    ) = match run_offline_lint_gate(
+        &root,
+        &mut lint_scope,
+        Some(&base_sha),
+        trust_base,
+        true,
+        false,
+    ) {
+        Ok(gate) => (
+            gate.ok,
+            gate.errors,
+            gate.warnings,
+            gate.infos,
+            gate.untrusted_config_overrides,
+            gate.ignore_paths,
+        ),
+        Err(ws_err) => (
             false,
-        ) {
-            Ok(gate) => (
-                gate.ok,
-                gate.errors,
-                gate.warnings,
-                gate.untrusted_config_overrides,
-            ),
-            Err(ws_err) => (
-                false,
-                vec![format!("Local lint failed. Reason: {}", ws_err.message())],
-                Vec::new(),
-                Vec::new(),
-            ),
-        };
+            vec![format!("Local lint failed. Reason: {}", ws_err.message())],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
     completed_phases.push(json!({
         "phase": "lint",
         "status": if lint_ok { "ok" } else { "failed" }
@@ -978,6 +991,25 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     if active_verify.formal_command().is_some() {
         write_stderr_safe("Move verify.formal_command into verify.checks[]\n");
     }
+
+    // Snapshot non-Prompt-Space presence and modified `kind: native-only` boundaries BEFORE
+    // running checks/tests so commands cannot mutate ownership or prompt metadata mid-run.
+    let has_non_prompt_changes = collected.touched_files.iter().any(|path| {
+        !is_prompt_space_file(&root, &base_sha, path, deleted_set.contains(path.as_str()))
+    });
+    let pre_run_native_only = if !commands_blocked && !prompt_only && has_non_prompt_changes {
+        Some(collect_native_only_boundaries(
+            &root,
+            &base_sha,
+            trust_base,
+            &collected.touched_files,
+            &deleted_set,
+            &lint_ignore_paths,
+            |path, deleted| is_prompt_space_file(&root, &base_sha, path, deleted),
+        ))
+    } else {
+        None
+    };
 
     let mut delegated_live_checks: Vec<(&VerifyPathRecipe, Vec<String>)> = Vec::new();
     if !commands_blocked {
@@ -1331,17 +1363,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             ));
         }
     }
-    let (outcome, exit_code) = if !failed_errors.is_empty() {
-        (OUTCOME_FAILED, EXIT_FAILED)
-    } else if live_local_exit == Some(EXIT_USAGE) {
-        (OUTCOME_FAILED, EXIT_USAGE)
-    } else if !not_proved_reasons.is_empty() || live_local_exit == Some(EXIT_NOT_PROVED) {
-        (OUTCOME_NOT_PROVED, EXIT_NOT_PROVED)
-    } else {
-        (OUTCOME_PROVED, EXIT_PROVED)
-    };
-
-    // 6. Declarative proof-tier metadata.
+    // 5b. Summarize proof tiers before final outcome so native-only and required_tiers floors apply.
     let test_tier_input = test_tier_meta
         .as_ref()
         .map(|(cmd, ok, not_proved)| ProofTierTestInput {
@@ -1359,6 +1381,84 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         })
         .collect();
     let proof_tiers = summarize_proof_tiers(test_tier_input.as_ref(), &check_tier_inputs);
+
+    // 5c. Record modified `kind: native-only` boundaries and enforce real-host / required_tiers floors.
+    let mut native_only_boundaries: Vec<Value> = Vec::new();
+    if let Some(native_res) = pre_run_native_only {
+        match native_res {
+            Ok(touched_native_only) => {
+                let mut real_host_passed: HashSet<&str> = HashSet::new();
+                let mut real_host_failed: HashSet<&str> = HashSet::new();
+                for chk in &check_results {
+                    if classify_verify_path_tier(Some(chk.tier.as_str()), chk.scope.as_deref())
+                        != "real-host"
+                    {
+                        continue;
+                    }
+                    if chk.status == "proved" {
+                        real_host_passed.extend(chk.matched_files.iter().map(String::as_str));
+                    } else if chk.status == "failed" {
+                        real_host_failed.extend(chk.matched_files.iter().map(String::as_str));
+                    }
+                }
+                let mut uncovered_native_only: Vec<String> = Vec::new();
+                for (path, prompts) in touched_native_only {
+                    let covered = real_host_passed.contains(path.as_str());
+                    let failed_real_host = real_host_failed.contains(path.as_str());
+                    if !covered && !failed_real_host {
+                        uncovered_native_only.push(format!("{path} ({})", prompts.join(", ")));
+                    }
+                    native_only_boundaries.push(json!({
+                        "path": path,
+                        "prompts": prompts,
+                        "covered": covered,
+                    }));
+                }
+                if !commands_blocked
+                    && !uncovered_native_only.is_empty()
+                    && failed_errors.is_empty()
+                {
+                    not_proved_reasons.push(format!(
+                        "[native-only-real-host-required] Modified kind: native-only boundary files lack a passing real-host verify.checks recipe ({}). Bind a verify.checks[] entry with tier: \"real-host\" matching these paths.",
+                        uncovered_native_only.join(", ")
+                    ));
+                }
+            }
+            Err(err) => {
+                if !commands_blocked {
+                    not_proved_reasons.push(format!("[native-only-discovery-failed] {err}"));
+                }
+            }
+        }
+    }
+    if has_non_prompt_changes
+        && !commands_blocked
+        && !active_verify.required_tiers().is_empty()
+        && failed_errors.is_empty()
+    {
+        let unproved_tiers: Vec<&str> = active_verify
+            .required_tiers()
+            .iter()
+            .map(String::as_str)
+            .filter(|tier| proof_tiers.status_for(tier) != "Proved")
+            .collect();
+        if !unproved_tiers.is_empty() {
+            not_proved_reasons.push(format!(
+                "[required-tier-not-proved] Required proof tier(s) not proved ({}). Add and pass matching verify.checks[] entries for each required tier.",
+                unproved_tiers.join(", ")
+            ));
+        }
+    }
+
+    let (outcome, exit_code) = if !failed_errors.is_empty() {
+        (OUTCOME_FAILED, EXIT_FAILED)
+    } else if live_local_exit == Some(EXIT_USAGE) {
+        (OUTCOME_FAILED, EXIT_USAGE)
+    } else if !not_proved_reasons.is_empty() || live_local_exit == Some(EXIT_NOT_PROVED) {
+        (OUTCOME_NOT_PROVED, EXIT_NOT_PROVED)
+    } else {
+        (OUTCOME_PROVED, EXIT_PROVED)
+    };
 
     let config_source: Option<String> = if active_verify.is_configured() || config_blocked {
         active_verify.source().map(String::from)
@@ -1406,10 +1506,14 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     rec.insert("touchedFiles".into(), json!(collected.touched_files));
     rec.insert("completedPhases".into(), json!(completed_phases));
     rec.insert("cliVersionCheck".into(), cli_version_check.to_prove_json());
-    rec.insert(
-        "lint".into(),
-        json!({ "ok": lint_ok, "errors": lint_errors, "warnings": lint_warnings }),
-    );
+    let mut lint_rec = serde_json::Map::new();
+    lint_rec.insert("ok".into(), json!(lint_ok));
+    lint_rec.insert("errors".into(), json!(lint_errors));
+    lint_rec.insert("warnings".into(), json!(lint_warnings));
+    if !lint_infos.is_empty() {
+        lint_rec.insert("infos".into(), json!(lint_infos));
+    }
+    rec.insert("lint".into(), Value::Object(lint_rec));
     rec.insert(
         "diff".into(),
         json!({ "ok": diff_ok, "errors": diff_errors, "advisories": diff.advisories() }),
@@ -1427,6 +1531,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         "proofTiers".into(),
         serde_json::to_value(&proof_tiers).unwrap_or(Value::Null),
     );
+    if !native_only_boundaries.is_empty() {
+        rec.insert("nativeOnlyBoundaries".into(), json!(native_only_boundaries));
+    }
     if let Some(ref ll_rep) = live_local_report {
         rec.insert(
             "live_local".into(),
@@ -1490,6 +1597,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             if n == 1 { "" } else { "s" }
         ));
     }
+    for info in &lint_infos {
+        step_lines.push(format!("  ℹ {info}"));
+    }
     if let Some(tr) = receipt.get("test").filter(|v| v.is_object()) {
         let cmd = tr.get("command").and_then(Value::as_str).unwrap_or("");
         if tr.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -1546,6 +1656,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             step_lines.push(format!("  {line}"));
         }
     }
+    step_lines.push(format!("  {}", format_proof_tiers_line(&proof_tiers)));
     emit_verify_outcome_text(
         &mut step_lines,
         outcome,

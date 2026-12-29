@@ -1,10 +1,10 @@
-//! Comprehensive native Rust tests for `pdd-codex`, `pdd-claude`, `pdd accounts codex`,
+//! Comprehensive native Rust tests for `pdd-codex`, `pdd-claude`,
 //! and the 13-check interactive POSIX PTY & forced-rotation verification harness
 //! (porting `test/pdd-codex.test.mjs`, `test/pdd-claude.test.mjs`, and `scripts/verify-accounts-pty.mjs`)
 //! with 100% pure Rust PTY (`core::pty::PtyHandle`, ZERO Python/Node runtime delegation).
 
-use pdd_accounts::cli::auto_switch::run_auto_command;
-use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::cli::auto_switch::cleanup_installed_auto_switch_blocks;
+use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput};
 use pdd_accounts::core::pty::PtyHandle;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -30,6 +30,7 @@ struct LeaseCall {
     provider: String,
     preferred_label: Option<String>,
     auto_rotate: Option<bool>,
+    #[allow(dead_code)]
     skip_ids: Vec<String>,
 }
 
@@ -272,20 +273,268 @@ fn write_script(dir: &Path, name: &str, content: &str) -> PathBuf {
     p
 }
 
-fn read_pty_until(pty: &PtyHandle, needle: &str, timeout_ms: u64) -> String {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut acc = String::new();
-    while Instant::now() < deadline {
-        if let Ok(bytes) = pty.read_available(50) {
-            if !bytes.is_empty() {
-                acc.push_str(&String::from_utf8_lossy(&bytes));
-                if acc.contains(needle) {
-                    return acc;
+fn exit_status_code(st: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    st.code()
+        .unwrap_or_else(|| st.signal().map(|s| 128 + s).unwrap_or(1))
+}
+
+/// RAII guard over `PtyHandle` that provides bounded exit waits and guarantees child process
+/// group cleanup (`SIGTERM` -> `SIGKILL` + reap) on timeout or test panic so a PTY child can
+/// never orphan or wedge CI until job timeout.
+struct GuardedPty {
+    pty: PtyHandle,
+    exit_code: Option<i32>,
+}
+
+impl GuardedPty {
+    fn spawn(
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            pty: PtyHandle::spawn(command, args, cwd, env, rows, cols)?,
+            exit_code: None,
+        })
+    }
+
+    fn write_all(&self, data: &[u8]) -> std::io::Result<()> {
+        self.pty.write_all(data)
+    }
+
+    fn resize(&self, rows: u16, cols: u16) {
+        self.pty.resize(rows, cols);
+    }
+
+    fn drain_buffered(&self, acc: &mut String, needle: Option<&str>) {
+        for _ in 0..16 {
+            match self.pty.read_available(20) {
+                Ok(bytes) if !bytes.is_empty() => {
+                    acc.push_str(&String::from_utf8_lossy(&bytes));
+                    if needle.is_some_and(|n| acc.contains(n)) {
+                        return;
+                    }
                 }
+                _ => break,
             }
         }
     }
-    acc
+
+    fn read_until(&mut self, needle: &str, timeout_ms: u64) -> String {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut acc = String::new();
+        while Instant::now() < deadline {
+            let step_start = Instant::now();
+            if let Ok(bytes) = self.pty.read_available(50) {
+                if !bytes.is_empty() {
+                    acc.push_str(&String::from_utf8_lossy(&bytes));
+                    if acc.contains(needle) {
+                        return acc;
+                    }
+                    continue;
+                }
+            }
+            if self.exit_code.is_none() {
+                if let Ok(Some(st)) = self.pty.try_wait() {
+                    self.exit_code = Some(exit_status_code(st));
+                    self.drain_buffered(&mut acc, Some(needle));
+                    return acc;
+                }
+            } else {
+                self.drain_buffered(&mut acc, Some(needle));
+                return acc;
+            }
+            if step_start.elapsed() < Duration::from_millis(10) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        acc
+    }
+
+    fn wait_exit_timeout(&mut self, timeout: Duration) -> Result<(i32, String), String> {
+        let mut trailing = String::new();
+        if let Some(code) = self.exit_code {
+            self.drain_buffered(&mut trailing, None);
+            return Ok((code, trailing));
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let step_start = Instant::now();
+            if let Ok(bytes) = self.pty.read_available(25) {
+                if !bytes.is_empty() {
+                    trailing.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            }
+            match self.pty.try_wait() {
+                Ok(Some(st)) => {
+                    let code = exit_status_code(st);
+                    self.exit_code = Some(code);
+                    self.drain_buffered(&mut trailing, None);
+                    return Ok((code, trailing));
+                }
+                Ok(None) => {
+                    if step_start.elapsed() < Duration::from_millis(10) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Err(err) => {
+                    self.terminate_and_reap(&mut trailing);
+                    return Err(format!(
+                        "try_wait failed for PTY child (pid={}): {err}; trailing_output={trailing:?}",
+                        self.pty.child_pid()
+                    ));
+                }
+            }
+        }
+        self.terminate_and_reap(&mut trailing);
+        Err(format!(
+            "timed out after {timeout:?} waiting for PTY child (pid={}) to exit; trailing_output={trailing:?}",
+            self.pty.child_pid()
+        ))
+    }
+
+    fn terminate_and_reap(&mut self, captured: &mut String) {
+        if self.exit_code.is_some() {
+            return;
+        }
+        if let Ok(Some(st)) = self.pty.try_wait() {
+            self.exit_code = Some(exit_status_code(st));
+            return;
+        }
+        self.pty.signal_group(libc::SIGTERM);
+        let term_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < term_deadline {
+            if let Ok(bytes) = self.pty.read_available(20) {
+                if !bytes.is_empty() {
+                    captured.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            }
+            if let Ok(Some(st)) = self.pty.try_wait() {
+                self.exit_code = Some(exit_status_code(st));
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        self.pty.signal_group(libc::SIGKILL);
+        let kill_deadline = Instant::now() + Duration::from_millis(1000);
+        while Instant::now() < kill_deadline {
+            if let Ok(Some(st)) = self.pty.try_wait() {
+                self.exit_code = Some(exit_status_code(st));
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+impl Drop for GuardedPty {
+    fn drop(&mut self) {
+        let mut ignored = String::new();
+        self.terminate_and_reap(&mut ignored);
+    }
+}
+
+struct HerdrMockAcceptor {
+    received: Arc<(Mutex<Vec<String>>, std::sync::Condvar)>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl HerdrMockAcceptor {
+    fn start(socket: &Path, ack_file: Option<(PathBuf, usize)>) -> Self {
+        use std::os::unix::net::UnixListener;
+
+        let listener = UnixListener::bind(socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let received = Arc::new((Mutex::new(Vec::new()), std::sync::Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let received_c = Arc::clone(&received);
+        let stop_c = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let mut ack_written = false;
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        // Darwin returns EINVAL when the peer already closed; the read still succeeds.
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut line = String::new();
+                        if BufReader::new(&stream).read_line(&mut line).is_ok()
+                            && !line.trim().is_empty()
+                        {
+                            let _ = writeln!(stream, r#"{{"result":{{}}}}"#);
+                            let _ = stream.flush();
+                            let (lock, cvar) = &*received_c;
+                            let mut guard = lock.lock().unwrap();
+                            guard.push(line);
+                            let count = guard.len();
+                            cvar.notify_all();
+                            drop(guard);
+                            if !ack_written {
+                                if let Some((ref ack_path, target_count)) = ack_file {
+                                    if count >= target_count {
+                                        let _ = fs::File::create(ack_path);
+                                        ack_written = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            received,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn wait_for_len(&self, target: usize, timeout: Duration) -> Vec<String> {
+        let (lock, cvar) = &*self.received;
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap();
+        while guard.len() < target {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (g, res) = cvar.wait_timeout(guard, remaining).unwrap();
+            guard = g;
+            if res.timed_out() {
+                break;
+            }
+        }
+        guard.clone()
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.received.0.lock().unwrap().clone()
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for HerdrMockAcceptor {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
 }
 
 fn base_wrapper_env(home: &Path, state: &Path, origin: &str) -> BTreeMap<String, String> {
@@ -800,12 +1049,26 @@ else
 fi
 trap 'SZ=$(stty size 2>/dev/null || echo "0 0"); echo "WINCH_SIZE=$SZ"' WINCH
 trap 'echo "GOT_SIGINT"; exit 130' INT
+# A bounded read timeout guarantees pending SIGINT/SIGWINCH traps run promptly even if a
+# signal lands in the narrow window between `echo READY` and entering `read(0)`.
+if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
+  READ_ARGS=(-r -t 0.2)
+else
+  READ_ARGS=(-r -t 1)
+fi
 echo "READY"
 MEM=""
 while true; do
-  if ! IFS= read -r line; then
-    rc=$?
+  read_before="$SECONDS"
+  rc=0
+  IFS= read "${READ_ARGS[@]}" line || rc=$?
+  if [ "$rc" -ne 0 ]; then
     if [ "$rc" -gt 128 ]; then
+      continue
+    fi
+    # Bash 3.2 (macOS /bin/bash) returns rc=1 on `-t` timeout rather than >128; distinguish
+    # timeout from immediate EOF by checking whether `$SECONDS` advanced during `read`.
+    if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] && [ "$rc" -eq 1 ] && [ "$SECONDS" -gt "$read_before" ]; then
       continue
     fi
     break
@@ -849,125 +1112,67 @@ exit 0
     );
 
     // C02/C03/C04: Interactive multi-turn + SIGWINCH resize over pure native POSIX PTY!
-    let mut pty = PtyHandle::spawn(pdd_codex_bin, &[], tmp.path(), &env, 24, 80).unwrap();
-    let boot = read_pty_until(&pty, "READY", 4000);
+    let mut pty = GuardedPty::spawn(pdd_codex_bin, &[], tmp.path(), &env, 24, 80).unwrap();
+    let boot = pty.read_until("READY", 10_000);
     assert!(
-        boot.contains("TTY_OK=1"),
-        "child must see a real TTY; got: {boot}"
+        boot.contains("TTY_OK=1") && boot.contains("READY"),
+        "child must see a real TTY and report READY; got: {boot:?}"
     );
 
     pty.write_all(b"remember:golden-42\n").unwrap();
-    let t1 = read_pty_until(&pty, "SAVED:golden-42", 3000);
-    assert!(t1.contains("SAVED:golden-42"), "got: {t1}");
+    let t1 = pty.read_until("SAVED:golden-42", 10_000);
+    assert!(t1.contains("SAVED:golden-42"), "got: {t1:?}");
 
     pty.write_all(b"recall\n").unwrap();
-    let t2 = read_pty_until(&pty, "RECALLED:golden-42", 3000);
-    assert!(t2.contains("RECALLED:golden-42"), "got: {t2}");
+    let t2 = pty.read_until("RECALLED:golden-42", 10_000);
+    assert!(t2.contains("RECALLED:golden-42"), "got: {t2:?}");
 
     // Resize PTY to 40x120 and verify SIGWINCH / TIOCGWINSZ reaches the wrapped child!
     pty.resize(40, 120);
     thread::sleep(Duration::from_millis(120));
     pty.write_all(b"size\n").unwrap();
-    let sz_out = read_pty_until(&pty, "CUR_SIZE=40 120", 3000);
+    let sz_out = pty.read_until("CUR_SIZE=40 120", 10_000);
     assert!(
         sz_out.contains("40 120"),
-        "expected resized dimensions 40 120 in child; got: {sz_out}"
+        "expected resized dimensions 40 120 in child; got: {sz_out:?}"
     );
 
     pty.write_all(b"quit\n").unwrap();
-    let bye = read_pty_until(&pty, "BYE", 3000);
-    assert!(bye.contains("BYE"));
-    assert_eq!(pty.wait_exit().unwrap(), 0);
+    let bye = pty.read_until("BYE", 10_000);
+    assert!(bye.contains("BYE"), "expected BYE; got: {bye:?}");
+    let (exit_code, exit_tail) = pty
+        .wait_exit_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|err| {
+            panic!("interactive PTY child failed to exit after quit: {err}; bye={bye:?}")
+        });
+    assert_eq!(
+        exit_code, 0,
+        "unexpected exit code after quit; tail={exit_tail:?}"
+    );
 
     // C05: Ctrl-C (SIGINT) forwarding over native POSIX PTY
-    let mut pty_int = PtyHandle::spawn(pdd_codex_bin, &[], tmp.path(), &env, 24, 80).unwrap();
-    let _ = read_pty_until(&pty_int, "READY", 4000);
-    pty_int.write_all(b"\x03").unwrap();
-    let int_out = read_pty_until(&pty_int, "GOT_SIGINT", 3000);
-    let int_code = pty_int.wait_exit().unwrap();
+    let mut pty_int = GuardedPty::spawn(pdd_codex_bin, &[], tmp.path(), &env, 24, 80).unwrap();
+    let int_boot = pty_int.read_until("READY", 10_000);
     assert!(
-        int_out.contains("GOT_SIGINT") || int_code == 130,
-        "expected SIGINT delivery; out={int_out}, code={int_code}"
+        int_boot.contains("TTY_OK=1") && int_boot.contains("READY"),
+        "SIGINT PTY child must report TTY_OK=1 and READY before ^C; got: {int_boot:?}"
     );
-
-    // C08: `pdd accounts codex` structured JSONL rollout watcher + automatic A->B resume rotation!
-    // First materialize account alpha via `accounts.use`
-    let mut use_opts = BTreeMap::new();
-    use_opts.insert(
-        "--provider".to_string(),
-        AccountsOptionValue::Text("codex".to_string()),
+    // Brief settle so bash is normally already parked in `read(0)` before ^C (bounded read timeout is the hard backstop).
+    thread::sleep(Duration::from_millis(50));
+    pty_int.write_all(b"\x03").unwrap();
+    let int_out = pty_int.read_until("GOT_SIGINT", 10_000);
+    let (int_code, int_tail) = pty_int
+        .wait_exit_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|err| {
+            panic!(
+                "SIGINT PTY child failed to exit after ^C: {err}; boot={int_boot:?}; out={int_out:?}"
+            )
+        });
+    let combined_int_out = format!("{int_out}{int_tail}");
+    assert!(
+        combined_int_out.contains("GOT_SIGINT") || int_code == 130,
+        "expected SIGINT delivery; out={combined_int_out:?}, code={int_code}"
     );
-    let use_res = run_accounts_cli(&AccountsCliInput {
-        command_id: "accounts.use",
-        operands: &["alpha".to_string()],
-        options: &use_opts,
-        cwd: tmp.path(),
-        env: &env,
-        stdin_is_tty: false,
-        stdout_is_tty: false,
-        stdin_text: None,
-    });
-    assert_eq!(use_res.exit_code(), 0, "use alpha: {}", use_res.message());
-
-    let sid = "11111111-2222-3333-4444-555555555555";
-    let rotating_codex = write_script(
-        tmp.path(),
-        "rotating-codex",
-        &format!(
-            r#"#!/bin/sh
-if [ "$1" = "app-server" ] && [ "$2" = "daemon" ] && [ "$3" = "stop" ]; then
-  exit 0
-fi
-if [ -n "${{CODEX_CONNECTORS_TOKEN+x}}" ] || [ -n "${{PDD_CODEX_GATEWAY_GRANT+x}}" ]; then
-  exit 97
-fi
-SESS_DIR="$CODEX_HOME/sessions"
-mkdir -p "$SESS_DIR"
-ROLLOUT="$SESS_DIR/rollout-2026-{sid}.jsonl"
-if [ "$1" = "resume" ]; then
-  echo "RESUMED_ARGS=$*"
-  grep -o 'pddg_[^"]*' "$CODEX_HOME/auth.json" || true
-  exit 0
-fi
-printf '{{"type":"session_meta","payload":{{"id":"{sid}","cwd":"%s"}}}}\n' "$(pwd)" > "$ROLLOUT"
-printf '{{"type":"event_msg","payload":{{"type":"turn_failed","error":{{"code":"usage_limit_reached","message":"You hit your usage limit"}}}}}}\n' >> "$ROLLOUT"
-echo "TURN0_QUOTA_HIT"
-exit 1
-"#
-        ),
-    );
-    let mut rot_env = env.clone();
-    for variable in ["CODEX_CONNECTORS_TOKEN", "PDD_CODEX_GATEWAY_GRANT"] {
-        rot_env.insert(variable.into(), "synthetic-ambient".into());
-    }
-    rot_env.insert(
-        "PDD_CODEX_BIN".to_string(),
-        rotating_codex.to_string_lossy().into_owned(),
-    );
-
-    let rot_res = run_accounts_cli(&AccountsCliInput {
-        command_id: "accounts.codex",
-        operands: &["--model".to_string(), "gpt-5".to_string()],
-        options: &BTreeMap::new(),
-        cwd: tmp.path(),
-        env: &rot_env,
-        stdin_is_tty: false,
-        stdout_is_tty: false,
-        stdin_text: None,
-    });
-    assert_eq!(
-        rot_res.exit_code(),
-        0,
-        "rotation failed: {}",
-        rot_res.message()
-    );
-    // Confirm usage was reported on acc_a and a lease for beta was requested skipping acc_a!
-    let st = server.state.lock().unwrap();
-    assert!(st.usage_reports.iter().any(|p| p.contains("acc_a")));
-    assert!(st
-        .lease_calls
-        .iter()
-        .any(|c| c.skip_ids.contains(&"acc_a".to_string())));
 }
 
 #[test]
@@ -1009,21 +1214,30 @@ fn bash_profile_cleanup_restores_stock_commands_and_user_aliases() {
         state.to_string_lossy().into_owned(),
     );
 
-    // 1. `auto on` is removed and points to pdd-codex / pdd-claude without writing profiles.
-    let (code_on, msg_on) = run_auto_command(Some("on"), &env);
-    assert_eq!(code_on, 2);
-    assert!(msg_on.contains("pdd-codex") && msg_on.contains("pdd-claude"));
+    // 1. `accounts auto` is removed and points to pdd codex / pdd claude without writing profiles.
+    let res_on = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.auto",
+        operands: &["on".to_string()],
+        options: &BTreeMap::new(),
+        cwd: tmp.path(),
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(res_on.exit_code(), 2);
+    assert!(res_on.message().contains("pdd codex") && res_on.message().contains("pdd claude"));
     let bashrc = home.join(".bashrc");
     assert!(!bashrc.exists());
 
-    // 2. Seed a profile with a personal user alias + legacy takeover block, then clean with `auto off`.
+    // 2. Seed a profile with a personal user alias + legacy takeover block, then clean via post-upgrade cleanup helper.
     fs::write(
         &bashrc,
         "alias claude='echo USER_ALIAS_CLAUDE'\n\n# >>> pdd accounts auto >>>\nunalias codex claude 2>/dev/null || true\ncodex() { pdd-codex \"$@\"; }\nclaude() { pdd-claude \"$@\"; }\n# <<< pdd accounts auto <<<\n",
     )
     .unwrap();
-    let (code_off, _) = run_auto_command(Some("off"), &env);
-    assert_eq!(code_off, 0);
+    let removed = cleanup_installed_auto_switch_blocks(&env);
+    assert_eq!(removed.len(), 1);
 
     let path_env = format!(
         "{}:{}",
@@ -1083,11 +1297,20 @@ fn herdr_hook_child() {
         .write_all(br#"{"session_id":"changed-42","ignored":"private"}"#)
         .unwrap();
     assert!(hook.wait().unwrap().success());
+    // Keep the simulated interactive agent alive until the background hook + explicit resume
+    // messages are acknowledged (bounded), matching real agent lifetime so wrapper teardown
+    // does not race the backgrounded hook process.
+    if let Ok(ack_path) = std::env::var("FIXTURE_HOOK_ACK_FILE") {
+        let ack = Path::new(&ack_path);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !ack.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[test]
 fn herdr_private_hooks_and_explicit_resume_reach_the_pane() {
-    use std::os::unix::net::UnixListener;
     for (agent, bin, flag) in [
         ("codex", env!("CARGO_BIN_EXE_pdd-codex"), "resume"),
         ("claude", env!("CARGO_BIN_EXE_pdd-claude"), "--resume"),
@@ -1133,8 +1356,10 @@ esac
 "#,
         );
         let socket = dir.path().join("herdr.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let ack_file = dir.path().join("herdr-hook.ack");
+        // Accept concurrently before invoking `cmd.output()` so 500ms client socket timeouts
+        // in `herdr_socket::send` never race synchronous wrapper execution under CI load.
+        let mut acceptor = HerdrMockAcceptor::start(&socket, Some((ack_file.clone(), 2)));
         let mut cmd = Command::new(bin);
         cmd.current_dir(dir.path())
             .env_clear()
@@ -1152,6 +1377,7 @@ esac
             .env("HERDR_PANE_ID", "pane-1")
             .env("HERDR_SOCKET_PATH", &socket)
             .env("FIXTURE_TEST", std::env::current_exe().unwrap())
+            .env("FIXTURE_HOOK_ACK_FILE", &ack_file)
             .args([flag, &format!("{agent}-42")]);
         if agent == "claude" {
             cmd.args(["--settings", original]);
@@ -1164,28 +1390,36 @@ esac
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let lines = acceptor.wait_for_len(2, Duration::from_secs(4));
         let mut ids = Vec::new();
-        let start = Instant::now();
-        while ids.len() < 2 {
-            if let Ok((mut stream, _)) = listener.accept() {
-                // Darwin returns EINVAL when the peer already closed; the read still succeeds.
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
-                let _ = writeln!(stream, "{{\"result\":{{}}}}");
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                let args = &msg["params"]["resume_argv"];
-                assert_eq!(*args, json!(["pdd", agent, flag, args[3]]));
-                ids.push(args[3].as_str().unwrap().to_owned());
-            } else {
-                assert!(start.elapsed() < Duration::from_secs(4), "{agent}: {ids:?}");
-                thread::sleep(Duration::from_millis(10));
-            }
+        for line in &lines {
+            let msg: Value = serde_json::from_str(line).unwrap();
+            let args = &msg["params"]["resume_argv"];
+            assert_eq!(*args, json!(["pdd", agent, flag, args[3]]));
+            ids.push(args[3].as_str().unwrap().to_owned());
         }
-        assert!(ids.contains(&format!("{agent}-42")) && ids.contains(&"changed-42".to_string()));
-        let outside = cmd.env_remove("HERDR_SOCKET_PATH").output().unwrap();
+        assert_eq!(
+            ids.len(),
+            2,
+            "{agent}: expected 2 Herdr reports, got {ids:?} (raw={lines:?})"
+        );
+        assert!(
+            ids.contains(&format!("{agent}-42")) && ids.contains(&"changed-42".to_string()),
+            "{agent}: missing expected resume ids; got {ids:?}"
+        );
+        let outside = cmd
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("FIXTURE_HOOK_ACK_FILE")
+            .output()
+            .unwrap();
         assert_eq!(outside.status.code(), Some(17));
-        assert!(listener.accept().is_err());
+        acceptor.stop_and_join();
+        let final_messages = acceptor.snapshot();
+        assert_eq!(
+            final_messages.len(),
+            2,
+            "{agent}: unexpected Herdr message outside Herdr socket: {final_messages:?}"
+        );
         assert_eq!(fs::read_to_string(&config).unwrap(), original);
     }
 }
@@ -1391,8 +1625,7 @@ fn codex_interactive_hook_reports_direct_child_but_suppresses_nested_stock_codex
 
     let sock_dir = tempdir().unwrap();
     let socket = sock_dir.path().join("herdr-nested.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let mut acceptor = HerdrMockAcceptor::start(&socket, None);
 
     let emit_helper = write_script(
         dir.path(),
@@ -1453,25 +1686,10 @@ exit 0
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let mut received = Vec::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
-    while std::time::Instant::now() < deadline {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                use std::io::{BufRead, BufReader, Write};
-                let mut line = String::new();
-                let _ = BufReader::new(&stream).read_line(&mut line);
-                let _ = writeln!(stream, r#"{{"result":{{}}}}"#);
-                if !line.trim().is_empty() {
-                    received.push(line);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => panic!("socket accept error: {e}"),
-        }
-    }
+    let _ = acceptor.wait_for_len(2, Duration::from_secs(4));
+    thread::sleep(Duration::from_millis(50));
+    acceptor.stop_and_join();
+    let received = acceptor.snapshot();
 
     assert!(
         received

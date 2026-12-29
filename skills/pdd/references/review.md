@@ -14,7 +14,7 @@ Before asking for approval, read each changed `.prompt.md` as a newcomer and ver
 
 ## 2. Advisory AI lint (`pdd lint --ai`)
 
-- Skip `pdd lint --ai` during authoring; rely on offline `pdd lint --fix` plus one lean native read-only review covering contracts, coverage, and security.
+- `pdd lint --ai` is a recommended advisory review. During normal authoring, always run offline `pdd lint --fix` first, and pair multi-prompt or multi-part work with one read-only review pass (`contracts`, `coverage`, `security`).
 - Three streamlined built-in checklists are compiled into `pdd` and selected automatically: `contracts` (internal soundness, cross-file interfaces, and boundaries), `coverage` (Story/scenario alignment, negative probes, and secondary UI/round-trip paths), and `security` (authz, masking, abuse, and `base -> head` security deltas).
 - AI lint is strictly advisory (exits `0` on warnings when offline checks pass). Inside subagent hosts, use `--ai-emit-pack`, `--ai-emit-verify`, and `--ai-apply` with a fresh read-only subagent to avoid nested CLI spawns.
 

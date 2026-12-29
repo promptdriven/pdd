@@ -37,16 +37,16 @@ PDD pairs `tests/<slug>.json` with `user_stories/<slug>.md` by name (or `test/` 
   "steps": [
     {
       "id": "open", "op": "render", "input": {"state": {}},
-      "checks": {"render-controls": [["html_exists", "button#start"], ["html_text", "span#score", "=", "0"], ["html_count", "button", "=", 2]]}
+      "checks": {"render-controls": [["html_exists", "button#increment"], ["html_text", "span#count", "=", "0"], ["html_count", "button", "=", 2]]}
     },
     {
-      "id": "start", "op": "handle_event",
-      "input": {"state": {"$step": "open#/state"}, "event": {"kind": "button", "target": "start", "value": "start"}}
+      "id": "bump", "op": "handle_event",
+      "input": {"state": {"$step": "open#/state"}, "event": {"kind": "button", "target": "increment", "value": "increment"}}
     },
     {
-      "id": "score", "op": "handle_event",
-      "input": {"state": {"$step": "start#/state"}, "event": {"kind": "key", "target": "board", "value": "ArrowUp"}},
-      "checks": {"score-move": [["result", "/state/running", "=", true], ["result", "/state/score", "=", 1]]}
+      "id": "reset", "op": "handle_event",
+      "input": {"state": {"$step": "bump#/state"}, "event": {"kind": "button", "target": "reset", "value": "reset"}},
+      "checks": {"reset-count": [["result", "/state/count", "=", 0], ["html_text", "span#count", "=", "0"]]}
     }
   ]
 }
@@ -57,7 +57,7 @@ PDD pairs `tests/<slug>.json` with `user_stories/<slug>.md` by name (or `test/` 
 - Group `checks` by literal Story criterion names; omit `checks` on pure setup/steering steps. Derive expected values while drafting per [approval rules](prompting.md#5-expected-values-approvals-and-merges). Give every criterion at least one exact check across its scenarios.
 - Use `result`, `error`, `world`, `calls`, `html_exists`, `html_text`, `html_attr`, or `html_count`. Exact operators: `=`, `!=`, `<`, `<=`, `>`, `>=`, `not_contains`, `one_of`, `count`, `all_in`, `integer_relation` (`calls`: `=`, `!=`, `one_of`, `count`; `error`: `=`, `!=`, `one_of`, e.g., `["error", "/code", "=", "not_found"]`). Pair `contains`/`exists` with an exact check.
 - Prefer focused fields (`/exit_code`, `/state/score`, `/body#json:/field`). For JSON CLI `/stdout`, assert parsed JSON fields (e.g., `/stdout#json:/field`) rather than fragile raw JSON key-order strings unless the Story explicitly requires fixed key order. On formatted text, pair a substring with an exact field/status check; avoid full HTML or raw serialized JSON strings.
-- For Client JIT (`pdd test --jit` or `pdd jit compile`), compilation-vector steps need literal JSON object `input` (no `$` refs) and whole-outcome `=` checks (`["result", "", "=", {...}]`, `["world", "", "=", {...}]`, `["error", "", "=", {...}]`, or `["error", "/code", "=", "..."]`).
+- Normal `pdd test --no-open` steps may chain `$step` inputs and focused pointer checks; only opt-in Client JIT compilation vectors (`pdd jit compile`) require literal object inputs and whole-outcome `=` checks.
 - Check forbidden calls with unchanged `world` or `["calls", "<port>.<op>", "=", 0]` ([call counts](story-harnesses.md#call-counts) for peer ports). Lets `pdd lint` skip that binding only when the Story forbids the call; bind any port that can run. Check failure effects (audit/retries) and use [per-step faults](story-harnesses.md#per-step-faults) for port failures.
 - Chain real transitions in `input` with `{"$step": "step-id#/field"}` (retries, save/reload, pause/resume). Write literal check expectations; assert changed outcomes and protected invariants without repeating unchanged fields every step.
 
@@ -69,7 +69,7 @@ Assert rendered `html_*` on initial `render` and genuine view, screen, modal, or
 
 ### Keep scenarios focused
 
-Aim for 5–8 readable steps (advisory cap 15, `scenario-oversized`). Keep compact single-Story flows (`<12` steps) in one scenario file instead of unnecessarily splitting into 3+ files; split genuinely long flows into `<slug>.<variant>.json` siblings with independent starting worlds. Check coverage across siblings (one variant is partial evidence) and keep negative/security probes.
+Aim for 5–8 readable steps (advisory `scenario-oversized` triggers above 15 steps or 1,000 lines). Keep compact single-Story flows (`<12` steps) in one scenario file instead of unnecessarily splitting into 3+ files; split genuinely long flows into `<slug>.<variant>.json` siblings with independent starting worlds. Check coverage across siblings (one variant is partial evidence) and keep negative/security probes.
 
 Run offline `pdd lint` after integrating prompt, Story, and scenario and before [Prompt Space proof](../SKILL.md#3-prove-and-review-in-prompt-space) (checks pointers, operators, mocks, coverage; zero AI/network). See [Story harnesses](story-harnesses.md) for ports/fixtures/local proof (default; `--mock` simulated-only)/cross-space runs and [Ports and native code](ports-and-native.md) for CLI/native adapters.
 
@@ -81,4 +81,4 @@ Before reporting done, every requirement rule, UI control/state, error path, and
 
 ### Real dependencies
 
-Draft `pdd.json` (`runtime_parts`, `needs`, `proof_clauses`; [harnesses](story-harnesses.md#local-proof-pddjson)) from the PRD—never ask users to edit it. Run `pdd doctor` and surface `You need to do once:` steps (approval, install, AppArmor, `pdd connect`) or manual `--real` steps. `pdd test <STORY>` runs Prompt/Code Space in a sandbox by default (`--mock` for simulated-only; `3` = `Not proved`). Report each part `Simulated`, `Live-local`, or `Not proved`; one part never covers another.
+Only when the request or PRD requires real services, tools, or test APIs, configure `pdd.json` and run local proof (default; `--mock` for simulated-only) per [Local proof](story-harnesses.md#local-proof-pddjson). Report each part `Simulated`, `Live-local`, or `Not proved`; one part never covers another.

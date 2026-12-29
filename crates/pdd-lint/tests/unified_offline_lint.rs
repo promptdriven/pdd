@@ -292,7 +292,7 @@ See [wrong case](../../docs/Source.md) and [missing](../../docs/missing-link.md)
         repo.prompt("site-bad", bad_body);
         let bad = repo.lint(&["prompts/modules/site-bad.prompt.md"]);
         let stale: Vec<_> = bad.findings().iter().filter(|f| f.code() == RULE).collect();
-        assert_eq!(stale.len(), 6, "{stale:#?}");
+        assert_eq!(stale.len(), 4, "{stale:#?}");
 
         let case_findings: Vec<_> = stale
             .iter()
@@ -302,8 +302,8 @@ See [wrong case](../../docs/Source.md) and [missing](../../docs/missing-link.md)
             .collect();
         assert_eq!(
             case_findings.len(),
-            3,
-            "expected 3 wrong-case findings (owns:, Own, link): {stale:#?}"
+            2,
+            "expected 2 wrong-case findings (owns:, link — never Own prose): {stale:#?}"
         );
         assert_eq!(
             case_findings[0].line(),
@@ -311,17 +311,13 @@ See [wrong case](../../docs/Source.md) and [missing](../../docs/missing-link.md)
         );
         assert_eq!(
             case_findings[1].line(),
-            line_of(bad_body, "Own `docs/Source.md`")
-        );
-        assert_eq!(
-            case_findings[2].line(),
             line_of(bad_body, "../../docs/Source.md")
         );
 
         assert!(stale
             .iter()
             .any(|f| f.message().contains("docs/missing-owned.md")));
-        assert!(stale
+        assert!(!stale
             .iter()
             .any(|f| f.message().contains("docs/missing-own.md")));
         assert!(stale
@@ -359,18 +355,11 @@ Own `src/fenced-own.mjs`.\n\
 
         assert_eq!(
             rule_findings(&result),
-            [
-                (
-                    "prompts/modules/native.prompt.md",
-                    line_of(&body, "src/gone.mjs"),
-                    "warn"
-                ),
-                (
-                    "prompts/modules/native.prompt.md",
-                    line_of(&body, "src/broken-link.mjs"),
-                    "warn"
-                ),
-            ]
+            [(
+                "prompts/modules/native.prompt.md",
+                line_of(&body, "src/broken-link.mjs"),
+                "warn"
+            )]
         );
         assert!(result.ok(), "{:?}", result.errors());
     }
@@ -403,8 +392,11 @@ See [shared doc](../../external-root/docs/spec.md) and [missing local](../../src
     fn non_native_only_prompts_and_runtime_interface_native_prompts() {
         let mut repo = Fixture::new();
         repo.write("src/module.mjs", "export {};\n");
-        repo.prompt("checkable", "# Checkable\n\nOwn `src/missing.mjs`.\n");
-        let interface_body = "# Interface native\n\n## Boundary and runtime contract\n\n- Own `src/interface-missing.mjs`.\n\n<details><summary>Runtime interface</summary>\n\n```json\n{\"kind\":\"native-only\",\"status\":\"draft\",\"reason\":\"Binds real sockets.\"}\n```\n</details>\n";
+        repo.prompt(
+            "checkable",
+            "# Checkable\n\nSee [missing](../../src/missing.mjs).\n",
+        );
+        let interface_body = "# Interface native\n\n## Boundary and runtime contract\n\n- See [missing](../../src/interface-missing.mjs).\n\n<details><summary>Runtime interface</summary>\n\n```json\n{\"kind\":\"native-only\",\"status\":\"draft\",\"reason\":\"Binds real sockets.\"}\n```\n</details>\n";
         repo.prompt("interface-native", interface_body);
 
         let result = repo.lint(&[
@@ -479,7 +471,7 @@ owns:
         repo.write("src/Case.mjs", "export {};\n");
         repo.prompt(
             "native",
-            format!("{NATIVE_FRONTMATTER}# Native host\n\nOwn `src/case.mjs`.\n"),
+            "---\nkind: native-only\nreason: Real host effects.\nowns:\n  - src/case.mjs\n---\n# Native host\n",
         );
 
         let result = repo.lint(&["prompts/modules/native.prompt.md"]);
@@ -499,20 +491,13 @@ owns:
     }
 
     #[test]
-    fn bulleted_own_line_is_an_artifact_claim() {
+    fn own_prose_lines_are_not_scraped_as_file_paths() {
         let mut repo = Fixture::new();
         repo.write("test/sentinel.test.mjs", "// sentinel\n");
         let body = format!("{NATIVE_FRONTMATTER}# Native host\n\n- Own `elsewhere/missing.mjs`.\n");
         repo.prompt("native", &body);
 
-        assert_eq!(
-            rule_findings(&repo.lint(&["prompts/modules/native.prompt.md"])),
-            [(
-                "prompts/modules/native.prompt.md",
-                line_of(&body, "elsewhere/missing.mjs"),
-                "warn"
-            )]
-        );
+        assert!(rule_findings(&repo.lint(&["prompts/modules/native.prompt.md"])).is_empty());
     }
 
     #[test]

@@ -2,25 +2,6 @@
   "entry_path": "prompts/cli/live-local.prompt.md",
   "initial_world": {
     "approvals": [],
-    "prepare": {
-      "state": "ready"
-    },
-    "run": {
-      "evidence": [],
-      "attempts": [
-        {
-          "kind": "tool",
-          "target": "ffmpeg",
-          "disposition": "undeclared",
-          "clauses": [
-            "check"
-          ]
-        }
-      ]
-    },
-    "release": {
-      "ok": true
-    },
     "events": []
   },
   "simulation": {
@@ -31,9 +12,37 @@
         "ok": true
       }
     },
-    "sandbox.prepare": "world.read(/prepare)",
-    "sandbox.run": "world.read(/run)",
-    "sandbox.release": "world.read(/release)"
+    "sandbox.prepare": {
+      "action": "port.write",
+      "world_pointer": "/events",
+      "result_template": {
+        "state": "ready"
+      }
+    },
+    "sandbox.run": {
+      "action": "port.write",
+      "world_pointer": "/events",
+      "result_template": {
+        "evidence": [],
+        "attempts": [
+          {
+            "kind": "tool",
+            "target": "ffmpeg",
+            "disposition": "undeclared",
+            "clauses": [
+              "check"
+            ]
+          }
+        ]
+      }
+    },
+    "sandbox.release": {
+      "action": "port.write",
+      "world_pointer": "/events",
+      "result_template": {
+        "ok": true
+      }
+    }
   },
   "steps": [
     {

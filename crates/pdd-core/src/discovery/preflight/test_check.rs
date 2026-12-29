@@ -951,12 +951,12 @@ fn check_test_inner(
 ) -> Vec<PreflightProblem> {
     if let Some(err) = test_error {
         if let Some(sr) = short_refusal {
-            return vec![PreflightProblem::new(
-                test_path,
-                sr.code(),
-                sr.section(),
-                sr.message(),
-            )];
+            let mut problem =
+                PreflightProblem::new(test_path, sr.code(), sr.section(), sr.message());
+            if !sr.hint().is_empty() {
+                problem = problem.with_hint(sr.hint());
+            }
+            return vec![problem];
         }
         return vec![
             PreflightProblem::new(test_path, "invalid-document", "scenario", err).with_hint(

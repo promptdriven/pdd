@@ -24,6 +24,12 @@ impl CapturedCheckRun {
             verification.save_passed(VerificationScope::Prompt, &self.passed_tests);
         }
     }
+
+    pub fn save_prompt_failure(&mut self) {
+        if let Some(verification) = self.verification.take() {
+            verification.save_failed(VerificationScope::Prompt, &BTreeSet::new());
+        }
+    }
 }
 
 pub(super) fn capture_verification_run(
@@ -35,7 +41,10 @@ pub(super) fn capture_verification_run(
         return None;
     }
     let root = git_root(cwd)?;
-    let exclude_fixture_projects = words.is_empty() || ext.whole_repo_verification;
+    let exclude_fixture_projects = ext
+        .base
+        .exclude_fixture_projects
+        .unwrap_or(words.is_empty() || ext.whole_repo_verification);
     let runtime_policy = load_runtime_upload_policy(&root).ok()?;
     let found =
         discover_project_with_runtime_policy(&root, exclude_fixture_projects, &runtime_policy)

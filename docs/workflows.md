@@ -2,8 +2,8 @@
 
 PDD provides two bundled skills installed globally by `pdd setup`:
 
-- **[`/pdd`](../skills/pdd/SKILL.md)** (`$pdd` in Codex; `/pdd` in Claude Code, Gemini CLI, and Antigravity) — interactive prompt-driven development backed by core and on-demand guides in `skills/pdd/references/`.
-- **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code, Gemini CLI, and Antigravity) — GitHub issue-to-PR workflow using native subagents by default and Herdr Mission-Control when the caller is attached to a live Herdr session. The offline `pdd autopilot` guide explains the safety gates, and `pdd metrics` reports throughput.
+- **[`/pdd`](../skills/pdd/SKILL.md)** (`$pdd` in Codex; `/pdd` in Claude Code and Antigravity) — interactive prompt-driven development backed by core and on-demand guides in `skills/pdd/references/`.
+- **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code and Antigravity) — GitHub issue-to-PR workflow using native subagents by default and Herdr Mission-Control when the caller is attached to a live Herdr session. The offline `pdd autopilot` guide explains the safety gates, and `pdd metrics` reports throughput.
 
 ## The four modes inside `/pdd`
 
@@ -16,7 +16,7 @@ PDD provides two bundled skills installed globally by `pdd setup`:
 
 ## Interactive workflow in your coding agent (`/pdd`)
 
-Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repository and invoke `/pdd` (or `$pdd`):
+Open **Codex**, **Claude Code**, or **Antigravity** in your repository and invoke `/pdd` (or `$pdd`):
 
 ```text
 /pdd Add CSV export to the orders command.
@@ -60,7 +60,7 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
 
 | | Interactive (`/pdd`) | Autonomous (`/autopilot`) |
 |---|---|---|
-| Start | `/pdd` (Claude Code, Gemini CLI, Antigravity) or `$pdd` (Codex) | `/autopilot` (Claude Code, Gemini CLI, Antigravity) or `$autopilot` (Codex); run `pdd autopilot` for a quick offline guide |
+| Start | `/pdd` (Claude Code, Antigravity) or `$pdd` (Codex) | `/autopilot` (Claude Code, Antigravity) or `$autopilot` (Codex); run `pdd autopilot` for a quick offline guide |
 | Runner | Current agent chat | Herdr Mission-Control inside an attached Herdr session, native subagents by default, or headless execution with `runner: exec` |
 | Isolation | Current checkout or topic branch | Isolated Git worktree (`../wt-<repo>-issue-<N>`) and branch (`pdd/issue-<N>-<slug>`) per issue |
 | Verification | `pdd draw`, `pdd lint`, `pdd test`, `pdd prove` | 3-lane Lead verification at exact `<head_sha>`: deterministic gates, BEFORE/AFTER live proof + Deliberate-Break Probe, and cross-family blind audit |
@@ -158,7 +158,7 @@ Cross-part journeys live in `user_stories/journeys/J1-<slug>.md` with paired `te
 
 | Agent | Global skills folder |
 |---|---|
-| Codex & Gemini CLI | `~/.agents/skills/` (also syncs existing marked `~/.codex/skills/` and `$CODEX_HOME/skills/`) |
+| Codex | `~/.agents/skills/` (also syncs existing marked `~/.codex/skills/` and `$CODEX_HOME/skills/`) |
 | Claude Code | `~/.claude/skills/` or `$CLAUDE_CONFIG_DIR/skills/` (skips duplicating bundled skills when the Claude Code plugin is installed, while cleaning marked retired skills) |
 | Antigravity | `~/.gemini/skills/` and `~/.gemini/config/skills/` (when Antigravity is detected or either folder holds marked skills) |
 

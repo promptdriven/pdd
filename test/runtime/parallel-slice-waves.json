@@ -16,15 +16,16 @@
           ["result", "/findings", "count", 0],
           ["result", "/waves", "count", 2],
           ["result", "/waves/0/wave", "=", 1],
-          ["result", "/waves/0/runs", "count", 2],
-          ["result", "/waves/0/runs/0/run", "=", "R1-catalog"],
-          ["result", "/waves/0/runs/0/needs", "count", 0],
-          ["result", "/waves/0/runs/0/verify_commands", "=", ["pdd lint --diff", "pdd test --affected --no-open"]],
-          ["result", "/waves/0/runs/1/run", "=", "R2-checkout"],
+          ["result", "/mode", "=", "slices"],
+          ["result", "/waves/0/slices", "count", 2],
+          ["result", "/waves/0/slices/0/run", "=", "R1-catalog"],
+          ["result", "/waves/0/slices/0/needs", "count", 0],
+          ["result", "/waves/0/slices/0/verify_commands", "=", ["pdd lint prompts/web prompts/api", "pdd test --no-open S01 S02"]],
+          ["result", "/waves/0/slices/1/run", "=", "R2-checkout"],
           ["result", "/waves/1/wave", "=", 2],
-          ["result", "/waves/1/runs/0/run", "=", "R3-journeys"],
-          ["result", "/waves/1/runs/0/is_journey", "=", true],
-          ["result", "/waves/1/runs/0/verify_commands", "=", ["pdd lint --diff", "pdd test --journeys --no-open"]],
+          ["result", "/waves/1/slices/0/run", "=", "R3-journeys"],
+          ["result", "/waves/1/slices/0/is_journey", "=", true],
+          ["result", "/waves/1/slices/0/verify_commands", "=", ["pdd lint user_stories/journeys", "pdd test --journeys --no-open"]],
           ["result", "/rollup_commands", "=", ["pdd draw", "pdd lint", "pdd test --no-open", "pdd test --journeys --no-open"]]
         ]
       }
@@ -42,9 +43,9 @@
           ["result", "/valid", "=", true],
           ["result", "/findings", "count", 0],
           ["result", "/waves", "count", 2],
-          ["result", "/waves/0/runs", "count", 2],
-          ["result", "/waves/0/runs/0/owns", "count", 0],
-          ["result", "/waves/1/runs/0/run", "=", "journeys"]
+          ["result", "/waves/0/slices", "count", 2],
+          ["result", "/waves/0/slices/0/owns", "count", 0],
+          ["result", "/waves/1/slices/0/run", "=", "journeys"]
         ]
       }
     },
@@ -57,6 +58,7 @@
       "checks": {
         "reject-concurrent-owns-overlap": [
           ["result", "/valid", "=", false],
+          ["result", "/mode", "=", "invalid"],
           ["result", "/waves", "count", 0],
           ["result", "/rollup_commands", "count", 0],
           ["result", "/findings", "count", 1],
@@ -191,9 +193,9 @@
         "schedule-disjoint-waves": [
           ["result", "/valid", "=", true],
           ["result", "/waves", "count", 2],
-          ["result", "/waves/0/runs/0/run", "=", "foundation"],
-          ["result", "/waves/1/runs/0/run", "=", "R2-app"],
-          ["result", "/waves/1/runs/0/needs", "=", ["foundation"]]
+          ["result", "/waves/0/slices/0/run", "=", "foundation"],
+          ["result", "/waves/1/slices/0/run", "=", "R2-app"],
+          ["result", "/waves/1/slices/0/needs", "=", ["foundation"]]
         ]
       }
     },

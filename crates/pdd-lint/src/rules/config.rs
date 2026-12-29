@@ -37,7 +37,7 @@ fn canonical_rule(id: &str) -> &str {
 }
 
 fn is_valid_severity(s: &str) -> bool {
-    matches!(s, "off" | "warn" | "error")
+    matches!(s, "off" | "info" | "warn" | "error")
 }
 
 fn is_removed_legacy_key(k: &str) -> bool {
@@ -153,6 +153,10 @@ impl LintPolicy {
         self.ignore_paths
             .values()
             .any(|pattern| pattern.matches(path))
+    }
+
+    pub(crate) fn ignore_matchers(&self) -> Vec<GlobMatcher> {
+        self.ignore_paths.values().cloned().collect()
     }
 
     pub(crate) fn allowed_external_link_prefixes(&self) -> &[String] {
@@ -726,7 +730,7 @@ impl ConfigAccumulator {
                             self.add_config_error(
                                 source_path,
                                 format!(
-                                    "Invalid \"lint.rules\" entry \"{rule_id}\" in {source_path} (severity must be \"off\", \"warn\", or \"error\")."
+                                    "Invalid \"lint.rules\" entry \"{rule_id}\" in {source_path} (severity must be \"off\", \"info\", \"warn\", or \"error\")."
                                 ),
                             );
                             continue;
@@ -741,7 +745,7 @@ impl ConfigAccumulator {
                     self.add_config_error(
                         source_path,
                         format!(
-                            "\"lint.rules\" in {source_path} must be an object mapping rule IDs to \"off\" | \"warn\" | \"error\"."
+                            "\"lint.rules\" in {source_path} must be an object mapping rule IDs to \"off\" | \"info\" | \"warn\" | \"error\"."
                         ),
                     );
                 }
@@ -1033,5 +1037,51 @@ mod tests {
                 cfg.config_errors()
             );
         }
+    }
+
+    #[test]
+    fn base_trust_flags_untrusted_info_downgrade_and_preserves_denied_error() {
+        let head = load_project_lint_config_from_value(&json!({
+            "lint": {
+                "rules": {
+                    "slice-overloaded": "info",
+                    "broken-dependency-link": "info"
+                }
+            }
+        }));
+        assert!(
+            head.config_errors().is_empty(),
+            "{:?}",
+            head.config_errors()
+        );
+        let mut base = BaseTrustedOverrides {
+            base_available: true,
+            ..Default::default()
+        };
+        base.denied_rules
+            .insert("broken-dependency-link".to_string());
+        let policy = head.effective_policy(Some(&base));
+        assert!(
+            policy
+                .untrusted
+                .iter()
+                .any(|u| u.contains("slice-overloaded")),
+            "{:?}",
+            policy.untrusted
+        );
+        assert_eq!(
+            policy
+                .severities
+                .get("broken-dependency-link")
+                .map(String::as_str),
+            Some("error"),
+            "{:?}",
+            policy.severities
+        );
+        assert!(
+            !policy.severities.contains_key("slice-overloaded"),
+            "untrusted head info downgrade must not take effect: {:?}",
+            policy.severities
+        );
     }
 }

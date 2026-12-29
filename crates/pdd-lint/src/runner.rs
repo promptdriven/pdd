@@ -12,8 +12,9 @@ use crate::rules::negative_probes::{
 use crate::rules::scenario_compile_lint::collect_planned_scenario_findings;
 use crate::rules::scope::{is_fixture_dir, resolve_lint_scope, LintScope, LintScopeRequest};
 use crate::rules::{
+    extract_prompt_card_path, is_ci_env, is_scoped_slice_worker, lint_repo_project_with_options,
     lint_repo_project_with_svg, LintFinding, ProjectLintCounts, ProjectLintRequest,
-    ProjectLintResult, PromptMetrics,
+    ProjectLintResult, PromptMetrics, SparseCardFilter,
 };
 use pdd_core::discovery::preflight::{standalone_prompt_problems, PreflightCache};
 use pdd_core::discovery::story_plan::{plan_for_lint, PlanOptions, NAMED_CRITERIA_WARNING};
@@ -63,7 +64,14 @@ pub struct LocalLintOptions {
     pub metrics: bool,
     pub max_warnings: Option<usize>,
     pub fix: bool,
+    pub no_fix: bool,
+    /// When `true`, enables default safe local auto-fix (`prompt-card-sync`, `trailing-newline`,
+    /// and unambiguous relative link path/case normalization) outside CI, scoped slice workers,
+    /// sparse checkouts, and `--no-fix`.
+    pub auto_fix_default: bool,
     pub contracts_only: bool,
+    /// Explicit CI override (from CLI `opts.env` or tests); `None` checks process `CI`/`GITHUB_ACTIONS`.
+    pub ci: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +87,8 @@ struct LocalLintPayload<'a> {
     problems: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unmatched: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    infos: Vec<String>,
     warnings: Vec<String>,
     findings: Vec<LintFinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -96,6 +106,35 @@ struct LintMetrics<'a> {
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn is_prompt_card_drift_code(code: &str) -> bool {
+    matches!(code, "prompt-card-missing" | "prompt-card-stale")
+}
+
+fn format_prompt_card_info_summary(count: usize) -> String {
+    if count == 1 {
+        "Info: 1 prompt card is missing/stale. Run pdd lint --fix. CI checks this.".to_string()
+    } else {
+        format!("Info: {count} prompt cards are missing/stale. Run pdd lint --fix. CI checks this.")
+    }
+}
+
+fn format_offline_summary_with_info(
+    ok: bool,
+    counts: ProjectLintCounts,
+    error_count: usize,
+    warning_count: usize,
+    info_count: usize,
+) -> String {
+    let base = format_offline_summary(ok, counts, error_count, warning_count);
+    if info_count == 0 {
+        base
+    } else if let Some(prefix) = base.strip_suffix(')') {
+        format!("{prefix}, {info_count} info)")
+    } else {
+        base
+    }
 }
 
 pub fn format_offline_summary(
@@ -139,6 +178,7 @@ fn write_lint_failure(
             metrics: metrics.then_some(LintMetrics { prompts: &[] }),
             problems: vec![msg.to_string()],
             unmatched: None,
+            infos: Vec::new(),
             warnings: Vec::new(),
             findings: Vec::new(),
             notes: Vec::new(),
@@ -179,8 +219,7 @@ pub fn run_local_lint_with_warning_limit(
             no_git,
             metrics,
             max_warnings,
-            fix: false,
-            contracts_only: false,
+            ..LocalLintOptions::default()
         },
     )
 }
@@ -274,8 +313,16 @@ fn run_lint(
         metrics,
         max_warnings,
         fix,
+        no_fix,
+        auto_fix_default,
         contracts_only,
+        ci,
     } = opts;
+    let is_ci = ci.unwrap_or_else(is_ci_env);
+    if fix && no_fix {
+        let msg = "Use either --fix or --no-fix with pdd lint, not both.";
+        return write_lint_failure(req.json, metrics, msg, stdout_buf, stderr_buf);
+    }
     let is_diff_requested = req.diff.is_some();
     if no_git && is_diff_requested {
         let msg = "pdd lint --no-git cannot be used with --diff; --diff requires a Git repository.";
@@ -290,6 +337,7 @@ fn run_lint(
                 metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                 problems: vec![msg.to_string()],
                 unmatched: None,
+                infos: Vec::new(),
                 warnings: Vec::new(),
                 findings: Vec::new(),
                 notes: Vec::new(),
@@ -353,6 +401,7 @@ fn run_lint(
                         metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                         problems: vec![msg],
                         unmatched: None,
+                        infos: Vec::new(),
                         warnings: Vec::new(),
                         findings: Vec::new(),
                         notes: Vec::new(),
@@ -386,6 +435,7 @@ fn run_lint(
                     metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                     problems,
                     unmatched: None,
+                    infos: Vec::new(),
                     warnings: Vec::new(),
                     findings: Vec::new(),
                     notes: Vec::new(),
@@ -451,6 +501,7 @@ fn run_lint(
                 metrics: metrics.then_some(LintMetrics { prompts: &[] }),
                 problems,
                 unmatched: Some(scope.unmatched().to_vec()),
+                infos: Vec::new(),
                 warnings: Vec::new(),
                 findings: Vec::new(),
                 notes: Vec::new(),
@@ -470,75 +521,121 @@ fn run_lint(
     }
 
     let mut applied_fixes: Vec<LintFixApplied> = Vec::new();
-    if fix {
+    let mut autofix_notes: Vec<String> = Vec::new();
+    let wants_fix_pass = !no_fix && !is_ci && !contracts_only && (fix || auto_fix_default);
+    if fix && !wants_fix_pass {
+        if is_ci {
+            autofix_notes.push("Note: --fix is ignored in CI (read-only mode).".to_string());
+        } else if contracts_only {
+            autofix_notes
+                .push("Note: --fix is ignored with --contracts (read-only mode).".to_string());
+        }
+    }
+    if wants_fix_pass {
         let lint_config = load_project_lint_config(&root);
         if lint_config.config_errors().is_empty() && lint_config.json_errors().is_empty() {
             if let Ok(workspace_policy) = load_workspace_policy(&root) {
-                let lint_policy = lint_config.effective_policy(None);
-                let include_fixtures = !scope.is_full_repo()
-                    && scope.direct_files().iter().any(|path| is_fixture_dir(path));
-                let target_prompts: Vec<String> = if scope.is_full_repo() {
-                    scope
-                        .allowed_files()
-                        .iter()
-                        .filter(|p| p.ends_with(".prompt.md") && !is_fixture_dir(p))
-                        .cloned()
-                        .collect()
-                } else {
-                    scope
-                        .prompts()
-                        .iter()
-                        .filter(|p| include_fixtures || !is_fixture_dir(p))
-                        .cloned()
-                        .collect()
-                };
-                match apply_safe_lint_fixes(
+                let sparse_card_filter =
+                    SparseCardFilter::from_repo(&root, scope.sparse_exclusions());
+                let is_sparse_checkout =
+                    !scope.sparse_exclusions().is_empty() || !sparse_card_filter.is_empty();
+                let scope_targets_pdd_dir = scope
+                    .direct_files()
+                    .iter()
+                    .any(|p| p == ".pdd" || p.starts_with(".pdd/"));
+                let scoped_set: HashSet<String> = scope.allowed_files().iter().cloned().collect();
+                let scoped_slice_worker = is_scoped_slice_worker(
                     &root,
-                    &target_prompts,
-                    scope.allowed_files(),
-                    &lint_policy,
-                    &workspace_policy,
-                ) {
-                    Ok(fixes) => {
-                        applied_fixes = fixes;
-                        if !applied_fixes.is_empty() {
-                            if let Ok(refreshed_files) = list_repo_files(&root, is_git_repo) {
-                                if is_diff_requested {
-                                    let refreshed_dr = run_diff_spotlight_with_options(
-                                        &root,
-                                        resolved_diff_base,
-                                        None,
-                                        false,
-                                    );
-                                    if refreshed_dr.base_available() {
-                                        diff_result = Some(refreshed_dr);
+                    !scope.is_full_repo(),
+                    sparse_card_filter.exclude_all,
+                    scope_targets_pdd_dir,
+                    &scoped_set,
+                    is_ci,
+                );
+                // Plain local `pdd lint` stays strictly read-only in sparse checkouts and scoped slice workers;
+                // explicit `--fix` still runs prompt-local fixes and non-excluded card sync (single-writer guarded).
+                let should_apply = fix || (!is_sparse_checkout && !scoped_slice_worker);
+                if should_apply {
+                    let lint_policy = lint_config.effective_policy(None);
+                    let include_fixtures = !scope.is_full_repo()
+                        && scope.direct_files().iter().any(|path| is_fixture_dir(path));
+                    let target_prompts: Vec<String> = if scope.is_full_repo() {
+                        scope
+                            .allowed_files()
+                            .iter()
+                            .filter(|p| p.ends_with(".prompt.md") && !is_fixture_dir(p))
+                            .cloned()
+                            .collect()
+                    } else {
+                        scope
+                            .prompts()
+                            .iter()
+                            .filter(|p| include_fixtures || !is_fixture_dir(p))
+                            .cloned()
+                            .collect()
+                    };
+                    let sync_prompt_cards = !scoped_slice_worker;
+                    match apply_safe_lint_fixes(
+                        &root,
+                        &target_prompts,
+                        scope.allowed_files(),
+                        &lint_policy,
+                        &workspace_policy,
+                        sync_prompt_cards,
+                        &sparse_card_filter,
+                        fix,
+                    ) {
+                        Ok(fixes) => {
+                            applied_fixes = fixes;
+                            if !applied_fixes.is_empty() {
+                                if let Ok(refreshed_files) = list_repo_files(&root, is_git_repo) {
+                                    if is_diff_requested {
+                                        let refreshed_dr = run_diff_spotlight_with_options(
+                                            &root,
+                                            resolved_diff_base,
+                                            None,
+                                            false,
+                                        );
+                                        if refreshed_dr.base_available() {
+                                            diff_result = Some(refreshed_dr);
+                                        }
                                     }
+                                    scope = resolve_lint_scope(&LintScopeRequest {
+                                        root: &root,
+                                        cwd: req.cwd,
+                                        files: &refreshed_files.files,
+                                        words: req.words,
+                                        diff_base_sha: diff_result
+                                            .as_ref()
+                                            .and_then(|d| d.base_sha()),
+                                        touched_files: diff_result
+                                            .as_ref()
+                                            .map(|d| d.touched_files()),
+                                        diff_entries: diff_result
+                                            .as_ref()
+                                            .map(|d| d.changed_entries()),
+                                        extra_deleted_paths: diff_result
+                                            .as_ref()
+                                            .map(|d| d.deleted_paths()),
+                                        workspace_policy: None,
+                                    });
+                                    scope.set_sparse_exclusions(refreshed_files.sparse_exclusions);
                                 }
-                                scope = resolve_lint_scope(&LintScopeRequest {
-                                    root: &root,
-                                    cwd: req.cwd,
-                                    files: &refreshed_files.files,
-                                    words: req.words,
-                                    diff_base_sha: diff_result.as_ref().and_then(|d| d.base_sha()),
-                                    touched_files: diff_result.as_ref().map(|d| d.touched_files()),
-                                    diff_entries: diff_result.as_ref().map(|d| d.changed_entries()),
-                                    extra_deleted_paths: diff_result
-                                        .as_ref()
-                                        .map(|d| d.deleted_paths()),
-                                    workspace_policy: None,
-                                });
-                                scope.set_sparse_exclusions(refreshed_files.sparse_exclusions);
                             }
                         }
-                    }
-                    Err(msg) => {
-                        return write_lint_failure(
-                            req.json,
-                            metrics,
-                            &format!("Local lint --fix failed. Reason: {msg}"),
-                            stdout_buf,
-                            stderr_buf,
-                        );
+                        Err(msg) if fix => {
+                            return write_lint_failure(
+                                req.json,
+                                metrics,
+                                &format!("Local lint --fix failed. Reason: {msg}"),
+                                stdout_buf,
+                                stderr_buf,
+                            );
+                        }
+                        Err(msg) => {
+                            autofix_notes
+                                .push(format!("Note: automatic lint fixes skipped ({msg})."));
+                        }
                     }
                 }
             }
@@ -574,7 +671,13 @@ fn run_lint(
     } else {
         scope.effective_files().to_vec()
     };
-    let project = lint_repo_project_with_svg(
+    let all_repo_stories: Vec<String> = scope
+        .allowed_files()
+        .iter()
+        .filter(|p| is_lintable_story_path(p) && !is_fixture_dir(p))
+        .cloned()
+        .collect();
+    let project = lint_repo_project_with_options(
         ProjectLintRequest {
             root: &root,
             files: Some(&effective_files),
@@ -591,6 +694,8 @@ fn run_lint(
             enforce_base_trust: false,
         },
         req.include_svg && !contracts_only,
+        is_ci,
+        Some(&all_repo_stories),
     );
 
     let disabled = project.effective_disabled();
@@ -604,6 +709,7 @@ fn run_lint(
 
     let mut diff_problems = Vec::new();
     let mut diff_warnings = Vec::new();
+    let mut diff_infos = Vec::new();
     let mut diff_findings = Vec::new();
     if let Some(ref dr) = diff_result {
         for err in dr.errors() {
@@ -621,14 +727,18 @@ fn run_lint(
             if sev == "off" {
                 continue;
             }
-            let formatted = if sev == "warn" {
-                if let Some(rest) = err.formatted().strip_prefix("Error:") {
-                    format!("Warning:{rest}")
-                } else {
-                    err.formatted().to_string()
-                }
-            } else {
-                err.formatted().to_string()
+            let formatted = match sev {
+                "warn" => err
+                    .formatted()
+                    .strip_prefix("Error:")
+                    .map(|rest| format!("Warning:{rest}"))
+                    .unwrap_or_else(|| err.formatted().to_string()),
+                "info" => err
+                    .formatted()
+                    .strip_prefix("Error:")
+                    .map(|rest| format!("Info:{rest}"))
+                    .unwrap_or_else(|| err.formatted().to_string()),
+                _ => err.formatted().to_string(),
             };
             diff_findings.push(LintFinding::new(
                 err.path(),
@@ -641,6 +751,8 @@ fn run_lint(
             ));
             if sev == "error" {
                 diff_problems.push(formatted);
+            } else if sev == "info" {
+                diff_infos.push(formatted);
             } else {
                 diff_warnings.push(formatted);
             }
@@ -656,14 +768,18 @@ fn run_lint(
             if sev == "off" {
                 continue;
             }
-            let formatted = if sev == "error" {
-                if let Some(rest) = warn.formatted().strip_prefix("Warning:") {
-                    format!("Error:{rest}")
-                } else {
-                    warn.formatted().to_string()
-                }
-            } else {
-                warn.formatted().to_string()
+            let formatted = match sev {
+                "error" => warn
+                    .formatted()
+                    .strip_prefix("Warning:")
+                    .map(|rest| format!("Error:{rest}"))
+                    .unwrap_or_else(|| warn.formatted().to_string()),
+                "info" => warn
+                    .formatted()
+                    .strip_prefix("Warning:")
+                    .map(|rest| format!("Info:{rest}"))
+                    .unwrap_or_else(|| warn.formatted().to_string()),
+                _ => warn.formatted().to_string(),
             };
             diff_findings.push(LintFinding::new(
                 warn.path(),
@@ -676,6 +792,8 @@ fn run_lint(
             ));
             if sev == "error" {
                 diff_problems.push(formatted);
+            } else if sev == "info" {
+                diff_infos.push(formatted);
             } else {
                 diff_warnings.push(formatted);
             }
@@ -696,6 +814,22 @@ fn run_lint(
         }
     }
 
+    let mut infos = Vec::new();
+    let mut seen_info = HashSet::new();
+    for (code, info) in project.info_entries() {
+        if is_prompt_card_drift_code(code) {
+            continue;
+        }
+        if seen_info.insert(info.clone()) {
+            infos.push(info.clone());
+        }
+    }
+    for info in diff_infos {
+        if seen_info.insert(info.clone()) {
+            infos.push(info);
+        }
+    }
+
     let mut findings: Vec<LintFinding> = project
         .findings()
         .iter()
@@ -705,6 +839,7 @@ fn run_lint(
         .collect();
 
     let mut notes = project.notes().to_vec();
+    notes.extend(autofix_notes);
     let selected_scope = match scope.mode() {
         "diff" => "checked the selected diff and its dependencies",
         "targets" => "checked the requested targets and their dependencies",
@@ -733,6 +868,7 @@ fn run_lint(
             single_scenario_target,
             &mut problems,
             &mut warnings,
+            &mut infos,
             &mut findings,
         ) {
             return write_lint_failure(
@@ -745,6 +881,23 @@ fn run_lint(
         }
     }
 
+    let distinct_card_info: BTreeSet<String> = findings
+        .iter()
+        .filter(|f| f.severity() == "info" && is_prompt_card_drift_code(f.code()))
+        .map(|f| {
+            extract_prompt_card_path(f.message())
+                .map(|p| p.replace('\\', "/"))
+                .unwrap_or_else(|| format!("{}::{}", f.path(), f.code()))
+        })
+        .collect();
+    let card_info_count = distinct_card_info.len();
+    if card_info_count > 0 {
+        let card_line = format_prompt_card_info_summary(card_info_count);
+        if seen_info.insert(card_line.clone()) {
+            infos.push(card_line);
+        }
+    }
+
     let counted_warnings = findings
         .iter()
         .filter(|f| f.severity() == "warn" && f.code() != "legacy-criteria")
@@ -754,8 +907,13 @@ fn run_lint(
         notes.push(format!("Offline warning limit exceeded ({limit} allowed)."));
     }
     let counts = project.counts();
-    let summary_line =
-        format_offline_summary(exit_code == 0, counts, problems.len(), warnings.len());
+    let summary_line = format_offline_summary_with_info(
+        exit_code == 0,
+        counts,
+        problems.len(),
+        warnings.len(),
+        infos.len(),
+    );
 
     if req.json {
         let payload = LocalLintPayload {
@@ -770,11 +928,13 @@ fn run_lint(
             }),
             problems,
             unmatched: None,
+            infos,
             warnings,
             findings,
             notes,
             diff: diff_result.as_ref(),
-            fixes_applied: fix.then_some(applied_fixes),
+            fixes_applied: ((fix && wants_fix_pass) || !applied_fixes.is_empty())
+                .then_some(applied_fixes),
         };
         stdout_buf.push_str(&format!(
             "{}\n",
@@ -792,6 +952,9 @@ fn run_lint(
     for n in &notes {
         stdout_buf.push_str(&format!("{n}\n"));
     }
+    for info in &infos {
+        stdout_buf.push_str(&format!("{info}\n"));
+    }
     for w in &warnings {
         stdout_buf.push_str(&format!("{w}\n"));
     }
@@ -804,10 +967,70 @@ fn run_lint(
 
 struct RuntimeCause<'a> {
     path: String,
+    line: usize,
     severity: String,
     message: String,
     hint: Option<String>,
     tests: BTreeSet<&'a str>,
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}
+
+fn prompt_stem_lower(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base.strip_suffix(".prompt.md")
+        .or_else(|| base.strip_suffix(".md"))
+        .unwrap_or(base)
+        .to_string()
+}
+
+fn nearest_visible_prompt(missing: &str, visible: &HashSet<String>) -> Option<String> {
+    let missing_lower = missing.to_ascii_lowercase();
+    let missing_stem = prompt_stem_lower(missing);
+    if missing_stem.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, String)> = None;
+    for cand in visible {
+        if !cand.ends_with(".prompt.md") {
+            continue;
+        }
+        let cand_lower = cand.to_ascii_lowercase();
+        let cand_stem = prompt_stem_lower(cand);
+        let d_stem = edit_distance(&missing_stem, &cand_stem);
+        let d_full = edit_distance(
+            missing_lower
+                .strip_suffix(".prompt.md")
+                .or_else(|| missing_lower.strip_suffix(".md"))
+                .unwrap_or(&missing_lower),
+            cand_lower.strip_suffix(".prompt.md").unwrap_or(&cand_lower),
+        );
+        let score = d_stem.min(d_full);
+        let max_allowed = (missing_stem.len().max(cand_stem.len()) / 2).clamp(1, 4);
+        if score <= max_allowed {
+            match &best {
+                Some((best_score, best_path))
+                    if *best_score < score || (*best_score == score && best_path <= cand) => {}
+                _ => best = Some((score, cand.clone())),
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn runtime_findings(
@@ -927,6 +1150,11 @@ fn runtime_findings(
                 }
             }
         }
+        let scenario_line_map = file
+            .authored
+            .as_deref()
+            .or(file.compiled.as_deref())
+            .map(crate::rules::scenario_compile_lint::JsonLineMap::from_source);
         for refusal in checked.refusals() {
             let code = refusal.code();
             if raw.iter().any(|finding| finding.code() == code) {
@@ -945,12 +1173,93 @@ fn runtime_findings(
             {
                 continue;
             }
+            let missing_prompt = if code == "entry-missing" {
+                let first_tok = message
+                    .split_whitespace()
+                    .next()
+                    .map(|t| t.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';')))
+                    .filter(|t| !t.is_empty());
+                Some(first_tok.unwrap_or_else(|| refusal.path()))
+            } else {
+                None
+            };
+            let line = if path == test.path() {
+                scenario_line_map.as_ref().map_or(1, |m| {
+                    if let Some(mp) = missing_prompt {
+                        use crate::rules::scenario_compile_lint::JsonPathSeg;
+                        // For step-level entry-missing, check step[i].entry_path first; if the step
+                        // inherited the top-level entry_path, point to top-level entry_path/entry_paths.
+                        if let Some(sidx) = m.step_index_for_section(refusal.section()) {
+                            let step_ep = [
+                                JsonPathSeg::Key("steps".to_string()),
+                                JsonPathSeg::Index(sidx),
+                                JsonPathSeg::Key("entry_path".to_string()),
+                            ];
+                            if let Some(l) = m.line_for_path(&step_ep) {
+                                return l;
+                            }
+                            let top_ep = [JsonPathSeg::Key("entry_path".to_string())];
+                            if m.has_path(&top_ep) {
+                                return m.line_for_section("entry_path", Some(mp));
+                            }
+                            let top_eps = [JsonPathSeg::Key("entry_paths".to_string())];
+                            if m.has_path(&top_eps) {
+                                return m.line_for_section("entry_paths", Some(mp));
+                            }
+                        }
+                        let l = m.line_for_section(refusal.section(), Some(mp));
+                        if l > 1 {
+                            l
+                        } else {
+                            m.line_for_section("entry_path", Some(mp))
+                        }
+                    } else {
+                        m.line_for_section(refusal.section(), None)
+                    }
+                })
+            } else {
+                1
+            };
+            let mut hint = refusal.hint().map(str::to_owned);
+            if let Some(mp) = missing_prompt {
+                let nearest = nearest_visible_prompt(mp, found.visible_set());
+                if !mp.ends_with(".prompt.md") {
+                    let prompt_candidate = mp
+                        .strip_suffix(".md")
+                        .map(|stem| format!("{stem}.prompt.md"));
+                    let exact_candidate = prompt_candidate
+                        .as_deref()
+                        .filter(|cand| found.visible_set().contains(*cand));
+                    if let Some(exact) = exact_candidate {
+                        hint = Some(format!(
+                            "Update `entry_path` from \"{mp}\" to \"{exact}\" (entry paths must be Git-visible *.prompt.md files)."
+                        ));
+                    } else if let Some(ref near) = nearest {
+                        hint = Some(format!(
+                            "Update `entry_path` from \"{mp}\" to an existing Git-visible *.prompt.md file (nearest match: \"{near}\")."
+                        ));
+                    } else {
+                        hint = Some(format!(
+                            "Update `entry_path` from \"{mp}\" to an existing Git-visible *.prompt.md file."
+                        ));
+                    }
+                } else if let Some(near) = nearest {
+                    hint = Some(format!(
+                        "Create \"{mp}\" or update `entry_path` to an existing Git-visible *.prompt.md file (nearest match: \"{near}\")."
+                    ));
+                } else if hint.is_none() {
+                    hint = Some(format!(
+                        "Create \"{mp}\" or update `entry_path` to an existing Git-visible *.prompt.md file."
+                    ));
+                }
+            }
             let key = (code.to_owned(), path.to_owned(), message.to_owned());
             let finding = causes.entry(key).or_insert_with(|| RuntimeCause {
                 path: path.to_owned(),
+                line,
                 severity: severity.to_owned(),
                 message: message.to_owned(),
-                hint: refusal.hint().map(str::to_owned),
+                hint,
                 tests: BTreeSet::new(),
             });
             finding.tests.insert(test.path());
@@ -982,6 +1291,7 @@ fn runtime_findings(
             let key = (code.to_owned(), path.clone(), message.to_owned());
             causes.entry(key).or_insert_with(|| RuntimeCause {
                 path: path.clone(),
+                line: 1,
                 severity: severity.to_owned(),
                 message: message.to_owned(),
                 hint: refusal.hint().map(str::to_owned),
@@ -1005,7 +1315,7 @@ fn runtime_findings(
             let spec = DiagnosticSpec {
                 category: "runtime preflight",
                 file_path: &cause.path,
-                line: 1,
+                line: cause.line,
                 code: &code,
                 detail: &message,
                 fix: cause.hint.as_deref(),
@@ -1013,7 +1323,7 @@ fn runtime_findings(
             };
             LintFinding::new(
                 &cause.path,
-                1,
+                cause.line,
                 &code,
                 spec.category,
                 &cause.severity,
@@ -1033,10 +1343,10 @@ fn runtime_findings(
                     finding.path() == file.test.path() && finding.severity() == "error"
                 })
         }) {
-            let label = if severity == "error" {
-                "Error"
-            } else {
-                "Warning"
+            let label = match severity {
+                "error" => "Error",
+                "info" => "Info",
+                _ => "Warning",
             };
             findings.push(LintFinding::new(
                 file.test.path(),
@@ -1223,8 +1533,13 @@ fn collect_diff_negative_probe_findings(
             if severity == "error" {
                 out.push(finding);
             } else {
+                let label = if severity == "info" {
+                    "Info"
+                } else {
+                    "Warning"
+                };
                 let formatted = if let Some(rest) = finding.formatted().strip_prefix("Error:") {
-                    format!("Warning:{rest}")
+                    format!("{label}:{rest}")
                 } else {
                     finding.formatted().to_string()
                 };
@@ -1266,8 +1581,10 @@ pub struct OfflineLintGateResult {
     pub ok: bool,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
+    pub infos: Vec<String>,
     pub findings: Vec<LintFinding>,
     pub untrusted_config_overrides: Vec<String>,
+    pub ignore_paths: Vec<pdd_infra::glob_regex::GlobMatcher>,
 }
 
 /// Execute the full offline lint gate (`lint_repo_project_with_svg` + `runtime_findings`
@@ -1298,8 +1615,15 @@ pub fn run_offline_lint_gate(
 
     let mut errors = project.errors().to_vec();
     let mut warnings = project.warnings().to_vec();
+    let mut infos: Vec<String> = project
+        .info_entries()
+        .iter()
+        .filter(|(code, _)| !is_prompt_card_drift_code(code))
+        .map(|(_, formatted)| formatted.clone())
+        .collect();
     let mut findings = project.findings().to_vec();
     let untrusted_config_overrides = project.untrusted_config_overrides().to_vec();
+    let ignore_paths = project.effective_ignore_matchers();
 
     apply_runtime_findings(
         root,
@@ -1309,6 +1633,7 @@ pub fn run_offline_lint_gate(
         single_scenario_target,
         &mut errors,
         &mut warnings,
+        &mut infos,
         &mut findings,
     )?;
 
@@ -1351,9 +1676,27 @@ pub fn run_offline_lint_gate(
             ));
             if severity == "error" {
                 errors.push(formatted);
+            } else if severity == "info" {
+                infos.push(formatted);
             } else {
                 warnings.push(formatted);
             }
+        }
+    }
+
+    let distinct_card_info: BTreeSet<String> = findings
+        .iter()
+        .filter(|f| f.severity() == "info" && is_prompt_card_drift_code(f.code()))
+        .map(|f| {
+            extract_prompt_card_path(f.message())
+                .map(|p| p.replace('\\', "/"))
+                .unwrap_or_else(|| format!("{}::{}", f.path(), f.code()))
+        })
+        .collect();
+    if !distinct_card_info.is_empty() {
+        let summary = format_prompt_card_info_summary(distinct_card_info.len());
+        if !infos.contains(&summary) {
+            infos.push(summary);
         }
     }
 
@@ -1361,8 +1704,10 @@ pub fn run_offline_lint_gate(
         ok: errors.is_empty(),
         errors,
         warnings,
+        infos,
         findings,
         untrusted_config_overrides,
+        ignore_paths,
     })
 }
 
@@ -1375,6 +1720,7 @@ fn apply_runtime_findings(
     single_scenario_target: bool,
     errors: &mut Vec<String>,
     warnings: &mut Vec<String>,
+    infos: &mut Vec<String>,
     findings: &mut Vec<LintFinding>,
 ) -> Result<(), WorkspaceError> {
     let runtime = runtime_findings(
@@ -1387,6 +1733,8 @@ fn apply_runtime_findings(
     for finding in runtime {
         if finding.severity() == "error" {
             errors.push(finding.formatted().to_string());
+        } else if finding.severity() == "info" {
+            infos.push(finding.formatted().to_string());
         } else {
             warnings.push(finding.formatted().to_string());
         }

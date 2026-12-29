@@ -277,6 +277,23 @@ export function openArtifactCache({ stateDir = defaultStateDir(), filename } = {
       if (removed.length) cache.count(workspace, 'invalidated', removed.length);
       return { removed };
     },
+    // Read the newest ready artifact digest and atomically bound compiler provenance for one exact target.
+    readyRecord(workspace, target) {
+      if (!target) return null;
+      return cache.transact(workspace, state => {
+        const entries = [...Object.values(state.records ?? {}), ...Object.values(state.pins ?? {})]
+          .filter(entry => entry?.record?.target?.path === target.path &&
+            entry.record.target.operation === target.operation &&
+            entry.record.target.semantic_digest === target.semantic_digest &&
+            typeof state.blobs?.[entry.record.artifact_digest] === 'string')
+          .sort((a, b) => String(b.record.validated_at).localeCompare(String(a.record.validated_at)));
+        if (!entries.length) return null;
+        return {
+          artifact_digest: entries[0].record.artifact_digest,
+          provenance: entries[0].compiler_provenance ?? null,
+        };
+      });
+    },
     // The newest stored artifact bytes for one exact target (path, operation, semantic digest), or null.
     artifactFor(workspace, target) {
       return cache.transact(workspace, state => {

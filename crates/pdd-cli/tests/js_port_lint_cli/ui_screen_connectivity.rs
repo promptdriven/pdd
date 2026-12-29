@@ -2,8 +2,6 @@ use super::*;
 
 const HOME: &str = "prompts/phone/home.prompt.md";
 const TOUR: &str = "prompts/phone/tour.prompt.md";
-const HELP: &str = "prompts/phone/help.prompt.md";
-const ORPHAN: &str = "prompts/phone/orphan.prompt.md";
 
 fn screen(sandbox: &Sandbox, path: &str, body: &str) {
     sandbox.write(
@@ -13,94 +11,7 @@ fn screen(sandbox: &Sandbox, path: &str, body: &str) {
 }
 
 #[test]
-fn ui_screen_connectivity_reports_dead_ends_one_way_loops_and_unreachable_screens() {
-    let sandbox = Sandbox::new();
-    sandbox.init("main");
-    screen(&sandbox, HOME, "[Tour](tour.prompt.md)");
-    screen(&sandbox, TOUR, "[Help](help.prompt.md)");
-    screen(&sandbox, HELP, "[Tour](tour.prompt.md)");
-    screen(&sandbox, ORPHAN, "An unreachable screen.");
-    screen(&sandbox, "prompts/other/help.prompt.md", "Another surface.");
-    sandbox.write(
-        "prompts/phone/testdata/fixture.prompt.md",
-        "---\nkind: screen\n---\n# Fixture\n",
-    );
-
-    let check = sandbox.run(&["lint", "--json"]);
-    assert_eq!(check.code, 0, "{check:?}");
-    let doc = check.json();
-    for path in [TOUR, HELP] {
-        assert!(has_finding(&doc, "ui-one-way-screen", path), "{doc:#}");
-        assert!(!has_finding(&doc, "ui-dead-end-screen", path), "{doc:#}");
-    }
-    assert!(
-        has_finding(&doc, "ui-unreachable-screen", ORPHAN),
-        "{doc:#}"
-    );
-    assert!(!has_finding(&doc, "ui-dead-end-screen", ORPHAN), "{doc:#}");
-    assert!(
-        !has_finding(
-            &doc,
-            "ui-unreachable-screen",
-            "prompts/other/help.prompt.md"
-        ),
-        "{doc:#}"
-    );
-    assert!(
-        !has_finding(
-            &doc,
-            "ui-unreachable-screen",
-            "prompts/phone/testdata/fixture.prompt.md"
-        ),
-        "{doc:#}"
-    );
-    assert_eq!(sandbox.run(&["lint", "--fail-on-warning"]).code, 1);
-
-    screen(
-        &sandbox,
-        HELP,
-        r"\[Home](home.prompt.md) and `[Tour](tour.prompt.md)`",
-    );
-    let doc = sandbox.run(&["lint", HELP, "--json"]).json();
-    assert!(has_finding(&doc, "ui-dead-end-screen", HELP), "{doc:#}");
-    assert!(!has_finding(&doc, "ui-one-way-screen", HELP), "{doc:#}");
-
-    screen(
-        &sandbox,
-        HELP,
-        "## [Home](/prompts/phone/home.prompt.md#start (Return))",
-    );
-    screen(
-        &sandbox,
-        HOME,
-        "[Tour](tour.prompt.md) and [Done](orphan.prompt.md)",
-    );
-    screen(&sandbox, ORPHAN, "<!-- pdd:terminal-screen -->");
-    let check = sandbox.run(&["lint", "--json", "--fail-on-warning"]);
-    assert_eq!(check.code, 0, "{check:?}");
-}
-
-#[test]
-fn configured_ui_entry_drives_connectivity_even_when_another_screen_is_named_home() {
-    let sandbox = Sandbox::new();
-    sandbox.init("main");
-    screen(&sandbox, HOME, "[Tour](tour.prompt.md)");
-    sandbox.write(TOUR, "---\nkind: screen\nterminal: true\n---\n# Tour\n");
-    let check = sandbox.run(&["lint", "--json", "--fail-on-warning"]);
-    assert_eq!(check.code, 0, "{check:?}");
-
-    sandbox.write("pdd.json", r#"{"entry":"./prompts/phone/tour.prompt.md"}"#);
-    let doc = sandbox.run(&["lint", "--json"]).json();
-    assert!(has_finding(&doc, "ui-unreachable-screen", HOME), "{doc:#}");
-    assert!(!has_finding(&doc, "ui-dead-end-screen", TOUR), "{doc:#}");
-
-    sandbox.write("pdd.json", r#"{"entry":"prompts/phone/tour.prompt.md","lint":{"rules":{"ui-unreachable-screen":"off"}}}"#);
-    let check = sandbox.run(&["lint", "--json", "--fail-on-warning"]);
-    assert_eq!(check.code, 0, "{check:?}");
-}
-
-#[test]
-fn two_way_navigation_preserves_entry_fresh_open_and_real_dependency_cycles() {
+fn two_way_screen_navigation_exempts_cycles_while_non_ui_cycles_still_warn() {
     let sandbox = Sandbox::new();
     sandbox.init("main");
     screen(&sandbox, HOME, "## Dependencies\n\n[Tour](tour.prompt.md)");
@@ -125,15 +36,18 @@ fn two_way_navigation_preserves_entry_fresh_open_and_real_dependency_cycles() {
             }]
         }),
     );
-    let check = sandbox.run(&["lint", "tests/home.json", "--json"]);
+    let check = sandbox.run(&["lint", "tests/home.json", "--fail-on-warning", "--json"]);
     assert_eq!(check.code, 0, "{check:?}");
     let doc = check.json();
-    assert!(has_finding(&doc, "ui-missing-fresh-open", HOME), "{doc:#}");
     assert!(
         codes_at(&doc, "prompt-dependency-cycle").is_empty(),
         "{doc:#}"
     );
     assert!(codes_at(&doc, "unknown-target").is_empty(), "{doc:#}");
+    assert!(
+        doc["findings"].as_array().unwrap().is_empty(),
+        "normal lint must not emit ui-missing-fresh-open or undeclared-html-selector: {doc:#}"
+    );
 
     screen(
         &sandbox,
@@ -167,120 +81,89 @@ fn two_way_navigation_preserves_entry_fresh_open_and_real_dependency_cycles() {
 }
 
 #[test]
-fn nested_multi_surface_layouts_and_multi_entry_pdd_json_isolate_without_hiding_defects() {
-    // 1. Zero-config nested surfaces with home stems under prompts/v2/ (single + paired).
+fn lint_facts_only_accepts_arbitrary_screens_shared_seeds_and_removed_rule_configs() {
     let sandbox = Sandbox::new();
     sandbox.init("main");
-    let a_home = "prompts/v2/surface_a/home.prompt.md";
-    let a_detail = "prompts/v2/surface_a/detail.prompt.md";
-    let b_home = "prompts/v2/surface_b/home.prompt.md";
-    screen(&sandbox, a_home, "An independent view.");
-    screen(&sandbox, b_home, "An independent view.");
-    let check = sandbox.run(&["lint", "--json", "--fail-on-warning"]);
-    assert_eq!(check.code, 0, "{check:?}");
-
-    screen(&sandbox, a_home, "[Detail](detail.prompt.md)");
-    screen(&sandbox, a_detail, "[Home](home.prompt.md)");
-    let check = sandbox.run(&["lint", "--json", "--fail-on-warning"]);
-    assert_eq!(check.code, 0, "{check:?}");
-
-    // Targeting a nested surface screen with repeated slashes on CLI terminates cleanly.
-    let slash_check = sandbox.run(&[
-        "lint",
-        "prompts/v2//surface_a/home.prompt.md",
-        "--json",
-        "--fail-on-warning",
-    ]);
-    assert_eq!(slash_check.code, 0, "{slash_check:?}");
-
-    // Adding an unlinked screen inside surface_a STILL warns inside surface_a only.
-    let a_orphan = "prompts/v2/surface_a/orphan.prompt.md";
-    screen(&sandbox, a_orphan, "Unlinked screen.");
-    let doc = sandbox.run(&["lint", "--json"]).json();
-    assert!(
-        has_finding(&doc, "ui-unreachable-screen", a_orphan),
-        "{doc:#}"
+    // 1. Arbitrary screen names with one-way links and no return link pass with 0 findings.
+    screen(
+        &sandbox,
+        "prompts/app/dashboard.prompt.md",
+        "Open [Report](report.prompt.md).",
     );
-    assert!(!has_finding(&doc, "ui-dead-end-screen", b_home), "{doc:#}");
-    assert!(
-        !has_finding(&doc, "ui-unreachable-screen", b_home),
-        "{doc:#}"
+    screen(&sandbox, "prompts/app/report.prompt.md", "Shows a report.");
+
+    // 2. Shared $seed with unused keys + count check on unchanged array (#4358 repro) passes.
+    sandbox.write(
+        "prompts/policy.prompt.md",
+        "# Policy\n\nLists approval policies.\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `list_policies` | `{}` | `{ policies: object[] }` | `policy_store.read` |\n\n## External ports\n\n- `policy_store.read` returns `{ policies }`.\n",
+    );
+    sandbox.write_json(
+        "contracts/seed-world.json",
+        &json!({
+            "approval_policies": [],
+            "sessions": [{"id": "s1"}],
+            "devices": [{"id": "d1"}]
+        }),
+    );
+    sandbox.write(
+        "user_stories/policy.md",
+        "# Policy list\n\nAs a reviewer, I want policy lists checked.\n\n## Acceptance criteria\n\n1. **stays-empty** approval_policies stays empty.\n",
+    );
+    sandbox.write_json(
+        "tests/policy.json",
+        &json!({
+            "entry_path": "prompts/policy.prompt.md",
+            "initial_world": {"$seed": "contracts/seed-world.json"},
+            "simulation": {
+                "policy_store.read": {
+                    "action": "world.read",
+                    "world_pointer": "/approval_policies",
+                    "result_template": {"policies": []},
+                    "result_value_pointer": "/policies"
+                }
+            },
+            "steps": [{
+                "id": "s1",
+                "op": "list_policies",
+                "input": {},
+                "checks": {
+                    "stays-empty": [["world", "/approval_policies", "count", 0]]
+                }
+            }]
+        }),
     );
 
-    // 2. Non-home-stem nested surfaces configured via pdd.json `entries` (array & object) and `surfaces`.
-    let multi = Sandbox::new();
-    multi.init("main");
-    let a_canvas = "prompts/v2/surface_a/canvas.prompt.md";
-    let a_inspector = "prompts/v2/surface_a/inspector.prompt.md";
-    let b_lobby = "prompts/v2/surface_b/lobby.prompt.md";
-    screen(&multi, a_canvas, "[Inspector](inspector.prompt.md)");
-    screen(&multi, a_inspector, "[Canvas](canvas.prompt.md)");
-    screen(&multi, b_lobby, "Independent visitor screen.");
-
-    for config in [
-        json!({ "entries": [a_canvas, b_lobby] }),
-        json!({ "entries": { "workspace": a_canvas, "visitor": b_lobby } }),
-        json!({
-            "entry": a_canvas,
-            "surfaces": {
-                "workspace": { "root": "prompts/v2/surface_a", "entry": a_canvas },
-                "visitor": { "root": "prompts/v2/surface_b", "entry": b_lobby }
+    // 3. pdd.json configuring removed checks still parses cleanly with zero findings.
+    sandbox.write_json(
+        "pdd.json",
+        &json!({
+            "lint": {
+                "disable": ["ui-unreachable-screen", "port-kind-collision"],
+                "rules": {
+                    "unbacked-world-seed": "off",
+                    "unbacked-world-mutation": "warn",
+                    "mocked-port-owner-mismatch": "error"
+                }
             }
         }),
-        json!({ "surfaces": ["prompts/v2/surface_a", "prompts/v2/surface_b"] }),
-    ] {
-        multi.write_json("pdd.json", &config);
-        let check = multi.run(&["lint", "--json", "--fail-on-warning"]);
-        assert_eq!(check.code, 0, "config={config}\n{check:?}");
-    }
-
-    // Intra-surface dead end is STILL caught even with explicit `surfaces`.
-    let b_dead = "prompts/v2/surface_b/dead.prompt.md";
-    screen(&multi, b_lobby, "[Dead](dead.prompt.md)");
-    screen(&multi, b_dead, "No way back.");
-    let doc = multi.run(&["lint", "--json"]).json();
-    assert!(has_finding(&doc, "ui-dead-end-screen", b_dead), "{doc:#}");
-    assert!(
-        !has_finding(&doc, "ui-unreachable-screen", a_canvas),
-        "{doc:#}"
     );
 
-    // Malformed `entries` or traversal in `surfaces` fails closed with pdd-config-invalid.
-    multi.write_json(
-        "pdd.json",
-        &json!({ "surfaces": { "bad": { "root": "../escape" } } }),
-    );
-    let bad = multi.run(&["lint", "--json"]);
-    assert_eq!(bad.code, 1, "{bad:?}");
-    assert!(has_finding(&bad.json(), "pdd-config-invalid", "pdd.json"));
-}
+    let check = sandbox.run(&["lint", "--fail-on-warning", "--json"]);
+    assert_eq!(check.code, 0, "{check:?}");
+    let doc = check.json();
+    assert_eq!(doc["ok"], json!(true), "{doc:#}");
+    assert_eq!(doc["findings"], json!([]), "{doc:#}");
+    assert_eq!(doc["warnings"], json!([]), "{doc:#}");
 
-#[test]
-fn unlinked_non_home_subfolder_and_cross_linked_subfolders_keep_catching_defects() {
-    let sandbox = Sandbox::new();
-    sandbox.init("main");
-    screen(
-        &sandbox,
-        "prompts/app/tabs/home.prompt.md",
-        "[List](list.prompt.md)",
+    // 4. Fact checks (broken dependency link) still fail closed.
+    sandbox.write(
+        "prompts/broken.prompt.md",
+        "# Broken\n\n## Dependencies\n\n- [Missing](../contracts/missing.md)\n",
     );
-    screen(
-        &sandbox,
-        "prompts/app/tabs/list.prompt.md",
-        "[Home](home.prompt.md)",
+    let broken = sandbox.run(&["lint", "--json"]);
+    assert_eq!(broken.code, 1, "{broken:?}");
+    assert_eq!(
+        codes_at(&broken.json(), "broken-dependency-link"),
+        vec!["prompts/broken.prompt.md"]
     );
-    let modal = "prompts/app/modals/confirm.prompt.md";
-    screen(&sandbox, modal, "Forgotten modal.");
-
-    screen(
-        &sandbox,
-        "prompts/flow/tabs/home.prompt.md",
-        "[Settings](../settings/index.prompt.md)",
-    );
-    let dead = "prompts/flow/settings/index.prompt.md";
-    screen(&sandbox, dead, "Missing return link.");
-
-    let doc = sandbox.run(&["lint", "--json"]).json();
-    assert!(has_finding(&doc, "ui-unreachable-screen", modal), "{doc:#}");
-    assert!(has_finding(&doc, "ui-dead-end-screen", dead), "{doc:#}");
 }

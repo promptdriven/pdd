@@ -1,0 +1,224 @@
+{
+  "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md",
+  "initial_world": {
+    "peer_calls": [],
+    "files": {
+      "/shared/prompts/policy.prompt.md": {
+        "kind": "file",
+        "content": "# Policy\n\nLists the approval policies.\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `list_policies` | `{}` | `{ policies: object[] }` | — | `policy_store.read` |\n\n## External ports\n\n- `policy_store.read` returns `{ policies }`.\n"
+      },
+      "/shared/contracts/sample.json": {
+        "kind": "file",
+        "content": "{\"approval_policies\":[],\"sessions\":[{\"id\":\"s1\"}],\"devices\":[{\"id\":\"d1\"}]}\n"
+      },
+      "/shared/user_stories/policy.md": {
+        "kind": "file",
+        "content": "# Policy list\n\n## Acceptance criteria\n\n1. **stays-empty** The list of approval policies stays empty.\n"
+      },
+      "/shared/tests/policy.json": {
+        "kind": "file",
+        "content": "{\"entry_path\": \"prompts/policy.prompt.md\", \"initial_world\": {\"$seed\": \"contracts/sample.json\"}, \"simulation\": {\"policy_store.read\": {\"action\": \"world.read\", \"world_pointer\": \"/approval_policies\", \"result_template\": {\"policies\": []}, \"result_value_pointer\": \"/policies\"}}, \"steps\": [{\"id\": \"list\", \"op\": \"list_policies\", \"input\": {}, \"checks\": {\"stays-empty\": [[\"world\", \"/approval_policies\", \"count\", 0]]}}]}\n"
+      },
+      "/screens/prompts/app/dashboard.prompt.md": {
+        "kind": "file",
+        "content": "---\nkind: screen\n---\n# Dashboard\n\nShows the dashboard.\n\nOpen the [report](report.prompt.md).\n"
+      },
+      "/screens/prompts/app/report.prompt.md": {
+        "kind": "file",
+        "content": "---\nkind: screen\n---\n# Report\n\nShows the report.\n"
+      },
+      "/broken/prompts/order.prompt.md": {
+        "kind": "file",
+        "content": "# Order\n\nSaves an order.\n\n## Dependencies\n\n- [Order record](../contracts/order.md)\n"
+      },
+      "/old-setting/pdd.json": {
+        "kind": "file",
+        "content": "{\"lint\":{\"rules\":{\"unbacked-world-seed\":\"off\"}}}\n"
+      },
+      "/old-setting/prompts/order.prompt.md": {
+        "kind": "file",
+        "content": "# Order\n\nSaves an order.\n"
+      }
+    }
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "git.exec": "port.write(/peer_calls)",
+    "lint_files.walk": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "path": "/shared"
+          },
+          "result": {
+            "paths": [
+              "/shared/contracts/sample.json",
+              "/shared/prompts/policy.prompt.md",
+              "/shared/tests/policy.json",
+              "/shared/user_stories/policy.md"
+            ]
+          }
+        },
+        {
+          "args": {
+            "path": "/screens"
+          },
+          "result": {
+            "paths": [
+              "/screens/prompts/app/dashboard.prompt.md",
+              "/screens/prompts/app/report.prompt.md"
+            ]
+          }
+        },
+        {
+          "args": {
+            "path": "/broken"
+          },
+          "result": {
+            "paths": [
+              "/broken/prompts/order.prompt.md"
+            ]
+          }
+        },
+        {
+          "args": {
+            "path": "/old-setting"
+          },
+          "result": {
+            "paths": [
+              "/old-setting/pdd.json",
+              "/old-setting/prompts/order.prompt.md"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "shared-sample-data",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/shared",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "shared-sample-data-passes": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/findings",
+            "count",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "other-screen-names",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/screens",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "screen-names-do-not-matter": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/findings",
+            "count",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "missing-file",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/broken",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "missing-file-is-reported": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/findings",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/findings/0/code",
+            "=",
+            "broken-dependency-link"
+          ],
+          [
+            "result",
+            "/findings/0/severity",
+            "=",
+            "error"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "old-setting",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/old-setting",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "old-settings-still-work": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/findings",
+            "count",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

@@ -33,7 +33,7 @@ pub(super) fn handles(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
         "jit.compile" => {
             (opts.env.contains_key("PDD_JIT_RUN_ID")
                 || !opts.env.contains_key("PDD_JIT_BRIDGE_PATH"))
-                && !["--operation", "--force", "--provider"]
+                && !["--operation", "--force", "--provider", "--strict-compiler"]
                     .iter()
                     .any(|k| plan.options.contains_key(*k))
         }
@@ -619,7 +619,16 @@ fn background_disabled(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
                     | "--full-page"
                     | "--stop"
                     | "--save-last"
-                    | "--live-local"
+                    | "--mock"
+                    | "--command-manifest"
+                    | "--allow-live-writes"
+                    | "--unsafe-no-sandbox"
+                    | "--dangerously-skip-permissions"
+                    | "--real"
+                    | "--sandbox"
+                    | "--agent-sandbox"
+                    | "--host-mode"
+                    | "--surfaces"
                     | "--request"
             )
         })
@@ -1005,6 +1014,49 @@ mod tests {
             assert!(
                 median_us < 5_000,
                 "P1-6: warm CLI reuse median was {median_us}us (> 5000us) across 50x256KiB files"
+            );
+        }
+    }
+
+    #[test]
+    fn background_disabled_skips_mock_local_proof_and_managed_preview_flags() {
+        let cwd = Path::new(".");
+        let env = BTreeMap::new();
+        let opts = RunCliOptions {
+            cwd,
+            env: &env,
+            package_root: None,
+            current_bin: None,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+        };
+        for flag in [
+            "--mock",
+            "--sandbox",
+            "--real",
+            "--command-manifest",
+            "--allow-live-writes",
+            "--unsafe-no-sandbox",
+            "--dangerously-skip-permissions",
+            "--agent-sandbox",
+            "--host-mode",
+            "--surfaces",
+        ] {
+            let mut options = BTreeMap::new();
+            options.insert(flag.to_string(), OptionValue::Flag);
+            let plan = ParsedPlan {
+                command_id: "check".into(),
+                local: "runtime-check".into(),
+                operands: vec![],
+                options,
+                help_prefix: vec![],
+                topic: None,
+                show_all: false,
+            };
+            assert!(
+                background_disabled(&plan, &opts),
+                "expected background_disabled=true for {flag}"
             );
         }
     }
