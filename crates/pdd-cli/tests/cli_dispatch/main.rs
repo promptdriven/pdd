@@ -101,10 +101,19 @@ fn parser_recognizes_core_routes_and_rejects_removed_commands() {
     let jobs_plan = parse_argv(&["jobs".to_string()], |_| None).unwrap();
     assert_eq!(jobs_plan.local, "runtime-jobs");
 
-    for removed in ["simulate", "sim", "try", "workflow", "approve"] {
+    for removed in ["workflow", "approve"] {
         let err = parse_argv(&[removed.to_string()], |_| None).unwrap_err();
         assert_eq!(err.exit_code, 2);
         assert!(err.message.contains("was removed"));
+    }
+    for unknown in ["check", "try", "sim", "simulate"] {
+        let err = parse_argv(&[unknown.to_string()], |_| None).unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        assert_eq!(
+            err.message,
+            format!("Unknown command \"{unknown}\". Run pdd --help to see the commands.")
+        );
+        assert!(!err.message.contains("was removed"));
     }
 
     assert!(render_help(&[], "/pkg").contains("pdd test"));

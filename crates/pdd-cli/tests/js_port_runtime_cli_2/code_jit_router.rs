@@ -7527,3 +7527,167 @@ fn compiled_pdd_binary_runs_python_and_rust_door_v2_adapters() {
         assert_eq!(cv["result"]["epoch"], 1781519400, "{cv}");
     }
 }
+
+#[test]
+fn compiled_pdd_binary_runs_go_door_v2_adapter() {
+    use sha2::{Digest, Sha256};
+
+    let Some(go_bin) = pdd_runtime::code_jit::find_go_binary() else {
+        eprintln!("skipping compiled_pdd_binary_runs_go_door_v2_adapter: go toolchain not present");
+        return;
+    };
+    let go_bin_dir = go_bin.parent().unwrap().to_path_buf();
+    let sha =
+        |path: &std::path::Path| -> String { hex::encode(Sha256::digest(fs::read(path).unwrap())) };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("go_repo");
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.join("prompts")).unwrap();
+    fs::create_dir_all(repo.join("user_stories")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+
+    let owner = "prompts/greeter.prompt.md";
+    fs::write(repo.join(owner), "# Greeter\n\nGreets with fixed clock.\n").unwrap();
+    fs::write(
+        repo.join("go.mod"),
+        "module example.com/gogreeter\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pkg/greeter.go"),
+        "// Prompt: prompts/greeter.prompt.md\npackage pkg\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc Greet(name string, greeting *string) map[string]interface{} {\n\tg := \"Hello\"\n\tif greeting != nil {\n\t\tg = *greeting\n\t}\n\treturn map[string]interface{}{\n\t\t\"msg\": fmt.Sprintf(\"%s, %s!\", g, name),\n\t\t\"now\": time.Now().UTC().Format(time.RFC3339),\n\t}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/greeter.md"),
+        "# Greeter\n\nAs a user, I want a Go greeting, so that I verify Go door.\n\n## Acceptance criteria\n\n1. **greet-default** Greets Ada with default greeting and fixed clock.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/greeter.json"),
+        json!({
+            "entry_path": owner,
+            "steps": [{
+                "id": "s1",
+                "op": "greet",
+                "input": {"name": "Ada"},
+                "checks": {
+                    "greet-default": [
+                        ["result", "/msg", "=", "Hello, Ada!"],
+                        ["result", "/now", "=", "2026-06-15T10:30:00Z"]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let gomod_hash = sha(&repo.join("go.mod"));
+    let go_hash = sha(&repo.join("pkg/greeter.go"));
+    let bin_rel = pdd_runtime::code_jit::go_door_binary_rel_path();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (owner): {
+                        "kind": "door",
+                        "build": [BIN, pdd_runtime::code_jit::DOOR_BUILD_GO_ARG],
+                        "start": [bin_rel],
+                        "inputs": ["go.mod"],
+                        "env": ["PATH", "HOME", "GOPATH", "GOMODCACHE"],
+                        "setup": {
+                            "modules": {
+                                (owner): {
+                                    "file": "pkg/greeter.go",
+                                    "operations": {"greet": ["name", "greeting"]}
+                                }
+                            },
+                            "file_hashes": {
+                                "go.mod": gomod_hash,
+                                "pkg/greeter.go": go_hash
+                            },
+                            "fixed_time": "2026-06-15T10:30:00Z"
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| test_path());
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let go_path = format!("{}{sep}{base_path}", go_bin_dir.to_string_lossy());
+    let run_go = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", &go_path)
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .output()
+            .unwrap()
+    };
+
+    let test_out = run_go(&["test", "--approve-workspace"]);
+    assert!(
+        test_out.status.success(),
+        "go test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&test_out.stdout),
+        stderr(&test_out)
+    );
+
+    let call_out = run_go(&[
+        owner,
+        "--call",
+        "greet",
+        "--input",
+        r#"{"name":"Ada"}"#,
+        "--json",
+    ]);
+    assert!(
+        call_out.status.success(),
+        "go call failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&call_out.stdout),
+        stderr(&call_out)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&call_out.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["engine"], "local code", "{v}");
+    assert_eq!(v["result"]["msg"], "Hello, Ada!", "{v}");
+    assert_eq!(v["result"]["now"], "2026-06-15T10:30:00Z", "{v}");
+
+    let check_out = run_go(&[
+        "door",
+        "check",
+        owner,
+        "--call",
+        "greet",
+        "--input",
+        r#"{"name":"Grace","greeting":"Hi"}"#,
+        "--json",
+    ]);
+    assert!(
+        check_out.status.success(),
+        "go door check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_out.stdout),
+        stderr(&check_out)
+    );
+    let cv: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(cv["ok"], true, "{cv}");
+    assert_eq!(cv["result"]["msg"], "Hi, Grace!", "{cv}");
+    assert_eq!(cv["result"]["now"], "2026-06-15T10:30:00Z", "{cv}");
+}

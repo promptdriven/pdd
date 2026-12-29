@@ -288,8 +288,6 @@ pub(super) fn check_skills_health(
         .map(|p| p.to_string_lossy().into_owned());
 
     let agy_detected = has_antigravity_install(home_path_raw, env);
-    let gemini_detected = home_path.is_some_and(|h| h.join(".gemini/settings.json").exists())
-        || executable_on_path("gemini", env);
     let claude_detected = has_claude_code_install(home_path_raw, claude_config_dir.as_deref(), env);
     let codex_base = codex_home
         .clone()
@@ -313,7 +311,7 @@ pub(super) fn check_skills_health(
     .into_iter()
     .map(|entry| {
         let agent_detected = match entry.agent {
-            SkillAgent::Codex => codex_detected || gemini_detected,
+            SkillAgent::Codex => codex_detected,
             SkillAgent::Claude => claude_detected && claude_plugin.is_none(),
             SkillAgent::Antigravity => agy_detected,
         };
@@ -836,7 +834,6 @@ pub(super) fn check_mcp_health(
         .as_ref()
         .map(|d| d.join(".claude.json"))
         .or_else(|| home_path.map(|h| h.join(".claude.json")));
-    let gemini_file = home_path.map(|h| h.join(".gemini/settings.json"));
     let agy_dir = home_path.map(|h| h.join(".gemini/config"));
     let agy_file = agy_dir.as_ref().map(|d| d.join("mcp_config.json"));
 
@@ -872,19 +869,6 @@ pub(super) fn check_mcp_health(
             candidates.push(McpCand {
                 name: "Claude Code",
                 file: cf,
-                boundary,
-                toml: false,
-            });
-        }
-    }
-    if let Some(gf) = gemini_file {
-        if gf.exists() || executable_on_path("gemini", env) {
-            let boundary = home_path
-                .map(|h| h.join(".gemini"))
-                .unwrap_or_else(|| gf.clone());
-            candidates.push(McpCand {
-                name: "Gemini CLI",
-                file: gf,
                 boundary,
                 toml: false,
             });
