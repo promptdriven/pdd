@@ -1,0 +1,39 @@
+{
+  "entry_path": "prompts/cli/secret-redaction.prompt.md",
+  "steps": [
+    {
+      "id": "redact-short-claude-oauth-token",
+      "op": "redactSecrets",
+      "input": {
+        "text": "issued sk-ant-oat01-short1 ok"
+      },
+      "checks": {
+        "claude-token-redaction": [
+          [
+            "result",
+            "/text",
+            "=",
+            "issued [redacted] ok"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "redact-long-claude-api-token",
+      "op": "redactSecrets",
+      "input": {
+        "text": "issued sk-ant-api03-AnotherTokenValue_99 ok"
+      },
+      "checks": {
+        "claude-token-redaction": [
+          [
+            "result",
+            "/text",
+            "=",
+            "issued [redacted] ok"
+          ]
+        ]
+      }
+    }
+  ]
+}
