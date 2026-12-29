@@ -94,5 +94,6 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         single_request: has_flag(&plan.options, "--single-request"),
         steps: opt_list(&plan.options, "--step"),
         poll_ms: None,
+        exclude_fixture_projects: None,
     }
 }

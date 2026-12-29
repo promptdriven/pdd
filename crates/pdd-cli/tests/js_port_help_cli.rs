@@ -326,7 +326,11 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
             .unwrap_or_else(|| panic!("no exit {code} row"));
         assert!(row.to_lowercase().contains(state), "{row}");
     }
-    assert!(pdd(&sb, &[".", "--help"]).stdout.lines().count() <= 22);
+    let dot_help = pdd(&sb, &[".", "--help"]).stdout;
+    assert!(dot_help.lines().count() <= 22);
+    assert_lines_fit("pdd . --help", &dot_help, 79);
+    assert!(dot_help.contains("--no-wait"), "{dot_help}");
+    assert!(dot_help.contains("--interactive"), "{dot_help}");
     for (word, unknown_args) in [
         ("run", &["run"][..]),
         ("run", &["run", "--help"]),
