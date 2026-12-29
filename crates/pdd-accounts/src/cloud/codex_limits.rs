@@ -1,7 +1,6 @@
 // Prompt: prompts/cli/codex-limits.prompt.md
 
-//! Codex 5-hour and weekly rate-limit parsing and bounded stdio JSON-RPC app-server reader
-//! matching `src/codex-limits.mjs`.
+//! Codex 5-hour and weekly rate-limit parsing and bounded stdio JSON-RPC app-server reader.
 
 use crate::core::types::iso_from_epoch_ms;
 use serde_json::{json, Value};

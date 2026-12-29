@@ -1,7 +1,6 @@
 // Prompt: prompts/cli/login-pool.prompt.md
 
-//! Codex home baseline, symlink guards, path mirroring, and config writeback normalization
-//! matching `src/accounts/codex-mirror.mjs`.
+//! Codex home baseline, symlink guards, path mirroring, and config writeback normalization.
 
 use crate::cloud::state::resolve_home_dir;
 use crate::config::codex_rollout_repair::{is_managed_pane_hook, managed_pane_hook_keys};

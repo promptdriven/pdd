@@ -1,8 +1,7 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
 //! Read-only Codex and Claude reset-credit normalization, billing health, 24h/3h/45m expiry alerts,
-//! and advisory-only next-reset optimizer math (zero network calls, zero spend risk),
-//! matching `src/accounts/reset-advisory.mjs`.
+//! and advisory-only next-reset optimizer math (zero network calls, zero spend risk).
 
 use super::format::{
     compute_left_percent, format_human_duration, format_utc_timestamp, sanitize_status_text,
