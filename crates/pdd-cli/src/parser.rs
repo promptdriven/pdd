@@ -30,6 +30,8 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--interpreter-only",
     "--dev",
     "--serve",
+    "--host-mode",
+    "--surfaces",
     "--allow-origins",
     "--trust-proxy",
     "--serve-token",
@@ -213,7 +215,14 @@ fn fail_option_value(
         }
         OptionKind::Uuid => "Expected a UUID".to_string(),
         OptionKind::UuidOrBatch => "Expected a UUID or batch ID (YYYYMMDD-HHMMSS-xxxx)".to_string(),
-        OptionKind::Text | OptionKind::RepeatText | OptionKind::OptionalText => String::new(),
+        OptionKind::Text | OptionKind::RepeatText | OptionKind::OptionalText => {
+            if name == "--surfaces" {
+                "Expected a non-empty comma-separated list of surface names with no empty items"
+                    .to_string()
+            } else {
+                String::new()
+            }
+        }
         OptionKind::Flag => return fail_flag_unexpected_value(route, name),
     };
     let msg = match raw_val {
@@ -420,30 +429,27 @@ fn refuse_removed(input: &[String]) -> Result<(), CommandInputError> {
         return Ok(());
     };
     let rest = &input[at + 1..];
-    let mut removed_routes: Vec<&'static RouteSpec> = public_command_routes()
-        .iter()
-        .filter(|r| !r.removed.is_empty())
-        .collect();
-    removed_routes.sort_by_key(|a| std::cmp::Reverse(a.removed.len()));
-    for route in removed_routes {
-        let word = route.removed[0];
-        let flags = &route.removed[1..];
-        if head == word && flags.iter().all(|f| rest.iter().any(|w| w == f)) {
-            return Err(CommandInputError::new(format!(
-                "pdd {} was removed. Use pdd {}.",
-                route.removed.join(" "),
-                route.prefix.join(" ")
-            )));
-        }
-    }
+    let rest_before_dd = match rest.iter().position(|w| w == "--") {
+        Some(pos) => &rest[..pos],
+        None => rest,
+    };
     for retired in REMOVED_COMMANDS {
-        if input.len() >= at + retired.words.len()
-            && retired
-                .words
-                .iter()
-                .enumerate()
-                .all(|(i, w)| input[at + i] == *w)
-        {
+        let is_flag_form =
+            retired.words.len() >= 2 && retired.words[1..].iter().all(|w| w.starts_with('-'));
+        let matched = if is_flag_form {
+            head == retired.words[0]
+                && retired.words[1..]
+                    .iter()
+                    .all(|flag| rest_before_dd.iter().any(|w| w == flag))
+        } else {
+            input.len() >= at + retired.words.len()
+                && retired
+                    .words
+                    .iter()
+                    .enumerate()
+                    .all(|(i, w)| input[at + i] == *w)
+        };
+        if matched {
             return Err(CommandInputError::new(retired.message));
         }
     }
@@ -502,6 +508,19 @@ fn is_valid_integer_in_range(val: &str, min: i64, max: i64) -> bool {
         && val.parse::<i64>().is_ok_and(|n| (min..=max).contains(&n))
 }
 
+fn is_valid_surface_id(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 128
+        && val.as_bytes()[0].is_ascii_alphanumeric()
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_surfaces_csv(val: &str) -> bool {
+    !val.trim().is_empty() && val.split(',').all(|part| is_valid_surface_id(part.trim()))
+}
+
 fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
     static UUID_RE: OnceLock<Regex> = OnceLock::new();
     static BATCH_RE: OnceLock<Regex> = OnceLock::new();
@@ -531,7 +550,13 @@ fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
                 .is_match(val);
             uuid_ok || batch_ok
         }
-        OptionKind::Text | OptionKind::RepeatText => !val.trim().is_empty(),
+        OptionKind::Text | OptionKind::RepeatText => {
+            if spec.name == "--surfaces" {
+                is_valid_surfaces_csv(val)
+            } else {
+                !val.trim().is_empty()
+            }
+        }
         OptionKind::Value(choices) => choices.contains(&val),
         _ => false,
     }
@@ -654,7 +679,21 @@ fn consume_option(
         _ => {
             let (next_val, next_index) = match inline_val {
                 Some(v) => (Some(v), index),
-                None => (words.get(index + 1).map(String::as_str), index + 1),
+                None => {
+                    let candidate = words.get(index + 1).map(String::as_str);
+                    if (opt_name == "--host-mode" || opt_name == "--surfaces")
+                        && candidate.is_some_and(|s| s.starts_with('-'))
+                    {
+                        // Missing value followed by another option: never echo the following
+                        // option (which could carry a secret such as --serve-token=...) to stderr.
+                        return if speculative {
+                            Ok(None)
+                        } else {
+                            Err(fail_option_value(route, option, None))
+                        };
+                    }
+                    (candidate, index + 1)
+                }
             };
             if !valid_option_value(option, next_val) {
                 return if speculative {
@@ -713,11 +752,59 @@ fn refused_optional_integer(
     }
     words
         .get(index + 1)
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|s| {
+            !s.is_empty()
+                && (s.bytes().all(|b| b.is_ascii_digit())
+                    || (s.starts_with('-')
+                        && s.len() > 1
+                        && s[1..].bytes().all(|b| b.is_ascii_digit())))
+        })
         .and_then(|digits| {
             (!is_valid_integer_in_range(digits, min, max))
                 .then(|| (fail_option_value(route, option, Some(digits)), 2))
         })
+}
+
+/// Returns the refused error and step increment when `--host-mode` or `--surfaces` after a prompt
+/// file is duplicated, missing a value (including when followed by another `-` flag), or given an
+/// invalid value, so bad managed-serve flags are rejected locally instead of leaking as program
+/// operands or echoing following flag tokens (such as `--serve-token=...`) to stderr.
+fn refused_managed_serve_option(
+    route: &RouteSpec,
+    words: &[String],
+    index: usize,
+    prefix_options: &BTreeMap<String, OptionValue>,
+    trailing: &BTreeMap<String, OptionValue>,
+) -> Option<(CommandInputError, usize)> {
+    let (opt_name, inline_val) = split_option_token(&words[index]);
+    if opt_name != "--host-mode" && opt_name != "--surfaces" {
+        return None;
+    }
+    let option = route.options.iter().find(|o| o.name == opt_name)?;
+    if prefix_options.contains_key(opt_name) || trailing.contains_key(opt_name) {
+        let step = if inline_val.is_some()
+            || words
+                .get(index + 1)
+                .is_none_or(|next| next.starts_with('-'))
+        {
+            1
+        } else {
+            2
+        };
+        return Some((fail_duplicate_option(route, opt_name), step));
+    }
+    if let Some(val) = inline_val {
+        return (!valid_option_value(option, Some(val)))
+            .then(|| (fail_option_value(route, option, Some(val)), 1));
+    }
+    match words.get(index + 1).map(String::as_str) {
+        None => Some((fail_option_value(route, option, None), 1)),
+        Some(next) if next.starts_with('-') => Some((fail_option_value(route, option, None), 1)),
+        Some(next) if !valid_option_value(option, Some(next)) => {
+            Some((fail_option_value(route, option, Some(next)), 2))
+        }
+        _ => None,
+    }
 }
 
 fn tail_activates_call_mode(direct: &RouteSpec, tail: &[String]) -> bool {
@@ -763,6 +850,23 @@ fn tail_activates_call_mode(direct: &RouteSpec, tail: &[String]) -> bool {
     false
 }
 
+fn direct_help_tail_show_all(tail: &[String]) -> Option<bool> {
+    match tail {
+        [a] if HELP_WORDS.contains(&a.as_str()) => Some(false),
+        [a, b] if HELP_WORDS.contains(&a.as_str()) && b == "--all" => Some(true),
+        [a, b] if a == "--all" && HELP_WORDS.contains(&b.as_str()) => Some(true),
+        _ => None,
+    }
+}
+
+fn direct_help_prefix(direct: &RouteSpec) -> Vec<String> {
+    if direct.prefix.is_empty() {
+        vec![".".to_string()]
+    } else {
+        direct.prefix.iter().map(|s| (*s).to_string()).collect()
+    }
+}
+
 fn parse_direct_file(
     direct: &RouteSpec,
     file: &str,
@@ -793,11 +897,17 @@ fn parse_direct_file(
             show_all: false,
         });
     }
+    if let Some(show_all) = direct_help_tail_show_all(tail) {
+        return Ok(help_plan_ext(&direct_help_prefix(direct), None, show_all));
+    }
     let call_mode = prefix_options.contains_key("--call") || tail_activates_call_mode(direct, tail);
     if call_mode {
         let mut merged = prefix_options;
         let mut i = 0usize;
         while i < tail.len() {
+            if let Some(show_all) = direct_help_tail_show_all(&tail[i..]) {
+                return Ok(help_plan_ext(&direct_help_prefix(direct), None, show_all));
+            }
             let word = &tail[i];
             if !word.starts_with('-') {
                 return Err(CommandInputError::new(format!(
@@ -825,45 +935,113 @@ fn parse_direct_file(
     let trailing_set: HashSet<&str> = DIRECT_TRAILING_OPTIONS.iter().copied().collect();
     let mut trailing = BTreeMap::new();
     let mut all_trailing = true;
+    let mut help_show_all: Option<bool> = None;
     // A removed option or a refused `--serve` port only says no when every trailing word is a
     // pdd option; any program word keeps the whole tail as program arguments.
     let mut refused = None;
+    let mut hard_managed_refusal = None;
+    let mut saw_managed_option = false;
     let mut i = 0usize;
     while i < tail.len() {
+        if let Some(show_all) = direct_help_tail_show_all(&tail[i..]) {
+            help_show_all = Some(show_all);
+            break;
+        }
         let word = &tail[i];
         let (opt_name, inline_val) = split_option_token(word);
+        let managed_active = saw_managed_option
+            || prefix_options.contains_key("--host-mode")
+            || prefix_options.contains_key("--surfaces");
         if RETIRED_DIRECT_TRAILING_OPTIONS.contains(&opt_name) {
-            refused.get_or_insert_with(|| fail_unknown_option(direct, opt_name));
+            let err = fail_unknown_option(direct, opt_name);
+            if managed_active {
+                return Err(err);
+            }
+            refused.get_or_insert(err);
             i += if inline_val.is_some() { 1 } else { 2 };
             continue;
         }
-        if !word.starts_with('-')
-            || !trailing_set.contains(opt_name)
-            || prefix_options.contains_key(opt_name)
-            || trailing.contains_key(opt_name)
+        if let Some((err, step)) =
+            refused_managed_serve_option(direct, tail, i, &prefix_options, &trailing)
         {
-            all_trailing = false;
-            break;
-        }
-        if let Some((err, step)) = refused_optional_integer(direct, tail, i) {
+            hard_managed_refusal.get_or_insert_with(|| err.clone());
             refused.get_or_insert(err);
             i += step;
             continue;
         }
-        match consume_option(direct, &mut trailing, tail, i, true) {
-            Ok(Some(next_idx)) => i = next_idx + 1,
-            _ => {
+        let is_repeat = direct
+            .options
+            .iter()
+            .find(|o| o.name == opt_name)
+            .is_some_and(|o| matches!(o.kind, OptionKind::RepeatText));
+        if !word.starts_with('-')
+            || !trailing_set.contains(opt_name)
+            || (!is_repeat
+                && (prefix_options.contains_key(opt_name) || trailing.contains_key(opt_name)))
+        {
+            if managed_active {
+                if word.starts_with('-') {
+                    if !is_repeat
+                        && (prefix_options.contains_key(opt_name)
+                            || trailing.contains_key(opt_name))
+                    {
+                        return Err(fail_duplicate_option(direct, opt_name));
+                    }
+                    return Err(fail_unknown_option(direct, opt_name));
+                }
+                return Err(CommandInputError::new(format!(
+                    "Unexpected argument \"{word}\" with managed preview options. Run pdd . --help."
+                )));
+            }
+            all_trailing = false;
+            break;
+        }
+        if let Some((err, step)) = refused_optional_integer(direct, tail, i) {
+            if managed_active {
+                return Err(err);
+            }
+            refused.get_or_insert(err);
+            i += step;
+            continue;
+        }
+        match consume_option(direct, &mut trailing, tail, i, !managed_active) {
+            Ok(Some(next_idx)) => {
+                if matches!(opt_name, "--host-mode" | "--surfaces") {
+                    saw_managed_option = true;
+                }
+                i = next_idx + 1;
+            }
+            Err(err) => return Err(err),
+            Ok(None) => {
+                if managed_active {
+                    return Err(fail_unknown_option(direct, opt_name));
+                }
                 all_trailing = false;
                 break;
             }
         }
     }
+    if let Some(err) = hard_managed_refusal {
+        return Err(err);
+    }
     if all_trailing {
         if let Some(err) = refused {
             return Err(err);
         }
+        if let Some(show_all) = help_show_all {
+            return Ok(help_plan_ext(&direct_help_prefix(direct), None, show_all));
+        }
         let mut merged = prefix_options;
-        merged.extend(trailing);
+        for (key, value) in trailing {
+            match (merged.get_mut(&key), value) {
+                (Some(OptionValue::List(existing)), OptionValue::List(extra)) => {
+                    existing.extend(extra);
+                }
+                (_, val) => {
+                    merged.insert(key, val);
+                }
+            }
+        }
         return Ok(ParsedPlan {
             command_id: direct.id.to_string(),
             local: direct.local.to_string(),
@@ -1474,4 +1652,145 @@ where
         )));
     }
     Err(fail())
+}
+
+#[cfg(test)]
+mod direct_help_tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_string()).collect()
+    }
+
+    fn resolve(word: &str) -> Option<ResolvedDirectTarget> {
+        match word {
+            "todo" => Some(ResolvedDirectTarget {
+                kind: "prompt".into(),
+                operand: "prompts/todo.prompt.md".into(),
+            }),
+            "my-story" => Some(ResolvedDirectTarget {
+                kind: "story".into(),
+                operand: "my-story".into(),
+            }),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn prompt_and_story_help_before_double_dash_dispatches_to_cli_help() {
+        for (words, expect_all) in [
+            (&["prompts/app.prompt.md", "--help"][..], false),
+            (&["prompts/app.prompt.md", "-h"][..], false),
+            (&["prompts/app.prompt.md", "-help"][..], false),
+            (&["prompts/app.prompt.md", "--help", "--all"][..], true),
+            (&["prompts/app.prompt.md", "--all", "--help"][..], true),
+            (&["--fresh", "prompts/app.prompt.md", "--help"][..], false),
+            (&["prompts/app.prompt.md", "--page", "--help"][..], false),
+            (
+                &["prompts/app.prompt.md", "--call", "main", "--help"][..],
+                false,
+            ),
+            (&["todo", "--help"][..], false),
+            (&["todo", "-h"][..], false),
+            (&["my-story", "--help"][..], false),
+            (&["my-story", "-h"][..], false),
+            (&["my-story", "--help", "--all"][..], true),
+            (
+                &[
+                    "prompts/app.prompt.md",
+                    "--live-local",
+                    "--real",
+                    "a",
+                    "--real",
+                    "b",
+                    "--help",
+                ][..],
+                false,
+            ),
+            (
+                &[
+                    "--real",
+                    "a",
+                    "prompts/app.prompt.md",
+                    "--live-local",
+                    "--real",
+                    "b",
+                    "--help",
+                ][..],
+                false,
+            ),
+        ] {
+            let plan = parse_argv(&args(words), resolve)
+                .unwrap_or_else(|e| panic!("{words:?} failed: {}", e.message));
+            assert_eq!(plan.local, "help", "{words:?}");
+            assert_eq!(plan.help_prefix, vec![".".to_string()], "{words:?}");
+            assert_eq!(plan.show_all, expect_all, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn help_after_double_dash_forwards_to_program_and_refused_opts_never_hide_behind_help() {
+        for (words, expected_operands) in [
+            (
+                &["prompts/app.prompt.md", "--", "--help"][..],
+                vec!["prompts/app.prompt.md", "--help"],
+            ),
+            (
+                &["prompts/app.prompt.md", "--", "-h"][..],
+                vec!["prompts/app.prompt.md", "-h"],
+            ),
+            (
+                &["--fresh", "prompts/app.prompt.md", "--", "--help"][..],
+                vec!["prompts/app.prompt.md", "--help"],
+            ),
+            (
+                &["todo", "--", "--help"][..],
+                vec!["prompts/todo.prompt.md", "--help"],
+            ),
+            (
+                &["my-story", "--", "--help"][..],
+                vec!["my-story", "--help"],
+            ),
+        ] {
+            let plan = parse_argv(&args(words), resolve)
+                .unwrap_or_else(|e| panic!("{words:?} failed: {}", e.message));
+            assert_eq!(plan.local, "runtime-try", "{words:?}");
+            assert_eq!(plan.operands, expected_operands, "{words:?}");
+        }
+
+        // Retired or invalid PDD options before `--help` still exit 2 instead of silently showing help.
+        for bad in [
+            &["prompts/app.prompt.md", "--agent", "codex", "--help"][..],
+            &["prompts/app.prompt.md", "--serve", "070", "--help"][..],
+        ] {
+            let err = parse_argv(&args(bad), resolve).expect_err(&format!("{bad:?} must fail"));
+            assert_eq!(err.exit_code, 2, "{bad:?}");
+        }
+
+        // Repeatable `--real` options merge cleanly across prefix and trailing positions.
+        let plan = parse_argv(
+            &args(&[
+                "--real",
+                "a",
+                "prompts/app.prompt.md",
+                "--live-local",
+                "--real",
+                "b",
+                "--real",
+                "c",
+            ]),
+            resolve,
+        )
+        .expect("repeatable --real options must merge");
+        assert_eq!(plan.local, "runtime-try");
+        assert_eq!(plan.operands, vec!["prompts/app.prompt.md"]);
+        assert_eq!(
+            plan.options.get("--real"),
+            Some(&OptionValue::List(vec![
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+            ]))
+        );
+    }
 }

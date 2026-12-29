@@ -222,3 +222,269 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
     assert_eq!(ignored.code, 0, "{ignored:?}");
     assert_eq!(ignored.json()["findings"], json!([]), "{ignored:?}");
 }
+
+#[test]
+fn slice_overloaded_expands_ranges_counts_pending_across_modes_and_honors_info_tier() {
+    let s = Sandbox::new();
+    s.write(
+        "product/plan.md",
+        "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-server | server | Core | S01–S18 | — | prompts/server/**, user_stories/server/**, tests/server/** |\n| R2-bad | web | Bad | S05-S01, 4 stories | — | prompts/web/app.prompt.md |\n",
+    );
+    s.init("main");
+    s.commit("stage 0 overloaded plan");
+
+    // 1. `--contracts`, plain `pdd lint`, targeted `product/plan.md`, and `pdd status --slices`
+    // all catch S01–S18 (18 pending) + unparseable cells before spawning, and `warn` fails `--fail-on-warning`.
+    for args in [
+        &["lint", "--contracts", "--json"][..],
+        &["lint", "--json"][..],
+        &["lint", "product/plan.md", "--json"][..],
+    ] {
+        let out = s.run(args);
+        assert_eq!(out.code, 0, "{args:?}: {out:?}");
+        let doc = out.json();
+        let findings = doc["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| f["code"] == "slice-overloaded"
+                && f["severity"] == "warn"
+                && f["message"].as_str().unwrap().contains("18 pending")),
+            "{args:?}: {doc:#}"
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f["code"] == "slice-stories-unparseable")
+                .count(),
+            2,
+            "{args:?}: {doc:#}"
+        );
+    }
+    let strict_warn = s.run(&["lint", "--contracts", "--fail-on-warning", "--json"]);
+    assert_eq!(
+        strict_warn.code, 1,
+        "warn-tier slice-overloaded must fail --fail-on-warning: {strict_warn:?}"
+    );
+    let status_out = s.run(&["status", "--slices", "--json"]);
+    assert_eq!(status_out.code, 0, "{status_out:?}");
+    let sdoc = status_out.json();
+    assert!(
+        sdoc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "slice-overloaded"
+                && f["message"].as_str().unwrap().contains("18 pending")),
+        "{sdoc:#}"
+    );
+
+    // 2. Setting rule to `"info"` moves it out of `warnings` into `infos`, formats as `Info:`, and passes `--fail-on-warning`.
+    s.write_json(
+        "pdd.json",
+        &json!({
+            "lint": {
+                "rules": {
+                    "slice-overloaded": "info",
+                    "slice-stories-unparseable": "off"
+                }
+            }
+        }),
+    );
+    let info_json = s.run(&["lint", "--contracts", "--fail-on-warning", "--json"]);
+    assert_eq!(info_json.code, 0, "{info_json:?}");
+    let idoc = info_json.json();
+    assert_eq!(idoc["ok"], json!(true), "{idoc:#}");
+    assert_eq!(idoc["warnings"], json!([]), "{idoc:#}");
+    let infos = idoc["infos"].as_array().unwrap();
+    assert_eq!(infos.len(), 1, "{idoc:#}");
+    assert!(infos[0].as_str().unwrap().starts_with("Info:"), "{idoc:#}");
+
+    let info_plain = s.run(&["lint", "--contracts", "--fail-on-warning"]);
+    assert_eq!(info_plain.code, 0, "{info_plain:?}");
+    assert!(info_plain.stdout.contains("Info:"), "{info_plain:?}");
+    assert!(info_plain.stdout.contains("1 info"), "{info_plain:?}");
+
+    // 3. Authoring 15 of the 18 Stories on disk clears `slice-overloaded` across `--contracts` AND full lint!
+    // Also verify fixture stories do NOT silence an overloaded slice, and a brownfield Wave-2 slice (`S19-S26`)
+    // is caught across `--contracts`, full lint, `--diff main`, and `pdd status --slices`.
+    s.write_json("pdd.json", &json!({}));
+    for i in 1..=15 {
+        s.write(
+            &format!("user_stories/s{i:02}-feat.md"),
+            &format!("# Story {i}\n\nAs a user, I want feature {i}.\n\n## Acceptance criteria\n\n1. **ok** Feature {i} works.\n"),
+        );
+    }
+    // Fixture stories must NOT count as authored product Stories.
+    for i in 19..=26 {
+        s.write(
+            &format!("fixtures/demo/user_stories/s{i:02}-fixture.md"),
+            &format!("# Fixture {i}\n\n## Acceptance criteria\n\n1. **ok** Fixture {i}.\n"),
+        );
+    }
+    s.write(
+        "product/plan.md",
+        "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-server | server | Core | S01–S18 | — | prompts/server/**, user_stories/server/**, tests/server/** |\n",
+    );
+    s.commit("author 15 stories");
+
+    for args in [
+        &["lint", "--contracts", "--fail-on-warning", "--json"][..],
+        &["lint", "--json"][..],
+        &["lint", "product/plan.md", "--fail-on-warning", "--json"][..],
+    ] {
+        let after_built = s.run(args);
+        assert_eq!(after_built.code, 0, "{args:?}: {after_built:?}");
+        let doc = after_built.json();
+        assert!(
+            !doc["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "slice-overloaded"),
+            "{args:?}: {doc:#}"
+        );
+    }
+
+    // Brownfield PR adds a Wave-2 overloaded slice `S19-S26` (8 pending; fixture files ignored).
+    s.write(
+        "product/plan.md",
+        "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-server | server | Core | S01–S18 | — | prompts/server/**, user_stories/server/**, tests/server/** |\n| R2-billing | billing | Billing | S19-S26 | R1-server | prompts/billing/**, user_stories/billing/**, tests/billing/** |\n",
+    );
+    let solo_strict = s.run(&["lint", "--contracts", "--fail-on-warning", "--json"]);
+    assert_eq!(
+        solo_strict.code, 1,
+        "solo warn-tier slice-overloaded must fail --fail-on-warning: {solo_strict:?}"
+    );
+    for args in [
+        &["lint", "--contracts", "--json"][..],
+        &["lint", "--json"][..],
+        &["lint", "--diff", "HEAD", "--json"][..],
+    ] {
+        let bf = s.run(args);
+        assert_eq!(bf.code, 0, "{args:?}: {bf:?}");
+        let doc = bf.json();
+        let overloaded: Vec<&Value> = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "slice-overloaded")
+            .collect();
+        assert_eq!(overloaded.len(), 1, "{args:?}: {doc:#}");
+        let msg = overloaded[0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("R2-billing") && msg.contains("8 pending"),
+            "{args:?}: {msg}"
+        );
+    }
+    let bf_status = s.run(&["status", "--slices", "--json"]);
+    assert_eq!(bf_status.code, 0, "{bf_status:?}");
+    let bf_sdoc = bf_status.json();
+    assert!(
+        bf_sdoc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "slice-overloaded"
+                && f["message"].as_str().unwrap().contains("R2-billing")
+                && f["message"].as_str().unwrap().contains("8 pending")),
+        "{bf_sdoc:#}"
+    );
+
+    // 4. Merge-base trust (`pdd prove --base main --json`) rejects a head-only `"info"` downgrade
+    // of a lint rule (`broken-dependency-link`) not approved on `main`.
+    let tb = Sandbox::new();
+    tb.write("prompts/a.prompt.md", "# A\n\nInitial.\n");
+    tb.write_json("pdd.json", &json!({}));
+    tb.init("main");
+    tb.commit("base");
+    tb.write(
+        "prompts/a.prompt.md",
+        "# A\n\n## Dependencies\n\n- [Missing](missing.prompt.md)\n",
+    );
+    tb.write_json(
+        "pdd.json",
+        &json!({
+            "lint": {
+                "rules": {
+                    "broken-dependency-link": "info"
+                }
+            }
+        }),
+    );
+    let proved = tb.run(&["prove", "--base", "main", "--json"]);
+    assert_ne!(
+        proved.code, 0,
+        "head-only info downgrade must not bypass merge-base trust in pdd prove: {proved:?}"
+    );
+    let pdoc = proved.json();
+    assert_eq!(pdoc["lint"]["ok"], json!(false), "{pdoc:#}");
+    assert!(
+        pdoc["notProvedReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| {
+                let s = r.as_str().unwrap_or("");
+                s.contains("[lint-config-untrusted]")
+                    && s.contains("lint.rules.broken-dependency-link=info")
+            }),
+        "expected untrusted override reason for broken-dependency-link: {pdoc:#}"
+    );
+}
+
+#[test]
+fn slice_stories_accepts_markdown_links_hyphenated_ids_and_two_segment_slugs() {
+    let s = Sandbox::new();
+    for i in 1..=8 {
+        s.write(
+            &format!("user_stories/studio/US-{i}-feature.md"),
+            &format!("# US-{i}\n\nAs a user, I want US-{i}.\n\n## Acceptance criteria\n\n1. **ok** US-{i} works.\n"),
+        );
+        s.write(
+            &format!("user_stories/server/STAGE-{i:03}-work.md"),
+            &format!("# STAGE-{i:03}\n\nAs a user, I want STAGE-{i:03}.\n\n## Acceptance criteria\n\n1. **ok** STAGE-{i:03} works.\n"),
+        );
+    }
+    s.write(
+        "user_stories/api-inventory.md",
+        "# Inventory\n\nAs a user, I want inventory.\n\n## Acceptance criteria\n\n1. **ok** Inventory works.\n",
+    );
+    s.write(
+        "product/plan.md",
+        "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R-md | api | Linked | [api-inventory](../user_stories/api-inventory.md) | — | prompts/api/inv.prompt.md |\n| R-us-built | studio | Built US | US-1–4, US-5-US-8 | — | prompts/studio/a.prompt.md |\n| R-stage-built | server | Built Stage | STAGE-001-STAGE-008 | — | prompts/server/a.prompt.md |\n| R-slugs | web | Slugs | S01-v2, S01-oauth2, S01-http2, S01-v2-m1, S01-404 | — | prompts/web/a.prompt.md |\n| R-us-pending | studio | Pending US | US-10–17 | R-us-built | prompts/studio/b.prompt.md |\n",
+    );
+    s.init("main");
+    s.commit("real-repo regressions plan");
+
+    for args in [
+        &["lint", "--contracts", "--no-fix", "--json"][..],
+        &["lint", "--no-fix", "--json"][..],
+        &["status", "--slices", "--json"][..],
+    ] {
+        let out = s.run(args);
+        assert_eq!(out.code, 0, "{args:?}: {out:?}");
+        let doc = out.json();
+        let findings = doc["findings"].as_array().unwrap();
+        let unparseable: Vec<&Value> = findings
+            .iter()
+            .filter(|f| f["code"] == "slice-stories-unparseable")
+            .collect();
+        assert!(
+            unparseable.is_empty(),
+            "zero false-positive unparseable warnings expected for {args:?}: {unparseable:#?}"
+        );
+        let overloaded: Vec<&Value> = findings
+            .iter()
+            .filter(|f| f["code"] == "slice-overloaded")
+            .collect();
+        assert_eq!(
+            overloaded.len(),
+            1,
+            "only unauthored R-us-pending (US-10..US-17, 8 pending) should warn for {args:?}: {overloaded:#?}"
+        );
+        let msg = overloaded[0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("R-us-pending") && msg.contains("8 pending"),
+            "{args:?}: {msg}"
+        );
+    }
+}

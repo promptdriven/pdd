@@ -1241,10 +1241,10 @@ pub struct DiagnosticSpec<'a> {
 pub fn format_diagnostic_line(spec: &DiagnosticSpec<'_>, severity: &str) -> String {
     static FIX_RE: OnceLock<Regex> = OnceLock::new();
     let fix_re = FIX_RE.get_or_init(|| Regex::new(r"(?i)\bFix:\s").expect("valid regex"));
-    let prefix = if severity == "error" {
-        "Error"
-    } else {
-        "Warning"
+    let prefix = match severity {
+        "error" => "Error",
+        "info" => "Info",
+        _ => "Warning",
     };
     let rr = spec.rerun.unwrap_or("pdd lint");
     let rendered_detail = if let Some(fx) = spec.fix {

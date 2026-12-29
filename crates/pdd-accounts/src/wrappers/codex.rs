@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/pdd-codex.prompt.md
 
-//! Dedicated PDD Codex launcher (`pdd-codex`) matching `src/pdd-codex.mjs`.
+//! Dedicated PDD Codex launcher (`pdd-codex`).
 //!
 //! Shares one `~/.codex` home + one PID-refcounted runtime dir per machine, passes gateway
 //! routing via `-c` flags, and cleans up `auth.json` + lease on last exit without touching

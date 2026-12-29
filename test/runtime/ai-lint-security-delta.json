@@ -32,8 +32,8 @@
         "security_delta": null
       },
       "checks": {
-        "plain-prompt-omits-abuse": [
-          ["result", "/checklists", "=", ["contract"]]
+        "plain-prompt-omits-security": [
+          ["result", "/checklists", "=", ["contracts"]]
         ]
       }
     },
@@ -68,8 +68,8 @@
         "security_delta": "--- a/prompts/notes.prompt.md\n+++ b/prompts/notes.prompt.md\n@@ -3 +3 @@\n-Stores short notes for Sam.\n+Stores short plain text notes for Sam."
       },
       "checks": {
-        "benign-delta-omits-abuse": [
-          ["result", "/checklists", "=", ["contract"]]
+        "benign-delta-omits-security": [
+          ["result", "/checklists", "=", ["contracts"]]
         ]
       }
     },
@@ -104,9 +104,9 @@
         "security_delta": "--- a/prompts/notes.prompt.md\n+++ b/prompts/notes.prompt.md\n@@ -1 +1 @@\n+Accept IPC calls on local client.sock listener."
       },
       "checks": {
-        "delta-socket-term-enables-abuse": [
-          ["result", "/checklists", "contains", "contract"],
-          ["result", "/checklists", "contains", "abuse"],
+        "delta-socket-term-enables-security": [
+          ["result", "/checklists", "contains", "contracts"],
+          ["result", "/checklists", "contains", "security"],
           ["result", "/checklists", "count", 2]
         ]
       }
@@ -142,9 +142,9 @@
         "security_delta": "--- a/prompts/notes.prompt.md\n+++ b/prompts/notes.prompt.md\n@@ -1 +1 @@\n+Return a synthetic delivery receipt when offline."
       },
       "checks": {
-        "delta-receipt-term-enables-abuse": [
-          ["result", "/checklists", "contains", "contract"],
-          ["result", "/checklists", "contains", "abuse"],
+        "delta-receipt-term-enables-security": [
+          ["result", "/checklists", "contains", "contracts"],
+          ["result", "/checklists", "contains", "security"],
           ["result", "/checklists", "count", 2]
         ]
       }
@@ -180,11 +180,10 @@
         "security_delta": "--- a/prompts/bridge.prompt.md\n+++ b/prompts/bridge.prompt.md\n@@ -6 +6 @@\n-Forwards frames.\n+Forwards bytes."
       },
       "checks": {
-        "delta-on-abuse-eligible-target-enables-abuse": [
-          ["result", "/checklists", "contains", "contract"],
-          ["result", "/checklists", "contains", "interfaces"],
-          ["result", "/checklists", "contains", "abuse"],
-          ["result", "/checklists", "count", 3]
+        "delta-on-security-eligible-target-enables-security": [
+          ["result", "/checklists", "contains", "contracts"],
+          ["result", "/checklists", "contains", "security"],
+          ["result", "/checklists", "count", 2]
         ]
       }
     }

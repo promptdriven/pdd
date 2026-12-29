@@ -46,7 +46,7 @@ Only `pdd test`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, and `pdd mcp` c
 
 ## Setup, skills and health checks
 
-`pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]` embeds `skills/pdd/` and `skills/autopilot/` directly into `crates/pdd-setup/src/skills/bundled.rs` via `include_str!` and copies them to user-global skill folders: `~/.agents/skills` (Codex and Gemini CLI), `~/.claude/skills` (or absolute `$CLAUDE_CONFIG_DIR/skills`, skipping duplicate copies when the Claude Code plugin is detected in `installed_plugins.json`), and `~/.gemini/skills` + `~/.gemini/config/skills` when Antigravity (`agy` on `PATH`, `~/.gemini/antigravity-cli`, `~/.gemini/config/mcp_config.json`, or existing PDD skills in either Antigravity skill folder) is detected. Pass `--skills-dir PATH` to target a custom skill folder. Setup also syncs existing PDD-managed folders in `~/.codex/skills` and `$CODEX_HOME/skills`.
+`pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]` embeds `skills/pdd/` and `skills/autopilot/` directly into `crates/pdd-setup/src/skills/bundled.rs` via `include_str!` and copies them to user-global skill folders: `~/.agents/skills` (Codex), `~/.claude/skills` (or absolute `$CLAUDE_CONFIG_DIR/skills`, skipping duplicate copies when the Claude Code plugin is detected in `installed_plugins.json`), and `~/.gemini/skills` + `~/.gemini/config/skills` when Antigravity (`agy` on `PATH`, `~/.gemini/antigravity-cli`, `~/.gemini/config/mcp_config.json`, or existing PDD skills in either Antigravity skill folder) is detected. Pass `--skills-dir PATH` to target a custom skill folder. Setup also syncs existing PDD-managed folders in `~/.codex/skills` and `$CODEX_HOME/skills`.
 
 The bundle includes the [ports and native code guide](../skills/pdd/references/ports-and-native.md) and the [Story harness guide](../skills/pdd/references/story-harnesses.md) under `pdd/references/`. CI caps `skills/pdd/SKILL.md` at 6,144 bytes, the prompting and Story guides at 8,192 bytes each, and other PDD references at 15,360 bytes each.
 
@@ -54,11 +54,10 @@ Normal setup applies the machine-wide Prompt Space block for detected agents wit
 
 `pdd setup`, `pdd update`, and the once-per-version automatic sync on normal CLI commands recognize real PDD-managed folders carrying `.pdd-skill.json` or `pdd-skills:` frontmatter, replacing older or same-version differing copies with a `.pdd-skill.json`-marked copy, adding missing bundled skills, removing PDD-managed retired split skills, and unlinking dangling retired symlinks or retired symlinks pointing into another user agent skill directory. Do not hand-edit PDD-managed folders; unrelated custom skills, unmarked folders without `pdd-skills:` frontmatter, and symlinks pointing into developer git checkouts are never touched.
 
-Setup shows a per-agent summary of planned PDD MCP configuration changes for detected Codex, Claude Code, Gemini CLI, and Antigravity (`agy`) configs, then asks once (`[y/N/d]`, where `d` prints the raw TOML/JSON preview). `--yes` applies MCP registration without prompting, as it answers every machine setup question; internal `--update` refreshes only already-registered stale PDD entries silently and skips unregistered agents; non-interactive runs without `--yes` skip MCP writes safely. Empty JSON agent configs initialize cleanly as `{}` while preserving permissions. Registrations pin the running `pdd` binary path and update stale entries in place while preserving unrelated keys and formatting:
+Setup shows a per-agent summary of planned PDD MCP configuration changes for detected Codex, Claude Code, and Antigravity (`agy`) configs, then asks once (`[y/N/d]`, where `d` prints the raw TOML/JSON preview). `--yes` applies MCP registration without prompting, as it answers every machine setup question; internal `--update` refreshes only already-registered stale PDD entries silently and skips unregistered agents; non-interactive runs without `--yes` skip MCP writes safely. Empty JSON agent configs initialize cleanly as `{}` while preserving permissions. Registrations pin the running `pdd` binary path and update stale entries in place while preserving unrelated keys and formatting:
 
 - **Codex:** `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), `mcp_servers.pdd` with `default_tools_approval_mode = "approve"`.
 - **Claude Code:** `mcpServers.pdd` in its configuration.
-- **Gemini CLI:** `mcpServers.pdd` in `~/.gemini/settings.json` with server trust.
 - **Antigravity:** `mcpServers.pdd` in `~/.gemini/config/mcp_config.json`.
 
 Symlinked agent configs are skipped with a warning and exit `0`, and a failure in one agent never blocks healthy agents. Setup also checks prerequisites (`git`, `Node >= 22.16.0`, `gh`), checks PDD Cloud access/waitlist, pre-stages `@promptdriven/runtime-client`, and reports `PATH` conflicts, competing installs across version managers (Volta, nvm, fnm, mise, asdf, pnpm, Homebrew, global npm, Python/conda/uv/pipx), and login-subshell (`zsh -lc` / `bash -lc`) `PATH` splits.
@@ -68,7 +67,7 @@ Symlinked agent configs are skipped with a warning and exit `0`, and a failure i
 1. **CLI & Node runtime:** running `pdd` version, install kind, binary path, repository `pdd.json` `cli_version` pin, managed `@promptdriven/runtime-client`, and Node.js (`>= 22.16.0`) on `PATH`.
 2. **Installs & shell PATH:** all `pdd` executables across `PATH` and package/version managers plus login-subshell parity and legacy shell block detection (`# >>> pdd accounts auto >>>`).
 3. **Agent skills:** inspects `~/.agents/skills`, `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR/skills`), `~/.gemini/skills`, `~/.gemini/config/skills`, and `~/.codex/skills` (`$CODEX_HOME/skills`) for current, missing, stale, or retired PDD skills.
-4. **Agent MCP configs:** inspects Codex, Claude Code, Gemini CLI, and Antigravity MCP config files for missing entries, stale paths, empty/malformed files, and symlinks.
+4. **Agent MCP configs:** inspects Codex, Claude Code, and Antigravity MCP config files for missing entries, stale paths, empty/malformed files, and symlinks.
 5. **GitHub CLI (`gh`):** bounded read-only sign-in check (advisory so offline setups stay healthy).
 
 `pdd doctor` exits `0` when required checks pass, `1` when actionable issues are found, and `2` on invalid arguments. `--json` emits `pdd.doctor.v1`.
@@ -77,7 +76,7 @@ Symlinked agent configs are skipped with a warning and exit `0`, and a failure i
 
 ### Where the skill goes
 
-| You run | Codex & Gemini CLI | Claude Code | Antigravity |
+| You run | Codex | Claude Code | Antigravity |
 |---|---|---|---|
 | `npx skills add promptdriven/pdd` | `.agents/skills/` in your project | `.claude/skills/` in your project | — |
 | `npx skills add promptdriven/pdd -g` | `~/.agents/skills/` | `~/.claude/skills/`, or `$CLAUDE_CONFIG_DIR/skills/` | — |
@@ -144,7 +143,7 @@ Default mode prints each affected prompt's status (`current`, `reconciled`, `cha
 Configure repository-specific lint rules, CLI version pin, code targets, and real-path verification recipes in root `pdd.json`:
 
 - `"cli_version"`: optional minimum/pinned PDD CLI version checked by `pdd doctor` and `pdd prove`.
-- `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`), ignore paths (`ignore_paths`), and allow cross-root non-dependency navigation links (`allowed_external_link_prefixes`). Offline lint validates `lint`, `verify`, and `runtime` settings.
+- `"lint"`: tune built-in structural rules (`"off" | "info" | "warn" | "error"`), ignore paths (`ignore_paths`), and allow cross-root non-dependency navigation links (`allowed_external_link_prefixes`). Offline lint validates `lint`, `verify`, and `runtime` settings.
   - For `kind: native-only` prompts, `native-only-stale-path` checks frontmatter `owns:` entries and relative Markdown links to repository files. It honors exact letter case, workspace and lint exclusions, and `lint.allowed_external_link_prefixes`. It never looks for file names in other text.
 - `"runtime"`: `{ "root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**"], "include": ["runtime/data/menu.json"] }` scopes hosted Prompt Interpreter uploads (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, `pdd mcp`, and `pdd test --jit`) to explicitly allowlisted regular non-symlink paths and declares extra Git-visible upload files under `runtime.include`, while keeping offline repo-root commands (`pdd lint`, `pdd prove`, `pdd status`, `pdd owner`, `pdd test --target code`) unscoped at the repository root. Root `pdd.json` is optional for standard repositories.
 - `"verify": { "test": "...", "test_paths": [...], "timeout_minutes": 10, "trust_files": [...], "checks": [...] }` configures repository tests, path-scoped test selection, the per-step time limit, protected harness paths, and glob-matched verification checks. `paths` is an alias for `checks`. Move any `verify.formal_command` into a `verify.checks` entry.
@@ -231,7 +230,7 @@ The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` work identically.
 
 - **Encrypted vault and revocable gateway grants:** PDD Cloud encrypts each account's refresh credential with envelope encryption. Gateway-grant leases (`delivery_mode: "gateway_grant"`) issue short-lived revocable `pddg_…` grants routed through PDD Cloud with zero raw OpenAI or Anthropic OAuth tokens written to disk. Local state in `$PDD_STATE_DIR/accounts-state.json` (`0600`) stores metadata and timestamps only.
 - **Stick-Until-100% and automatic `reauth_required` skip:** Steps stay on the active leased seat while both 5-hour and weekly windows remain below 100%. Brief burst `429` responses retry on the same account to keep prompt caches warm. Revoked or expired seats (`reauth_required`, `401`, `token_revoked`, `invalid_grant`) surface in `pdd accounts list` and `pdd accounts status` and are skipped during rotation.
-- **Isolated PDD homes and untouched stock tools:** Local Codex leases live inside `$PDD_STATE_DIR/codex-home` (`0700`), Claude overlays use disposable `0600` `--settings` files, and Antigravity uses isolated runtime profiles with automatic GC. Stock `codex`, `claude`, and `agy` commands keep the user's own login untouched. `pdd accounts auto off` and `pdd accounts auto status` remove or inspect any legacy `# >>> pdd accounts auto >>>` shell block from `~/.zshrc`, `~/.bashrc`, and `~/.config/fish/config.fish`.
+- **Isolated PDD homes and untouched stock tools:** Local Codex leases live inside `$PDD_STATE_DIR/codex-home` (`0700`), Claude overlays use disposable `0600` `--settings` files, and Antigravity uses isolated runtime profiles with automatic GC. Stock `codex`, `claude`, and `agy` commands keep the user's own login untouched. `pdd uninstall` (and automatic one-time post-upgrade cleanup) removes any legacy `# >>> pdd accounts auto >>>` shell block from `~/.zshrc`, `~/.bashrc`, and `~/.config/fish/config.fish`.
 
 ## GitHub API budget
 
@@ -298,7 +297,7 @@ After the summary table, `pdd test` prints one `Prompt tests` line per Story sui
 
 Offline `pdd lint` checks repository files with zero AI or network calls.
 
-In a sparse checkout, `pdd lint`, `pdd draw`, and `pdd status` report the selected scope and the number of tracked paths that Git left unmaterialized. They include unignored local files. Lint reports missing required dependencies with instructions to include them. Run the checks in a full checkout to verify the entire repository. `pdd lint --fix` syncs prompt cards in the selected scope and reports the lint result from the same run.
+In a sparse checkout, `pdd lint`, `pdd draw`, and `pdd status` report the selected scope and the number of tracked paths that Git left unmaterialized. They include unignored local files. Plain `pdd lint` stays strictly read-only in sparse checkouts, CI (`CI`/`GITHUB_ACTIONS`), scoped slice workers, and with `--no-fix`, while plain local `pdd lint` in a full checkout automatically applies safe deterministic fixes (`prompt-card-sync`, `trailing-newline`, and unambiguous relative link path/case normalization; `ui-design-link` stays behind explicit `--fix`). Lint reports missing required dependencies with instructions to include them. Run the checks in a full checkout to verify the entire repository. `pdd lint --fix` syncs non-excluded prompt cards in the selected scope and reports the lint result from the same run.
 
 - Prompts and Stories need valid UTF-8 and closed Markdown fences. Lint checks conflicts, exact-case dependencies, relative links to PDD artifacts, and owner headers in the first 4 KiB.
 - All selected prompts get frontmatter checks and checkable prompts get the 64 KiB referenced contract check. Lint also checks contract anchors, dependency cycles, dependency direction, and declared Calls.

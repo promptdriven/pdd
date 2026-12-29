@@ -11,53 +11,77 @@ Prompts own behavior. Stories state outcomes. Checks supply evidence.
 
 ## 0. Orient
 
-Run `pdd status --json` or inspect `prompts/`, `user_stories/`, `pdd.json`, `AGENTS.md`. Suggest `pdd init` once if `has_pdd_block: false`; run for new repos or on request.
+Run `pdd status --json`. If `has_pdd_block` is false, suggest `pdd init` once (run for new repos or on request). Read the relevant prompts, code, and tests. Pick the first match:
 
-Read prompts, code, and tests. Pick the first match:
+1. **Product:** two or more parts. Follow [Product](references/product.md).
+2. **Bug:** reproduce first; treat fix ideas as clues. If the prompt is right, record `Defect:` and `Not caught because:`, then fix code test-first.
+3. **Feature:** update the owning prompt, Stories, and tests without breaking existing Stories.
+4. **Small change:** docs, CI, config, or lockfiles that no prompt owns. Confirm with `pdd status --changed` and `pdd owner PATH`.
 
-1. **Product** — plan a multi-part roadmap within `## Boundaries`; link sections. [Product](references/product.md)
-2. **Bug** — reproduce first; treat fix ideas as clues. Stop before changing a public contract or after 3 identical fails. Fix bugs before adding features.
-3. **Feature** — change behavior or product code (`src/`, `app/`, `lib/`, `packages/`): update owning prompts and Stories/tests as needed without breaking existing Stories.
-4. **Small change** — docs, CI, config, lockfiles, or test upkeep with zero owned/product files. Confirm via `pdd status --changed` and `pdd owner`.
-
-Ask only at material forks (API/schema, UX, security/data loss, rework); offer a **default** (“Reply `ok` or override.”) or record the safest if headless.
+Ask only at material forks (public API, UX, security, data loss, rework) with a default. If headless, record the safest choice and continue.
 
 ## 1. Author in Prompt Space
 
-Read core guides below. Author `prompts/*.prompt.md`, card SVGs, `views/*.ui.svg`, `user_stories/*.md`, and scenario JSON—zero code (`index.html`, `src/`). For bugs, capture defect+guard; if the prompt holds, record `Defect:` + `Not caught because:` and use Red→Green TDD.
+Write `.prompt.md`, `.ui.svg`, Stories, and scenario JSON — zero implementation code (`index.html`, `src/`). Leave card SVGs and links to `pdd lint --fix` / `pdd draw`. Read [Prompting](references/prompting.md) and [Stories](references/stories.md) first; open another guide only when its References line applies.
 
-## 2. Coordinate related artifacts
+A part runs on its own: a UI, server, CLI, worker, or device app.
 
-Lock contracts/IDs first (routes, ops, `Returns`, errors, storage ports, `Tag#id`, `state.*`, rules, criteria, `Owns`). For multi-part repos, run `pdd lint --contracts` before spawning and follow `pdd status --slices --json`:
-- `serial` (1 prompt, no screen, or `<= 2` files): write everything yourself.
-- `split` (**1-Wave Parallel**, single-screen UI/multi-artifact, even empty repo): lock contract/IDs in Turn 1; in Turn 2 spawn 2 workers with exclusive paths, contract, guides — `Story+Tests` (from contract, no mockup coords) + `Mockup` (`prompts[/<part>]/views/*.ui.svg`) — while drafting `prompts/*.prompt.md`.
-- `slices` (`2+` ready): ALWAYS spawn 1 worker per `ready` slice heaviest-first (cap 5, `depth <= 1`), passing `brief` verbatim; never serialize.
-Workers draft prompts+views, `pdd lint --diff`, then Stories+tests from PRD/contract (no guesses); never spawn agents or edit Stage 0/outside `Owns`. Wait reactively; per landed slice run `pdd test --no-open <slice Stories>`, route exit `1` in parallel + retry `--lf` (Step 3 guards, `--read <BATCH>`), then Journeys, `pdd lint --fix`, and `pdd test --affected --no-open` (full if Stage 0/contracts changed) + `--journeys`. No subagents? Run serially. [Product](references/product.md) · [Stories](references/stories.md)
+| Work | How |
+|---|---|
+| One prompt or surface | Write every file yourself. Add no `product/` folder (except `product/design.md` for 2+ screens). |
+| Multiple prompts in one part | Lock shared names first: routes, operations, `Returns`, errors, ports, `Tag#id`, `state.*`. Then prompts, then Stories. |
+| Two or more parts | Lock contracts and run `pdd lint --contracts`. Spawn one worker per `ready` run in `pdd status --slices --json` (`depth <= 1`, cap `5`); workers run `pdd lint PATH...` on own paths only and never run `pdd draw` or edit frozen Stage 0 files. |
+
+Derive expected values from the request or contract, never from the prompt you just wrote.
+
+## 2. Commands and exit codes
+
+```sh
+pdd lint --fix                             # fix links, draw cards, check offline
+pdd lint PATH...                           # worker: check only your own files
+pdd test --no-open [STORY...]              # prove Stories
+pdd test --no-open --lf                    # rerun only the failures
+pdd test --read BATCH --details            # read a running or finished batch
+pdd PROMPT --call OP --input JSON --json   # run one operation headlessly
+pdd PROMPT -- <args...>                    # pass flags (including --help) to a CLI prompt
+pdd PROMPT --page                          # open for a person (or --serve [PORT])
+```
+
+| Exit | Meaning | Do this |
+|---|---|---|
+| 0 | passed | move on |
+| 1 | check failed | fix prompt or test, then rerun `--lf` |
+| 2 | wrong command | fix flags or arguments |
+| 3 | running or unknown | `--read` the batch; do not resend |
+| 4 | refused | fix the named file or follow the printed reason, then rerun that Story by name |
+| 5 | not run: access or busy server | retry once, then report `Not proved:` |
+| 6 | screen not ready | fix screen readiness before rechecking `--screen` |
+
+Batches return one exit code in precedence `3 → 5 → 4 → 1 → 0`, so `3`, `5`, or `4` can hide failures (`1`). Read every row.
 
 ## 3. Prove and review in Prompt Space
 
-1. Run `pdd lint --fix && pdd draw --check` (skip `--ai`). Multi-prompt/part only: run 1 read-only review subagent (`contracts`, `coverage`, `security`) and fix gaps.
-2. Run `pdd test --jit [STORY...]` (only `STORY`, `--offline`, `--json`) or `pdd test --no-open`; recover via `pdd test --read [BATCH] --details`. Fix exit `1` (parallel/slice; max 3 identical), iterate `--no-open --lf <targets>`, then `--affected` only if other Stories may be impacted (skip if all just passed; or rerun `--jit`); after 2 service fails (exit `5`, server `4`, unresolved `3`), stop under `Not proved:`.
-3. Run the surface via `pdd <PROMPT.md|STORY|.>` (`--cli`, `--serve [PORT]`, `[ARGS...]` or `--page --tab call` for ops, `--page` for UI; keep URLs private; headless + all Stories passed `pdd test`? Skip interactive launch unless asked). Never rewrite passing prompts on surface fails; reopen item 2 only on failing Story/`--screen`, else stop after 2 fails/surface under `Not proved:`.
-4. Do [reader review](references/review.md) and premise challenge where applicable; share diff, cases, and real results. Follow [approval/merge rules](references/prompting.md#5-expected-values-approvals-and-merges).
+1. Run `pdd lint --fix` and fix every error (`pdd lint --ai` is a recommended advisory review). For multi-prompt or multi-part work, run one read-only review pass (`contracts`, `coverage`, `security`) and fix gaps.
+2. Run `pdd test --no-open`. Iterate failures with `--no-open --lf`, rerun refused Stories (`4`) by name, and finish with a complete `pdd test --no-open` run before declaring green (stop after three identical failures, or two exit `5` / unresolved `3` blockers under `Not proved:`).
+3. Green Stories finish this step. Open a live surface (`pdd <PROMPT.md|STORY|.>`) only for a person who is present or asks (keep URLs private). If a live run shows a wrong result, add a failing check first, then fix the prompt. If only the session fails, report it under `Not proved:`.
+4. Do the [reader review](references/review.md) once. Share diff, cases, and real results. Follow the [approval rules](references/prompting.md#5-expected-values-approvals-and-merges).
 
-If only lint ran or checks stay failing/unproved, stop and report unless opted out. On access errors, run `pdd request-access --status`; help `gh auth login` + `pdd request-access`.
+If a check still fails or could not run, stop and report the blocker unless the person opts out. For access, run `pdd request-access --status`, then help with `gh auth login` and `pdd request-access`.
 
-Move to Code Space on request once green or opted out (“All the way” covers it once green). Pure code bugs/small changes skip separate approval if contracts hold; run applicable checks.
+Move to Code Space only when the person asks and checks pass (or they explicitly waive checks). "All the way" covers the request once checks pass. Pure code bugs and small changes need no separate approval while contracts hold.
 
 ## 4. Build and verify in Code Space
 
-Read [Verification](references/verification.md). Exercise the real surface, keep `verify.checks`, map approved criteria 1:1 in native tests, and run `pdd lint --diff`, native tests, safe live checks (ask before personal creds), `pdd prove`, and `pdd draw --check` if cards lack proof.
+Follow [Verification](references/verification.md). Map each approved criterion 1:1 to a native test. Exercise the real surface and run native tests, `pdd lint --diff`, and `pdd prove` (or `pdd prove contrast` for trivial pure code fixes). Ask before using personal credentials. For non-trivial work, give a fresh verifier and a [blind reviewer](references/review.md#4-blind-read-only-reviewer-brief-step-4) clean paths and zero builder chat.
 
-Verify trivial pure code fixes in-session via `pdd prove contrast --base REF --test CMD --expect TEXT`. For non-trivial work, give a fresh verifier and blind read-only reviewer clean paths, zero builder chat; report missing proof under `Not proved:`. [Blind review](references/review.md#4-blind-read-only-reviewer-brief-step-4)
-
-Before committing, check `git status`/diff (pause on unrelated/mixed edits); if re-linting, chain `pdd lint --fix && git add <files> && git commit ...`. Stage named paths/hunks and commit in that turn; open one PR unless `Through: prompt-pr`.
+Before committing, inspect `git status` and `git diff`, stage named paths only, and open one PR unless `Through: prompt-pr`.
 
 ## References
 
-- [Prompting](references/prompting.md) & [Stories](references/stories.md) — prompt and Story tasks.
-- [Product](references/product.md) — part boundaries, contracts, maps, plans.
-- [UI and screens](references/ui-and-screens.md) — `.ui.svg` mockups, layout, events, browser checks.
-- [Ports and native code](references/ports-and-native.md) — CLI boundaries, external effects, adapters, brownfield.
-- [Story harnesses](references/story-harnesses.md) — seed worlds, simulation, faults, `--live-local`, cross-space.
-- [Verification](references/verification.md) (Code Space) & [Review](references/review.md) (reader, premise, blind).
+- [Prompting](references/prompting.md) and [Stories](references/stories.md): every task.
+- [Product](references/product.md): two or more parts.
+- [UI and screens](references/ui-and-screens.md): any screen.
+- [Ports and native code](references/ports-and-native.md): CLIs, outside effects, existing code.
+- [Story harnesses](references/story-harnesses.md): simulated ports, seed data, faults, `--live-local`.
+- [Verification](references/verification.md): Code Space.
+- [Review](references/review.md): reader, premise, and blind review.

@@ -1025,25 +1025,25 @@ fn leave_clears_all_local_state_caches_and_pointers_for_codex_claude_and_agy() {
     let whoami_json: Value = serde_json::from_str(&whoami_out.stdout).unwrap();
     assert_eq!(whoami_json["defaults"], json!({}));
 
-    // 6. Verify subsequent `pdd accounts sync --provider codex` leases the remaining owned seat
+    // 6. Verify subsequent `pdd accounts next --provider codex` leases the remaining owned seat
     // without passing the left account_id as current_account_id!
-    let sync_out = run_pdd(
+    let next_out = run_pdd(
         &home,
         &state_dir,
         &cloud.origin,
-        &["accounts", "sync", "--provider", "codex"],
+        &["accounts", "next", "--provider", "codex"],
     );
-    assert_eq!(sync_out.code, 0, "stderr: {}", sync_out.stderr);
+    assert_eq!(next_out.code, 0, "stderr: {}", next_out.stderr);
     assert!(
-        sync_out.stdout.contains("owned-codex"),
+        next_out.stdout.contains("owned-codex"),
         "stdout: {}",
-        sync_out.stdout
+        next_out.stdout
     );
     let lease_reqs = cloud.state.lock().unwrap().lease_requests.clone();
     assert_eq!(lease_reqs.len(), 1);
     assert!(
         lease_reqs[0]["current_account_id"].is_null(),
-        "sync after leave must not reference left account_id: {}",
+        "next after leave must not reference left account_id: {}",
         lease_reqs[0]
     );
 }

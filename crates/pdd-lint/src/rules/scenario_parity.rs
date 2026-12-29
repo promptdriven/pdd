@@ -232,6 +232,21 @@ pub fn collect_scenario_parity_findings<F>(
 ) where
     F: FnMut(&str) -> Option<String>,
 {
+    collect_scenario_parity_findings_with_lines(doc, rel_path, None, read_file, findings);
+}
+
+pub(crate) fn collect_scenario_parity_findings_with_lines<F>(
+    doc: &Value,
+    rel_path: &str,
+    line_map: Option<&crate::rules::scenario_compile_lint::JsonLineMap>,
+    read_file: &mut F,
+    findings: &mut Vec<RawFinding>,
+) where
+    F: FnMut(&str) -> Option<String>,
+{
+    let lookup_line = |section: &str, needle: Option<&str>| -> usize {
+        line_map.map_or(1, |m| m.line_for_section(section, needle))
+    };
     let top_entry = doc
         .get("entry_path")
         .and_then(Value::as_str)
@@ -289,9 +304,7 @@ pub fn collect_scenario_parity_findings<F>(
 
             let mut eff_sim = top_sim_map.clone();
             for (port, val) in collect_step_overrides(step) {
-                if val.is_null() {
-                    eff_sim.remove(&port);
-                } else {
+                if !val.is_null() {
                     eff_sim.insert(port, val);
                 }
             }
@@ -300,10 +313,11 @@ pub fn collect_scenario_parity_findings<F>(
                     continue;
                 };
                 if pb.target_prompt == entry && pb.target_op == op {
+                    let line = lookup_line(&format!("steps[{idx}]"), Some(port));
                     findings.push(
                         RawFinding::new(
                             rel_path,
-                            1,
+                            line,
                             11,
                             CODE_SELF_BOUND_PORT_PROMPT,
                             "scenario",
@@ -377,10 +391,11 @@ pub fn collect_scenario_parity_findings<F>(
                     if let Some(edge) = dfs_cycle(node, &adj, &mut state) {
                         if !reported_cycle {
                             reported_cycle = true;
+                            let line = lookup_line("simulation", None);
                             findings.push(
                                 RawFinding::new(
                                     rel_path,
-                                    1,
+                                    line,
                                     11,
                                     CODE_PORT_PROMPT_CYCLE,
                                     "scenario",

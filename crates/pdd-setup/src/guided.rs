@@ -211,14 +211,13 @@ pub fn agent_display_name(cli: &str) -> &'static str {
         "claude" => "Claude Code",
         "codex" => "Codex",
         "agy" => "Antigravity",
-        "gemini" => "Gemini",
         _ => "Coding Agent",
     }
 }
 
-/// Installed coding agent CLIs in fixed order (`claude`, `codex`, `agy`, `gemini`).
+/// Installed coding agent CLIs in fixed order (`claude`, `codex`, `agy`).
 pub fn detect_installed_agents(home: &Path, env: &BTreeMap<String, String>) -> Vec<&'static str> {
-    ["claude", "codex", "agy", "gemini"]
+    ["claude", "codex", "agy"]
         .into_iter()
         .filter(|cli| {
             if *cli == "agy" {
@@ -837,7 +836,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            step_install_agents(&["gemini"], &[]).map(|s| s.what),
+            step_install_agents(&["agy"], &[]).map(|s| s.what),
             Some("Install Codex and Claude Code (recommended)".to_string())
         );
         assert_eq!(

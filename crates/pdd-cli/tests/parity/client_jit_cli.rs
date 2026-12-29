@@ -59,6 +59,36 @@ fn parses_jit_routes_and_builds_bridge_argv() {
         ])
     );
 
+    let plan_pin = parse(&[
+        "jit",
+        "compile",
+        "prompts/calc.prompt.md",
+        "--provider",
+        "codex",
+        "--model",
+        "gpt-5.4",
+        "--effort",
+        "high",
+        "--strict-compiler",
+        "--json",
+    ]);
+    let req_pin = jit_request_for_plan(&plan_pin).unwrap();
+    assert_eq!(req_pin.command, JitCommand::Compile);
+    assert_eq!(
+        req_pin.args,
+        argv(&[
+            "prompts/calc.prompt.md",
+            "--provider",
+            "codex",
+            "--model",
+            "gpt-5.4",
+            "--effort",
+            "high",
+            "--strict-compiler",
+            "--json"
+        ])
+    );
+
     let req = jit_request_for_plan(&parse(&["jit", "compile"])).unwrap();
     assert!(req.args.is_empty());
     assert!(!req.json);
@@ -107,8 +137,82 @@ fn argument_guards_refuse_before_node() {
         &["test", "--jit", "--no-jit"][..],
         &["test", "--jit", "--fresh"][..],
         &["test", "--jit", "--target", "code"][..],
+        &["jit", "compile", "--provider", "codex", "--model", "gpt 5"][..],
+        &[
+            "jit",
+            "compile",
+            "--provider",
+            "codex",
+            "--model",
+            "--dangerously-bypass-approvals-and-sandbox",
+        ][..],
+        &[
+            "jit",
+            "compile",
+            "--provider",
+            "codex",
+            "--model",
+            "sk-secret-token-123",
+        ][..],
+        &[
+            "jit",
+            "compile",
+            "--provider",
+            "codex",
+            "--model",
+            "models/../etc/passwd",
+        ][..],
+        &[
+            "jit",
+            "compile",
+            "--provider",
+            "codex",
+            "--model",
+            "unknown",
+        ][..],
+        &[
+            "jit",
+            "compile",
+            "--provider",
+            "codex",
+            "--model",
+            "C:/work/private/model",
+        ][..],
+        &[
+            "jit",
+            "compile",
+            "--provider",
+            "codex",
+            "--effort",
+            "unknown",
+        ][..],
+        &[
+            "jit",
+            "compile",
+            "--provider",
+            "codex",
+            "--effort",
+            "sk-secret123",
+        ][..],
+        &["jit", "compile", "--provider", "codex", "--effort", "-high"][..],
+        &[
+            "jit",
+            "compile",
+            "--provider",
+            "codex",
+            "--effort",
+            "high\nlow",
+        ][..],
     ] {
         assert!(jit_request_for_plan(&parse(words)).is_err(), "{words:?}");
+    }
+    // Blank compiler flag values are refused before Node at parse time.
+    for blank_words in [
+        &["jit", "compile", "--provider", "codex", "--model", "   "][..],
+        &["jit", "compile", "--provider", "codex", "--effort", "   "][..],
+    ] {
+        let err = parse_argv(&argv(blank_words), |_| None).unwrap_err();
+        assert_eq!(err.exit_code, 2, "{blank_words:?}");
     }
     // Unknown options and extra operands are refused by the parser.
     assert!(parse_argv(&argv(&["jit", "status", "--all"]), |_| None).is_err());
@@ -1217,4 +1321,82 @@ process.exitCode=1;
             serde_json::from_str(map[key.to_str().unwrap()].as_str().unwrap()).unwrap();
         assert_eq!(doc["criteria"][1]["text"], "**other** Show blue.");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn bare_model_preserves_promotion_while_strict_compiler_routes_to_client_jit() {
+    let sb = sandbox();
+    install_fake_node(&sb, "v22.16.0");
+    // Provision an identical PDD_PACKAGE_ROOT containing runtime-jit/bridge.mjs WITHOUT setting
+    // PDD_JIT_BRIDGE_PATH so routing is determined solely by CLI flags.
+    let pkg_root = sb.root.join("pkg-root");
+    fs::create_dir_all(pkg_root.join("runtime-jit")).unwrap();
+    fs::write(
+        pkg_root.join("runtime-jit/bridge.mjs"),
+        "// stub
+",
+    )
+    .unwrap();
+    let path = path_with(&sb, &sb.fake_bin);
+    let mut shared_env = base_env(&sb, &path);
+    shared_env.insert(
+        "PDD_PACKAGE_ROOT".to_string(),
+        pkg_root.display().to_string(),
+    );
+
+    // 1. With --strict-compiler under shared_env -> routes directly to Client JIT Node bridge.
+    let out_strict = run_pdd(
+        &[
+            "jit",
+            "compile",
+            "prompts/calc.prompt.md",
+            "--model",
+            "gpt-5.4",
+            "--effort",
+            "high",
+            "--strict-compiler",
+            "--json",
+        ],
+        &sb.repo,
+        &shared_env,
+    );
+    assert_eq!(
+        out_strict.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_strict.stderr)
+    );
+    let echoed: Value = serde_json::from_slice(&out_strict.stdout).unwrap();
+    let argv_str = echoed["argv"].as_str().unwrap();
+    assert!(argv_str.contains("--model gpt-5.4"), "argv={argv_str}");
+    assert!(argv_str.contains("--effort high"), "argv={argv_str}");
+    assert!(argv_str.contains("--strict-compiler"), "argv={argv_str}");
+
+    // 2. Under the EXACT SAME shared_env, bare --model (no Client JIT flag) routes to Code-Space
+    // promotion instead of starting Node (fails promotion gate, never invokes fake node).
+    let _ = fs::remove_file(&sb.marker);
+    let out_bare = run_pdd(
+        &[
+            "jit",
+            "compile",
+            "prompts/calc.prompt.md",
+            "--model",
+            "gpt-5.4",
+            "--json",
+        ],
+        &sb.repo,
+        &shared_env,
+    );
+    assert!(
+        !sb.marker.exists(),
+        "bare --model must route to Code-Space promotion and never invoke Client JIT node; stdout={} stderr={}",
+        String::from_utf8_lossy(&out_bare.stdout),
+        String::from_utf8_lossy(&out_bare.stderr),
+    );
+    assert_ne!(
+        out_bare.status.code(),
+        Some(0),
+        "bare --model should execute promotion handler and require workspace trust"
+    );
 }

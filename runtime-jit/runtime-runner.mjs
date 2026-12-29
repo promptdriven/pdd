@@ -30,6 +30,7 @@ import {
   withJobContextHeaders,
 } from './hosted-context.mjs';
 import { redactHostedString, runHeadlessCall } from './headless-call.mjs';
+import { prepareManagedServeRun } from './managed-serve.mjs';
 import { maybeServePlainUiTry } from './plain-ui-serve.mjs';
 import {
   RuntimeScopeError,
@@ -54,9 +55,72 @@ const HANDOFF_ERROR_CODE_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const HANDOFF_RFC3339_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 const HANDOFF_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64}|dirty:[0-9a-f]{32})$/;
 
+const NON_INTERACTIVE_ENV_VARS = [
+  'CI',
+  'CODEX_THREAD_ID',
+  'CLAUDECODE',
+  'ANTIGRAVITY_AGENT',
+  'GEMINI_CLI_SESSION',
+  'GEMINI_CLI_SESSION_ID',
+  'PDD_NO_OPEN',
+  'PDD_NONINTERACTIVE',
+];
+const FALSY_ENV_VALUES = new Set(['', '0', 'false', 'no', 'off']);
+
+function isTruthyEnvValue(value) {
+  return !FALSY_ENV_VALUES.has(String(value ?? '').trim().toLowerCase());
+}
+
 function isCiEnv(env) {
-  const raw = String(env?.CI ?? '').trim().toLowerCase();
-  return raw.length > 0 && raw !== '0' && raw !== 'false';
+  return isTruthyEnvValue(env?.CI);
+}
+
+export function hasNonInteractiveEnv(env) {
+  if (!env || typeof env !== 'object') return false;
+  if (NON_INTERACTIVE_ENV_VARS.some((key) => isTruthyEnvValue(env[key]))) return true;
+  return Object.keys(env).some((key) => key.toUpperCase().startsWith('GEMINI_CLI_SESSION') && isTruthyEnvValue(env[key]));
+}
+
+export function hasExplicitInteractiveOption(options) {
+  return Boolean(
+    options
+    && typeof options === 'object'
+    && (options['--interactive'] === true || options['--wait'] === true || options['--shell'] === true),
+  );
+}
+
+function isDirectCliPromptTarget(words, options) {
+  const list = Array.isArray(words) ? words : [];
+  const opts = options && typeof options === 'object' ? options : {};
+  const firstPrompt = typeof list[0] === 'string' && list[0].endsWith('.prompt.md');
+  if (!firstPrompt) return false;
+  if (list.length > 1 || opts['--show-data'] === true || opts['--quiet'] === true || opts['-q'] === true) {
+    return true;
+  }
+  return list.length === 1
+    && !opts['--page']
+    && !opts['--cli']
+    && !opts['--shell']
+    && opts['--serve'] === undefined
+    && !opts['--product']
+    && opts['--tab'] === undefined;
+}
+
+export function shouldAutoForwardNoWait(words, options, env) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (!hasNonInteractiveEnv(env) || hasExplicitInteractiveOption(opts)) return false;
+  if (opts['--no-wait'] !== undefined) return false;
+  if (
+    opts['--stop']
+    || opts['--save-last']
+    || opts['--live-local']
+    || opts['--host-mode'] !== undefined
+    || opts['--surfaces'] !== undefined
+    || opts['--agent'] !== undefined
+  ) {
+    return false;
+  }
+  return !isDirectCliPromptTarget(words, opts);
 }
 
 function isSafeHandoffRelPath(relPath) {
@@ -449,40 +513,122 @@ function isStrictlySortedUtf8(arr) {
   return true;
 }
 
+function findProgramArtifactIndex(program, cmdIdx) {
+  const exe = program[cmdIdx];
+  const exeStem = commandStem(exe);
+  if (exeStem === 'java') {
+    const jarPos = program.indexOf('-jar', cmdIdx + 1);
+    return (jarPos !== -1 && jarPos + 1 < program.length) ? jarPos + 1 : null;
+  }
+  if (exeStem === 'dotnet') {
+    for (let i = cmdIdx + 1; i < program.length; i += 1) {
+      const arg = program[i];
+      if (arg === 'exec') continue;
+      if ([
+        '--additionalprobingpath',
+        '--additional-deps',
+        '--depsfile',
+        '--fx-version',
+        '--roll-forward',
+        '--runtimeconfig',
+      ].includes(arg)) { i += 1; continue; }
+      if (arg === '--') return (i + 1 < program.length && program[i + 1].toLowerCase().endsWith('.dll')) ? i + 1 : null;
+      if (arg.startsWith('-')) continue;
+      return arg.toLowerCase().endsWith('.dll') ? i : null;
+    }
+    return null;
+  }
+  if (
+    ['node', 'python', 'python3', 'py', 'deno', 'ruby', 'bash', 'sh'].includes(exeStem)
+    || /^python3(?:\.?\d+)$/.test(exeStem)
+  ) {
+    for (let i = cmdIdx + 1; i < program.length; i += 1) {
+      const arg = program[i];
+      if (['-c', '-e', '--eval', '-m', '-'].includes(arg)) return null;
+      if (['-r', '--require', '--import', '--loader', '-W', '-X'].includes(arg)) { i += 1; continue; }
+      if (arg === '--') return (i + 1 < program.length) ? i + 1 : null;
+      if (arg === 'run' && exeStem === 'deno') continue;
+      if (arg.startsWith('-')) continue;
+      return i;
+    }
+    return null;
+  }
+  if (exe.includes('/') || exe.includes('\\')) {
+    return cmdIdx;
+  }
+  return null;
+}
+
+function isBundledPythonDoorWithoutFileTarget(realWorktree, kind, program) {
+  if (kind !== 'door') return false;
+  const unwrapped = unwrapCommandWrappers(program, 0);
+  if (!unwrapped.ok || unwrapped.split) return false;
+  const artifactIdx = findProgramArtifactIndex(program, unwrapped.idx);
+  if (artifactIdx === null || basename(program[artifactIdx]) !== 'door-v2-py.py') {
+    return false;
+  }
+  const idx = artifactIdx + 1;
+  let targetIdx = -1;
+  if (program[idx] === '--root') targetIdx = idx + 2;
+  else if (typeof program[idx] === 'string' && program[idx].startsWith('--root=')) targetIdx = idx + 1;
+  else return false;
+  if (targetIdx >= program.length) return true;
+  const raw = program[targetIdx];
+  if (typeof raw !== 'string' || raw.length === 0) return false;
+  const candidate = isAbsolute(raw) ? raw : resolve(realWorktree, raw);
+  try {
+    return statSync(realpathSync(candidate)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function collectSetupReferencedFiles(cleanSetup) {
+  const out = new Set();
+  if (typeof cleanSetup.file === 'string') {
+    out.add(cleanSetup.file.replace(/\\/g, '/'));
+  }
+  if (cleanSetup.modules && typeof cleanSetup.modules === 'object') {
+    for (const mod of Object.values(cleanSetup.modules)) {
+      if (!mod.swap && typeof mod.file === 'string') {
+        out.add(mod.file.replace(/\\/g, '/'));
+      }
+      if (mod.errors && typeof mod.errors === 'object') {
+        for (const targetType of Object.values(mod.errors)) {
+          const hashIdx = targetType.indexOf('#');
+          if (hashIdx > 0) {
+            out.add(targetType.slice(0, hashIdx).replace(/\\/g, '/'));
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function verifyHandoffLaunchFilesPinned(realWorktree, realCwd, kind, program, pinnedFileSet) {
   const unwrapped = unwrapCommandWrappers(program, 0);
   if (!unwrapped.ok || unwrapped.split) return false;
   const cmdIdx = unwrapped.idx;
   const exe = program[cmdIdx];
-  const exeStem = commandStem(exe);
-  let artifactIdx = null;
-  if (exeStem === 'java') {
-    const jarPos = program.indexOf('-jar', cmdIdx + 1);
-    if (jarPos !== -1 && jarPos + 1 < program.length) artifactIdx = jarPos + 1;
-  } else if (['node', 'python', 'python3', 'deno', 'ruby', 'bash', 'sh'].includes(exeStem)) {
-    for (let i = cmdIdx + 1; i < program.length; i += 1) {
-      const arg = program[i];
-      if (['-c', '-e', '--eval', '-m', '-'].includes(arg)) break;
-      if (['-r', '--require', '--import', '--loader', '-W', '-X'].includes(arg)) { i += 1; continue; }
-      if (arg === '--') { if (i + 1 < program.length) artifactIdx = i + 1; break; }
-      if (arg === 'run' && exeStem === 'deno') continue;
-      if (arg.startsWith('-')) continue;
-      artifactIdx = i;
-      break;
+  const artifactIdx = findProgramArtifactIndex(program, cmdIdx);
+
+  let bundledDoorScriptIdx = null;
+  let bundledDoorKind = null;
+  if (kind === 'door' && artifactIdx !== null) {
+    const scriptName = basename(program[artifactIdx]);
+    if (scriptName === 'door-v2-js.mjs') {
+      bundledDoorScriptIdx = artifactIdx;
+      bundledDoorKind = 'js';
+    } else if (scriptName === 'door-v2-py.py') {
+      bundledDoorScriptIdx = artifactIdx;
+      bundledDoorKind = 'python';
     }
-  } else if (exe.includes('/') || exe.includes('\\')) {
-    artifactIdx = cmdIdx;
   }
 
-  const jsDoorScriptIdx = (
-    kind === 'door'
-    && artifactIdx !== null
-    && basename(program[artifactIdx]) === 'door-v2-js.mjs'
-  ) ? artifactIdx : null;
-
   let doorTargetIdx = null;
-  if (jsDoorScriptIdx !== null) {
-    const idx = jsDoorScriptIdx + 1;
+  if (bundledDoorScriptIdx !== null) {
+    const idx = bundledDoorScriptIdx + 1;
     let rootArg = null;
     let targetIdx = -1;
     if (program[idx] === '--root') {
@@ -503,8 +649,13 @@ function verifyHandoffLaunchFilesPinned(realWorktree, realCwd, kind, program, pi
     if (program.slice(targetIdx).some(a => a === '--root' || (typeof a === 'string' && a.startsWith('--root=')))) {
       return false;
     }
-    if (targetIdx >= program.length || program[targetIdx].startsWith('-')) return false;
-    doorTargetIdx = targetIdx;
+    if (targetIdx < program.length) {
+      if (program.length !== targetIdx + 1) return false;
+      if (typeof program[targetIdx] !== 'string' || program[targetIdx].startsWith('-')) return false;
+      doorTargetIdx = targetIdx;
+    } else if (bundledDoorKind === 'js') {
+      return false;
+    }
   }
 
   const checkPinnedFile = (raw, mustBeInWorktree) => {
@@ -526,12 +677,36 @@ function verifyHandoffLaunchFilesPinned(realWorktree, realCwd, kind, program, pi
     return !mustBeInWorktree;
   };
 
+  const checkPythonDoorTarget = (raw) => {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0') || raw.split(/[\\/]/).includes('..')) {
+      return false;
+    }
+    const candidate = isAbsolute(raw) ? raw : resolve(realWorktree, raw);
+    let canon;
+    let st;
+    try {
+      canon = realpathSync(candidate);
+      st = statSync(canon);
+    } catch {
+      return false;
+    }
+    if (!isContainedOrSameDir(realWorktree, canon)) return false;
+    if (st.isDirectory()) return true;
+    if (!st.isFile()) return false;
+    const rel = relative(realWorktree, canon).split(sep).join('/');
+    return pinnedFileSet.has(rel);
+  };
+
   if (exe.includes('/') || exe.includes('\\')) {
     if (!checkPinnedFile(exe, !isAbsolute(exe))) return false;
   }
-  if (jsDoorScriptIdx !== null) {
-    if (!checkPinnedFile(program[jsDoorScriptIdx], !isAbsolute(program[jsDoorScriptIdx]))) return false;
-    if (!checkPinnedFile(program[doorTargetIdx], true)) return false;
+  if (bundledDoorScriptIdx !== null) {
+    if (!checkPinnedFile(program[bundledDoorScriptIdx], !isAbsolute(program[bundledDoorScriptIdx]))) return false;
+    if (bundledDoorKind === 'js') {
+      if (!checkPinnedFile(program[doorTargetIdx], true)) return false;
+    } else if (doorTargetIdx !== null) {
+      if (!checkPythonDoorTarget(program[doorTargetIdx])) return false;
+    }
   } else if (artifactIdx !== null && artifactIdx !== cmdIdx) {
     if (!checkPinnedFile(program[artifactIdx], true)) return false;
   }
@@ -897,6 +1072,28 @@ export function sanitizeRealCodeHandoff(raw, { allowUnverified = false } = {}) {
       if (unit.kind !== 'door') return undefined;
       cleanSetup = sanitizeDoorSetup(unit.setup);
       if (!cleanSetup) return undefined;
+      const referenced = collectSetupReferencedFiles(cleanSetup);
+      for (const rf of referenced) {
+        if (!fileSet.has(rf)) return undefined;
+      }
+      if (cleanSetup.file_hashes) {
+        for (const [fp, fh] of Object.entries(cleanSetup.file_hashes)) {
+          const normFp = fp.replace(/\\/g, '/');
+          if (!Object.prototype.hasOwnProperty.call(cleanHashes, normFp)) return undefined;
+          if (cleanHashes[normFp].toLowerCase() !== fh.toLowerCase()) return undefined;
+        }
+      }
+    }
+    if (isBundledPythonDoorWithoutFileTarget(realWorktree, unit.kind, unit.program)) {
+      if (!cleanSetup || !cleanSetup.file_hashes) return undefined;
+      const referenced = collectSetupReferencedFiles(cleanSetup);
+      if (referenced.size === 0) return undefined;
+      const setupHashKeys = new Set(
+        Object.keys(cleanSetup.file_hashes).map((k) => k.replace(/\\/g, '/')),
+      );
+      for (const rf of referenced) {
+        if (!fileSet.has(rf) || !setupHashKeys.has(rf)) return undefined;
+      }
     }
     cleanUnits[key] = {
       prompt: unit.prompt,
@@ -3045,10 +3242,15 @@ export function buildHostPorts({
   const guardedFetch = fetchGuardConfig
     ? withRuntimeScopeFetchGuard(baseFetch, fetchGuardConfig)
     : baseFetch;
+  const nonInteractiveHost = hasNonInteractiveEnv(env) && !hasExplicitInteractiveOption(payloadOptions);
   const basePorts = {
     env,
     stdout: outputPort(process.stdout),
     stderr: outputPort(process.stderr),
+    ...(nonInteractiveHost ? {
+      interactive: false,
+      ...(payloadOptions?.['--agent'] === undefined ? { agentBridge: false } : {}),
+    } : {}),
     gh: createGhPort(env),
     clientVersion: pkgVersion,
     fetch: guardedFetch,
@@ -3785,36 +3987,67 @@ async function main() {
 
   if (command === 'try') {
     const root = findGitRoot(payload.cwd ?? process.cwd()) ?? (payload.cwd ?? process.cwd());
-    const plainUiCode = await maybeServePlainUiTry({
+    const managedServe = prepareManagedServeRun({
       mod,
       located,
       payload: { ...payload, root },
       ports,
       env: runEnv,
     });
-    if (plainUiCode !== null) {
-      return typeof plainUiCode === 'number' ? plainUiCode : 0;
+    if (!managedServe.ok) {
+      (ports.stderr ?? process.stderr).write(`${managedServe.message}\n`);
+      return managedServe.exitCode;
     }
-    // Reporting the parent's TTY must not implicitly start an agent on captured output.
-    if (!process.stdout.isTTY && payload.options?.['--agent'] === undefined) ports.agentBridge = false;
-    const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
-    if (websiteClose) ports.fetch = websiteClose.fetch;
+    if (!managedServe.managed) {
+      const plainUiCode = await maybeServePlainUiTry({
+        mod,
+        located,
+        payload: { ...payload, root },
+        ports,
+        env: runEnv,
+      });
+      if (plainUiCode !== null) {
+        return typeof plainUiCode === 'number' ? plainUiCode : 0;
+      }
+    }
+    const rawTryOpts = payload.options ?? {};
+    const effectiveOptions = managedServe.options ?? rawTryOpts;
+    const effectivePorts = managedServe.ports ?? ports;
+    const nonInteractiveHost = hasNonInteractiveEnv(runEnv) && !hasExplicitInteractiveOption(effectiveOptions);
+    const nonInteractiveTry = nonInteractiveHost || effectiveOptions['--no-wait'] === true;
+    // Reporting the parent's TTY must not implicitly start an agent on captured output,
+    // nor in headless/CI/agent environments unless explicit --interactive/--wait/--shell is set.
+    if ((!process.stdout.isTTY || nonInteractiveTry) && effectiveOptions['--agent'] === undefined) {
+      effectivePorts.agentBridge = false;
+    }
+    if (nonInteractiveTry) {
+      effectivePorts.interactive = false;
+    } else if (hasExplicitInteractiveOption(effectiveOptions)) {
+      effectivePorts.interactive = true;
+    }
+    const forwardedTryOpts = (!managedServe.managed && shouldAutoForwardNoWait(payload.words ?? [], effectiveOptions, runEnv))
+      ? { ...effectiveOptions, '--no-wait': true }
+      : effectiveOptions;
+    const websiteClose = typeof effectivePorts.fetch === 'function' ? watchTryClosedFromWebsite(effectivePorts.fetch) : null;
+    if (websiteClose) effectivePorts.fetch = websiteClose.fetch;
     const archGraphPath = typeof payload.arch_graph_path === 'string' && payload.arch_graph_path.trim()
       ? payload.arch_graph_path.trim()
       : undefined;
     const tryPorts = archGraphPath
-      ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
-      : ports;
-    const tryOpts = payload.options ?? {};
+      ? { ...effectivePorts, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
+      : effectivePorts;
     const tryRealCodeBlocked = Boolean(
-      tryOpts['--no-jit']
-      || tryOpts['--interpreter-only']
-      || tryOpts['--live-local']
-      || tryOpts['--target'] !== undefined
-      || tryOpts['--stop']
-      || tryOpts['--save-last'],
+      forwardedTryOpts['--no-jit']
+      || forwardedTryOpts['--interpreter-only']
+      || forwardedTryOpts['--live-local']
+      || managedServe.managed
+      || rawTryOpts['--host-mode'] !== undefined
+      || rawTryOpts['--surfaces'] !== undefined
+      || forwardedTryOpts['--target'] !== undefined
+      || forwardedTryOpts['--stop']
+      || forwardedTryOpts['--save-last'],
     );
-    const allowUnverified = payload.real_code_dev === true && !isCiEnv(runEnv) && !tryOpts['--ci'];
+    const allowUnverified = payload.real_code_dev === true && !isCiEnv(runEnv) && !forwardedTryOpts['--ci'];
     const realCode = tryRealCodeBlocked
       ? undefined
       : sanitizeRealCodeHandoff(payload.real_code, { allowUnverified });
@@ -3822,13 +4055,13 @@ async function main() {
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
-        options: payload.options ?? {},
+        options: forwardedTryOpts,
         ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
         ...(archGraphPath ? { archGraphPath } : {}),
         ...(realCode ? { realCode } : {}),
         client: {
-          version: ports.clientVersion,
-          pddVersion: ports.clientVersion,
+          version: effectivePorts.clientVersion,
+          pddVersion: effectivePorts.clientVersion,
           runtimeClientVersion: located.version,
         },
       },

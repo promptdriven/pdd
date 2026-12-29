@@ -977,7 +977,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
             &shell_path.to_string_lossy(),
             Some(&home),
         ));
-        let rem = "Run `pdd uninstall` (or `pdd accounts auto off`) to remove legacy shell blocks.";
+        let rem = "Remove the `# >>> pdd accounts auto >>>` block from your shell profile (or run `pdd uninstall`).";
         push_inst_rem(Some(rem));
         findings.push(DoctorFinding {
             check: "installs".to_string(),

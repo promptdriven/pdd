@@ -14,7 +14,7 @@ erDiagram
     }
     McpRegistration {
         string config_path PK "agent TOML or JSON config"
-        string agent "codex claude gemini agy"
+        string agent "codex claude agy"
         string status "current stale missing custom_preserved"
     }
     RepoInstructionBlock {
@@ -76,16 +76,16 @@ Writer: prompts/cli/agent-mcp-setup.prompt.md. Per-agent stdio MCP server entry 
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
-| agent | text | yes | `codex`, `claude`, `gemini`, or `agy`. |
+| agent | text | yes | `codex`, `claude`, or `agy`. |
 | config_path | text | yes | Target agent config file path. |
-| format | text | yes | `toml` for Codex (`[mcp_servers.pdd]`, preserving extra keys) or `json` for Claude, Gemini, and Antigravity. |
+| format | text | yes | `toml` for Codex (`[mcp_servers.pdd]`, preserving extra keys) or `json` for Claude and Antigravity. |
 | command | text | yes | Executable path or `pdd` command invoking `pdd mcp`. |
 | args | array | yes | `["mcp"]`. |
 | status | text | yes | `current`, `stale`, `missing`, or `custom_preserved`. |
 | tools | array | yes | `try_open`, `try_state`, `try_run`, `try_observe`, `try_check`, `try_save_case`. |
 
 ### RepoInstructionBlock
-Writer: prompts/cli/project-setup.prompt.md. Four instruction lines shared with machine-wide setup between `<!-- pdd:start -->` and `<!-- pdd:end -->`. The shared block directs agents to stop and report failed or unavailable Prompt Interpreter checks, proceed past that blocker only with the person’s explicit opt-out, and help the person finish access when the Interpreter is unavailable. Repository setup leaves the root `.gitignore` alone.
+Writer: prompts/cli/project-setup.prompt.md. Four instruction lines shared with machine-wide setup between `<!-- pdd:start -->` and `<!-- pdd:end -->`. The shared block directs agents to run `pdd lint --fix` and `pdd test --no-open` (passing Stories finish Prompt Space when headless; offer `pdd <PROMPT.md|STORY>` when a person is present), fix failing checks and re-run, stop and report if checks still fail or cannot run unless the person explicitly opts out, and help finish access with `pdd request-access --status`, `gh auth login`, and `pdd request-access`. Repository setup leaves the root `.gitignore` alone.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
@@ -130,7 +130,7 @@ Produced read-only by `pdd setup` and `pdd doctor` to probe local prerequisites 
 | node_supported | bool | yes | True when `Node.js >= 22.16.0`. |
 | gh_installed | bool | yes | True when `gh` is on `PATH`. |
 | gh_authenticated | bool | yes | True when `GH_TOKEN`/`GITHUB_TOKEN` or `gh auth token` succeeds. |
-| detected_agents | array | yes | Subset of `codex`, `claude`, `gemini`, `agy` detected on host. |
+| detected_agents | array | yes | Subset of `codex`, `claude`, `agy` detected on host. |
 
 ### SetupPlan
 Previewed by `pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]` before writing skills, MCP configs, or repo instructions; never saved.

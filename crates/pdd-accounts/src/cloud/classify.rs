@@ -1,7 +1,6 @@
 // Prompt: prompts/cli/login-pool.prompt.md
 
-//! Auth, reauth, gateway-grant revocation, and quota/rate-limit classifiers
-//! matching `src/accounts/cloud-client.mjs`.
+//! Auth, reauth, gateway-grant revocation, and quota/rate-limit classifiers.
 
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
