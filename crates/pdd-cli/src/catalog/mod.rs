@@ -206,7 +206,6 @@ pub struct RouteSpec {
     pub prefix: &'static [&'static str],
     pub local: &'static str,
     pub quiet: &'static [&'static str],
-    pub removed: &'static [&'static str],
     pub implies: &'static [&'static str],
     pub passthrough: bool,
     pub topics: &'static [&'static str],
