@@ -129,6 +129,8 @@ Writer: prompts/cli/prove.prompt.md. Deterministic JSON receipt (`pdd.prove.v2`)
 | trustMode | text | no | `base` by default or with `--trust-base`. `worktree` only with `--trust-worktree`. Applies to branch verification. |
 | touchedFiles | array | yes | Canonical diff-scoped file paths against `base_ref`. |
 | checks | array | yes | Executed [VerifyPath](#verifypath) outcomes, exit codes, durations, and proof tiers. |
+| proofTiers | object | no | Summarized branch-verification proof tiers (`simulated`, optional `localLive`, `realHost`, `adversarial`), each with `{ label, status, runs }`. |
+| nativeOnlyBoundaries | array | no | Modified non-Prompt-Space files owned by `kind: native-only` prompts (`{ path, prompts, covered }`); omitted when none changed, discovery failed, or commands were blocked. |
 | timeoutMinutes | integer | no | Per-step wall-clock limit selected for branch verification. |
 | isolated | bool | no | True when branch isolation was requested, including lint-only runs. |
 | lockWaitMs | integer | no | Milliseconds spent waiting for the worktree lock, zero for uncontended or isolated verification. |

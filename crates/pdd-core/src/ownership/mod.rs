@@ -350,7 +350,7 @@ pub fn header_entries_bytes(bytes: &[u8]) -> Vec<HeaderEntry> {
     rows
 }
 
-pub(crate) fn header_entries_for_path(path: &str, bytes: &[u8]) -> Vec<HeaderEntry> {
+pub fn header_entries_for_path(path: &str, bytes: &[u8]) -> Vec<HeaderEntry> {
     let extension = file_ext(path).to_ascii_lowercase();
     let head = &bytes[..bytes.len().min(HEAD_LIMIT)];
     if matches!(

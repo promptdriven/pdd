@@ -1165,11 +1165,21 @@ fn prove_cli_human_output_shows_inline_tiers_and_shadow_bin_guidance() {
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.lines().any(|l| l == "Proved."), "{out}");
     assert!(out.contains("cli-smoke [real-host]"), "{out}");
-    assert!(!out.contains("adversarial run=Not proved"), "{out}");
+    assert!(
+        out.contains(
+            "Proof tiers: simulated=Proved, real-host run=Proved, adversarial run=Not proved"
+        ),
+        "proof tiers must be visible without --verbose:\n{out}"
+    );
     let (code, out, err) = prove_pdd(&root, &["prove", "--verbose"], &[]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("cli-smoke [real-host]"), "{out}");
-    assert!(!out.contains("adversarial run=Not proved"), "{out}");
+    assert!(
+        out.contains(
+            "Proof tiers: simulated=Proved, real-host run=Proved, adversarial run=Not proved"
+        ),
+        "proof tiers must also be visible with --verbose:\n{out}"
+    );
 
     // A failing adversarial check shows its tag and fails the run.
     let (_t, adv) = prove_repo(&[
@@ -1184,7 +1194,12 @@ fn prove_cli_human_output_shows_inline_tiers_and_shadow_bin_guidance() {
     let (code, out, err) = prove_pdd(&adv, &["prove", "--verbose"], &[]);
     assert_eq!(code, 1, "{out}{err}");
     assert!(err.contains("break-it [adversarial]"), "{out}{err}");
-    assert!(!err.contains("real-host run=Not proved"), "{err}");
+    assert!(
+        err.contains(
+            "Proof tiers: simulated=Proved, real-host run=Not proved, adversarial run=Failed"
+        ),
+        "failing adversarial run must still display proof tiers:\n{err}"
+    );
 
     // An untracked, unignored .venv/bin/pytest blocks the run before any test executes.
     let (_t, py) = prove_repo(&[
@@ -1755,4 +1770,53 @@ mod prove_overhaul {
         assert_eq!(result["checks"][0]["id"], "unit");
         assert!(root.join("ran").exists());
     }
+}
+
+#[test]
+fn prove_cli_3854_proof_tiers_visible_and_native_only_floor() {
+    let native_prompt = "---\nkind: native-only\nreason: Native host adapter.\n---\n\n# Native adapter\n\nWraps a host socket.\n";
+    let (_tmp, root) = prove_repo(&[
+        ("pdd.json", r#"{"verify":{"test":"true"}}"#),
+        ("prompts/socket.prompt.md", native_prompt),
+        (
+            "src/socket.sh",
+            "# Prompt: prompts/socket.prompt.md\necho v1\n",
+        ),
+    ]);
+    prove_git(&root, &["checkout", "-q", "-b", "feat"]);
+    prove_put(
+        &root,
+        "src/socket.sh",
+        "# Prompt: prompts/socket.prompt.md\necho v2\n",
+    );
+    prove_git(&root, &["commit", "-qam", "edit native socket"]);
+
+    // Human output without --verbose prints Proof tiers: and exits 3 for uncovered native-only boundary.
+    let (code, out, err) = prove_pdd(&root, &["prove"], &[]);
+    assert_eq!(code, 3, "out={out}\nerr={err}");
+    assert!(
+        out.contains(
+            "Proof tiers: simulated=Proved, real-host run=Not proved, adversarial run=Not proved"
+        ),
+        "expected visible Proof tiers line without --verbose:\n{out}"
+    );
+    assert!(
+        out.contains("[native-only-real-host-required]") && out.contains("src/socket.sh"),
+        "expected native-only floor diagnostic:\n{out}"
+    );
+
+    // Binding a passing real-host check satisfies the floor and shows real-host run=Proved.
+    prove_put(
+        &root,
+        "pdd.json",
+        r#"{"verify":{"test":"true","checks":[{"id":"socket-real","tier":"real-host","when":["src/socket.sh"],"run":"sh src/socket.sh"}]}}"#,
+    );
+    let (code, out, err) = prove_pdd(&root, &["prove", "--trust-worktree"], &[]);
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+    assert!(
+        out.contains(
+            "Proof tiers: simulated=Proved, real-host run=Proved, adversarial run=Not proved"
+        ),
+        "expected real-host run=Proved in default human output:\n{out}"
+    );
 }
