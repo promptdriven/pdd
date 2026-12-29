@@ -790,6 +790,11 @@ impl Executor {
                 &self.binding().build,
                 &self.binding().start,
             )
+            || is_csharp_door_binary(
+                &self.binding().kind,
+                &self.binding().build,
+                &self.binding().start,
+            )
     }
     pub fn usage(&self) -> Use {
         self.usage
@@ -1237,6 +1242,33 @@ fn artifact_index_for_script_interpreter(
     None
 }
 
+fn artifact_index_for_dotnet(args: &[String], base: usize) -> Option<usize> {
+    let mut options = args.iter().enumerate().skip(base + 1);
+    while let Some((i, arg)) = options.next() {
+        match arg.as_str() {
+            "exec" => continue,
+            "--additionalprobingpath"
+            | "--additional-deps"
+            | "--depsfile"
+            | "--fx-version"
+            | "--roll-forward"
+            | "--runtimeconfig" => {
+                options.next()?;
+            }
+            "--" => {
+                return options
+                    .next()
+                    .filter(|(_, a)| a.to_ascii_lowercase().ends_with(".dll"))
+                    .map(|(i, _)| i)
+            }
+            _ if arg.starts_with('-') => continue,
+            _ if arg.to_ascii_lowercase().ends_with(".dll") => return Some(i),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn artifact_index_for(args: &[String]) -> Option<usize> {
     let base = unwrap_command_wrappers(args).ok()?;
     let first = args.get(base)?;
@@ -1247,6 +1279,7 @@ fn artifact_index_for(args: &[String]) -> Option<usize> {
             .iter()
             .position(|arg| arg == "-jar")
             .and_then(|rel| args.get(base + rel + 1).map(|_| base + rel + 1)),
+        "dotnet" => artifact_index_for_dotnet(args, base),
         "node" | "python" | "python3" | "py" | "deno" | "ruby" | "bash" | "sh" => {
             artifact_index_for_script_interpreter(args, base, &name)
         }
@@ -1416,6 +1449,40 @@ fn is_java_door_jar(kind: &str, build: &[String], args: &[String]) -> bool {
     let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
     trimmed == super::door_java::JAVA_DOOR_JAR_REL_PATH
         || trimmed.ends_with(&format!("/{}", super::door_java::JAVA_DOOR_JAR_REL_PATH))
+}
+
+fn is_csharp_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
+    if kind != "door" {
+        return false;
+    }
+    if !build.is_empty() {
+        if let Ok(build_cmd_idx) = unwrap_command_wrappers(build) {
+            if build
+                .get(build_cmd_idx)
+                .is_some_and(|exe| is_pdd_executable_name(exe))
+                && build.get(build_cmd_idx + 1).map(String::as_str)
+                    == Some(super::door_csharp::DOOR_BUILD_CSHARP_ARG)
+            {
+                return true;
+            }
+        }
+    }
+    let Some(target_idx) = artifact_index_for(args) else {
+        return false;
+    };
+    let Some(artifact) = args.get(target_idx) else {
+        return false;
+    };
+    let norm = artifact.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    matches!(
+        trimmed,
+        "obj/pdd-door/out/pdd_door"
+            | "obj/pdd-door/out/pdd_door.exe"
+            | "obj/pdd-door/out/pdd_door.dll"
+    ) || trimmed.ends_with("/obj/pdd-door/out/pdd_door")
+        || trimmed.ends_with("/obj/pdd-door/out/pdd_door.exe")
+        || trimmed.ends_with("/obj/pdd-door/out/pdd_door.dll")
 }
 
 /// Strictly parses launch-side arguments after a bundled JS/Python door script (before the Host
@@ -3022,6 +3089,63 @@ mod versioned_python_stem_tests {
             ];
             assert_eq!(artifact_index_for(&args), Some(2), "exe={exe}");
         }
+    }
+
+    #[test]
+    fn dotnet_artifact_and_csharp_door_detection() {
+        let dll_args = vec![
+            "dotnet".to_owned(),
+            "obj/pdd-door/out/pdd_door.dll".to_owned(),
+        ];
+        assert_eq!(artifact_index_for(&dll_args), Some(1));
+        assert!(is_csharp_door_binary("door", &[], &dll_args));
+
+        let exec_args = vec![
+            "dotnet".to_owned(),
+            "exec".to_owned(),
+            "--roll-forward".to_owned(),
+            "LatestMajor".to_owned(),
+            "obj/pdd-door/out/pdd_door.dll".to_owned(),
+        ];
+        assert_eq!(artifact_index_for(&exec_args), Some(4));
+        assert!(is_csharp_door_binary("door", &[], &exec_args));
+
+        let apphost_args = vec!["obj/pdd-door/out/pdd_door".to_owned()];
+        assert!(is_csharp_door_binary("door", &[], &apphost_args));
+
+        let build_args = vec![
+            "pdd".to_owned(),
+            crate::code_jit::DOOR_BUILD_CSHARP_ARG.to_owned(),
+        ];
+        assert!(is_csharp_door_binary(
+            "door",
+            &build_args,
+            &["obj/pdd-door-custom/out/pdd_door".to_owned()]
+        ));
+
+        let run_args = vec!["dotnet".to_owned(), "run".to_owned()];
+        assert_eq!(artifact_index_for(&run_args), None);
+        assert!(!is_csharp_door_binary("door", &[], &run_args));
+
+        let dotnet_dd_run = vec!["dotnet".to_owned(), "--".to_owned(), "run".to_owned()];
+        assert_eq!(artifact_index_for(&dotnet_dd_run), None);
+
+        let dotnet_dd_dll = vec![
+            "dotnet".to_owned(),
+            "--".to_owned(),
+            "obj/pdd-door/out/pdd_door.dll".to_owned(),
+        ];
+        assert_eq!(artifact_index_for(&dotnet_dd_dll), Some(2));
+        assert!(is_csharp_door_binary("door", &[], &dotnet_dd_dll));
+
+        let node_dd_script = vec!["node".to_owned(), "--".to_owned(), "app.mjs".to_owned()];
+        assert_eq!(artifact_index_for(&node_dd_script), Some(2));
+        let py_dd_script = vec![
+            "python3".to_owned(),
+            "--".to_owned(),
+            "door-v2-py.py".to_owned(),
+        ];
+        assert_eq!(artifact_index_for(&py_dd_script), Some(2));
     }
 
     #[test]

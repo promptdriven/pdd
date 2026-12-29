@@ -456,6 +456,24 @@ function findProgramArtifactIndex(program, cmdIdx) {
     const jarPos = program.indexOf('-jar', cmdIdx + 1);
     return (jarPos !== -1 && jarPos + 1 < program.length) ? jarPos + 1 : null;
   }
+  if (exeStem === 'dotnet') {
+    for (let i = cmdIdx + 1; i < program.length; i += 1) {
+      const arg = program[i];
+      if (arg === 'exec') continue;
+      if ([
+        '--additionalprobingpath',
+        '--additional-deps',
+        '--depsfile',
+        '--fx-version',
+        '--roll-forward',
+        '--runtimeconfig',
+      ].includes(arg)) { i += 1; continue; }
+      if (arg === '--') return (i + 1 < program.length && program[i + 1].toLowerCase().endsWith('.dll')) ? i + 1 : null;
+      if (arg.startsWith('-')) continue;
+      return arg.toLowerCase().endsWith('.dll') ? i : null;
+    }
+    return null;
+  }
   if (
     ['node', 'python', 'python3', 'py', 'deno', 'ruby', 'bash', 'sh'].includes(exeStem)
     || /^python3(?:\.?\d+)$/.test(exeStem)
