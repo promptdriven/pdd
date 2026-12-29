@@ -67,6 +67,39 @@ pub fn interpret_only(target: &Value) -> bool {
     target["kind"] == "interpret-only" || target["interpret_only"] == true
 }
 
+fn validate_target_invokes(invokes: &Value) -> io::Result<()> {
+    let Some(arr) = invokes.as_array() else {
+        return Err(io::Error::other("target invokes must be an array"));
+    };
+    for item in arr {
+        let valid = if let Some(pair) = item.as_array() {
+            pair.len() == 2
+                && pair[0]
+                    .as_str()
+                    .is_some_and(|p| safe(p) && p.ends_with(".prompt.md"))
+                && pair[1].as_str().is_some_and(|o| !o.trim().is_empty())
+        } else if let Some(map) = item.as_object() {
+            map.keys().all(|k| matches!(k.as_str(), "prompt" | "op"))
+                && map
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| safe(p) && p.ends_with(".prompt.md"))
+                && map
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .is_some_and(|o| !o.trim().is_empty())
+        } else {
+            false
+        };
+        if !valid {
+            return Err(io::Error::other(
+                "target invokes entries must be [prompt, op] or {prompt, op}",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate complete target field types consistently before parsing or comparing bindings (P2-1).
 pub fn validate_target_entry_types(entry: &Value) -> io::Result<()> {
     if entry.is_string() {
@@ -220,35 +253,7 @@ pub fn validate_target_entry_types(entry: &Value) -> io::Result<()> {
         }
     }
     if let Some(invokes) = obj.get("invokes") {
-        let Some(arr) = invokes.as_array() else {
-            return Err(io::Error::other("target invokes must be an array"));
-        };
-        for item in arr {
-            let valid = if let Some(pair) = item.as_array() {
-                pair.len() == 2
-                    && pair[0]
-                        .as_str()
-                        .is_some_and(|p| safe(p) && p.ends_with(".prompt.md"))
-                    && pair[1].as_str().is_some_and(|o| !o.trim().is_empty())
-            } else if let Some(map) = item.as_object() {
-                map.keys().all(|k| matches!(k.as_str(), "prompt" | "op"))
-                    && map
-                        .get("prompt")
-                        .and_then(Value::as_str)
-                        .is_some_and(|p| safe(p) && p.ends_with(".prompt.md"))
-                    && map
-                        .get("op")
-                        .and_then(Value::as_str)
-                        .is_some_and(|o| !o.trim().is_empty())
-            } else {
-                false
-            };
-            if !valid {
-                return Err(io::Error::other(
-                    "target invokes entries must be [prompt, op] or {prompt, op}",
-                ));
-            }
-        }
+        validate_target_invokes(invokes)?;
     }
     for str_key in ["seed", "fixed_time"] {
         if let Some(v) = obj.get(str_key) {
@@ -1582,6 +1587,11 @@ fn extract_scenario_direct_prompts(
     let Some(doc) = case.doc() else {
         return prompts;
     };
+    if let Some(p) = doc.get("prompt").and_then(Value::as_str) {
+        if let Some(norm) = normalize_prompt_ref(p, None, visible) {
+            prompts.insert(norm);
+        }
+    }
     if let Some(eps) = doc.get("entry_paths").and_then(Value::as_array) {
         for ep in eps.iter().filter_map(Value::as_str) {
             if let Some(norm) = normalize_prompt_ref(ep, None, visible) {
@@ -1592,6 +1602,11 @@ fn extract_scenario_direct_prompts(
     collect_simulation_map_prompts(doc.get("simulation"), visible, &mut prompts);
     if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
         for step in steps {
+            if let Some(p) = step.get("prompt").and_then(Value::as_str) {
+                if let Some(norm) = normalize_prompt_ref(p, None, visible) {
+                    prompts.insert(norm);
+                }
+            }
             if let Some(eps) = step.get("entry_paths").and_then(Value::as_array) {
                 for ep in eps.iter().filter_map(Value::as_str) {
                     if let Some(norm) = normalize_prompt_ref(ep, None, visible) {
@@ -1684,9 +1699,20 @@ fn build_prompt_dependency_graph(
     }
     let target_map = targets(root)?;
     for (caller_prompt, target_val) in target_map {
-        let entry = deps.entry(caller_prompt).or_default();
-        for (callee_prompt, _op) in super::session::target_invokes(&target_val) {
-            if let Some(norm) = normalize_prompt_ref(&callee_prompt, None, visible) {
+        if let Some(invokes) = target_val.get("invokes") {
+            validate_target_invokes(invokes)?;
+            let Some(caller_norm) = normalize_prompt_ref(&caller_prompt, None, visible) else {
+                return Err(io::Error::other(format!(
+                    "pdd.json target with invokes has invalid prompt key: {caller_prompt}"
+                )));
+            };
+            let entry = deps.entry(caller_norm).or_default();
+            for (callee_prompt, _op) in super::session::target_invokes(&target_val) {
+                let Some(norm) = normalize_prompt_ref(&callee_prompt, None, visible) else {
+                    return Err(io::Error::other(format!(
+                        "pdd.json target invokes has invalid callee prompt: {callee_prompt}"
+                    )));
+                };
                 entry.insert(norm);
             }
         }
@@ -1694,6 +1720,15 @@ fn build_prompt_dependency_graph(
     Ok(PromptDependencyGraph {
         deps,
         malformed_prompts,
+    })
+}
+
+fn raw_mentions_any_prompt(raw: &str, prompts: &BTreeSet<String>) -> bool {
+    prompts.iter().any(|p| {
+        raw.contains(p)
+            || p.strip_prefix("prompts/")
+                .is_some_and(|short| raw.contains(short))
+            || p.rsplit('/').next().is_some_and(|base| raw.contains(base))
     })
 }
 
@@ -1736,14 +1771,11 @@ pub(crate) fn collect_owner_reaching_proof_scope(
     }
 
     // Fail closed if any unparsable prompt is in `reaching_prompts` or mentions any reaching prompt
-    // in its raw text (so broken frontmatter/interface blocks can never silently drop a Story).
+    // in its raw text (full path, `prompts/`-stripped path, or basename so same-dir relative links
+    // like `x.prompt.md` or `./x.prompt.md` are never missed).
     for (path, raw) in &malformed_prompts {
-        let mentions_reaching = reaching_prompts.contains(path)
-            || reaching_prompts.iter().any(|p| {
-                raw.contains(p)
-                    || p.strip_prefix("prompts/")
-                        .is_some_and(|short| raw.contains(short))
-            });
+        let mentions_reaching =
+            reaching_prompts.contains(path) || raw_mentions_any_prompt(raw, &reaching_prompts);
         if mentions_reaching {
             return Err(io::Error::other(format!(
                 "malformed prompt in proof scope: {path}"
@@ -1808,11 +1840,7 @@ pub(crate) fn collect_owner_reaching_proof_scope(
                 case.path()
             ))
         })?;
-        let mentions_prompt = reaching_prompts.iter().any(|p| {
-            raw.contains(p)
-                || p.strip_prefix("prompts/")
-                    .is_some_and(|short| raw.contains(short))
-        });
+        let mentions_prompt = raw_mentions_any_prompt(&raw, &reaching_prompts);
         if touches_story || mentions_prompt {
             return Err(io::Error::other(format!(
                 "malformed scenario in proof scope: {}",
@@ -2785,19 +2813,70 @@ mod tests {
         fs::remove_file(root.join("tests/broken.json")).unwrap();
         fs::remove_file(root.join("user_stories/broken.md")).unwrap();
 
-        // Malformed prompt with broken frontmatter or interface block mentioning `prompts/a.prompt.md` MUST fail closed!
+        // Malformed prompt mentioning owner ONLY via same-directory relative basename (`a.prompt.md`) MUST fail closed!
         fs::write(
             root.join("prompts/bad.prompt.md"),
-            "---\nkind: native-only\n---\n# Bad\n\nCalls prompts/a.prompt.md.\n",
+            "---\nkind: native-only\n---\n# Bad\n\nCalls ./a.prompt.md.\n",
         )
         .unwrap();
         let found_bad_prompt = pdd_core::discovery::discover_project(root, true).unwrap();
         assert!(
             collect_owner_reaching_proof_scope(root, &found_bad_prompt, "prompts/a.prompt.md")
                 .is_err(),
-            "malformed prompt mentioning owner MUST fail closed"
+            "malformed prompt mentioning owner by basename MUST fail closed"
         );
         fs::remove_file(root.join("prompts/bad.prompt.md")).unwrap();
+
+        // Non-canonical caller key (`./prompts/e.prompt.md`) in pdd.json MUST normalize cleanly,
+        // and malformed `invokes` on a non-owner target MUST fail closed!
+        let saved_pdd = fs::read_to_string(root.join("pdd.json")).unwrap();
+        fs::write(
+            root.join("pdd.json"),
+            json!({
+                "code": {
+                    "targets": {
+                        "./prompts/e.prompt.md": {
+                            "kind": "door",
+                            "start": ["python3", "e.py"],
+                            "invokes": [{"prompt": "prompts/a.prompt.md", "op": "calc"}]
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let found_rel_key = pdd_core::discovery::discover_project(root, true).unwrap();
+        let (sc_rel_key, _) =
+            collect_owner_reaching_proof_scope(root, &found_rel_key, "prompts/a.prompt.md")
+                .unwrap();
+        assert!(
+            sc_rel_key.contains("tests/e.json"),
+            "non-canonical caller key ./prompts/e.prompt.md must normalize and include tests/e.json: {sc_rel_key:?}"
+        );
+        fs::write(
+            root.join("pdd.json"),
+            json!({
+                "code": {
+                    "targets": {
+                        "prompts/e.prompt.md": {
+                            "kind": "door",
+                            "start": ["python3", "e.py"],
+                            "invokes": [{"bad_key": "prompts/a.prompt.md"}]
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let found_bad_invokes = pdd_core::discovery::discover_project(root, true).unwrap();
+        assert!(
+            collect_owner_reaching_proof_scope(root, &found_bad_invokes, "prompts/a.prompt.md")
+                .is_err(),
+            "malformed invokes on non-owner target MUST fail closed"
+        );
+        fs::write(root.join("pdd.json"), saved_pdd).unwrap();
 
         // Caller-relative resolution and `#op` fragment stripping on `normalize_prompt_ref`.
         let vis: std::collections::HashSet<String> = [
