@@ -335,8 +335,6 @@ fn full_repo_end_to_end_cli_integration_across_all_subsystems_and_epipe() {
         &["lint", "--local", "--json"][..],
         &["jobs"][..],
         &["accounts", "status", "--json"][..],
-        &["accounts", "auto", "status"][..],
-        &["accounts", "sync", "--quiet"][..],
         &["metrics", "--repo", "acme/demo", "--offline", "--json"][..],
         &["autopilot"][..],
         &["autopilot", "--json"][..],

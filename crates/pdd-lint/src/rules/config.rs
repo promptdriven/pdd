@@ -155,6 +155,10 @@ impl LintPolicy {
             .any(|pattern| pattern.matches(path))
     }
 
+    pub(crate) fn ignore_matchers(&self) -> Vec<GlobMatcher> {
+        self.ignore_paths.values().cloned().collect()
+    }
+
     pub(crate) fn allowed_external_link_prefixes(&self) -> &[String] {
         &self.allowed_external_link_prefixes
     }

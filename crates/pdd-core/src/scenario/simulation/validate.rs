@@ -622,6 +622,8 @@ struct ResourceReq<'a> {
 fn required_resource_kinds(action: &str, has_world_pointer: bool) -> &'static [&'static str] {
     match action {
         "world.read" | "world.write" => &["key-value"],
+        a if a.starts_with("key-value.") => &["key-value", "port"],
+        a if a.starts_with("collection.") => &["collection", "port"],
         "clock.now" | "port.write" | "port.prompt" => &["port"],
         "blob.read" | "blob.write" | "blob.stat" => &["blob"],
         "sql.execute" => &["sql"],
@@ -731,6 +733,145 @@ fn collect_resource_kind_conflicts<'a>(
         .collect()
 }
 
+#[derive(Clone)]
+struct StepResourceReq<'a> {
+    operation: &'a str,
+    action: &'a str,
+    kinds: &'static [&'static str],
+    unindexed_fixture: bool,
+    section: String,
+    overridden_in_step: bool,
+}
+
+fn check_step_override_resource_kind_conflicts(
+    bindings: &BTreeMap<String, (Value, String, bool)>,
+    step_num: usize,
+    errors: &mut Vec<ScenarioRefusal>,
+) {
+    let mut grouped = BTreeMap::<&str, Vec<StepResourceReq<'_>>>::new();
+    for (operation, (binding, section, overridden_in_step)) in bindings {
+        if let (Some((resource, _)), Some(action)) = (
+            operation.split_once('.'),
+            binding.get("action").and_then(Value::as_str),
+        ) {
+            let has_world_pointer = binding
+                .get("world_pointer")
+                .and_then(Value::as_str)
+                .is_some();
+            let kinds = required_resource_kinds(action, has_world_pointer);
+            if !resource.is_empty() && !kinds.is_empty() {
+                grouped.entry(resource).or_default().push(StepResourceReq {
+                    operation: operation.as_str(),
+                    action,
+                    kinds,
+                    unindexed_fixture: action == "fixture.lookup" && !has_world_pointer,
+                    section: section.clone(),
+                    overridden_in_step: *overridden_in_step,
+                });
+            }
+        }
+    }
+
+    for (resource, mut entries) in grouped {
+        if entries.len() < 2
+            || entries[0]
+                .kinds
+                .iter()
+                .any(|k| entries.iter().all(|e| e.kinds.contains(k)))
+            || !entries.iter().any(|e| e.overridden_in_step)
+        {
+            continue;
+        }
+        entries.sort_unstable_by_key(|e| e.operation);
+        let mut conflict = None;
+        for (i, left) in entries.iter().enumerate() {
+            if let Some(right) = entries[i + 1..]
+                .iter()
+                .find(|right| !left.kinds.iter().any(|k| right.kinds.contains(k)))
+            {
+                if left.overridden_in_step || right.overridden_in_step {
+                    conflict = Some((left.clone(), right.clone()));
+                    break;
+                }
+            }
+        }
+        let scope_label = format!("step {step_num} effective simulation");
+        if let Some((first, second)) = conflict {
+            let report_section = if first.overridden_in_step {
+                first.section.clone()
+            } else {
+                second.section.clone()
+            };
+            let unindexed_fixture_vs_port = ((first.unindexed_fixture
+                && is_port_only_action(second.action))
+                || (second.unindexed_fixture && is_port_only_action(first.action)))
+                && entries
+                    .iter()
+                    .all(|e| e.unindexed_fixture || e.kinds.contains(&"port"));
+            let hint = if unindexed_fixture_vs_port {
+                let fixture_op = if first.unindexed_fixture {
+                    first.operation
+                } else {
+                    second.operation
+                };
+                format!(
+                    "Convert '{fixture_op}' to indexed fixture.lookup (seed a 0 counter in initial_world, set \"world_pointer\": \"/{resource}_calls\", and add 1-based \"call_index\" per case) to share kind 'port' on '{resource}', or use separate resource prefixes."
+                )
+            } else {
+                format!(
+                    "Give '{}' ({}) and '{}' ({}) separate resource prefixes, or change both bindings on '{resource}' to actions that share a compatible resource kind.",
+                    first.operation, first.action, second.operation, second.action
+                )
+            };
+            errors.push(ScenarioRefusal::new(
+                "invalid-simulation-binding",
+                report_section,
+                format!(
+                    "{scope_label}: {} ({}, requires kind '{}') conflicts with {} ({}, requires kind '{}') on resource '{resource}'; use separate resource prefixes or matching simulation action families.",
+                    first.operation,
+                    first.action,
+                    first.kinds.join("'|'"),
+                    second.operation,
+                    second.action,
+                    second.kinds.join("'|'"),
+                ),
+                Some(hint),
+                Some(step_num),
+            ));
+        } else {
+            let report_section = entries
+                .iter()
+                .find(|e| e.overridden_in_step)
+                .unwrap_or(&entries[0])
+                .section
+                .clone();
+            let summary: Vec<String> = entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{} ({}, requires '{}')",
+                        e.operation,
+                        e.action,
+                        e.kinds.join("'|'")
+                    )
+                })
+                .collect();
+            errors.push(ScenarioRefusal::new(
+                "invalid-simulation-binding",
+                report_section,
+                format!(
+                    "{scope_label}: bindings on resource '{resource}' share no common compatible resource kind: {}; use separate resource prefixes or matching simulation action families.",
+                    summary.join(", "),
+                ),
+                Some(format!(
+                    "Use separate resource prefixes or change bindings on '{resource}' to share one compatible resource kind."
+                )),
+                Some(step_num),
+            ));
+        }
+    }
+}
+
 pub(crate) fn check_simulation_resource_kind_conflicts_exact(
     sim: &ExactObj,
 ) -> Result<(), ScenarioRefusal> {
@@ -826,6 +967,7 @@ fn validate_scenario_simulation_inner(
         return errors;
     };
     let world = root.get("initial_world");
+    let mut top_valid_bindings = BTreeMap::<String, (Value, String, bool)>::new();
 
     if let Some(sim_val) = root.get("simulation") {
         let Some(sim_map) = sim_val.as_object() else {
@@ -855,6 +997,7 @@ fn validate_scenario_simulation_inner(
                 errors.push(err);
                 continue;
             }
+            top_valid_bindings.insert(operation.clone(), (binding.clone(), section, false));
             if let Some(action) = binding.get("action").and_then(Value::as_str) {
                 let has_world_pointer = binding
                     .get("world_pointer")
@@ -902,6 +1045,8 @@ fn validate_scenario_simulation_inner(
                 continue;
             };
             let mut seen_ops: HashSet<&str> = HashSet::new();
+            let mut effective_bindings = top_valid_bindings.clone();
+            let mut step_override_valid = false;
             for (ov_idx, row) in overrides.iter().enumerate() {
                 let row_sec = format!("{ov_sec}[{ov_idx}]");
                 let Some(fields) = row.as_object() else {
@@ -984,18 +1129,32 @@ fn validate_scenario_simulation_inner(
                         ));
                     }
                 }
+                let bind_sec = format!("{row_sec}.binding");
                 if let Err(err) = validate_structural_binding_offline(
                     operation,
                     &row["binding"],
                     world,
-                    &format!("{row_sec}.binding"),
+                    &bind_sec,
                     step_num,
                     read_file.as_deref_mut(),
                     extract_ops,
                     declared_deps,
                 ) {
                     errors.push(err);
+                } else {
+                    effective_bindings.insert(
+                        operation.to_string(),
+                        (row["binding"].clone(), bind_sec, true),
+                    );
+                    step_override_valid = true;
                 }
+            }
+            if step_override_valid {
+                check_step_override_resource_kind_conflicts(
+                    &effective_bindings,
+                    step_idx + 1,
+                    &mut errors,
+                );
             }
         }
     }

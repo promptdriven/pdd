@@ -5,7 +5,7 @@ Builds one deterministic `pdd.arch-graph.v1` JSON map of a repository's prompts,
 Offline lint, AI review, and human reviewers all need the same ground-truth map of how prompts, contracts, and code connect. Deriving the graph strictly from existing repository files prevents invented syntax, tool drift, and noisy nondeterministic diffs.
 
 **In short**
-- Starts when a person runs `pdd lint --graph`, or when offline lint or AI lint asks for repository graph facts.
+- Starts when a person runs `pdd status --graph`, or when offline lint or AI lint asks for repository graph facts.
 - Limits: reads up to 2 MiB per file and 4 KiB per ownership header, and skips `.pdd/` and `fixtures/` trees.
 - When it says no: extra targets or unknown flags exit `2`, and a failed file listing returns `list_files_failed` with exit `2`.
 
@@ -24,8 +24,8 @@ Offline lint, AI review, and human reviewers all need the same ground-truth map 
 
 ## External ports
 
-- `git.files`
-- `fs.read`
+- `git.files` takes `{ cwd, no_git }` and returns `{ files }` (using Git when `no_git` is `false` or a `.gitignore`-aware filesystem walk when `no_git` is `true`).
+- `fs.read` takes `{ path }` and returns `{ value }` (`{ kind: "file", content }` or `null`).
 
 ## Dependencies
 
@@ -37,7 +37,7 @@ Offline lint, AI review, and human reviewers all need the same ground-truth map 
 
 ## One snapshot with Nora
 
-Nora runs `pdd lint --graph` in a two-part repository. PDD lists the Git-visible files, skips `.pdd/` and `fixtures/`, and reads each file within safe size limits. It classifies `prompts/orders.prompt.md` as a `prompt`, `contracts/orders.md` as a `contract`, and `src/orders.rs` (which has a `// Prompt:` header) as `code`, while leaving unowned code out. It connects the dependency, contract, and ownership edges and prints pretty 2-space `pdd.arch-graph.v1` JSON to `stdout` with exit `0`, without writing `.pdd/arch-graph.json`.
+Nora runs `pdd status --graph` in a two-part repository. PDD lists the Git-visible files, skips `.pdd/` and `fixtures/`, and reads each file within safe size limits. It classifies `prompts/orders.prompt.md` as a `prompt`, `contracts/orders.md` as a `contract`, and `src/orders.rs` (which has a `// Prompt:` header) as `code`, while leaving unowned code out. It connects the dependency, contract, and ownership edges and prints pretty 2-space `pdd.arch-graph.v1` JSON to `stdout` with exit `0`, without writing `.pdd/arch-graph.json`.
 
 ## Nodes, edges, and classification rules
 
@@ -69,7 +69,7 @@ Resolve a boundary contract's Markdown destination relative to `product/plan.md`
 
 Computes the complete, deterministic `ArchGraphSnapshot` in memory from `files`, `read`, and `read_head`.
 
-**It performs zero Git, filesystem, or AI I/O of its own and shares classifiers with offline lint so `pdd lint`, `pdd lint --ai`, and `pdd lint --graph` always agree.**
+**It performs zero Git, filesystem, or AI I/O of its own and shares classifiers with offline lint so `pdd lint`, `pdd lint --ai`, and `pdd status --graph` always agree.**
 
 Single-app repositories without product tables emit `[]` for `parts`, `architecture_docs`, `boundaries`, and `world_writers`.
 
@@ -89,11 +89,11 @@ For example: an edge to `contracts/a.md` always sorts ahead of an edge from the 
 
 Lists Git-visible files (or walks the directory when `no_git` is `true`), reads files with 2 MiB full-read and 4 KiB header-read caps, and prints the JSON snapshot to `stdout`.
 
-**`pdd lint --graph` never writes `.pdd/arch-graph.json` and accepts only `--no-git` and `--json`.**
+**`pdd status --graph` never writes `.pdd/arch-graph.json` and accepts only `--no-git` and `--json`.**
 
 Any target operand or other option exits `2`. A clean run exits `0`; if repository files cannot be listed, it exits `2` with `list_files_failed`.
 
-For example: Nora runs `pdd lint --graph prompts/orders.prompt.md`; because `--graph` forbids target operands, it exits `2` without printing JSON.
+For example: Nora runs `pdd status --graph prompts/orders.prompt.md`; because `--graph` forbids target operands, it exits `2` without printing JSON.
 
 It says no when:
 

@@ -1,9 +1,8 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Sync, listed-state reconciliation, status report, and removal cleanup.
+//! Listed-state reconciliation, status report, and removal cleanup.
 
 use super::auto_switch::{has_auto_switch_block, shell_profile_entries};
-use super::enroll::{apply_materialized_lease, has_local_materialized_file};
 use super::format::{
     account_display_state, account_display_state_with_saved_marks, account_email_metadata,
     account_provider_email, extract_effective_reauth_reason, extract_extra_credits_display,
@@ -21,13 +20,12 @@ use super::reset_advisory::{
 };
 use super::share::{fetch_accounts_list, is_owned_account};
 use crate::cloud::classify::{
-    cloud_renewal_at, extract_error_account_id, is_account_reauth_unresolved,
-    is_reauth_required_account, is_reauth_required_error, plausible_renewal_ms,
+    cloud_renewal_at, is_account_reauth_unresolved, is_reauth_required_account,
+    plausible_renewal_ms,
 };
 use crate::cloud::state::{
-    is_cloud_accounts_active, lock_cloud_accounts_state, managed_codex_auth_path,
-    managed_codex_config_path, mark_local_account_reauth_required, pdd_managed_codex_home,
-    read_cloud_accounts_state, reauth_recorded_since, write_cloud_accounts_state,
+    lock_cloud_accounts_state, managed_codex_auth_path, managed_codex_config_path,
+    pdd_managed_codex_home, read_cloud_accounts_state, reauth_recorded_since,
     write_locked_cloud_accounts_state, write_locked_cloud_accounts_state_pruning_clearances,
     CloudAccountsState, StateUpdate,
 };
@@ -35,7 +33,6 @@ use crate::codex_proxy::codex_cache_dir_path;
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
 use crate::core::types::{iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms};
-use crate::leases::{lease_cloud_account, LeaseRequest};
 use crate::wrappers::claude::{
     resolve_claude_runtime_root, shared_claude_runtime_dir, SHARED_CLAUDE_RUNTIME_VERSION,
 };
@@ -52,248 +49,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-
-pub struct SyncCommandInput<'a> {
-    pub provider: Option<&'a str>,
-    pub quiet: bool,
-    pub print_codex_home: bool,
-    pub timeout_ms: i64,
-    pub cwd: &'a Path,
-    pub env: &'a BTreeMap<String, String>,
-    pub now_ms: Option<i64>,
-}
-
-pub fn run_sync_command(input: &SyncCommandInput<'_>) -> (i32, String) {
-    let now = input.now_ms.unwrap_or_else(now_epoch_ms);
-    let saved = read_cloud_accounts_state(input.env);
-    let mut providers: Vec<String> = if let Some(req_p) = input.provider.filter(|s| !s.is_empty()) {
-        vec![req_p.to_string()]
-    } else if !saved.providers().is_empty() {
-        saved.providers().to_vec()
-    } else {
-        vec!["codex".to_string()]
-    };
-
-    if input.quiet || input.print_codex_home {
-        let base_list: Vec<String> = if let Some(req_p) = input.provider.filter(|s| !s.is_empty()) {
-            vec![req_p.to_string()]
-        } else {
-            saved.providers().to_vec()
-        };
-        providers = base_list
-            .into_iter()
-            .filter(|p| is_cloud_accounts_active(input.env, None, Some(p)))
-            .collect();
-        if providers.is_empty() {
-            return (0, String::new());
-        }
-    }
-
-    let mut messages = Vec::new();
-    let mut codex_healthy_home = String::new();
-
-    for provider in providers.into_iter().filter(|provider| provider != "agy") {
-        let cached = saved.active_for(&provider);
-        let cached_acc_id = cached
-            .and_then(|c| c.get("account_id").and_then(Value::as_str))
-            .filter(|s| !s.is_empty());
-        let expires_ms = cached
-            .and_then(|c| c.get("expires_at").and_then(Value::as_str))
-            .and_then(parse_iso_to_epoch_ms);
-        let token_expires_ms = cached
-            .and_then(|c| c.get("access_token_expires_at").and_then(Value::as_str))
-            .and_then(parse_iso_to_epoch_ms);
-        let token_fresh_enough = token_expires_ms.is_none_or(|ms| ms - now > 5 * 60 * 1000);
-        let five_h = cached
-            .and_then(|c| c.get("five_hour_used_percent").and_then(Value::as_f64))
-            .unwrap_or(0.0);
-        let seven_d = cached
-            .and_then(|c| c.get("weekly_used_percent").and_then(Value::as_f64))
-            .unwrap_or(0.0);
-        let cached_state = cached
-            .and_then(|c| c.get("state").and_then(Value::as_str))
-            .unwrap_or("ready");
-        let is_revoked_cached = cached_state == "reauth_required"
-            || cached_acc_id.is_some_and(|id| saved.reauth().contains_key(id));
-
-        let valid_cache = cached_acc_id.is_some()
-            && cached.and_then(|c| c.get("materialized_local").and_then(Value::as_bool))
-                == Some(true)
-            && cached_state == "ready"
-            && !is_revoked_cached
-            && !saved.cooling().contains_key(&provider)
-            && expires_ms.is_some_and(|ms| ms - now > 15 * 60 * 1000)
-            && token_fresh_enough
-            && five_h < 100.0
-            && seven_d < 100.0
-            && has_local_materialized_file(&provider, input.env);
-
-        if valid_cache {
-            if provider == "codex" {
-                codex_healthy_home = pdd_managed_codex_home(input.env)
-                    .to_string_lossy()
-                    .into_owned();
-            }
-            if !input.quiet && !input.print_codex_home {
-                let lbl = cached
-                    .and_then(|c| c.get("label").and_then(Value::as_str))
-                    .unwrap_or("");
-                messages.push(format!("Active {provider} account \"{lbl}\" is fresh."));
-            }
-            continue;
-        }
-
-        let should_skip_cached =
-            (five_h >= 100.0 || seven_d >= 100.0 || is_revoked_cached) && cached_acc_id.is_some();
-        let skip_ids: Vec<String> = if should_skip_cached {
-            cached_acc_id
-                .map(|s| vec![s.to_string()])
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let req = LeaseRequest {
-            provider: &provider,
-            current_account_id: Some(if should_skip_cached {
-                None
-            } else {
-                cached_acc_id
-            }),
-            preferred_label: None,
-            skip_account_ids: &skip_ids,
-            holder_id: "terminal-sync",
-            update_state: false,
-            auto_rotate: None,
-            allow_cooling: false,
-            allow_paid_credits: None,
-            requested_pool: None,
-            previous_lease_id: None,
-            timeout_ms: input.timeout_ms,
-            max_retries: if input.quiet || input.print_codex_home {
-                Some(0)
-            } else {
-                None
-            },
-            now_ms: Some(now),
-        };
-
-        match lease_cloud_account(&req, input.cwd, input.env) {
-            Ok(reply) => {
-                let st = reply.get("state").and_then(Value::as_str);
-                let acc = reply.get("account");
-                if st == Some("leased") && !acc.is_some_and(is_reauth_required_account) {
-                    if apply_materialized_lease(&reply, input.env, Some(now)).is_ok() {
-                        if provider == "codex" && has_local_materialized_file("codex", input.env) {
-                            codex_healthy_home = pdd_managed_codex_home(input.env)
-                                .to_string_lossy()
-                                .into_owned();
-                        }
-                        if !input.quiet && !input.print_codex_home {
-                            let lbl = acc
-                                .and_then(|a| {
-                                    a.get("label")
-                                        .or_else(|| a.get("account_id"))
-                                        .and_then(Value::as_str)
-                                })
-                                .unwrap_or("");
-                            messages.push(format!("Synced {provider} account \"{lbl}\"."));
-                        }
-                    } else if !input.quiet && !input.print_codex_home {
-                        messages.push(format!(
-                            "Cloud sync skipped for {provider}; keeping current local credentials."
-                        ));
-                    }
-                } else if st == Some("leased") && acc.is_some_and(is_reauth_required_account) {
-                    if let Some(aid) = acc.and_then(|a| a.get("account_id").and_then(Value::as_str))
-                    {
-                        mark_local_account_reauth_required(aid, input.env, Some(now));
-                    }
-                    if !input.quiet && !input.print_codex_home {
-                        let lbl = acc
-                            .and_then(|a| {
-                                a.get("label")
-                                    .or_else(|| a.get("account_id"))
-                                    .and_then(Value::as_str)
-                            })
-                            .unwrap_or("");
-                        messages.push(format!("Account \"{lbl}\" requires re-authentication."));
-                    }
-                } else if st == Some("all_cooling") {
-                    let latest = read_cloud_accounts_state(input.env);
-                    if latest.enrolled() && latest.providers().iter().any(|p| p == &provider) {
-                        let mut next_cooling = latest.cooling().clone();
-                        next_cooling.insert(
-                            provider.clone(),
-                            json!({ "wake_at": reply.get("wake_at").and_then(Value::as_str) }),
-                        );
-                        let _ = write_cloud_accounts_state(
-                            &StateUpdate {
-                                enrolled: latest.enrolled(),
-                                providers: latest.providers().to_vec(),
-                                active: latest.active().clone(),
-                                cooling: next_cooling,
-                                reauth: Some(latest.reauth().clone()),
-                                managed_claude_token_hashes: Some(
-                                    latest.managed_claude_token_hashes().to_vec(),
-                                ),
-                            },
-                            input.env,
-                            Some(now),
-                        );
-                    }
-                    if !input.quiet && !input.print_codex_home {
-                        let wake = reply
-                            .get("wake_at")
-                            .and_then(Value::as_str)
-                            .map(|w| format!(" until {w}"))
-                            .unwrap_or_default();
-                        messages.push(format!(
-                            "All {provider} accounts are cooling{wake}; keeping current local credentials."
-                        ));
-                    }
-                }
-            }
-            Err(err) => {
-                let mut cached_marked_reauth = false;
-                if is_reauth_required_error(&err) {
-                    if let Some(eid) = extract_error_account_id(&err) {
-                        mark_local_account_reauth_required(&eid, input.env, Some(now));
-                        if cached_acc_id == Some(eid.as_str()) {
-                            cached_marked_reauth = true;
-                        }
-                    }
-                }
-                if provider == "codex"
-                    && codex_healthy_home.is_empty()
-                    && cached_acc_id.is_some()
-                    && !is_revoked_cached
-                    && !cached_marked_reauth
-                    && !is_reauth_required_error(&err)
-                    && expires_ms.is_some_and(|ms| ms > now)
-                    && fs::metadata(managed_codex_auth_path(input.env))
-                        .is_ok_and(|m| m.file_type().is_file())
-                {
-                    codex_healthy_home = pdd_managed_codex_home(input.env)
-                        .to_string_lossy()
-                        .into_owned();
-                }
-                if !input.quiet && !input.print_codex_home {
-                    messages.push(format!(
-                        "Cloud sync skipped for {provider}; keeping current local credentials."
-                    ));
-                }
-            }
-        }
-    }
-
-    if input.print_codex_home {
-        (0, codex_healthy_home)
-    } else if input.quiet {
-        (0, String::new())
-    } else {
-        (0, messages.join("\n"))
-    }
-}
 
 fn copy_optional_status_cache_fields(
     acc: &Value,

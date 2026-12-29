@@ -894,9 +894,9 @@ pub fn render_accounts_table_with_usage(
                 .to_string();
             let clean_label = redact_secrets(label, &[]).trim().to_string();
             let command = if clean_provider.is_empty() {
-                "pdd accounts sync".to_string()
+                "pdd accounts next".to_string()
             } else {
-                format!("pdd accounts sync --provider {clean_provider}")
+                format!("pdd accounts next --provider {clean_provider}")
             };
             let shown = if clean_label.is_empty() {
                 "?"
@@ -1719,7 +1719,7 @@ mod tests {
             .lines()
             .any(|l| l.starts_with("  seat-a") && l.contains("◆ pinned")));
         assert!(out.contains("Cooling seat \"seat-a\" is selected with auto-rotate off"));
-        assert!(out.contains("pdd accounts sync --provider codex"));
+        assert!(out.contains("pdd accounts next --provider codex"));
 
         let mut pinned = Map::new();
         pinned.insert(

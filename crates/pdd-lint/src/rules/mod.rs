@@ -379,6 +379,10 @@ impl ProjectLintResult {
         self.policy.ignores(path)
     }
 
+    pub fn effective_ignore_matchers(&self) -> Vec<pdd_infra::glob_regex::GlobMatcher> {
+        self.policy.ignore_matchers()
+    }
+
     pub fn counts(&self) -> ProjectLintCounts {
         self.counts
     }

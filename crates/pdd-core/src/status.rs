@@ -11,7 +11,7 @@ use crate::verification_records::{inspect_staleness, StalenessWarning};
 use crate::verify_paths::{load_verify_config, match_verify_paths};
 use pdd_infra::fs_safe::read_bounded_utf8;
 use pdd_infra::git::{git_root, git_workspace_files, sparse_scope_note, SPARSE_PATH_GUIDANCE};
-use pdd_infra::path::{is_canonical_repo_path, rel_posix};
+use pdd_infra::path::is_canonical_repo_path;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -21,6 +21,17 @@ use std::path::Path;
 const PDD_START: &str = "<!-- pdd:start -->";
 const PDD_END: &str = "<!-- pdd:end -->";
 const INSTRUCTION_MAX_BYTES: usize = 256 * 1024;
+
+/// Canonical 4-line Prompt Space instruction block shared by `pdd init`, `pdd setup`,
+/// `pdd doctor`, and `pdd status`.
+pub const PDD_BLOCK: &str = concat!(
+    "<!-- pdd:start -->\n",
+    "Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.\n",
+    "Author or update the owning `.prompt.md`, mockups, and Story cases, then run `pdd lint --fix` and `pdd test --no-open`. Passing Stories finish Prompt Space when headless; when a person is present, also give them `pdd <PROMPT.md|STORY>` so they can use the working app.\n",
+    "If a check fails, fix the prompt or test and re-run. If checks still fail or cannot run, stop and report the blocker — do not write implementation code past that blocker unless the person explicitly opts out. For access, help the person check `pdd request-access --status` and finish with `gh auth login` and `pdd request-access` as needed.\n",
+    "Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code and Antigravity).\n",
+    "<!-- pdd:end -->",
+);
 const FILES_GROUP_THRESHOLD: usize = 20;
 const DISCOVERY_WARNINGS_DISPLAY_LIMIT: usize = 20;
 const NON_GIT_MESSAGE: &str =
@@ -86,12 +97,20 @@ pub struct StatusFileRow {
     note: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatusInstructionFile {
+    pub file: String,
+    pub status: &'static str,
+    pub has_pdd_block: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusView {
     schema_version: &'static str,
     root: String,
     instruction_file: Option<String>,
     has_pdd_block: bool,
+    instruction_files: Vec<StatusInstructionFile>,
     counts: StatusCounts,
     prompts: Vec<String>,
     stories: Vec<String>,
@@ -122,6 +141,10 @@ impl StatusView {
         self.instruction_file.as_deref()
     }
 
+    pub fn instruction_files(&self) -> &[StatusInstructionFile] {
+        &self.instruction_files
+    }
+
     pub fn changed(&self) -> Option<&[String]> {
         self.changed.as_deref()
     }
@@ -135,61 +158,147 @@ impl StatusView {
     }
 }
 
-fn has_balanced_pdd_block(text: &str) -> bool {
-    let mut starts = Vec::new();
-    let mut ends = Vec::new();
-    for (idx, raw_line) in text.split('\n').enumerate() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line == PDD_START {
-            starts.push(idx);
-        }
-        if line == PDD_END {
-            ends.push(idx);
-        }
-    }
-    starts.len() == 1 && ends.len() == 1 && starts[0] < ends[0]
+/// Result of scanning raw instruction-file bytes for a managed
+/// `<!-- pdd:start -->`...`<!-- pdd:end -->` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PddBlockSpan {
+    Absent,
+    Present { start: usize, end: usize },
+    Malformed,
 }
 
-fn read_instruction_block_state(root: &Path) -> (Option<String>, bool) {
-    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut fallback: Option<(Option<String>, bool)> = None;
-    for name in ["CLAUDE.md", "AGENTS.md"] {
-        let full = root.join(name);
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            continue;
+/// Scan raw instruction-file bytes for a single ordered `<!-- pdd:start -->`...`<!-- pdd:end -->`
+/// marker pair. Strips `\r` only when paired with `\n` so `pdd status`, `pdd init`, and
+/// `pdd doctor` classify line endings identically.
+pub fn scan_pdd_block_bytes(raw: &[u8]) -> PddBlockSpan {
+    let mut start = None;
+    let mut end = None;
+    let mut offset = 0usize;
+    for raw_line in raw.split_inclusive(|&byte| byte == b'\n') {
+        let line = match raw_line.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => raw_line,
         };
-        let target = if meta.file_type().is_symlink() {
-            let Ok(resolved) = fs::canonicalize(&full) else {
-                if fallback.is_none() {
-                    fallback = Some((Some(name.to_string()), false));
-                }
-                continue;
-            };
-            let rel = rel_posix(&real_root, &resolved);
-            let valid_in_root =
-                rel.is_some_and(|r| !r.is_empty() && !r.starts_with("..")) && resolved.is_file();
-            if !valid_in_root {
-                if fallback.is_none() {
-                    fallback = Some((Some(name.to_string()), false));
-                }
-                continue;
-            }
-            resolved
+        let duplicate = if line == PDD_START.as_bytes() {
+            start.replace(offset).is_some()
+        } else if line == PDD_END.as_bytes() {
+            end.replace(offset + line.len()).is_some()
         } else {
-            full
+            false
         };
-        match read_bounded_utf8(&target, INSTRUCTION_MAX_BYTES, true) {
-            Ok(content) if has_balanced_pdd_block(&content) => {
-                return (Some(name.to_string()), true);
-            }
-            _ => {
-                if fallback.is_none() {
-                    fallback = Some((Some(name.to_string()), false));
-                }
+        if duplicate {
+            return PddBlockSpan::Malformed;
+        }
+        offset += raw_line.len();
+    }
+    match (start, end) {
+        (None, None) => PddBlockSpan::Absent,
+        (Some(start), Some(end)) if start < end => PddBlockSpan::Present { start, end },
+        _ => PddBlockSpan::Malformed,
+    }
+}
+
+fn classify_pdd_block_text(text: &str) -> (&'static str, bool) {
+    match scan_pdd_block_bytes(text.as_bytes()) {
+        PddBlockSpan::Absent => ("absent", false),
+        PddBlockSpan::Malformed => ("malformed", false),
+        PddBlockSpan::Present { start, end } => {
+            let span = text[start..end].replace("\r\n", "\n");
+            if span == PDD_BLOCK {
+                ("current", true)
+            } else {
+                ("outdated", true)
             }
         }
     }
-    fallback.unwrap_or((None, false))
+}
+
+fn inspect_one_instruction_file(
+    root: &Path,
+    real_root: &Path,
+    name: &str,
+) -> StatusInstructionFile {
+    let full = root.join(name);
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return StatusInstructionFile {
+                file: name.to_string(),
+                status: "missing",
+                has_pdd_block: false,
+            };
+        }
+        Err(_) => {
+            return StatusInstructionFile {
+                file: name.to_string(),
+                status: "unreadable",
+                has_pdd_block: false,
+            };
+        }
+    };
+    let target = if meta.file_type().is_symlink() {
+        let Ok(resolved) = fs::canonicalize(&full) else {
+            return StatusInstructionFile {
+                file: name.to_string(),
+                status: "unreadable",
+                has_pdd_block: false,
+            };
+        };
+        if !resolved.starts_with(real_root) {
+            return StatusInstructionFile {
+                file: name.to_string(),
+                status: "outside_repo",
+                has_pdd_block: false,
+            };
+        }
+        if !resolved.is_file() {
+            return StatusInstructionFile {
+                file: name.to_string(),
+                status: "unreadable",
+                has_pdd_block: false,
+            };
+        }
+        resolved
+    } else if !meta.is_file() {
+        return StatusInstructionFile {
+            file: name.to_string(),
+            status: "unreadable",
+            has_pdd_block: false,
+        };
+    } else {
+        full
+    };
+    match read_bounded_utf8(&target, INSTRUCTION_MAX_BYTES, true) {
+        Ok(content) => {
+            let (status, has_pdd_block) = classify_pdd_block_text(&content);
+            StatusInstructionFile {
+                file: name.to_string(),
+                status,
+                has_pdd_block,
+            }
+        }
+        Err(_) => StatusInstructionFile {
+            file: name.to_string(),
+            status: "unreadable",
+            has_pdd_block: false,
+        },
+    }
+}
+
+fn read_instruction_block_state(root: &Path) -> (Option<String>, bool, Vec<StatusInstructionFile>) {
+    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let files: Vec<StatusInstructionFile> = ["CLAUDE.md", "AGENTS.md"]
+        .into_iter()
+        .map(|name| inspect_one_instruction_file(root, &real_root, name))
+        .collect();
+    if let Some(found) = files.iter().find(|entry| entry.has_pdd_block) {
+        return (Some(found.file.clone()), true, files);
+    }
+    let fallback = files
+        .iter()
+        .find(|entry| entry.status != "missing")
+        .map(|entry| entry.file.clone());
+    (fallback, false, files)
 }
 
 pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView, (i32, String)> {
@@ -351,7 +460,7 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         Vec::new()
     };
 
-    let (instruction_file, has_pdd_block) = read_instruction_block_state(&root);
+    let (instruction_file, has_pdd_block, instruction_files) = read_instruction_block_state(&root);
     let verify_config = load_verify_config(&root, None);
     let matched_verify = match_verify_paths(&verify_config, &target_paths);
 
@@ -446,6 +555,7 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         root: root.to_string_lossy().into_owned(),
         instruction_file,
         has_pdd_block,
+        instruction_files,
         counts: StatusCounts {
             prompts: prompt_paths.len(),
             stories: story_paths.len(),
@@ -596,8 +706,39 @@ fn format_status_lines(view: &StatusView, check: bool) -> Vec<String> {
     } else {
         String::new()
     };
+    let mut repair_notes: Vec<String> = Vec::new();
+    let mut init_notes: Vec<String> = Vec::new();
+    for entry in &view.instruction_files {
+        match entry.status {
+            "current" => {}
+            "missing" if entry.file == "CLAUDE.md" => {}
+            "missing" => init_notes.push(format!("{} missing", entry.file)),
+            "outdated" => init_notes.push(format!("{} outdated", entry.file)),
+            "absent" => init_notes.push(format!("{} has no PDD block", entry.file)),
+            "malformed" => repair_notes.push(format!("{} has malformed PDD markers", entry.file)),
+            "outside_repo" => {
+                repair_notes.push(format!("{} symlink points outside repo", entry.file))
+            }
+            "unreadable" => repair_notes.push(format!("{} is unreadable", entry.file)),
+            other => repair_notes.push(format!("{} {other}", entry.file)),
+        }
+    }
     let init_text = if view.has_pdd_block {
-        format!("ready ({})", view.instruction_file.as_deref().unwrap_or(""))
+        let base = format!("ready ({})", view.instruction_file.as_deref().unwrap_or(""));
+        let mut parts: Vec<String> = Vec::new();
+        if !repair_notes.is_empty() {
+            parts.push(format!("{} (fix manually)", repair_notes.join(", ")));
+        }
+        if !init_notes.is_empty() {
+            parts.push(format!("{} (run pdd init)", init_notes.join(", ")));
+        }
+        if parts.is_empty() {
+            base
+        } else {
+            format!("{base} — {}", parts.join("; "))
+        }
+    } else if !repair_notes.is_empty() {
+        format!("optional — {} (fix manually)", repair_notes.join(", "))
     } else {
         "optional (run pdd init to add the 4-line PDD block)".to_string()
     };
@@ -791,4 +932,143 @@ pub fn run_status(cwd: &Path, paths: &[String], changed: bool, json: bool) -> i3
         check: false,
         json,
     })
+}
+
+#[cfg(test)]
+mod instruction_freshness_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn init_git_repo(dir: &Path) {
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn inspects_both_claude_and_agents_without_stopping_after_claude() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+
+        // 1. Current CLAUDE.md + missing AGENTS.md -> reports AGENTS.md missing while preserving has_pdd_block=true.
+        fs::write(tmp.path().join("CLAUDE.md"), format!("{PDD_BLOCK}\n")).unwrap();
+        let view = inspect_status(tmp.path(), &[], false).unwrap();
+        assert!(view.has_pdd_block());
+        assert_eq!(view.instruction_file(), Some("CLAUDE.md"));
+        assert_eq!(
+            view.instruction_files(),
+            &[
+                StatusInstructionFile {
+                    file: "CLAUDE.md".into(),
+                    status: "current",
+                    has_pdd_block: true,
+                },
+                StatusInstructionFile {
+                    file: "AGENTS.md".into(),
+                    status: "missing",
+                    has_pdd_block: false,
+                },
+            ]
+        );
+        let text = format_status_text(&view);
+        assert!(text.contains("Repo init: ready (CLAUDE.md)"), "{text}");
+        assert!(text.contains("AGENTS.md missing"), "{text}");
+
+        // 2. Current CLAUDE.md + outdated AGENTS.md -> reports AGENTS.md outdated accurately.
+        fs::write(
+            tmp.path().join("AGENTS.md"),
+            "<!-- pdd:start -->\nOld block\n<!-- pdd:end -->\n",
+        )
+        .unwrap();
+        let view2 = inspect_status(tmp.path(), &[], false).unwrap();
+        assert!(view2.has_pdd_block());
+        assert_eq!(view2.instruction_file(), Some("CLAUDE.md"));
+        assert_eq!(view2.instruction_files()[0].status, "current");
+        assert_eq!(view2.instruction_files()[1].status, "outdated");
+        assert!(view2.instruction_files()[1].has_pdd_block);
+        let text2 = format_status_text(&view2);
+        assert!(text2.contains("AGENTS.md outdated"), "{text2}");
+
+        // 3. Current CLAUDE.md + current AGENTS.md (with CRLF) -> both current, clean ready line.
+        fs::write(
+            tmp.path().join("AGENTS.md"),
+            format!("# Rules\r\n\r\n{}\r\n", PDD_BLOCK.replace('\n', "\r\n")),
+        )
+        .unwrap();
+        let view3 = inspect_status(tmp.path(), &[], false).unwrap();
+        assert_eq!(view3.instruction_files()[0].status, "current");
+        assert_eq!(view3.instruction_files()[1].status, "current");
+        let text3 = format_status_text(&view3);
+        assert!(text3.contains("Repo init: ready (CLAUDE.md)\n"), "{text3}");
+        assert!(!text3.contains("outdated"), "{text3}");
+        assert!(!text3.contains("missing"), "{text3}");
+
+        // 4. Malformed AGENTS.md (including bare trailing CR on closing marker) -> malformed, no `run pdd init`.
+        for malformed in [
+            "<!-- pdd:start -->\nunclosed\n".to_string(),
+            format!("{PDD_BLOCK}\r"),
+        ] {
+            fs::write(tmp.path().join("AGENTS.md"), &malformed).unwrap();
+            let view4 = inspect_status(tmp.path(), &[], false).unwrap();
+            assert_eq!(view4.instruction_files()[1].status, "malformed");
+            assert!(!view4.instruction_files()[1].has_pdd_block);
+            let text4 = format_status_text(&view4);
+            assert!(
+                text4.contains("AGENTS.md has malformed PDD markers (fix manually)"),
+                "{text4}"
+            );
+            assert!(
+                !text4.contains("run pdd init"),
+                "malformed file must not recommend `run pdd init`: {text4}"
+            );
+        }
+
+        // 5. Existing CLAUDE.md with no PDD block + current AGENTS.md -> "has no PDD block (run pdd init)".
+        fs::write(tmp.path().join("CLAUDE.md"), "# Local notes only\n").unwrap();
+        fs::write(tmp.path().join("AGENTS.md"), format!("{PDD_BLOCK}\n")).unwrap();
+        let view_absent = inspect_status(tmp.path(), &[], false).unwrap();
+        assert_eq!(view_absent.instruction_files()[0].status, "absent");
+        let text_absent = format_status_text(&view_absent);
+        assert!(
+            text_absent.contains("CLAUDE.md has no PDD block (run pdd init)"),
+            "{text_absent}"
+        );
+        assert!(!text_absent.contains("CLAUDE.md absent"), "{text_absent}");
+
+        // 6. Symlink containment: in-repo `..notes/rules.md` is valid, outside-repo symlink is rejected without `run pdd init`.
+        #[cfg(unix)]
+        {
+            fs::write(tmp.path().join("CLAUDE.md"), format!("{PDD_BLOCK}\n")).unwrap();
+            let dotdot_dir = tmp.path().join("..notes");
+            fs::create_dir_all(&dotdot_dir).unwrap();
+            let in_repo_target = dotdot_dir.join("rules.md");
+            fs::write(&in_repo_target, format!("{PDD_BLOCK}\n")).unwrap();
+            fs::remove_file(tmp.path().join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink("..notes/rules.md", tmp.path().join("AGENTS.md")).unwrap();
+            let view_in_repo = inspect_status(tmp.path(), &[], false).unwrap();
+            assert_eq!(view_in_repo.instruction_files()[1].status, "current");
+            assert!(view_in_repo.instruction_files()[1].has_pdd_block);
+
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("AGENTS.md");
+            fs::write(&secret, format!("{PDD_BLOCK}\n")).unwrap();
+            fs::remove_file(tmp.path().join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(&secret, tmp.path().join("AGENTS.md")).unwrap();
+            let view5 = inspect_status(tmp.path(), &[], false).unwrap();
+            assert_eq!(view5.instruction_files()[1].status, "outside_repo");
+            assert!(!view5.instruction_files()[1].has_pdd_block);
+            let text5 = format_status_text(&view5);
+            assert!(
+                text5.contains("AGENTS.md symlink points outside repo (fix manually)"),
+                "{text5}"
+            );
+            assert!(
+                !text5.contains("run pdd init"),
+                "outside-repo symlink must not recommend `run pdd init`: {text5}"
+            );
+        }
+    }
 }

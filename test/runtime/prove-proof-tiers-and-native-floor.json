@@ -1,0 +1,232 @@
+{
+  "entry_path": "prompts/cli/prove.prompt.md",
+  "steps": [
+    {
+      "id": "tiers-visible-without-verbose",
+      "op": "run_prove",
+      "input": {
+        "cwd": "/repo",
+        "verbose": false,
+        "json": false,
+        "observations": {
+          "touchedFiles": ["src/app.rs"],
+          "baseVerify": {
+            "test": "cargo test",
+            "checks": [
+              { "id": "cli-real", "tier": "real-host", "when": ["src/**"], "run": "sh verify/cli.sh" }
+            ]
+          },
+          "commandExit": 0
+        }
+      },
+      "checks": {
+        "tiers-always-visible": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/outcome", "=", "Proved"],
+          ["result", "/stdout", "contains", "Proof tiers:"],
+          ["result", "/stdout", "contains", "simulated=Proved"],
+          ["result", "/stdout", "contains", "real-host run=Proved"],
+          ["result", "/stdout", "contains", "adversarial run=Not proved"],
+          ["result", "/receipt/proofTiers/simulated/status", "=", "Proved"],
+          ["result", "/receipt/proofTiers/realHost/status", "=", "Proved"],
+          ["result", "/receipt/proofTiers/adversarial/status", "=", "Not proved"]
+        ]
+      }
+    },
+    {
+      "id": "native-only-simulated-only-not-proved",
+      "op": "run_prove",
+      "input": {
+        "cwd": "/repo",
+        "json": true,
+        "observations": {
+          "touchedFiles": ["src/db_adapter.py"],
+          "nativeOnlyOwners": {
+            "src/db_adapter.py": ["prompts/db-adapter.prompt.md"]
+          },
+          "baseVerify": {
+            "test": "pytest",
+            "checks": [
+              { "id": "unit-db", "tier": "simulated", "when": ["src/**"], "run": "pytest -q" }
+            ]
+          },
+          "commandExit": 0
+        }
+      },
+      "checks": {
+        "native-only-missing-real-host": [
+          ["result", "/exit_code", "=", 3],
+          ["result", "/outcome", "=", "Not proved"],
+          ["result", "/receipt/proofTiers/simulated/status", "=", "Proved"],
+          ["result", "/receipt/proofTiers/realHost/status", "=", "Not proved"],
+          ["result", "/receipt/nativeOnlyBoundaries/0/path", "=", "src/db_adapter.py"],
+          ["result", "/receipt/nativeOnlyBoundaries/0/covered", "=", false],
+          ["result", "/receipt/notProvedReasons/0", "contains", "[native-only-real-host-required]"],
+          ["result", "/receipt/notProvedReasons/0", "contains", "src/db_adapter.py"],
+          ["result", "/receipt/notProvedReasons/0", "contains", "prompts/db-adapter.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "native-only-real-host-proved",
+      "op": "run_prove",
+      "input": {
+        "cwd": "/repo",
+        "json": true,
+        "observations": {
+          "touchedFiles": ["src/db_adapter.py"],
+          "nativeOnlyOwners": {
+            "src/db_adapter.py": ["prompts/db-adapter.prompt.md"]
+          },
+          "baseVerify": {
+            "test": "pytest",
+            "checks": [
+              { "id": "db-real-host", "tier": "real-host", "when": ["src/db_adapter.py"], "run": "sh verify/db-real.sh" }
+            ]
+          },
+          "commandExit": 0
+        }
+      },
+      "checks": {
+        "native-only-proved-real-host": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/outcome", "=", "Proved"],
+          ["result", "/receipt/proofTiers/realHost/status", "=", "Proved"],
+          ["result", "/receipt/nativeOnlyBoundaries/0/path", "=", "src/db_adapter.py"],
+          ["result", "/receipt/nativeOnlyBoundaries/0/covered", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "native-only-stripped-under-base-trust",
+      "op": "run_prove",
+      "input": {
+        "cwd": "/repo",
+        "json": true,
+        "observations": {
+          "touchedFiles": ["src/db_adapter.py"],
+          "nativeOnlyOwners": {},
+          "baseNativeOnlyOwners": {
+            "src/db_adapter.py": ["prompts/db-adapter.prompt.md"]
+          },
+          "baseVerify": {
+            "test": "pytest"
+          },
+          "commandExit": 0
+        }
+      },
+      "checks": {
+        "native-only-base-trust-guard": [
+          ["result", "/exit_code", "=", 3],
+          ["result", "/outcome", "=", "Not proved"],
+          ["result", "/receipt/notProvedReasons/0", "contains", "[native-only-real-host-required]"],
+          ["result", "/receipt/notProvedReasons/0", "contains", "src/db_adapter.py"]
+        ]
+      }
+    },
+    {
+      "id": "required-tiers-missing-adversarial",
+      "op": "run_prove",
+      "input": {
+        "cwd": "/repo",
+        "json": true,
+        "observations": {
+          "touchedFiles": ["src/app.rs"],
+          "baseVerify": {
+            "test": "cargo test",
+            "required_tiers": ["real-host", "adversarial"],
+            "checks": [
+              { "id": "cli-real", "tier": "real-host", "when": ["src/**"], "run": "sh verify/cli.sh" }
+            ]
+          },
+          "commandExit": 0
+        }
+      },
+      "checks": {
+        "required-tiers-floor": [
+          ["result", "/exit_code", "=", 3],
+          ["result", "/outcome", "=", "Not proved"],
+          ["result", "/receipt/notProvedReasons/0", "contains", "[required-tier-not-proved]"],
+          ["result", "/receipt/notProvedReasons/0", "contains", "adversarial"]
+        ]
+      }
+    },
+    {
+      "id": "required-tiers-all-proved",
+      "op": "run_prove",
+      "input": {
+        "cwd": "/repo",
+        "json": true,
+        "observations": {
+          "touchedFiles": ["src/app.rs"],
+          "baseVerify": {
+            "test": "cargo test",
+            "required_tiers": ["real-host", "adversarial"],
+            "checks": [
+              { "id": "cli-real", "tier": "real-host", "when": ["src/**"], "run": "sh verify/cli.sh" },
+              { "id": "cli-adv", "tier": "adversarial", "when": ["src/**"], "run": "sh verify/adv.sh" }
+            ]
+          },
+          "commandExit": 0
+        }
+      },
+      "checks": {
+        "required-tiers-floor": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/outcome", "=", "Proved"],
+          ["result", "/receipt/proofTiers/realHost/status", "=", "Proved"],
+          ["result", "/receipt/proofTiers/adversarial/status", "=", "Proved"]
+        ]
+      }
+    },
+    {
+      "id": "native-only-prompt-only-shortcut",
+      "op": "run_prove",
+      "input": {
+        "cwd": "/repo",
+        "json": true,
+        "observations": {
+          "touchedFiles": ["prompts/db-adapter.prompt.md"],
+          "nativeOnlyOwners": {}
+        }
+      },
+      "checks": {
+        "prompt-only-and-failure-precedence": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/outcome", "=", "Proved"],
+          ["result", "/receipt/summary", "=", "Lint clean · no code files changed"]
+        ]
+      }
+    },
+    {
+      "id": "native-only-real-host-failed-precedence",
+      "op": "run_prove",
+      "input": {
+        "cwd": "/repo",
+        "json": true,
+        "observations": {
+          "touchedFiles": ["src/db_adapter.py"],
+          "nativeOnlyOwners": {
+            "src/db_adapter.py": ["prompts/db-adapter.prompt.md"]
+          },
+          "baseVerify": {
+            "test": "pytest",
+            "checks": [
+              { "id": "db-real-host", "tier": "real-host", "when": ["src/db_adapter.py"], "run": "sh verify/db-real.sh" }
+            ]
+          },
+          "commandExit": 0,
+          "checkExits": { "db-real-host": 1 }
+        }
+      },
+      "checks": {
+        "prompt-only-and-failure-precedence": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/outcome", "=", "Failed"],
+          ["result", "/receipt/proofTiers/realHost/status", "=", "Failed"],
+          ["result", "/receipt/notProvedReasons", "=", []]
+        ]
+      }
+    }
+  ]
+}

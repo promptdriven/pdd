@@ -39,10 +39,22 @@
       "checks": {"3": [["result", "/commandId", "=", "claude"], ["result", "/operands", "=", ["--account=team", "--", "--pdd-help"]]]}
     },
     {
-      "id": "accounts-codex",
+      "id": "accounts-codex-removed",
       "op": "parseArgv",
       "input": {"argv": ["accounts", "codex", "--", "exec", "--version"]},
-      "checks": {"4": [["result", "/operands", "=", ["exec", "--version"]]]}
+      "checks": {"4": [["error", "/code", "=", "command_input_error"]]}
+    },
+    {
+      "id": "accounts-sync-removed",
+      "op": "parseArgv",
+      "input": {"argv": ["accounts", "sync", "--provider", "codex"]},
+      "checks": {"4": [["error", "/code", "=", "command_input_error"]]}
+    },
+    {
+      "id": "accounts-auto-removed",
+      "op": "parseArgv",
+      "input": {"argv": ["accounts", "auto", "off"]},
+      "checks": {"4": [["error", "/code", "=", "command_input_error"]]}
     }
   ]
 }
