@@ -180,132 +180,14 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
         assert_eq!(doc["findings"], json!([]), "{out:?}");
     }
 
-    // Criterion 2 (missing-file): missing src/gone.rs on line 7 warns and fails strict lint.
+    // Criterion 2 (plain-text-is-not-checked): Own prose mentioning src/gone.rs exits 0 with no findings.
     s.write(
         "prompts/provider.prompt.md",
         "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py` and `src/gone.rs`) calling `api.openai.com` and `https://docs.rs` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, and `pkg.JSON`.\n",
     );
-    let strict = s.run(&["lint", "--fail-on-warning", "--json"]);
-    assert_eq!(strict.code, 1, "{strict:?}");
-    let doc = strict.json();
-    assert_eq!(doc["ok"], json!(false), "{strict:?}");
-    let findings = doc["findings"].as_array().unwrap();
-    assert_eq!(findings.len(), 1, "{strict:?}");
-    assert_eq!(findings[0]["code"], json!("native-only-stale-path"));
-    assert_eq!(findings[0]["severity"], json!("warn"));
-    assert_eq!(findings[0]["line"], json!(7));
-    assert!(
-        findings[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("src/gone.rs"),
-        "{strict:?}"
-    );
-
-    // Recognized bare filenames, manifests, assets, and case mismatches are caught via built CLI.
-    s.write(
-        "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `makefile`, `.ESLINTRC.JSON`, `./gone.custom`, `./.gitlab-ci.yml`, `src/gone.py#Adapter::call()`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.\nOwn `./r&d.custom` and `docs/../src/Provider.py`.\nOwn `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, and `src/R&D/gone.rs`.\n",
-    );
-    let bad = s.run(&["lint", "--max-warnings", "0", "--json"]);
-    assert_eq!(bad.code, 1, "{bad:?}");
-    let bad_findings = bad.json()["findings"].as_array().unwrap().clone();
-    assert_eq!(bad_findings.len(), 23, "{bad:?}");
-    let messages: Vec<&str> = bad_findings
-        .iter()
-        .map(|f| f["message"].as_str().unwrap())
-        .collect();
-    for expected in [
-        "gone.rs",
-        "Manifest.custom",
-        "Équipe.custom",
-        "Straße.custom",
-        "R&D.custom",
-        "Makefile",
-        ".eslintrc.json",
-        "gone.custom",
-        ".gitlab-ci.yml",
-        "src/gone.py",
-        "go.mod",
-        "queue.service",
-        "logo.png",
-        "main.tf",
-        "schema.proto",
-        "favicon.ico",
-        "Dockerfile.prod",
-    ] {
-        assert!(
-            messages.iter().any(|m| m.contains(expected)),
-            "missing expected finding for {expected}: {messages:#?}"
-        );
-    }
-    for variant in ["STRASSE.custom", "STRAẞE.custom"] {
-        assert!(
-            messages
-                .iter()
-                .any(|m| m.contains(variant) && m.contains("Straße.custom")),
-            "missing {variant} -> Straße.custom case finding: {messages:#?}"
-        );
-    }
-    assert!(
-        bad_findings.iter().any(|f| f["line"] == json!(8) && f["message"].as_str().unwrap().contains("R&D.custom")),
-        "missing normalized ./r&d.custom -> R&D.custom case finding on line 8: {bad_findings:#?}"
-    );
-    assert!(
-        bad_findings.iter().any(|f| f["line"] == json!(8) && f["message"].as_str().unwrap().contains("src/provider.py")),
-        "missing normalized docs/../src/Provider.py -> src/provider.py case finding on line 8: {bad_findings:#?}"
-    );
-    assert!(
-        bad_findings.iter().any(|f| f["line"] == json!(9) && f["message"].as_str().unwrap().contains("src/provider.py")),
-        "missing normalized src/R&D/../Provider.py -> src/provider.py case finding on line 9: {bad_findings:#?}"
-    );
-    assert!(
-        bad_findings.iter().any(|f| f["line"] == json!(9) && f["message"].as_str().unwrap().contains("app/@modal/page.tsx")),
-        "missing indexed app/@modal/Page.tsx -> app/@modal/page.tsx case finding on line 9: {bad_findings:#?}"
-    );
-    assert!(
-        bad_findings.iter().any(|f| f["line"] == json!(9) && f["message"].as_str().unwrap().contains("src/R&D/gone.rs")),
-        "missing deleted-file finding under indexed punctuated dir src/R&D/ on line 9: {bad_findings:#?}"
-    );
-
-    // Criterion 4 (indexed-punctuated-dir): committed removals of files and whole subfolders
-    // beneath indexed ancestor directories still warn in both Git and --no-git modes while
-    // unindexed @scope/provider, image/svg+xml, and Server#start() stay skipped.
-    fs::remove_file(s.repo.join("app/@modal/page.tsx")).unwrap();
-    fs::remove_dir_all(s.repo.join("src/routes/about")).unwrap();
-    fs::remove_dir_all(s.repo.join("app/dashboard")).unwrap();
-    fs::remove_dir_all(s.repo.join("assets/icons")).unwrap();
-    fs::remove_dir_all(s.repo.join("src/@types")).unwrap();
-    s.write(
-        "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn `app/@modal/page.tsx`, `src/routes/about/+page.svelte`, `app/dashboard/@team/page.tsx`, `assets/icons/logo@2x.png`, `src/@types/global.d.ts`, `@scope/provider`, `image/svg+xml`, and `Server#start()`.\n",
-    );
-    s.commit("delete punctuated indexed subfolders and files");
-    for args in [
-        &["lint", "--fail-on-warning", "--json"][..],
-        &["lint", "--no-git", "--fail-on-warning", "--json"][..],
-    ] {
-        let deleted = s.run(args);
-        assert_eq!(deleted.code, 1, "{args:?}: {deleted:?}");
-        let del_findings = deleted.json()["findings"].as_array().unwrap().clone();
-        assert_eq!(del_findings.len(), 5, "{args:?}: {deleted:?}");
-        let del_msgs: Vec<&str> = del_findings
-            .iter()
-            .map(|f| f["message"].as_str().unwrap())
-            .collect();
-        for expected in [
-            "app/@modal/page.tsx",
-            "src/routes/about/+page.svelte",
-            "app/dashboard/@team/page.tsx",
-            "assets/icons/logo@2x.png",
-            "src/@types/global.d.ts",
-        ] {
-            assert!(
-                del_msgs.iter().any(|m| m.contains(expected)),
-                "{args:?}: missing deletion finding for {expected}: {del_msgs:#?}"
-            );
-        }
-    }
+    let plain_text = s.run(&["lint", "--fail-on-warning", "--json"]);
+    assert_eq!(plain_text.code, 0, "{plain_text:?}");
+    assert_eq!(plain_text.json()["findings"], json!([]), "{plain_text:?}");
 
     // Criterion 3 (explicit-ownership): frontmatter owns: stays strict for escaping/absolute paths.
     s.write(
@@ -327,14 +209,14 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
         "{plain:?}"
     );
 
-    // Production pdd.json ignore_paths policy suppresses ignored paths on Own lines.
+    // Production pdd.json ignore_paths policy suppresses ignored paths in owns: frontmatter.
     s.write(
         "pdd.json",
         "{\"lint\":{\"ignore_paths\":[\"generated/**\"]}}\n",
     );
     s.write(
         "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn `src/provider.py` and `generated/output.rs`.\n",
+        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\nowns:\n  - src/provider.py\n  - generated/output.rs\n---\n# Provider adapter\n",
     );
     let ignored = s.run(&["lint", "--fail-on-warning", "--json"]);
     assert_eq!(ignored.code, 0, "{ignored:?}");

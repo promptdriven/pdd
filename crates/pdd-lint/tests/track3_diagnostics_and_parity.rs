@@ -1,14 +1,13 @@
 //! Regression tests for simulation step-override resource-kind validation,
-//! RFC 6901 JSON Pointer escaping/root semantics, execution-order world mutation tracking,
-//! real 1-based JSON line numbers, and specific non-redundant fix hints.
+//! facts-only scenario recursion guards, real 1-based JSON line numbers,
+//! and specific non-redundant fix hints.
 
 use pdd_core::scenario::simulation::validate_scenario_simulation;
 use pdd_lint::rules::scenario_parity::{
-    collect_scenario_parity_findings, CODE_UNBACKED_WORLD_MUTATION, CODE_UNBACKED_WORLD_SEED,
+    collect_scenario_parity_findings, CODE_PORT_PROMPT_CYCLE, CODE_SELF_BOUND_PORT_PROMPT,
 };
 use pdd_lint::runner::{run_local_lint_buffered_with_opts, LocalLintOptions, LocalLintRequest};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -127,40 +126,9 @@ fn step_override_resource_kind_conflict_is_detected_with_actionable_hint() {
 }
 
 #[test]
-fn scenario_parity_handles_rfc6901_escaping_root_vs_empty_key_and_execution_order() {
-    // 1. Escaped seed keys `a/b` -> `/a~1b` and `a~b` -> `/a~0b` are properly recognized as backed.
-    let escaped_doc = json!({
-        "entry_path": "prompts/app.prompt.md",
-        "initial_world": {
-            "a/b": { "x": 1 },
-            "a~b": { "y": 2 }
-        },
-        "simulation": {
-            "store.getSlash": "world.read(/a~1b)",
-            "store.getTilde": "world.read(/a~0b)"
-        },
-        "steps": [
-            { "id": "s1", "op": "run", "input": {} }
-        ]
-    });
-    let mut findings = Vec::new();
-    collect_scenario_parity_findings(
-        &escaped_doc,
-        "tests/escaped.json",
-        &HashSet::new(),
-        None,
-        &mut |_| None,
-        &mut findings,
-    );
-    assert!(
-        findings
-            .iter()
-            .all(|f| f.code() != CODE_UNBACKED_WORLD_SEED),
-        "RFC 6901 escaped seed pointers must back a/b and a~b: {findings:?}"
-    );
-
-    // 2. Binding `"/"` addresses only empty-string key `""`, NOT `"accounts"`.
-    let empty_key_doc = json!({
+fn scenario_parity_keeps_facts_only_recursion_guards_with_real_json_line_numbers() {
+    // 1. Guessing checks (unbacked-world-seed, unbacked-world-mutation) stay moved to `--ai`.
+    let guessing_doc = json!({
         "entry_path": "prompts/app.prompt.md",
         "initial_world": {
             "accounts": { "id": "a1" }
@@ -169,101 +137,96 @@ fn scenario_parity_handles_rfc6901_escaping_root_vs_empty_key_and_execution_orde
             "store.getEmptyKey": { "action": "world.read", "world_pointer": "/" }
         },
         "steps": [
-            { "id": "s1", "op": "run", "input": {} }
-        ]
-    });
-    let mut findings2 = Vec::new();
-    collect_scenario_parity_findings(
-        &empty_key_doc,
-        "tests/empty_key.json",
-        &HashSet::new(),
-        None,
-        &mut |_| None,
-        &mut findings2,
-    );
-    assert!(
-        findings2
-            .iter()
-            .any(|f| f.code() == CODE_UNBACKED_WORLD_SEED),
-        "pointer \"/\" must NOT cover initial_world.accounts: {findings2:?}"
-    );
-
-    // 3. Binding `""` (document root) DOES cover `"accounts"`.
-    let root_doc = json!({
-        "entry_path": "prompts/app.prompt.md",
-        "initial_world": {
-            "accounts": { "id": "a1" }
-        },
-        "simulation": {
-            "store.getRoot": { "action": "world.read", "world_pointer": "" }
-        },
-        "steps": [
-            { "id": "s1", "op": "run", "input": {} }
-        ]
-    });
-    let mut findings3 = Vec::new();
-    collect_scenario_parity_findings(
-        &root_doc,
-        "tests/root.json",
-        &HashSet::new(),
-        None,
-        &mut |_| None,
-        &mut findings3,
-    );
-    assert!(
-        findings3
-            .iter()
-            .all(|f| f.code() != CODE_UNBACKED_WORLD_SEED),
-        "document root \"\" must cover initial_world.accounts: {findings3:?}"
-    );
-
-    // 4. Trailing slash `/a/` addresses empty key under `a`, NOT `/a/b`, and a later step's
-    //    write override must NOT retroactively justify a mutation asserted in step 0.
-    let order_doc = json!({
-        "entry_path": "prompts/app.prompt.md",
-        "initial_world": {
-            "a": { "b": 1 }
-        },
-        "simulation": {
-            "store.writeTrailing": { "action": "world.write", "world_pointer": "/a/" }
-        },
-        "steps": [
             {
                 "id": "early",
                 "op": "run",
                 "input": {},
-                "checks": { "1": [["world", "/a/b", "=", 2]] }
-            },
-            {
-                "id": "late",
-                "op": "run",
-                "input": {},
-                "simulation_overrides": [
-                    {
-                        "operation": "store.writeReal",
-                        "criterion_id": "1",
-                        "failure_quote": "writes later",
-                        "reason": "later step",
-                        "binding": { "action": "world.write", "world_pointer": "/a/b" }
-                    }
-                ]
+                "checks": { "1": [["world", "/accounts/id", "=", "a2"]] }
             }
         ]
     });
-    let mut findings4 = Vec::new();
+    let mut findings = Vec::new();
     collect_scenario_parity_findings(
-        &order_doc,
-        "tests/order.json",
-        &HashSet::new(),
-        None,
+        &guessing_doc,
+        "tests/guessing.json",
         &mut |_| None,
-        &mut findings4,
+        &mut findings,
     );
     assert!(
-        findings4
-            .iter()
-            .any(|f| f.code() == CODE_UNBACKED_WORLD_MUTATION),
-        "trailing slash `/a/` and future-step write override must not justify step 0 mutation on /a/b: {findings4:?}"
+        findings.is_empty(),
+        "offline scenario parity must not emit removed guessing checks: {findings:?}"
+    );
+
+    // 2. Deterministic adapter recursion guards still emit real 1-based JSON line numbers.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    fs::create_dir_all(root.join("user_stories")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("prompts/app.prompt.md"),
+        "# App\n\n## Interface\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `run` | `{}` | `{ ok: bool }` | `app.run` |\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("user_stories/self-bind.md"),
+        "# Self Bind\n\n- **Prompts:** `prompts/app.prompt.md`\n- **Tests:** `tests/self-bind.json`\n\n## Acceptance Criteria\n1. Runs.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/self-bind.json"),
+        concat!(
+            "{\n",
+            "  \"entry_path\": \"prompts/app.prompt.md\",\n",
+            "  \"simulation\": {\n",
+            "    \"app.run\": \"port.prompt(prompts/app.prompt.md#run)\"\n",
+            "  },\n",
+            "  \"steps\": [\n",
+            "    {\n",
+            "      \"id\": \"s1\",\n",
+            "      \"op\": \"run\",\n",
+            "      \"input\": {},\n",
+            "      \"checks\": { \"1\": [[\"result\", \"/ok\", \"=\", true]] }\n",
+            "    }\n",
+            "  ]\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let mut req = LocalLintRequest::new(root, &[]);
+    req.json = true;
+    let opts = LocalLintOptions {
+        no_git: true,
+        no_fix: true,
+        ..LocalLintOptions::default()
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let code = run_local_lint_buffered_with_opts(&req, opts, &mut stdout, &mut stderr);
+    assert_eq!(
+        code, 1,
+        "expected lint failure: stdout={stdout} stderr={stderr}"
+    );
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    let list = doc["findings"].as_array().unwrap();
+    let sb = list
+        .iter()
+        .find(|f| f["code"] == CODE_SELF_BOUND_PORT_PROMPT)
+        .unwrap_or_else(|| panic!("missing self-bound-port-prompt: {list:?}"));
+    assert!(
+        sb["line"].as_u64().unwrap_or(0) >= 6,
+        "self-bound-port-prompt must report the step's real JSON line: {sb}"
+    );
+    let cy = list
+        .iter()
+        .find(|f| f["code"] == CODE_PORT_PROMPT_CYCLE)
+        .unwrap_or_else(|| panic!("missing port-prompt-recursion-cycle: {list:?}"));
+    assert_eq!(
+        cy["line"],
+        json!(3),
+        "port-prompt-recursion-cycle must report the simulation section line: {cy}"
     );
 }
 
@@ -539,34 +502,27 @@ fn three_way_empty_group_intersection_and_kv_collection_conflicts_are_rejected()
 
 #[test]
 fn null_step_override_in_parity_matches_validator_and_retains_top_level_binding() {
-    // A `null` step override is structurally invalid and MUST NOT erase the top-level
-    // `port.write` binding in `scenario_parity`.
+    // A `null` step override is structurally invalid and MUST NOT erase a top-level
+    // binding in `scenario_parity`.
     let doc = json!({
-        "initial_world": { "events": [] },
+        "entry_path": "prompts/app.prompt.md",
         "simulation": {
-            "audit.log": {
-                "action": "port.write",
-                "world_pointer": "/events",
-                "result_template": null
-            }
+            "app.run": "port.prompt(prompts/app.prompt.md#run)"
         },
         "steps": [
             {
                 "id": "s1",
-                "op": "emit",
+                "op": "run",
                 "input": {},
                 "simulation_overrides": [
                     {
-                        "operation": "audit.log",
+                        "operation": "app.run",
                         "criterion_id": "1",
                         "failure_quote": "null override",
                         "reason": "test null override retention",
                         "binding": null
                     }
-                ],
-                "checks": {
-                    "1": [["world", "/events", "count", 1]]
-                }
+                ]
             }
         ]
     });
@@ -574,16 +530,14 @@ fn null_step_override_in_parity_matches_validator_and_retains_top_level_binding(
     collect_scenario_parity_findings(
         &doc,
         "tests/null_override.json",
-        &HashSet::new(),
-        None,
         &mut |_| None,
         &mut findings,
     );
     assert!(
-        !findings
+        findings
             .iter()
-            .any(|f| f.code() == CODE_UNBACKED_WORLD_MUTATION),
-        "null override must not strip top-level port.write in parity: {findings:?}"
+            .any(|f| f.code() == CODE_SELF_BOUND_PORT_PROMPT),
+        "null override must not strip top-level port.prompt in parity: {findings:?}"
     );
 }
 
