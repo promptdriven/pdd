@@ -1,5 +1,8 @@
 // Prompt: prompts/cli/scenario-compile.prompt.md
 
+use super::validate::{
+    has_simulation_resource_kind_conflict_exact, has_simulation_resource_kind_conflict_val,
+};
 use super::{
     is_valid_rfc6901_pointer, ADAPTER_FIELDS, BLOB_FIELDS, SQL_RESULT_MODES, STATE_FIELDS,
     UNUSED_PORT_POINTERS,
@@ -245,7 +248,9 @@ pub(crate) fn binding_needs_normalization_exact(val: &ExactJson) -> bool {
 
 pub(crate) fn simulation_needs_normalization_val(doc: &Value) -> bool {
     if let Some(sim) = doc.get("simulation").and_then(Value::as_object) {
-        if sim.values().any(binding_needs_normalization_val) {
+        if sim.values().any(binding_needs_normalization_val)
+            || has_simulation_resource_kind_conflict_val(sim)
+        {
             return true;
         }
     }
@@ -269,7 +274,9 @@ pub(crate) fn simulation_needs_normalization_val(doc: &Value) -> bool {
 
 pub(crate) fn simulation_needs_normalization_exact(doc: &ExactJson) -> bool {
     if let Some(sim) = doc.get("simulation").and_then(ExactJson::as_object) {
-        if sim.values().any(binding_needs_normalization_exact) {
+        if sim.values().any(binding_needs_normalization_exact)
+            || has_simulation_resource_kind_conflict_exact(sim)
+        {
             return true;
         }
     }

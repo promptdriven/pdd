@@ -1,5 +1,5 @@
 //! #3895: `pdd lint --ai` reads its linked-file manifest and graph facts from the architecture
-//! graph, using the same fixtures as `pdd lint --graph`.
+//! graph, using the same fixtures as `pdd status --graph`.
 
 use pdd_lint::ai_lint::{
     build_adaptive_lint_prompt, build_ai_lint_target, collect_linked_manifest,

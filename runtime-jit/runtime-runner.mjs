@@ -449,40 +449,122 @@ function isStrictlySortedUtf8(arr) {
   return true;
 }
 
+function findProgramArtifactIndex(program, cmdIdx) {
+  const exe = program[cmdIdx];
+  const exeStem = commandStem(exe);
+  if (exeStem === 'java') {
+    const jarPos = program.indexOf('-jar', cmdIdx + 1);
+    return (jarPos !== -1 && jarPos + 1 < program.length) ? jarPos + 1 : null;
+  }
+  if (exeStem === 'dotnet') {
+    for (let i = cmdIdx + 1; i < program.length; i += 1) {
+      const arg = program[i];
+      if (arg === 'exec') continue;
+      if ([
+        '--additionalprobingpath',
+        '--additional-deps',
+        '--depsfile',
+        '--fx-version',
+        '--roll-forward',
+        '--runtimeconfig',
+      ].includes(arg)) { i += 1; continue; }
+      if (arg === '--') return (i + 1 < program.length && program[i + 1].toLowerCase().endsWith('.dll')) ? i + 1 : null;
+      if (arg.startsWith('-')) continue;
+      return arg.toLowerCase().endsWith('.dll') ? i : null;
+    }
+    return null;
+  }
+  if (
+    ['node', 'python', 'python3', 'py', 'deno', 'ruby', 'bash', 'sh'].includes(exeStem)
+    || /^python3(?:\.?\d+)$/.test(exeStem)
+  ) {
+    for (let i = cmdIdx + 1; i < program.length; i += 1) {
+      const arg = program[i];
+      if (['-c', '-e', '--eval', '-m', '-'].includes(arg)) return null;
+      if (['-r', '--require', '--import', '--loader', '-W', '-X'].includes(arg)) { i += 1; continue; }
+      if (arg === '--') return (i + 1 < program.length) ? i + 1 : null;
+      if (arg === 'run' && exeStem === 'deno') continue;
+      if (arg.startsWith('-')) continue;
+      return i;
+    }
+    return null;
+  }
+  if (exe.includes('/') || exe.includes('\\')) {
+    return cmdIdx;
+  }
+  return null;
+}
+
+function isBundledPythonDoorWithoutFileTarget(realWorktree, kind, program) {
+  if (kind !== 'door') return false;
+  const unwrapped = unwrapCommandWrappers(program, 0);
+  if (!unwrapped.ok || unwrapped.split) return false;
+  const artifactIdx = findProgramArtifactIndex(program, unwrapped.idx);
+  if (artifactIdx === null || basename(program[artifactIdx]) !== 'door-v2-py.py') {
+    return false;
+  }
+  const idx = artifactIdx + 1;
+  let targetIdx = -1;
+  if (program[idx] === '--root') targetIdx = idx + 2;
+  else if (typeof program[idx] === 'string' && program[idx].startsWith('--root=')) targetIdx = idx + 1;
+  else return false;
+  if (targetIdx >= program.length) return true;
+  const raw = program[targetIdx];
+  if (typeof raw !== 'string' || raw.length === 0) return false;
+  const candidate = isAbsolute(raw) ? raw : resolve(realWorktree, raw);
+  try {
+    return statSync(realpathSync(candidate)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function collectSetupReferencedFiles(cleanSetup) {
+  const out = new Set();
+  if (typeof cleanSetup.file === 'string') {
+    out.add(cleanSetup.file.replace(/\\/g, '/'));
+  }
+  if (cleanSetup.modules && typeof cleanSetup.modules === 'object') {
+    for (const mod of Object.values(cleanSetup.modules)) {
+      if (!mod.swap && typeof mod.file === 'string') {
+        out.add(mod.file.replace(/\\/g, '/'));
+      }
+      if (mod.errors && typeof mod.errors === 'object') {
+        for (const targetType of Object.values(mod.errors)) {
+          const hashIdx = targetType.indexOf('#');
+          if (hashIdx > 0) {
+            out.add(targetType.slice(0, hashIdx).replace(/\\/g, '/'));
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function verifyHandoffLaunchFilesPinned(realWorktree, realCwd, kind, program, pinnedFileSet) {
   const unwrapped = unwrapCommandWrappers(program, 0);
   if (!unwrapped.ok || unwrapped.split) return false;
   const cmdIdx = unwrapped.idx;
   const exe = program[cmdIdx];
-  const exeStem = commandStem(exe);
-  let artifactIdx = null;
-  if (exeStem === 'java') {
-    const jarPos = program.indexOf('-jar', cmdIdx + 1);
-    if (jarPos !== -1 && jarPos + 1 < program.length) artifactIdx = jarPos + 1;
-  } else if (['node', 'python', 'python3', 'deno', 'ruby', 'bash', 'sh'].includes(exeStem)) {
-    for (let i = cmdIdx + 1; i < program.length; i += 1) {
-      const arg = program[i];
-      if (['-c', '-e', '--eval', '-m', '-'].includes(arg)) break;
-      if (['-r', '--require', '--import', '--loader', '-W', '-X'].includes(arg)) { i += 1; continue; }
-      if (arg === '--') { if (i + 1 < program.length) artifactIdx = i + 1; break; }
-      if (arg === 'run' && exeStem === 'deno') continue;
-      if (arg.startsWith('-')) continue;
-      artifactIdx = i;
-      break;
+  const artifactIdx = findProgramArtifactIndex(program, cmdIdx);
+
+  let bundledDoorScriptIdx = null;
+  let bundledDoorKind = null;
+  if (kind === 'door' && artifactIdx !== null) {
+    const scriptName = basename(program[artifactIdx]);
+    if (scriptName === 'door-v2-js.mjs') {
+      bundledDoorScriptIdx = artifactIdx;
+      bundledDoorKind = 'js';
+    } else if (scriptName === 'door-v2-py.py') {
+      bundledDoorScriptIdx = artifactIdx;
+      bundledDoorKind = 'python';
     }
-  } else if (exe.includes('/') || exe.includes('\\')) {
-    artifactIdx = cmdIdx;
   }
 
-  const jsDoorScriptIdx = (
-    kind === 'door'
-    && artifactIdx !== null
-    && basename(program[artifactIdx]) === 'door-v2-js.mjs'
-  ) ? artifactIdx : null;
-
   let doorTargetIdx = null;
-  if (jsDoorScriptIdx !== null) {
-    const idx = jsDoorScriptIdx + 1;
+  if (bundledDoorScriptIdx !== null) {
+    const idx = bundledDoorScriptIdx + 1;
     let rootArg = null;
     let targetIdx = -1;
     if (program[idx] === '--root') {
@@ -503,8 +585,13 @@ function verifyHandoffLaunchFilesPinned(realWorktree, realCwd, kind, program, pi
     if (program.slice(targetIdx).some(a => a === '--root' || (typeof a === 'string' && a.startsWith('--root=')))) {
       return false;
     }
-    if (targetIdx >= program.length || program[targetIdx].startsWith('-')) return false;
-    doorTargetIdx = targetIdx;
+    if (targetIdx < program.length) {
+      if (program.length !== targetIdx + 1) return false;
+      if (typeof program[targetIdx] !== 'string' || program[targetIdx].startsWith('-')) return false;
+      doorTargetIdx = targetIdx;
+    } else if (bundledDoorKind === 'js') {
+      return false;
+    }
   }
 
   const checkPinnedFile = (raw, mustBeInWorktree) => {
@@ -526,12 +613,36 @@ function verifyHandoffLaunchFilesPinned(realWorktree, realCwd, kind, program, pi
     return !mustBeInWorktree;
   };
 
+  const checkPythonDoorTarget = (raw) => {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0') || raw.split(/[\\/]/).includes('..')) {
+      return false;
+    }
+    const candidate = isAbsolute(raw) ? raw : resolve(realWorktree, raw);
+    let canon;
+    let st;
+    try {
+      canon = realpathSync(candidate);
+      st = statSync(canon);
+    } catch {
+      return false;
+    }
+    if (!isContainedOrSameDir(realWorktree, canon)) return false;
+    if (st.isDirectory()) return true;
+    if (!st.isFile()) return false;
+    const rel = relative(realWorktree, canon).split(sep).join('/');
+    return pinnedFileSet.has(rel);
+  };
+
   if (exe.includes('/') || exe.includes('\\')) {
     if (!checkPinnedFile(exe, !isAbsolute(exe))) return false;
   }
-  if (jsDoorScriptIdx !== null) {
-    if (!checkPinnedFile(program[jsDoorScriptIdx], !isAbsolute(program[jsDoorScriptIdx]))) return false;
-    if (!checkPinnedFile(program[doorTargetIdx], true)) return false;
+  if (bundledDoorScriptIdx !== null) {
+    if (!checkPinnedFile(program[bundledDoorScriptIdx], !isAbsolute(program[bundledDoorScriptIdx]))) return false;
+    if (bundledDoorKind === 'js') {
+      if (!checkPinnedFile(program[doorTargetIdx], true)) return false;
+    } else if (doorTargetIdx !== null) {
+      if (!checkPythonDoorTarget(program[doorTargetIdx])) return false;
+    }
   } else if (artifactIdx !== null && artifactIdx !== cmdIdx) {
     if (!checkPinnedFile(program[artifactIdx], true)) return false;
   }
@@ -897,6 +1008,28 @@ export function sanitizeRealCodeHandoff(raw, { allowUnverified = false } = {}) {
       if (unit.kind !== 'door') return undefined;
       cleanSetup = sanitizeDoorSetup(unit.setup);
       if (!cleanSetup) return undefined;
+      const referenced = collectSetupReferencedFiles(cleanSetup);
+      for (const rf of referenced) {
+        if (!fileSet.has(rf)) return undefined;
+      }
+      if (cleanSetup.file_hashes) {
+        for (const [fp, fh] of Object.entries(cleanSetup.file_hashes)) {
+          const normFp = fp.replace(/\\/g, '/');
+          if (!Object.prototype.hasOwnProperty.call(cleanHashes, normFp)) return undefined;
+          if (cleanHashes[normFp].toLowerCase() !== fh.toLowerCase()) return undefined;
+        }
+      }
+    }
+    if (isBundledPythonDoorWithoutFileTarget(realWorktree, unit.kind, unit.program)) {
+      if (!cleanSetup || !cleanSetup.file_hashes) return undefined;
+      const referenced = collectSetupReferencedFiles(cleanSetup);
+      if (referenced.size === 0) return undefined;
+      const setupHashKeys = new Set(
+        Object.keys(cleanSetup.file_hashes).map((k) => k.replace(/\\/g, '/')),
+      );
+      for (const rf of referenced) {
+        if (!fileSet.has(rf) || !setupHashKeys.has(rf)) return undefined;
+      }
     }
     cleanUnits[key] = {
       prompt: unit.prompt,

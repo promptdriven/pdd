@@ -12,7 +12,7 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const KINDS: &[&str] = &["codex", "claude", "gemini", "agy"];
+pub const KINDS: &[&str] = &["codex", "claude", "agy"];
 pub const CLOUD_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 pub const ALL_CONFIG_VARS: &[&str] = &[
     "CODEX_HOME",
@@ -20,20 +20,13 @@ pub const ALL_CONFIG_VARS: &[&str] = &[
     "GEMINI_CLI_HOME",
     "ANTIGRAVITY_APP_DATA_DIR",
 ];
-pub const ALL_FOLDER_KEYS: &[&str] = &[
-    "codexHome",
-    "claudeConfigDir",
-    "geminiCliHome",
-    "appDataDir",
-    "configHome",
-];
+pub const ALL_FOLDER_KEYS: &[&str] = &["codexHome", "claudeConfigDir", "appDataDir", "configHome"];
 pub const POOL_FALLBACK_COOLDOWN_MS: i64 = 30 * 60 * 1000;
 
 pub fn config_var_for_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "codex" => Some("CODEX_HOME"),
         "claude" => Some("CLAUDE_CONFIG_DIR"),
-        "gemini" => Some("GEMINI_CLI_HOME"),
         "agy" => Some("ANTIGRAVITY_APP_DATA_DIR"),
         _ => None,
     }
@@ -43,7 +36,6 @@ pub fn folder_key_for_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "codex" => Some("codexHome"),
         "claude" => Some("claudeConfigDir"),
-        "gemini" => Some("geminiCliHome"),
         "agy" => Some("appDataDir"),
         _ => None,
     }

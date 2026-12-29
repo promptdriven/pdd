@@ -651,7 +651,8 @@ fn accounts_policy_read_update_and_validation() {
     assert!(read_res.message().contains("Policy for \"cx4\" (codex):"));
     assert!(read_res.message().contains("Reset credits mode:"));
     assert!(read_res.message().contains("manual"));
-    assert!(read_res.message().contains("10"));
+    assert!(!read_res.message().contains("Daily cap"));
+    assert!(!read_res.message().contains("Balance floor"));
     assert!(
         recorded.lock().unwrap().iter().all(|r| r.method != "PATCH"),
         "read-only policy must not send PATCH"
@@ -671,14 +672,6 @@ fn accounts_policy_read_update_and_validation() {
         "--reset-credits".to_string(),
         AccountsOptionValue::Text("expiring".to_string()),
     );
-    opts.insert(
-        "--daily-cap".to_string(),
-        AccountsOptionValue::Text("25".to_string()),
-    );
-    opts.insert(
-        "--balance-floor".to_string(),
-        AccountsOptionValue::Text("5.5".to_string()),
-    );
 
     let upd_res = run_accounts_cli(&AccountsCliInput {
         command_id: "accounts.policy",
@@ -695,8 +688,8 @@ fn accounts_policy_read_update_and_validation() {
         .message()
         .contains("Updated policy for \"cx4\" (codex):"));
     assert!(upd_res.message().contains("expiring_only"));
-    assert!(upd_res.message().contains("25"));
-    assert!(upd_res.message().contains("5.50"));
+    assert!(!upd_res.message().contains("Daily cap"));
+    assert!(!upd_res.message().contains("Balance floor"));
 
     let patch_reqs: Vec<Value> = recorded
         .lock()
@@ -709,27 +702,38 @@ fn accounts_policy_read_update_and_validation() {
     let paid = &patch_reqs[0]["paid_credits_policy"];
     assert_eq!(paid["enabled"], json!(true));
     assert_eq!(paid["allow_shared_overage"], json!(false));
-    assert_eq!(paid["max_daily_spend_delta"], json!(25));
-    assert_eq!(paid["min_balance_floor"], json!(5.5));
+    assert!(paid.get("max_daily_spend_delta").is_none());
+    assert!(paid.get("min_balance_floor").is_none());
     assert_eq!(patch_reqs[0]["reset_credits_mode"], json!("expiring_only"));
 
-    // 3. Invalid --daily-cap exits 2 with no PATCH
-    let mut bad_opts = BTreeMap::new();
-    bad_opts.insert(
-        "--daily-cap".to_string(),
-        AccountsOptionValue::Text("-5".to_string()),
-    );
-    let bad_res = run_accounts_cli(&AccountsCliInput {
-        command_id: "accounts.policy",
-        operands: &["cx4".to_string()],
-        options: &bad_opts,
-        cwd: &cwd,
-        env: &env,
-        stdin_is_tty: false,
-        stdout_is_tty: false,
-        stdin_text: None,
-    });
-    assert_eq!(bad_res.exit_code(), 2);
+    // 3. Removed --daily-cap and --balance-floor exit 2 with no Cloud requests
+    let reqs_before = recorded.lock().unwrap().len();
+    for flag in ["--daily-cap", "--balance-floor"] {
+        let mut bad_opts = BTreeMap::new();
+        bad_opts.insert(flag.to_string(), AccountsOptionValue::Text("5".to_string()));
+        let bad_res = run_accounts_cli(&AccountsCliInput {
+            command_id: "accounts.policy",
+            operands: &["cx4".to_string()],
+            options: &bad_opts,
+            cwd: &cwd,
+            env: &env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stdin_text: None,
+        });
+        assert_eq!(
+            bad_res.exit_code(),
+            2,
+            "flag={flag} msg={}",
+            bad_res.message()
+        );
+        assert!(
+            bad_res.message().contains(flag),
+            "flag={flag} msg={}",
+            bad_res.message()
+        );
+    }
+    assert_eq!(recorded.lock().unwrap().len(), reqs_before);
 }
 
 #[test]

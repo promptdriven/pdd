@@ -2,7 +2,7 @@
 
 //! Offline product boundary facts (#3897): `product-boundary-violation`,
 //! and the prompt inventory. They read the same graph as
-//! `pdd lint --graph`, built only from prompts, contracts and product files, and the existing
+//! `pdd status --graph`, built only from prompts, contracts and product files, and the existing
 //! 4-column `product/plan.md ## Boundaries` table. They never parse prose or Mermaid.
 
 use crate::rules::scope::is_contract_doc_path;

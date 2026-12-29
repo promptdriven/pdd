@@ -754,7 +754,7 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
                 ));
             }
             let _ = write_stdout_epipe_safe(
-                "Next: type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex), or run `pdd status`, `pdd draw`, or `pdd .`.\n",
+                "Next: type /pdd (Claude Code or Antigravity) or $pdd (Codex), or run `pdd status`, `pdd draw`, or `pdd .`.\n",
             );
             let home_str = home.to_string_lossy();
             for item in inspect_global_pdd_blocks(&home, opts.env) {
@@ -922,7 +922,7 @@ pub(crate) fn dispatch_jobs(opts: &RunCliOptions<'_>) -> i32 {
 pub(crate) fn dispatch_mcp(opts: &RunCliOptions<'_>) -> i32 {
     if opts.stdin_is_tty && opts.stdout_is_tty {
         write_stderr_safe(
-            "pdd mcp speaks JSON-RPC over stdio for coding agents (Claude Code, Codex, Gemini, Antigravity).
+            "pdd mcp speaks JSON-RPC over stdio for coding agents (Claude Code, Codex, Antigravity).
 ",
         );
         write_stderr_safe(
