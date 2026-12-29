@@ -22,6 +22,7 @@ Regular `pdd` commands must never require Node.js, and an untrusted repository m
 | `check_node` | `{ env }` | `{ status: "supported" \| "missing" \| "too_old", path?, version? }` | — | `process.spawn` |
 | `locate_bridge` | `{ env, cwd, package_root?, current_exe? }` | `{ status: "found" \| "override_missing" \| "not_found", path? }` | — | `fs.stat` |
 | `run_jit` | `{ request, cwd, env, package_root?, current_exe? }` | `{ exit_code: int }` | `node_required`, `bridge_not_found`, `invalid_origin` | `process.spawn`, `secret-redaction.redactSecrets` |
+| `evaluate_compiler_receipt` | `{ provider: text, requested_model?: text, requested_effort?: text, strict?: bool, run_kind: "generated" \| "reused" \| "failed" \| "unsupported", observed_model?: text, observed_effort?: text, provenance?: object }` | `{ accepted: bool, outcome: text, provider: text, requested_model: text \| null, requested_effort: text \| null, observed_model: text, observed_effort: text, verified: bool, mismatch: bool, strict: bool, error_code?: text, provenance?: object }` | — | — |
 
 ## External ports
 
@@ -55,10 +56,13 @@ After flag validation, `pdd test --jit` (including `--offline`) refuses a select
 
 Validates parsed Client JIT arguments and builds `{ command, args, json, offline }`.
 
+For `pdd jit compile`, it forwards `--operation`, `--force`, `--provider`, `--model`, `--effort`, and `--strict-compiler` verbatim to the Client JIT host. `--model` and `--effort` route to Client JIT when paired with a Client JIT flag (`--provider`, `--operation`, `--force`, or `--strict-compiler`), while bare `pdd jit compile [PROMPT] [--model M] [--effort E]` preserves Code-Space promotion routing.
+
 **Every invalid flag combination exits `2` before any Node lookup happens.**
 
 It says no with `invalid_jit_args` when:
 
+- `pdd jit compile` receives an unsafe `--model` or `--effort` value (empty, >128/64 chars, leading `-`, whitespace/control chars, path-like or secret-like token) before any Node lookup → `invalid_jit_args` (`--model must be a safe compiler model identifier (no leading "-", whitespace, control characters, paths, or secrets).` or `--effort must be a safe compiler effort identifier (no leading "-", whitespace, or control characters).`)
 - `pdd jit invalidate` does not name exactly one of `PROMPT` or `--all` → `invalid_jit_args` (`Name one PROMPT or pass --all: pdd jit invalidate [PROMPT] [--all] [--json].`)
 - `pdd test --jit` is combined with `--no-jit` → `invalid_jit_args` (`Use either --jit or --no-jit, not both.`)
 - `pdd test --jit` carries options besides Story operands, `--offline`, and `--json` → `invalid_jit_args` (`pdd test --jit accepts only STORY operands, --offline and --json.`)
@@ -105,3 +109,21 @@ It says no when:
 - `check_node` returns `missing` or `too_old` → `node_required` (stderr: `Client JIT requires Node.js 22+ (regular pdd commands do not need Node).`, exit `2`)
 - `locate_bridge` returns `override_missing` or `not_found` → `bridge_not_found` (exit `2`)
 - `PDD_RUNTIME_URL` fails origin validation on online `pdd test --jit` → `invalid_origin` (exit `2`)
+
+### `evaluate_compiler_receipt`
+
+Normalizes and verifies compiler model and reasoning-effort provenance for every Client JIT compile attempt while keeping the blind compiler boundary intact.
+
+**Every compile attempt records requested and independently observed model and effort separately, uses `"unknown"` for unobservable values, distinguishes `generated`, `reused`, `failed`, and `unsupported` runs, and never exposes prompt contents, approved vectors, credentials, account or session identifiers, local paths, or raw transcripts.**
+
+- `requested_model` and `requested_effort` are `null` when omitted (preserving inherited provider defaults).
+- Blank, missing, or malformed `observed_model` / `observed_effort` normalize to `"unknown"`.
+- On `run_kind: "unsupported"`, returns `accepted: false`, `outcome: "unsupported"`, `verified: false`, `mismatch: false`, `error_code: "unsupported_compiler_setting"`.
+- On `run_kind: "failed"`, returns `accepted: false`, `outcome: "failed"`, `verified: false`, `mismatch: false`, `error_code: "compiler_failed"`.
+- On `run_kind: "generated"` or `"reused"`:
+  - Preserves the artifact's `provenance` (`{ provider, requested_model, requested_effort, observed_model, observed_effort }`) separately from the current caller's `requested_model` and `requested_effort`.
+  - For `"reused"`, compares the caller's requested `provider` (when explicit and not `"auto"`), `requested_model`, and `requested_effort` against the reused artifact's provenance (`observed_model`, `observed_effort`, `provider`).
+  - Sets `mismatch: true` whenever a requested value has a known (`!= "unknown"`) observed counterpart that disagrees (case-insensitive for effort; exact for model and provider).
+  - Sets `verified: true` only when `mismatch` is `false` AND every explicitly requested setting has a known (`!= "unknown"`) matching observation (or, when neither `requested_model` nor `requested_effort` was requested, `observed_model` is not `"unknown"`).
+  - In ordinary mode (`strict: false`), `accepted` is `true` even when unverified or mismatched (honestly surfacing `verified`, `mismatch`, and `observed_*`).
+  - In opt-in strict mode (`strict: true`), `accepted` is `verified`; if `mismatch` is `true`, sets `error_code: "compiler_mismatch"`; otherwise if `verified` is `false`, sets `error_code: "compiler_unverified"`. Exact model IDs (not aliases) are required to satisfy `--strict-compiler`.
