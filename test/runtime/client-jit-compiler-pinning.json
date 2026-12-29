@@ -1,0 +1,593 @@
+{
+  "entry_path": "prompts/cli/client-jit-cli.prompt.md",
+  "steps": [
+    {
+      "id": "forward-compiler-flags",
+      "op": "jit_request_for_plan",
+      "input": {
+        "command_id": "jit.compile",
+        "operands": [
+          "prompts/inc.prompt.md"
+        ],
+        "options": {
+          "--provider": "codex",
+          "--model": "gpt-5.4",
+          "--effort": "high",
+          "--strict-compiler": true,
+          "--json": true
+        }
+      },
+      "checks": {
+        "cli-flags-and-guards": [
+          [
+            "result",
+            "/command",
+            "=",
+            "compile"
+          ],
+          [
+            "result",
+            "/json",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/args",
+            "contains",
+            "--model"
+          ],
+          [
+            "result",
+            "/args",
+            "contains",
+            "gpt-5.4"
+          ],
+          [
+            "result",
+            "/args",
+            "contains",
+            "--effort"
+          ],
+          [
+            "result",
+            "/args",
+            "contains",
+            "high"
+          ],
+          [
+            "result",
+            "/args",
+            "contains",
+            "--strict-compiler"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-blank-model",
+      "op": "jit_request_for_plan",
+      "input": {
+        "command_id": "jit.compile",
+        "operands": [],
+        "options": {
+          "--provider": "codex",
+          "--model": "   "
+        }
+      },
+      "checks": {
+        "cli-flags-and-guards": [
+          [
+            "error",
+            "/code",
+            "=",
+            "invalid_jit_args"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "inherited-default-generated",
+      "op": "evaluate_compiler_receipt",
+      "input": {
+        "provider": "codex",
+        "strict": false,
+        "run_kind": "generated",
+        "observed_model": "gpt-5.4",
+        "observed_effort": "medium"
+      },
+      "checks": {
+        "default-and-matching-compile": [
+          [
+            "result",
+            "/accepted",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/outcome",
+            "=",
+            "generated"
+          ],
+          [
+            "result",
+            "/requested_model",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/requested_effort",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/observed_model",
+            "=",
+            "gpt-5.4"
+          ],
+          [
+            "result",
+            "/observed_effort",
+            "=",
+            "medium"
+          ],
+          [
+            "result",
+            "/verified",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/mismatch",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "explicit-matching-strict",
+      "op": "evaluate_compiler_receipt",
+      "input": {
+        "provider": "codex",
+        "requested_model": "gpt-5.4",
+        "requested_effort": "high",
+        "strict": true,
+        "run_kind": "generated",
+        "observed_model": "gpt-5.4",
+        "observed_effort": "high"
+      },
+      "checks": {
+        "default-and-matching-compile": [
+          [
+            "result",
+            "/accepted",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/outcome",
+            "=",
+            "generated"
+          ],
+          [
+            "result",
+            "/verified",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/mismatch",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/strict",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "mismatch-strict-rejects",
+      "op": "evaluate_compiler_receipt",
+      "input": {
+        "provider": "codex",
+        "requested_model": "gpt-5.4",
+        "requested_effort": "high",
+        "strict": true,
+        "run_kind": "generated",
+        "observed_model": "gpt-5.3-codex",
+        "observed_effort": "high"
+      },
+      "checks": {
+        "mismatch-and-missing-metadata": [
+          [
+            "result",
+            "/accepted",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/mismatch",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/verified",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "compiler_mismatch"
+          ],
+          [
+            "result",
+            "/requested_model",
+            "=",
+            "gpt-5.4"
+          ],
+          [
+            "result",
+            "/observed_model",
+            "=",
+            "gpt-5.3-codex"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "missing-metadata-ordinary-allows-and-flags-unknown",
+      "op": "evaluate_compiler_receipt",
+      "input": {
+        "provider": "codex",
+        "requested_model": "gpt-5.4",
+        "strict": false,
+        "run_kind": "generated"
+      },
+      "checks": {
+        "mismatch-and-missing-metadata": [
+          [
+            "result",
+            "/accepted",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/observed_model",
+            "=",
+            "unknown"
+          ],
+          [
+            "result",
+            "/observed_effort",
+            "=",
+            "unknown"
+          ],
+          [
+            "result",
+            "/verified",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/mismatch",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "missing-metadata-strict-rejects",
+      "op": "evaluate_compiler_receipt",
+      "input": {
+        "provider": "codex",
+        "requested_model": "gpt-5.4",
+        "strict": true,
+        "run_kind": "generated"
+      },
+      "checks": {
+        "mismatch-and-missing-metadata": [
+          [
+            "result",
+            "/accepted",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/observed_model",
+            "=",
+            "unknown"
+          ],
+          [
+            "result",
+            "/verified",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "compiler_unverified"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unsupported-setting-run",
+      "op": "evaluate_compiler_receipt",
+      "input": {
+        "provider": "builtin",
+        "requested_model": "gpt-5.4",
+        "strict": false,
+        "run_kind": "unsupported"
+      },
+      "checks": {
+        "unsupported-and-failed-runs": [
+          [
+            "result",
+            "/accepted",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/outcome",
+            "=",
+            "unsupported"
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "unsupported_compiler_setting"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "failed-compile-run",
+      "op": "evaluate_compiler_receipt",
+      "input": {
+        "provider": "codex",
+        "requested_model": "gpt-5.4",
+        "strict": false,
+        "run_kind": "failed",
+        "observed_model": "gpt-5.4",
+        "observed_effort": "high"
+      },
+      "checks": {
+        "unsupported-and-failed-runs": [
+          [
+            "result",
+            "/accepted",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/outcome",
+            "=",
+            "failed"
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "compiler_failed"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reused-cache-hit-distinguishes-provenance-ordinary",
+      "op": "evaluate_compiler_receipt",
+      "input": {
+        "provider": "codex",
+        "requested_model": "gpt-5.4-mini",
+        "requested_effort": "low",
+        "strict": false,
+        "run_kind": "reused",
+        "provenance": {
+          "provider": "codex",
+          "requested_model": "gpt-5.4",
+          "requested_effort": "high",
+          "observed_model": "gpt-5.4",
+          "observed_effort": "high"
+        }
+      },
+      "checks": {
+        "reused-provenance-vs-caller-request": [
+          [
+            "result",
+            "/accepted",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/outcome",
+            "=",
+            "reused"
+          ],
+          [
+            "result",
+            "/requested_model",
+            "=",
+            "gpt-5.4-mini"
+          ],
+          [
+            "result",
+            "/requested_effort",
+            "=",
+            "low"
+          ],
+          [
+            "result",
+            "/observed_model",
+            "=",
+            "gpt-5.4"
+          ],
+          [
+            "result",
+            "/observed_effort",
+            "=",
+            "high"
+          ],
+          [
+            "result",
+            "/provenance/observed_model",
+            "=",
+            "gpt-5.4"
+          ],
+          [
+            "result",
+            "/provenance/requested_model",
+            "=",
+            "gpt-5.4"
+          ],
+          [
+            "result",
+            "/mismatch",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/verified",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reused-cache-hit-strict-rejects-mismatch",
+      "op": "evaluate_compiler_receipt",
+      "input": {
+        "provider": "codex",
+        "requested_model": "gpt-5.4-mini",
+        "requested_effort": "low",
+        "strict": true,
+        "run_kind": "reused",
+        "provenance": {
+          "provider": "codex",
+          "requested_model": "gpt-5.4",
+          "requested_effort": "high",
+          "observed_model": "gpt-5.4",
+          "observed_effort": "high"
+        }
+      },
+      "checks": {
+        "reused-provenance-vs-caller-request": [
+          [
+            "result",
+            "/accepted",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/outcome",
+            "=",
+            "reused"
+          ],
+          [
+            "result",
+            "/mismatch",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "compiler_mismatch"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reused-cache-hit-strict-rejects-unknown-provenance",
+      "op": "evaluate_compiler_receipt",
+      "input": {
+        "provider": "codex",
+        "requested_model": "gpt-5.4",
+        "requested_effort": "high",
+        "strict": true,
+        "run_kind": "reused",
+        "provenance": {
+          "provider": "unknown",
+          "requested_model": null,
+          "requested_effort": null,
+          "observed_model": "unknown",
+          "observed_effort": "unknown"
+        }
+      },
+      "checks": {
+        "reused-provenance-vs-caller-request": [
+          [
+            "result",
+            "/accepted",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/outcome",
+            "=",
+            "reused"
+          ],
+          [
+            "result",
+            "/verified",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/mismatch",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/observed_model",
+            "=",
+            "unknown"
+          ],
+          [
+            "result",
+            "/observed_effort",
+            "=",
+            "unknown"
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "compiler_unverified"
+          ]
+        ]
+      }
+    }
+  ]
+}

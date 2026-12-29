@@ -1,7 +1,6 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Quota and status formatting, account display state, JWT decoding, and label helpers
-//! matching `src/accounts/cli-format.mjs`.
+//! Quota and status formatting, account display state, JWT decoding, and label helpers.
 
 use crate::cloud::classify::{account_reauth_recovered, is_reauth_required_account};
 pub(crate) use crate::cloud::state::{account_provider_email, normalize_provider_email};

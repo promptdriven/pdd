@@ -7,6 +7,8 @@ fn run(root: &Path, program: &str, args: &[&str], code: i32) -> Output {
     let output = Command::new(program)
         .current_dir(root)
         .args(args)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .output()
         .unwrap();
     assert_eq!(

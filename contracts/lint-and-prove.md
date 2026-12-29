@@ -181,7 +181,7 @@ Returned by `pdd test --screen URL --drawing PATH [--look] [--full-page] [--json
 | rows | array | yes | Ordered `{ part, kind, expected, actual, status }` rows surfacing mismatches like [LintFinding](#lintfinding). |
 
 ### ArchGraphSnapshot
-Returned by `pdd lint --graph [--no-git]` as deterministic JSON (`pdd.arch-graph.v1`) derived from prompts, contracts, drawings, Stories, scenarios, code headers, and product tables; never saved.
+Returned by `pdd status --graph [--no-git]` as deterministic JSON (`pdd.arch-graph.v1`) derived from prompts, contracts, drawings, Stories, scenarios, code headers, and product tables; never saved.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|

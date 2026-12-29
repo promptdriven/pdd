@@ -1,7 +1,6 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Listed-state reconciliation, status report, and removal cleanup
-//! matching `src/accounts/cli-status-sync.mjs`.
+//! Listed-state reconciliation, status report, and removal cleanup.
 
 use super::auto_switch::{has_auto_switch_block, shell_profile_entries};
 use super::format::{

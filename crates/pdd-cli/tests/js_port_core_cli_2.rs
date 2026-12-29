@@ -108,6 +108,8 @@ impl Repo {
             .env("PDD_RUNTIME_URL", "invalid")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
             .output()
             .unwrap();
         (
