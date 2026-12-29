@@ -26,7 +26,7 @@ fn route_group(route: &RouteSpec) -> &'static str {
         "setup" | "uninstall" | "request-access" | "telemetry" | "init" | "status" | "owner"
         | "update" | "install" | "doctor" => "setup",
         _ if id.starts_with("telemetry.") => "setup",
-        "check" | "lint" | "draw" | "prove" | "prove.contrast" | "try" => "interpreter",
+        "check" | "lint" | "draw" | "prove" | "prove.contrast" | "audit" | "try" => "interpreter",
         "autopilot" | "metrics" => "autopilot",
         "mcp" => "mcp",
         _ if id.starts_with("autopilot.") => "autopilot",
