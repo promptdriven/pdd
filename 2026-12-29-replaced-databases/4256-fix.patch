@@ -1,0 +1,123 @@
+diff --git a/prompts/cli/code-space-jit.prompt.md b/prompts/cli/code-space-jit.prompt.md
+index 56d7f6e90..0a86b02b3 100644
+--- a/prompts/cli/code-space-jit.prompt.md
++++ b/prompts/cli/code-space-jit.prompt.md
+@@ -116,11 +116,12 @@ Use `pdd door check` to test the binding. Ignore host stderr. Before the first `
+ 
+ **The bundled JavaScript adapter (`door-v2-js.mjs`) gives existing code the answers it gets from its real modules, or refuses the call.** This holds when the setup's `modules` swap a file that the code imports:
+ 
+-- From a swapped database module, `query` and `all` give rows with named fields, `get` gives one row or `null`, and `run` gives `{ "changes": n }`. A statement that returns rows, such as `insert ... returning`, gives its rows from `run` too. SQL parameters may come as one array or one by one. Two columns with one name are refused.
++- From a swapped database module, `query` and `all` give rows with named fields, `get` gives one row or `null`, and `run` gives `{ "changes": n }`. A statement that returns rows, such as `insert ... returning`, gives its rows from `run` too. SQL parameters may come as one array or one by one. Two columns with one name are refused. So is reading a field that the answer does not have, such as `rowCount` or `lastInsertRowid`, which code for another database module expects.
+ - Any other function of that module is refused when it is called. A constant cannot be imported from it: the module that imports one does not load, and only calls to that module fail.
+-- The code must wait for each swapped call. If it returns first, or reads a field of the promise, the call is refused, even when the code catches the error.
+-- Named arguments end at the last one that the caller gave, so defaults apply. A function that names one more parameter than its operation lists gets the ports there.
+-- A result with `NaN`, an infinite number or a missing array item is refused. A function that returns nothing gives `null`.
++- The code must wait for each swapped call. If it never waits, returns first, or reads a field of the promise, the call is refused, even when the code catches the error.
++- Named arguments end at the last one that the caller gave, so defaults apply. With none given, every default applies. A name that the operation does not list is left out. A function that names one more parameter than its operation lists gets the ports there. An operation with one parameter, such as `buy(input)`, gets the whole input when no name matches.
++- A function that the operations list runs itself, even when its module also exports `dispatch`.
++- A result that JSON would change is refused: `NaN`, an infinite number, a missing array item, a `BigInt`, a `Map`, a `Set`, a promise, a date that is not valid, or a function. A function that returns nothing gives `null`.
+ - `throw new Error('OUT_OF_STOCK')` counts as the declared error `OUT_OF_STOCK`, as an error with that `code` does.
+ - `./db` and `./db.js` find the one pinned file they can mean, such as `db.ts`. `imports` names the file for an alias, such as `@/db`.
+ 
+diff --git a/runtime-jit/door-v2-js.mjs b/runtime-jit/door-v2-js.mjs
+index 6d2267e84..6b8c61af1 100644
+--- a/runtime-jit/door-v2-js.mjs
++++ b/runtime-jit/door-v2-js.mjs
+@@ -1402,10 +1402,13 @@ const namedRows = ({ columns, rows }) => {
+ /** Watches the replaced calls of one call: `problem()` names why its result cannot be trusted, or gives null. */
+ function watchReplacedCalls() {
+   let waiting = 0;
++  let unread = 0;
+   let problem = null;
+ 
+   function watch(work) {
+     waiting += 1;
++    unread += 1;
++    let read = false;
+     const settled = work.finally(() => { waiting -= 1; });
+     // The code may never look at this promise. A failure must not end the program then.
+     settled.catch(() => {});
+@@ -1413,6 +1416,10 @@ function watchReplacedCalls() {
+     return new Proxy(settled, {
+       get(target, key) {
+         if (!PROMISE_KEYS.has(key)) early();
++        if (!read && (key === 'then' || key === 'catch' || key === 'finally')) {
++          read = true;
++          unread -= 1;
++        }
+         const value = target[key];
+         return typeof value === 'function' && key !== 'constructor' ? value.bind(target) : value;
+       },
+@@ -1426,9 +1433,20 @@ function watchReplacedCalls() {
+     throw new TypeError(reason);
+   }
+ 
++  /** Code written for another database module reads `rowCount` or `lastInsertRowid`. It must not find undefined. */
++  function exact(answer) {
++    return new Proxy(answer, {
++      get(target, key) {
++        if (typeof key === 'string' && !(key in target) && !/^(?:\d+|then|toJSON)$/.test(key)) refuse('database-field-unknown');
++        return target[key];
++      },
++    });
++  }
++
+   return {
+     watch,
+-    problem: () => problem ?? (waiting > 0 ? 'reply-not-awaited' : null),
++    // A reply that nobody waited for counts even if it came in time: `if (!row)` was decided before it did.
++    problem: () => problem ?? (waiting > 0 || unread > 0 ? 'reply-not-awaited' : null),
+     /** One call of a replaced database module. `query` runs SQL and gives the Host's own reply. */
+     database(query, name, args) {
+       if (!DATABASE_CALLS.has(name)) return refuse('database-function-unsupported');
+@@ -1437,9 +1455,9 @@ function watchReplacedCalls() {
+       const one = rest.length === 1 && rest[0] !== null && typeof rest[0] === 'object';
+       return watch(query(sql, one ? rest[0] : rest).then(reply => {
+         // SQLite knows whether a statement gives rows: `insert ... returning` does.
+-        if (!reply.columns.length) return { changes: reply.affectedRows ?? 0 };
++        if (!reply.columns.length) return exact({ changes: reply.affectedRows ?? 0 });
+         const rows = namedRows(reply);
+-        return name === 'get' ? rows[0] ?? null : rows;
++        return name === 'get' ? rows[0] ?? null : exact(rows);
+       }));
+     },
+   };
+@@ -1454,9 +1472,11 @@ function namedArguments(handler, params, input, ports) {
+   return args;
+ }
+ 
+-/** Whether JSON would change this result: `NaN`, an infinite number, or a missing array item becomes `null`. */
++/** Whether JSON would change this result: `NaN` or a missing array item becomes `null`, and a Map becomes `{}`. */
+ function losesValues(value, seen = new Set()) {
+   if (typeof value === 'number') return !Number.isFinite(value);
++  if (typeof value === 'bigint' || value instanceof Map || value instanceof Set || value instanceof Promise) return true;
++  if (value instanceof Date) return Number.isNaN(value.getTime());
+   if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value) || seen.has(value)) return false;
+   seen.add(value);
+   if (Array.isArray(value)) {
+@@ -1648,18 +1668,21 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
+       const inputKeys = call.input !== null && typeof call.input === 'object' && !Array.isArray(call.input)
+         ? Object.keys(call.input)
+         : [];
++      // As in the Python adapter, a name that the operation does not list is left out. An operation with one
++      // parameter, such as `buy(input)`, still gets the whole input when no name matches.
+       const spreadNamed = Array.isArray(declaredParams)
+         && shape(call.input, ...inputKeys)
+-        && (declaredParams.length === 0 || inputKeys.length > 0)
+-        && inputKeys.every(k => declaredParams.includes(k));
++        && (declaredParams.length > 1
++          || inputKeys.some(k => declaredParams.includes(k))
++          || (inputKeys.length === 0 && (declaredParams.length === 0 || handler.length === 0)));
+       const result = await portsStore.run({ ...ports, replaced }, () => (
+-        typeof module.dispatch === 'function'
++        typeof module.dispatch === 'function' && !(declaredParams && Object.hasOwn(module, call.op))
+           ? module.dispatch(call.prompt, call.op, call.input, ports)
+           : spreadNamed
+             ? handler(...namedArguments(handler, declaredParams, call.input, ports))
+             : handler(call.input, ports)
+       ));
+-      reply = losesValues(result)
++      reply = ['function', 'symbol'].includes(typeof result) || losesValues(result)
+         ? { error: sanitizeApplicationError(null, declaredErrors) }
+         : { result: result === undefined ? null : result };
+     } catch (error) {

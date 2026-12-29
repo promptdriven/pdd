@@ -1,0 +1,112 @@
+diff --git a/test/review-4256-b.test.mjs b/test/review-4256-b.test.mjs
+new file mode 100644
+index 000000000..100eddb8d
+--- /dev/null
++++ b/test/review-4256-b.test.mjs
+@@ -0,0 +1,106 @@
++// #4256 review: existing JavaScript that still gets a wrong answer, with no error, through door-v2-js.mjs.
++// Each case may refuse. It must not give an answer that the real code does not give.
++import assert from 'node:assert/strict';
++import { createHash } from 'node:crypto';
++import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { dirname, join } from 'node:path';
++import test from 'node:test';
++import { runDoor } from './helpers/door-host.mjs';
++
++const REFUSED = { error: { code: 'door-application-error' } };
++const DB = 'export function query() {}\nexport function all() {}\nexport function get() {}\nexport function run() {}\n';
++const SEED = "create table items (sku, stock); insert into items values ('jam', 9), ('tea', 1); create table orders (id integer primary key, sku)";
++
++/** Runs one module's functions in one program. A database answers for `src/db.js`. */
++async function run(t, source, operations, calls) {
++  const root = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-door-code-')));
++  t.after(() => rmSync(root, { recursive: true, force: true }));
++  const files = { 'package.json': '{"type":"module"}\n', 'src/db.js': DB, 'src/shop.js': source };
++  for (const [path, text] of Object.entries(files)) {
++    mkdirSync(dirname(join(root, path)), { recursive: true });
++    writeFileSync(join(root, path), text);
++  }
++  const setup = {
++    file: 'src/shop.js',
++    modules: {
++      'prompts/shop.prompt.md': { file: 'src/shop.js', operations },
++      'prompts/db.prompt.md': { file: 'src/db.js', operations: { query: [], all: [], get: [], run: [] }, swap: { kind: 'database', resource: 'shop' } },
++    },
++    file_hashes: Object.fromEntries(Object.entries(files).map(([path, text]) => [path, createHash('sha256').update(text).digest('hex')])),
++    declared_errors: ['OUT_OF_STOCK'],
++  };
++  const databases = { shop: { seed: SEED, grants: { read: true, write: true } } };
++  return runDoor(root, { setup, databases }, calls.map(([op, input]) => ['prompts/shop.prompt.md', op, input]));
++}
++
++test('1. a missing row is noticed when the code does not wait for its database, but waits for something else', async t => {
++  // better-sqlite3 and node:sqlite answer at once, so code written for them has no `await` here.
++  const outcomes = await run(t, `import { get, run } from './db.js';
++export async function reserve(sku) {
++  const row = get('select stock from items where sku = ?', [sku]);
++  if (!row) throw new Error('OUT_OF_STOCK');
++  await run('update items set stock = stock - 1 where sku = ?', [sku]);
++  return 'reserved';
++}
++export async function waits(sku) { return (await get('select stock from items where sku = ?', [sku])).stock; }
++`, { reserve: ['sku'], waits: ['sku'] }, [['reserve', { sku: 'coffee' }], ['waits', { sku: 'jam' }]]);
++  assert.deepEqual(outcomes, [REFUSED, { result: 9 }], 'and the call after it still works');
++});
++
++test('2. a function called with no arguments uses its defaults', async t => {
++  const outcomes = await run(t, `export function page(size = 10) { return size; }
++export function range(from = 1, to = 5) { return [from, to]; }
++`, { page: ['size'], range: ['from', 'to'] }, [['page', {}], ['range', {}], ['range', { from: 2 }]]);
++  assert.deepEqual(outcomes, [{ result: 10 }, { result: [1, 5] }, { result: [2, 5] }]);
++});
++
++test('3. an input that the function does not have changes nothing', async t => {
++  const outcomes = await run(t, `export function label(sku) { return 'item ' + sku; }
++export function price(sku, qty = 1) { return [sku ?? 'no sku', qty]; }
++export function buy(input) { return input; }
++`, { label: ['sku'], price: ['sku', 'qty'], buy: ['input'] },
++  [['label', { sku: 'tea', note: 'x' }], ['price', { sku: 'tea', note: 'x' }], ['price', { note: 'x' }], ['buy', { sku: 'tea' }], ['buy', {}]]);
++  assert.deepEqual(outcomes, [{ result: 'item tea' }, { result: ['tea', 1] }, { result: ['no sku', 1] }, { result: { sku: 'tea' } }, { result: {} }]);
++});
++
++test('4. a field that the database answer does not have is refused, not undefined', async t => {
++  const outcomes = await run(t, `import { all, query, run } from './db.js';
++export async function order(sku) { return { sku, id: (await run('insert into orders (sku) values (?)', [sku])).lastInsertRowid }; }
++export async function reserve() {
++  const { rowCount } = await query("update items set stock = stock - 5 where sku = 'tea' and stock >= 5");
++  if (rowCount === 0) throw new Error('OUT_OF_STOCK');
++  return 'reserved';
++}
++export async function count() { return (await query('select sku from items')).rows?.length ?? 0; }
++export async function plain() {
++  const rows = await all('select sku from items order by sku');
++  const [first, ...rest] = rows;
++  const { changes } = await run('update items set stock = 3');
++  return { first, rest, names: rows.map(row => row.sku), list: Array.isArray(rows), copy: [...rows], length: rows.length, changes, missing: first.price ?? 'none' };
++}
++export async function whole() { return { rows: await all('select sku from items order by sku'), done: await run('update items set stock = 3') }; }
++`, { order: ['sku'], reserve: [], count: [], plain: [], whole: [] }, [['order', { sku: 'tea' }], ['reserve', {}], ['count', {}], ['plain', {}], ['whole', {}]]);
++  const [jam, tea] = [{ sku: 'jam' }, { sku: 'tea' }];
++  assert.deepEqual(outcomes, [REFUSED, REFUSED, REFUSED,
++    { result: { first: jam, rest: [tea], names: ['jam', 'tea'], list: true, copy: [jam, tea], length: 2, changes: 2, missing: 'none' } },
++    { result: { rows: [jam, tea], done: { changes: 2 } } }]);
++});
++
++test('5. a result that JSON empties is refused', async t => {
++  const outcomes = await run(t, `export function map() { return new Map([['tea', 2]]); }
++export function set() { return { tags: new Set(['a']) }; }
++export function when(day) { return { when: new Date(day) }; }
++export function later() { return () => 1; }
++export function big() { return { id: 5n }; }
++export function fine() { return { sku: 'tea', price: undefined, when: new Date(0), tags: [...new Set(['a'])] }; }
++`, { map: [], set: [], when: ['day'], later: [], big: [], fine: [] }, [['map', {}], ['set', {}], ['when', { day: 'soon' }], ['later', {}], ['big', {}], ['fine', {}]]);
++  assert.deepEqual(outcomes, [REFUSED, REFUSED, REFUSED, REFUSED, REFUSED, { result: { sku: 'tea', when: '1970-01-01T00:00:00.000Z', tags: ['a'] } }]);
++});
++
++test("6. a project's own function named dispatch does not answer for the others", async t => {
++  const outcomes = await run(t, `export function dispatch(action) { return 'sent ' + action; }
++export function quote(n) { return n * 7; }
++`, { dispatch: ['action'], quote: ['n'] }, [['quote', { n: 2 }], ['dispatch', { action: 'mail' }]]);
++  assert.deepEqual(outcomes, [{ result: 14 }, { result: 'sent mail' }]);
++});
