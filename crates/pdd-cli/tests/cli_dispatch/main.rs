@@ -1978,6 +1978,70 @@ fn cli_post_command_skill_sync_emits_skew_warning_on_tty_and_stays_quiet_non_tty
     }
 }
 
+#[test]
+fn direct_prompt_trailing_wait_and_interactive_pass_to_program_while_prefix_and_story_parse_as_pdd_options(
+) {
+    use pdd_cli::parser::ResolvedDirectTarget;
+
+    let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+    // Trailing --wait and --interactive after a .prompt.md file MUST stay verbatim as program operands.
+    for trailing in [
+        &["prompts/tool.prompt.md", "--wait"][..],
+        &["prompts/tool.prompt.md", "--interactive"][..],
+        &["prompts/tool.prompt.md", "--wait", "--interactive"][..],
+        &["prompts/tool.prompt.md", "deploy", "--wait"][..],
+    ] {
+        let plan = parse_argv(&to_vec(trailing), |_| None).expect("trailing program flags parse");
+        assert!(
+            plan.options.is_empty(),
+            "trailing flags after prompt file must not be captured by pdd: {trailing:?} -> {:?}",
+            plan.options
+        );
+        assert_eq!(plan.operands, to_vec(trailing));
+    }
+
+    // Prefix --wait / --interactive before a .prompt.md file belong to pdd, while a trailing one still reaches the program.
+    for flag in ["--wait", "--interactive"] {
+        let plan = parse_argv(&to_vec(&[flag, "prompts/tool.prompt.md"]), |_| None)
+            .expect("prefix flag parses");
+        assert!(
+            plan.options.contains_key(flag),
+            "{flag} missing from options"
+        );
+        assert_eq!(plan.operands, to_vec(&["prompts/tool.prompt.md"]));
+    }
+    let mixed = parse_argv(
+        &to_vec(&["--interactive", "prompts/tool.prompt.md", "--wait"]),
+        |_| None,
+    )
+    .expect("mixed prefix and trailing flags parse");
+    assert!(mixed.options.contains_key("--interactive"));
+    assert!(!mixed.options.contains_key("--wait"));
+    assert_eq!(
+        mixed.operands,
+        to_vec(&["prompts/tool.prompt.md", "--wait"])
+    );
+
+    // On `.` and Story targets, --wait and --interactive are pdd options.
+    let resolve_story = |w: &str| {
+        (w == "my-story").then(|| ResolvedDirectTarget {
+            kind: "story".to_string(),
+            operand: "my-story".to_string(),
+        })
+    };
+    for flag in ["--wait", "--interactive"] {
+        let dot_plan = parse_argv(&to_vec(&[".", flag]), |_| None).expect("dot flag parses");
+        assert!(dot_plan.options.contains_key(flag));
+        assert!(dot_plan.operands.is_empty());
+
+        let story_plan =
+            parse_argv(&to_vec(&["my-story", flag]), resolve_story).expect("story flag parses");
+        assert!(story_plan.options.contains_key(flag));
+        assert_eq!(story_plan.operands, to_vec(&["my-story"]));
+    }
+}
+
 #[cfg(unix)]
 mod autopilot_watch_chaos;
 #[cfg(unix)]
