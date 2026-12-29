@@ -26,6 +26,7 @@ const VERIFY_KEYS: &[&str] = &[
     "test_paths",
     "timeout_minutes",
     "trust_files",
+    "required_tiers",
     "checks",
     "paths",
     "formal_command",
@@ -120,6 +121,7 @@ pub struct VerifyConfig {
     test_path_matchers: Vec<GlobMatcher>,
     trust_files: Vec<String>,
     trust_file_matchers: Vec<GlobMatcher>,
+    required_tiers: Vec<String>,
     formal_command: Option<String>,
     timeout_minutes: Option<i32>,
     paths: Vec<VerifyPathRecipe>,
@@ -138,6 +140,7 @@ impl VerifyConfig {
             test_path_matchers: Vec::new(),
             trust_files: Vec::new(),
             trust_file_matchers: Vec::new(),
+            required_tiers: Vec::new(),
             formal_command: None,
             timeout_minutes: None,
             paths: Vec::new(),
@@ -169,6 +172,10 @@ impl VerifyConfig {
 
     pub fn trust_files(&self) -> &[String] {
         &self.trust_files
+    }
+
+    pub fn required_tiers(&self) -> &[String] {
+        &self.required_tiers
     }
 
     pub fn matched_trust_files(&self, touched_files: &[String]) -> Vec<String> {
@@ -506,6 +513,42 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
             ));
         }
     }
+    let mut required_tiers = Vec::new();
+    if let Some(rt_val) = sec_obj.get("required_tiers") {
+        if let Some(arr) = rt_val.as_array() {
+            if arr.is_empty() {
+                errors.push(format!(
+                    "{source_path}: \"verify.required_tiers\" must be a non-empty array of proof tier names."
+                ));
+            } else {
+                let mut seen_tiers = HashSet::new();
+                for (idx, item) in arr.iter().enumerate() {
+                    let normalized = item
+                        .as_str()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    match normalized {
+                        Some(tier) if PROOF_TIERS.contains(&tier.as_str()) => {
+                            if !seen_tiers.insert(tier.clone()) {
+                                errors.push(format!(
+                                    "{source_path}: duplicate verify.required_tiers entry \"{tier}\"."
+                                ));
+                            } else {
+                                required_tiers.push(tier);
+                            }
+                        }
+                        _ => errors.push(format!(
+                            "{source_path}: verify.required_tiers[{idx}] must be one of simulated, local-live, real-host, adversarial."
+                        )),
+                    }
+                }
+            }
+        } else {
+            errors.push(format!(
+                "{source_path}: \"verify.required_tiers\" must be an array of proof tier names."
+            ));
+        }
+    }
     let mut formal_command = None;
     if let Some(v) = sec_obj.get("formal_command") {
         match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -690,6 +733,7 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
     let configured = test.is_some()
         || !test_paths.is_empty()
         || !trust_files.is_empty()
+        || !required_tiers.is_empty()
         || timeout_minutes.is_some()
         || formal_command.is_some()
         || !paths.is_empty()
@@ -710,6 +754,7 @@ pub fn parse_verify_config(raw: Option<&Value>, source_path: &str) -> VerifyConf
         test_path_matchers,
         trust_files,
         trust_file_matchers,
+        required_tiers,
         formal_command,
         timeout_minutes,
         paths,

@@ -250,7 +250,7 @@ fn plan_with_preflight<'a>(
         let (authored, compiled) = inspection
             .documents
             .take()
-            .map_or((None, None), |(raw, compiled)| (Some(raw), Some(compiled)));
+            .map_or((None, None), |(raw, compiled)| (Some(raw), compiled));
         let mut file = PlannedFile {
             test,
             selected: is_selected,

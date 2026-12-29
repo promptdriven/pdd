@@ -1090,7 +1090,7 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
             &[],
         ),
         (
-            &["prompts/calc.prompt.md", "--help"],
+            &["prompts/calc.prompt.md", "--", "--help"],
             &["prompts/calc.prompt.md", "--help"],
             &[],
         ),
@@ -1116,7 +1116,7 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
             &["--data", "-q"],
         ),
         (
-            &["--fresh", "prompts/calc.prompt.md", "--help"],
+            &["--fresh", "prompts/calc.prompt.md", "--", "--help"],
             &["prompts/calc.prompt.md", "--help"],
             &["--fresh"],
         ),

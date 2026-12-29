@@ -58,6 +58,8 @@ pub struct CloudAccountsError {
     payload: Option<Box<Value>>,
     exit_code: i32,
     pre_redacted: bool,
+    // Locally generated recovery hint (e.g. 401 token source advice), never server-supplied text.
+    local_hint: Option<String>,
 }
 
 impl CloudAccountsError {
@@ -69,6 +71,7 @@ impl CloudAccountsError {
             payload: None,
             exit_code: 1,
             pre_redacted: false,
+            local_hint: None,
         }
     }
 
@@ -83,6 +86,7 @@ impl CloudAccountsError {
             payload: None,
             exit_code: 1,
             pre_redacted: true,
+            local_hint: None,
         }
     }
 
@@ -94,9 +98,24 @@ impl CloudAccountsError {
         }
     }
 
+    /// True when this error came from a locally diagnosed transport failure
+    /// (DNS, TLS certificate, proxy, connection, or timeout — never untrusted HTTP text).
+    pub fn is_transport_diagnosis(&self) -> bool {
+        self.status == 0 && self.pre_redacted
+    }
+
     pub fn with_status(mut self, status: u16) -> Self {
         self.status = status;
         self
+    }
+
+    pub fn with_local_hint(mut self, hint: impl Into<String>) -> Self {
+        self.local_hint = Some(hint.into());
+        self
+    }
+
+    pub fn local_hint(&self) -> Option<&str> {
+        self.local_hint.as_deref()
     }
 
     pub fn with_payload(mut self, payload: Option<Value>) -> Self {

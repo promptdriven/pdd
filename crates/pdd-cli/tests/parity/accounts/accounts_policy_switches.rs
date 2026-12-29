@@ -62,9 +62,9 @@ fn accounts_policy_sets_every_owned_codex_seat_and_the_free_credits_end() {
     );
     assert_eq!(until.code, 0, "stderr={}", until.stderr);
     assert!(
-        until
-            .stdout
-            .contains("Free credits end:      2099-01-02 00:00 UTC"),
+        until.stdout.contains("Free credits end:      ")
+            && until.stdout.contains("2099 at ")
+            && until.stdout.contains("left)"),
         "{}",
         until.stdout
     );

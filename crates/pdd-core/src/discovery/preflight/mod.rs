@@ -303,12 +303,17 @@ pub fn prompt_refusal(prompt: &PromptRead, section: &str) -> Option<PreflightPro
         let path = prompt.path();
         match err {
             "entry-missing" | "source-missing" => {
-                return Some(PreflightProblem::new(
-                    path,
-                    "entry-missing",
-                    section,
-                    format!("{path} is not a Git-visible *.prompt.md file."),
-                ));
+                return Some(
+                    PreflightProblem::new(
+                        path,
+                        "entry-missing",
+                        section,
+                        format!("{path} is not a Git-visible *.prompt.md file."),
+                    )
+                    .with_hint(format!(
+                        "Create \"{path}\" or update `entry_path` to an existing Git-visible *.prompt.md file."
+                    )),
+                );
             }
             "interface-missing" => {
                 return Some(PreflightProblem::new(

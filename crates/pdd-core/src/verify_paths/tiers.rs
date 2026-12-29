@@ -62,12 +62,29 @@ impl ProofTiersSummary {
         &self.simulated
     }
 
+    pub fn local_live(&self) -> Option<&ProofTierGroup> {
+        self.local_live.as_ref()
+    }
+
     pub fn real_host(&self) -> &ProofTierGroup {
         &self.real_host
     }
 
     pub fn adversarial(&self) -> &ProofTierGroup {
         &self.adversarial
+    }
+
+    pub fn status_for(&self, tier: &str) -> &str {
+        match tier {
+            "simulated" => self.simulated.status(),
+            "local-live" => self
+                .local_live
+                .as_ref()
+                .map_or("Not proved", ProofTierGroup::status),
+            "real-host" => self.real_host.status(),
+            "adversarial" => self.adversarial.status(),
+            _ => "Not proved",
+        }
     }
 }
 
@@ -157,13 +174,27 @@ pub fn summarize_proof_tiers(
 }
 
 pub fn format_proof_tiers_line(tiers: &ProofTiersSummary) -> String {
-    format!(
-        "Proof tiers: {}={}, {}={}, {}={}",
-        tiers.simulated.label,
-        tiers.simulated.status,
-        tiers.real_host.label,
-        tiers.real_host.status,
-        tiers.adversarial.label,
-        tiers.adversarial.status
-    )
+    if let Some(ref local_live) = tiers.local_live {
+        format!(
+            "Proof tiers: {}={}, {}={}, {}={}, {}={}",
+            tiers.simulated.label,
+            tiers.simulated.status,
+            local_live.label,
+            local_live.status,
+            tiers.real_host.label,
+            tiers.real_host.status,
+            tiers.adversarial.label,
+            tiers.adversarial.status
+        )
+    } else {
+        format!(
+            "Proof tiers: {}={}, {}={}, {}={}",
+            tiers.simulated.label,
+            tiers.simulated.status,
+            tiers.real_host.label,
+            tiers.real_host.status,
+            tiers.adversarial.label,
+            tiers.adversarial.status
+        )
+    }
 }
