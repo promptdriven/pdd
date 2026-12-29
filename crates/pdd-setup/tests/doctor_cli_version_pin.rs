@@ -49,6 +49,8 @@ fn run_doctor_in(
         login_shells: Some(&[]),
         uid_override: Some(None),
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     })
 }
 

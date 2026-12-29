@@ -14,6 +14,7 @@ import {
   buildTarArchive,
   compareSemver,
   createArchGraphHostFiles,
+  createMcpSnapshotReloader,
   createHintAwareFetch,
   extractServerHintFromHeaders,
   extractServerHintFromJson,
@@ -3208,4 +3209,601 @@ test('resolveSandboxStateDir and cache defaultStateDir handle read-only HOME saf
   // 5. cache.mjs defaultStateDir falls back to writable TMPDIR when HOME is read-only
   const cacheDir = defaultStateDir({ HOME: roHome, TMPDIR: rwTmp });
   assert.ok(cacheDir.startsWith(resolve(rwTmp)), `expected cacheDir under ${rwTmp}, got ${cacheDir}`);
+});
+
+test('MCP snapshot reload keeps upload scoping and bindings guards active when parsing or scope refresh fails', async t => {
+  const {
+    RuntimeScopeError,
+    installIgnoredBindingsOverlay,
+    installRuntimeScopeOverlay,
+  } = await import('../runtime-jit/runtime-scope.mjs');
+  const { createAuthoredLineCountPort } = await import('../runtime-jit/runtime-runner.mjs');
+
+  const root = mkdtempSync(join(tmpdir(), 'pdd-mcp-reload-guards-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 't@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 't@example.com',
+  };
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: root, env: gitEnv }).status, 0);
+  mkdirSync(join(root, 'prompts'), { recursive: true });
+  mkdirSync(join(root, 'user_stories'), { recursive: true });
+  mkdirSync(join(root, 'tests'), { recursive: true });
+  mkdirSync(join(root, 'src'), { recursive: true });
+
+  const scenarioA = join(root, 'tests/a.json');
+  const scenarioB = join(root, 'tests/b.json');
+  const pddJsonPath = join(root, 'pdd.json');
+  const bindingsPath = join(root, 'pdd-bindings.json');
+  const workspaceVirtualPath = join(root, 'pdd-workspace.json');
+
+  writeFileSync(pddJsonPath, JSON.stringify({
+    runtime: { upload_allowlist: ['prompts/**', 'user_stories/**', 'tests/**'] },
+  }));
+  writeFileSync(bindingsPath, '{not-json');
+  writeFileSync(join(root, 'prompts/app.prompt.md'), '# App\n');
+  writeFileSync(join(root, 'user_stories/app.md'), '# App\n');
+  writeFileSync(scenarioA, '{"authored":1}\n');
+  writeFileSync(join(root, 'src/secret.js'), 'export const secret = 1;\n');
+  assert.equal(spawnSync('git', ['add', '-A'], { cwd: root, env: gitEnv }).status, 0);
+  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'seed'], { cwd: root, env: gitEnv }).status, 0);
+
+  const compiledV1 = JSON.stringify({
+    story_path: 'user_stories/app.md',
+    criteria: [{ id: 'c-v1', text: '**ok** Ok.' }],
+    steps: [],
+  });
+  const compiledV2 = JSON.stringify({
+    story_path: 'user_stories/app.md',
+    criteria: [{ id: 'c-v2', text: '**ok** Ok.' }],
+    steps: [],
+  });
+  const compiledB = JSON.stringify({
+    story_path: 'user_stories/app.md',
+    criteria: [{ id: 'c-b', text: '**b** B.' }],
+    steps: [],
+  });
+
+  const origReadFileSync = readFileSync;
+  let preOverlayCounts = new Map();
+  const authoredLinePort = createAuthoredLineCountPort({
+    forwardedCounts: { 'tests/a.json': 99 },
+    preOverlayCounts: () => preOverlayCounts,
+  });
+  const ports = { authoredLineCounts: authoredLinePort.authoredLineCounts };
+
+  const restoreOverlay = installCompiledScenarioOverlay({ [scenarioA]: compiledV1 }, { keepInstalled: true });
+  const scopeOverlay = installRuntimeScopeOverlay(root);
+  const bindingsOverlay = installIgnoredBindingsOverlay(root);
+
+  const assertGuardsActive = (expectedScenarioText, { expectB = false } = {}) => {
+    // Scope overlay virtual pdd-workspace.json stays enforced and blocks src/secret.js
+    const ws = JSON.parse(readFileSync(workspaceVirtualPath, 'utf8'));
+    assert.ok(ws.allowed_paths.includes('prompts/app.prompt.md'), JSON.stringify(ws.allowed_paths));
+    assert.ok(ws.allowed_paths.includes('tests/a.json'), JSON.stringify(ws.allowed_paths));
+    assert.equal(ws.allowed_paths.includes('tests/b.json'), expectB, JSON.stringify(ws.allowed_paths));
+    assert.ok(!ws.allowed_paths.includes('src/secret.js'), JSON.stringify(ws.allowed_paths));
+
+    // Ignored bindings overlay still hides root pdd-bindings.json across fs and git ls-files
+    assert.equal(existsSync(bindingsPath), false);
+    assert.throws(() => readFileSync(bindingsPath, 'utf8'), err => err?.code === 'ENOENT');
+    const ls = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' });
+    assert.equal(ls.status, 0);
+    assert.ok(!ls.stdout.split('\0').includes('pdd-bindings.json'));
+
+    // Compiled scenario overlay serves expected document
+    assert.equal(readFileSync(scenarioA, 'utf8'), expectedScenarioText);
+  };
+
+  try {
+    assertGuardsActive(compiledV1);
+
+    // 1. Malformed snapshot JSON throws before touching active guards or prior compiled overlay
+    const badJsonReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: 0, stdout: '{broken-json' }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    assert.throws(() => badJsonReload(), SyntaxError);
+    assertGuardsActive(compiledV1);
+    assert.equal(authoredLinePort.authoredLineCount('tests/a.json', root), 99);
+
+    // 2. Non-object JSON snapshot payload also fails closed with all guards intact
+    const nonObjectReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: 0, stdout: 'null' }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    assert.throws(() => nonObjectReload(), /Invalid MCP snapshot payload/);
+    assertGuardsActive(compiledV1);
+
+    // 2b. Nonzero snapshot exit and spawn/timeout errors fail closed without clearing compiled scenarios or guards
+    const nonZeroReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: 1, stdout: '', stderr: 'boom' }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    assert.throws(() => nonZeroReload(), /MCP snapshot reload failed/);
+    assertGuardsActive(compiledV1);
+
+    const spawnErrReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: null, error: new Error('ETIMEDOUT'), stdout: '' }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    assert.throws(() => spawnErrReload(), /ETIMEDOUT/);
+    assertGuardsActive(compiledV1);
+
+    // 3. Even when namedCaseInput catches a failing reload on a live MCP stream, all guards remain active
+    const req = JSON.stringify({
+      method: 'tools/call',
+      params: { name: 'try_open', arguments: {} },
+    });
+    let streamed = '';
+    for await (const chunk of namedCaseInput(
+      { parseScenarioJson: JSON.parse },
+      { [scenarioA]: compiledV1 },
+      Readable.from([Buffer.from(req + '\n')]),
+      badJsonReload,
+    )) {
+      streamed += chunk;
+    }
+    assert.equal(streamed.trim(), req);
+    assertGuardsActive(compiledV1);
+
+    // 4. Valid reload updates compiled scenarios and refreshes allowlist for newly added file while keeping guards active
+    writeFileSync(scenarioB, '{"authored":2}\n');
+    const validReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: 0, stdout: JSON.stringify({ [scenarioA]: compiledV2, [scenarioB]: compiledB }) }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    const docs = validReload();
+    assert.equal(docs[scenarioA], compiledV2);
+    assertGuardsActive(compiledV2, { expectB: true });
+    assert.equal(readFileSync(scenarioB, 'utf8'), compiledB);
+    assert.equal(authoredLinePort.authoredLineCount('tests/a.json', root), 1);
+    assert.equal(Object.hasOwn(ports, 'authoredLineCounts'), false);
+
+    // 5. Corrupted pdd.json fails scope refresh closed WITHOUT tearing down existing scope, bindings, or compiled overlays
+    writeFileSync(pddJsonPath, '{corrupt-pdd-json');
+    const failingScopeReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: 0, stdout: JSON.stringify({ [scenarioA]: compiledV1 }) }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    assert.throws(
+      () => failingScopeReload(),
+      err => err instanceof RuntimeScopeError && err.code === 'runtime-config-invalid',
+    );
+    assertGuardsActive(compiledV2, { expectB: true });
+  } finally {
+    bindingsOverlay.cleanup();
+    scopeOverlay.cleanup();
+    restoreOverlay();
+  }
+
+  // LIFO teardown restores disk views cleanly
+  assert.equal(existsSync(bindingsPath), true);
+  assert.equal(readFileSync(bindingsPath, 'utf8'), '{not-json');
+  assert.equal(existsSync(workspaceVirtualPath), false);
+  assert.equal(readFileSync(scenarioA, 'utf8'), '{"authored":1}\n');
+});
+
+
+test('sanitizeRealCodeHandoff and runtime-runner forward validated realCode to runCheck and runTry', async t => {
+  const { sanitizeRealCodeHandoff } = await import('../runtime-jit/runtime-runner.mjs');
+  const tmp = mkdtempSync(join(tmpdir(), 'pdd-real-code-handoff-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const worktree = realpathSync(tmp);
+  mkdirSync(join(worktree, 'shop'), { recursive: true });
+  const basketBytes = '# basket\n';
+  const doorBytes = '# door\n';
+  writeFileSync(join(worktree, 'shop/basket.py'), basketBytes);
+  writeFileSync(join(worktree, 'shop/door.py'), doorBytes);
+  writeFileSync(join(worktree, 'exec.sh'), '#!/bin/sh\nexit 0\n');
+  const basketHash = createHash('sha256').update(basketBytes).digest('hex');
+  const doorHash = createHash('sha256').update(doorBytes).digest('hex');
+  const execHash = createHash('sha256').update('#!/bin/sh\nexit 0\n').digest('hex');
+  const validHandoff = {
+    schema_version: 'pdd.real-code-handoff.v1',
+    commit: '0123456789abcdef0123456789abcdef01234567',
+    worktree,
+    units: {
+      'prompts/basket.prompt.md': {
+        prompt: 'prompts/basket.prompt.md',
+        state: 'ready',
+        kind: 'door',
+        program: ['python3', 'shop/door.py'],
+        cwd: worktree,
+        env: { SHOP_MODE: 'test' },
+        operations: ['fill'],
+        files: ['shop/basket.py', 'shop/door.py'],
+        file_hashes: { 'shop/basket.py': basketHash, 'shop/door.py': doorHash },
+        setup: {
+          declared_errors: ['OUT_OF_STOCK'],
+          file_hashes: { 'shop/basket.py': basketHash },
+        },
+      },
+    },
+  };
+
+  assert.deepEqual(sanitizeRealCodeHandoff(validHandoff, { allowUnverified: false }), validHandoff);
+  assert.equal(sanitizeRealCodeHandoff(undefined), undefined);
+  assert.equal(sanitizeRealCodeHandoff({ ...validHandoff, schema_version: 'bad' }), undefined);
+  for (const badCommit of [
+    'main',
+    'x'.repeat(161),
+    'dirty:short',
+    'dirty:0123456789ABCDEF0123456789ABCDEF',
+    '0123456789ABCDEF0123456789ABCDEF01234567',
+  ]) {
+    assert.equal(sanitizeRealCodeHandoff({ ...validHandoff, commit: badCommit }), undefined, `reject ${badCommit}`);
+  }
+  assert.ok(sanitizeRealCodeHandoff({ ...validHandoff, commit: 'dirty:' + 'b'.repeat(32) }));
+  assert.equal(sanitizeRealCodeHandoff({ ...validHandoff, units: {} }), undefined);
+  const unverifiedHandoff = structuredClone(validHandoff);
+  unverifiedHandoff.units['prompts/basket.prompt.md'].state = 'unverified';
+  assert.equal(sanitizeRealCodeHandoff(unverifiedHandoff, { allowUnverified: false }), undefined);
+  assert.deepEqual(sanitizeRealCodeHandoff(unverifiedHandoff, { allowUnverified: true }), unverifiedHandoff);
+  const escapedCwd = structuredClone(validHandoff);
+  escapedCwd.units['prompts/basket.prompt.md'].cwd = resolve(worktree, '..');
+  assert.equal(sanitizeRealCodeHandoff(escapedCwd, { allowUnverified: true }), undefined);
+  for (const badProg of [
+    ['cargo', 'run'],
+    ['env', 'cargo', 'run'],
+    ['/usr/bin/env', 'FOO=1', 'npm', 'run', 'start'],
+    ['env', '-S', 'cargo run'],
+    ['env', '-vS', 'cargo run'],
+    ['env', '-Scargo run'],
+    ['env', '-uSSH_AUTH_SOCK', 'cargo', 'run'],
+    ['env', '-iu', 'FOO', 'cargo', 'run'],
+    ['time', '-o', 'log', 'cargo', 'run'],
+    ['command', 'go', 'run', '.'],
+    ['sh', '-c', 'cargo run'],
+    ['sh', '-c', '--', 'cargo run'],
+    ['bash', '-euo', 'pipefail', '-c', 'cargo run'],
+  ]) {
+    const indirect = structuredClone(validHandoff);
+    indirect.units['prompts/basket.prompt.md'].program = badProg;
+    assert.equal(sanitizeRealCodeHandoff(indirect, { allowUnverified: true }), undefined, `should reject ${JSON.stringify(badProg)}`);
+  }
+
+  // Local workspace scripts named like wrappers (`./exec.sh`) are allowed when pinned.
+  const localExec = structuredClone(validHandoff);
+  localExec.units['prompts/basket.prompt.md'].program = ['./exec.sh'];
+  localExec.units['prompts/basket.prompt.md'].files = ['exec.sh', 'shop/basket.py'];
+  localExec.units['prompts/basket.prompt.md'].file_hashes = { 'exec.sh': execHash, 'shop/basket.py': basketHash };
+  assert.ok(sanitizeRealCodeHandoff(localExec, { allowUnverified: false }));
+
+  // Unpinned launch script, unsorted lists, tampered hash, and malformed module error fail closed.
+  const unpinnedLaunch = structuredClone(validHandoff);
+  unpinnedLaunch.units['prompts/basket.prompt.md'].files = ['shop/basket.py'];
+  unpinnedLaunch.units['prompts/basket.prompt.md'].file_hashes = { 'shop/basket.py': basketHash };
+  assert.equal(sanitizeRealCodeHandoff(unpinnedLaunch, { allowUnverified: true }), undefined);
+
+  const unsortedOps = structuredClone(validHandoff);
+  unsortedOps.units['prompts/basket.prompt.md'].operations = ['z', 'a'];
+  assert.equal(sanitizeRealCodeHandoff(unsortedOps, { allowUnverified: true }), undefined);
+
+  const unsortedFiles = structuredClone(validHandoff);
+  unsortedFiles.units['prompts/basket.prompt.md'].files = ['shop/door.py', 'shop/basket.py'];
+  assert.equal(sanitizeRealCodeHandoff(unsortedFiles, { allowUnverified: true }), undefined);
+
+  const badModErr = structuredClone(validHandoff);
+  badModErr.units['prompts/basket.prompt.md'].setup = {
+    modules: {
+      'prompts/basket.prompt.md': {
+        file: 'shop/basket.py',
+        errors: { OUT_OF_STOCK: 'OutOfStock' },
+      },
+    },
+  };
+  assert.equal(sanitizeRealCodeHandoff(badModErr, { allowUnverified: true }), undefined);
+
+  // Symlink cwd escape inside worktree must be rejected via canonical containment.
+  const outsideDir = mkdtempSync(join(tmpdir(), 'pdd-real-code-outside-'));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  const symlinkCwd = join(worktree, 'escape-link');
+  symlinkSync(outsideDir, symlinkCwd);
+  const symHandoff = structuredClone(validHandoff);
+  symHandoff.units['prompts/basket.prompt.md'].cwd = symlinkCwd;
+  assert.equal(sanitizeRealCodeHandoff(symHandoff, { allowUnverified: true }), undefined);
+
+  // Malformed DoorSetup (escaping file, nested __proto__ key) and files/file_hashes mismatch fail closed.
+  const badSetupFile = structuredClone(validHandoff);
+  badSetupFile.units['prompts/basket.prompt.md'].setup = { file: '../outside.mjs' };
+  assert.equal(sanitizeRealCodeHandoff(badSetupFile, { allowUnverified: true }), undefined);
+
+  const protoSetup = structuredClone(validHandoff);
+  protoSetup.units['prompts/basket.prompt.md'].setup = JSON.parse('{"imports":{"__proto__":"evil"}}');
+  assert.equal(sanitizeRealCodeHandoff(protoSetup, { allowUnverified: true }), undefined);
+
+  const mismatchFiles = structuredClone(validHandoff);
+  mismatchFiles.units['prompts/basket.prompt.md'].files.push('shop/unhashed.py');
+  assert.equal(sanitizeRealCodeHandoff(mismatchFiles, { allowUnverified: true }), undefined);
+
+  // End-to-end forwarding through runtime-runner.mjs into fake client runCheck & runTry!
+  const fakeClientDir = join(tmp, 'fake-client');
+  writeFakeClient(fakeClientDir, '2.6.0');
+  const recordFile = join(tmp, 'recorded.json');
+  writeFileSync(join(fakeClientDir, 'src', 'runtime', 'index.mjs'), `
+import { writeFileSync } from 'node:fs';
+export async function runCheck(input) {
+  writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify({ kind: 'check', realCode: input.realCode ?? null }));
+  return 0;
+}
+export async function runTry(input) {
+  writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify({ kind: 'try', realCode: input.realCode ?? null }));
+  return 0;
+}
+`);
+
+  const runnerPath = fileURLToPath(new URL('../runtime-jit/runtime-runner.mjs', import.meta.url));
+  const runBridge = (cmd, realCodePayload, { realCodeDev = false, ciEnv = undefined } = {}) => {
+    const payload = {
+      cwd: worktree,
+      words: [],
+      options: {},
+      client_version: '0.2.11',
+      ...(realCodePayload !== undefined ? { real_code: realCodePayload } : {}),
+      ...(realCodeDev ? { real_code_dev: true } : {}),
+    };
+    const env = {
+      ...process.env,
+      PDD_RUNTIME_CLIENT_PATH: fakeClientDir,
+      PDD_RUNTIME_PAYLOAD: JSON.stringify(payload),
+      PDD_NO_BACKGROUND_REFRESH: '1',
+    };
+    if (ciEnv === undefined) {
+      delete env.CI;
+    } else {
+      env.CI = ciEnv;
+    }
+    const res = spawnSync(process.execPath, [runnerPath, cmd], {
+      cwd: worktree,
+      encoding: 'utf8',
+      timeout: 15000,
+      env,
+    });
+    assert.equal(res.status, 0, `cmd=${cmd} stderr=${res.stderr}`);
+    return JSON.parse(readFileSync(recordFile, 'utf8'));
+  };
+
+  assert.deepEqual(runBridge('check', validHandoff), { kind: 'check', realCode: validHandoff });
+  assert.deepEqual(runBridge('try', validHandoff), { kind: 'try', realCode: validHandoff });
+  assert.deepEqual(runBridge('check', unverifiedHandoff), { kind: 'check', realCode: null });
+  // Unverified Try requires explicit host real_code_dev authorization and non-CI environment!
+  assert.deepEqual(runBridge('try', unverifiedHandoff), { kind: 'try', realCode: null });
+  assert.deepEqual(runBridge('try', unverifiedHandoff, { realCodeDev: true, ciEnv: '1' }), { kind: 'try', realCode: null });
+  assert.deepEqual(runBridge('try', unverifiedHandoff, { realCodeDev: true }), { kind: 'try', realCode: unverifiedHandoff });
+  assert.deepEqual(runBridge('check', { ...validHandoff, units: {} }), { kind: 'check', realCode: null });
+  assert.deepEqual(runBridge('try', undefined), { kind: 'try', realCode: null });
+
+  // Bundled Python door (`door-v2-py.py`) handoff validation: out-of-worktree runner allowed with
+  // matching `--root <worktree>` and `.`, contained directory, pinned file, or omitted target;
+  // malformed `--root`, duplicate `--root`, stray flags, escaped dirs, and unpinned files fail closed.
+  const externalRunnerDir = mkdtempSync(join(tmpdir(), 'pdd-py-door-runner-'));
+  t.after(() => rmSync(externalRunnerDir, { recursive: true, force: true }));
+  const pyDoorScript = join(externalRunnerDir, 'door-v2-py.py');
+  writeFileSync(pyDoorScript, '#!/usr/bin/env python3\n');
+  writeFileSync(join(worktree, 'shop/unpinned.py'), 'def nope():\n    return 0\n');
+  const makePyHandoff = (program, setupOverride = undefined) => {
+    const h = structuredClone(validHandoff);
+    h.units['prompts/basket.prompt.md'].program = program;
+    h.units['prompts/basket.prompt.md'].files = ['shop/basket.py'];
+    h.units['prompts/basket.prompt.md'].file_hashes = { 'shop/basket.py': basketHash };
+    if (setupOverride === undefined) {
+      h.units['prompts/basket.prompt.md'].setup = {
+        file: 'shop/basket.py',
+        file_hashes: { 'shop/basket.py': basketHash },
+      };
+    } else if (setupOverride !== null) {
+      h.units['prompts/basket.prompt.md'].setup = setupOverride;
+    }
+    return h;
+  };
+  // Directory-target or omitted-target Python door without setup.file_hashes must fail closed!
+  for (const unpinnedProg of [
+    ['python3', pyDoorScript, '--root', worktree, '.'],
+    ['python3', pyDoorScript, `--root=${worktree}`, 'shop'],
+    ['python3', pyDoorScript, '--root', worktree],
+  ]) {
+    assert.equal(
+      sanitizeRealCodeHandoff(makePyHandoff(unpinnedProg, null), { allowUnverified: true }),
+      undefined,
+      `directory/omitted Python target without setup must fail closed: ${JSON.stringify(unpinnedProg)}`,
+    );
+    assert.equal(
+      sanitizeRealCodeHandoff(makePyHandoff(unpinnedProg, { file: 'shop/basket.py' }), { allowUnverified: true }),
+      undefined,
+      `directory/omitted Python target without setup.file_hashes must fail closed: ${JSON.stringify(unpinnedProg)}`,
+    );
+    assert.equal(
+      sanitizeRealCodeHandoff(
+        makePyHandoff(unpinnedProg, { file: 'shop/unpinned.py', file_hashes: { 'shop/basket.py': basketHash } }),
+        { allowUnverified: true },
+      ),
+      undefined,
+      `directory/omitted Python target with unpinned setup.file must fail closed: ${JSON.stringify(unpinnedProg)}`,
+    );
+  }
+  for (const goodProg of [
+    ['python3', pyDoorScript, '--root', worktree, '.'],
+    ['python3', pyDoorScript, `--root=${worktree}`, 'shop'],
+    ['python3', pyDoorScript, '--root', worktree, 'shop/basket.py'],
+    ['python3', pyDoorScript, '--root', worktree],
+    ['python3.12.exe', pyDoorScript, '--root', worktree, 'shop/basket.py'],
+  ]) {
+    const h = makePyHandoff(goodProg);
+    assert.deepEqual(
+      sanitizeRealCodeHandoff(h, { allowUnverified: false }),
+      h,
+      `should accept ${JSON.stringify(goodProg)}`,
+    );
+  }
+  // Relative Python targets resolve against `--root` (worktree), not unit `cwd`!
+  {
+    const subCwdHandoff = makePyHandoff(['python3', pyDoorScript, '--root', worktree, 'shop/basket.py']);
+    subCwdHandoff.units['prompts/basket.prompt.md'].cwd = join(worktree, 'shop');
+    assert.deepEqual(
+      sanitizeRealCodeHandoff(subCwdHandoff, { allowUnverified: false }),
+      subCwdHandoff,
+      'relative Python target under --root must succeed when unit cwd is a subdirectory',
+    );
+    const wrongRelHandoff = makePyHandoff(['python3', pyDoorScript, '--root', worktree, 'basket.py']);
+    wrongRelHandoff.units['prompts/basket.prompt.md'].cwd = join(worktree, 'shop');
+    assert.equal(
+      sanitizeRealCodeHandoff(wrongRelHandoff, { allowUnverified: true }),
+      undefined,
+      'relative Python target only existing under cwd (not --root) must fail closed',
+    );
+  }
+  for (const badProg of [
+    ['python3', pyDoorScript, '.'],
+    ['python3', pyDoorScript, '--root', outsideDir, '.'],
+    ['python3', pyDoorScript, '--root', worktree, '--root', worktree, '.'],
+    ['python3', pyDoorScript, '--root', worktree, '--bogus'],
+    ['python3', pyDoorScript, '--root', worktree, '.', '--bogus'],
+    ['python3', pyDoorScript, '--root', worktree, 'shop', 'shop/basket.py'],
+    ['python3', pyDoorScript, '--root', worktree, '../outside'],
+    ['python3', pyDoorScript, '--root', worktree, 'escape-link'],
+    ['python3', pyDoorScript, '--root', worktree, 'shop/unpinned.py'],
+  ]) {
+    const h = makePyHandoff(badProg);
+    assert.equal(
+      sanitizeRealCodeHandoff(h, { allowUnverified: true }),
+      undefined,
+      `should reject ${JSON.stringify(badProg)}`,
+    );
+  }
+});
+
+test('runtime-runner respects headless/agent env vars and forwards --no-wait unless explicit interactive flag is set', async t => {
+  const {
+    hasNonInteractiveEnv,
+    shouldAutoForwardNoWait,
+  } = await import('../runtime-jit/runtime-runner.mjs');
+  const envVars = [
+    'CI',
+    'CODEX_THREAD_ID',
+    'CLAUDECODE',
+    'ANTIGRAVITY_AGENT',
+    'GEMINI_CLI_SESSION',
+    'GEMINI_CLI_SESSION_ID',
+    'PDD_NO_OPEN',
+    'PDD_NONINTERACTIVE',
+  ];
+
+  assert.equal(hasNonInteractiveEnv({}), false);
+  assert.equal(
+    hasNonInteractiveEnv({
+      CI: '0',
+      PDD_NONINTERACTIVE: 'false',
+      ANTIGRAVITY_AGENT: 'no',
+      GEMINI_CLI_SESSION_ID: 'off',
+    }),
+    false,
+  );
+
+  for (const key of envVars) {
+    const env = { [key]: '1' };
+    assert.equal(hasNonInteractiveEnv(env), true, key);
+    const ports = buildHostPorts({ env, terminalOutput: true, payloadOptions: { '--page': true } });
+    assert.equal(ports.interactive, false, key);
+    assert.notEqual(ports.skipSavedWatch, true, `${key} must keep single non-blocking saved-case pass`);
+    assert.equal(ports.agentBridge, false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true }, env), true, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true, '--interactive': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--page': true, '--wait': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--shell': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['prompts/tool.prompt.md', 'arg1'], {}, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--stop': true }, env), false, key);
+    assert.equal(shouldAutoForwardNoWait(['my-story'], { '--save-last': true }, env), false, key);
+  }
+
+  const tmp = makeTmp(t);
+  const clientDir = join(tmp, 'client');
+  writeFakeClient(clientDir, '2.6.3');
+  const logFile = join(tmp, 'try-call.json');
+  writeFileSync(join(clientDir, 'src/runtime/index.mjs'), `
+    import { writeFileSync } from 'node:fs';
+    export async function runTry(req, ports) {
+      writeFileSync(${JSON.stringify(logFile)}, JSON.stringify({
+        options: req.options,
+        interactive: ports.interactive ?? null,
+        skipSavedWatch: ports.skipSavedWatch ?? null,
+        agentBridge: ports.agentBridge ?? null,
+      }));
+      return 0;
+    }
+  `);
+
+  const runSub = (extraEnv, options, words = ['my-story']) => {
+    const cleanEnv = { ...process.env };
+    for (const k of envVars) delete cleanEnv[k];
+    const res = spawnSync(process.execPath, [RUNNER_PATH, 'try'], {
+      cwd: tmp,
+      encoding: 'utf8',
+      timeout: 15000,
+      env: {
+        ...cleanEnv,
+        ...extraEnv,
+        PDD_RUNTIME_CLIENT_PATH: clientDir,
+        PDD_RUNTIME_PAYLOAD: JSON.stringify({ cwd: tmp, words, options, terminal_output: true }),
+        PDD_NO_BACKGROUND_REFRESH: '1',
+      },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(readFileSync(logFile, 'utf8'));
+  };
+
+  const headless = runSub({ CODEX_THREAD_ID: 'thread-123' }, { '--page': true });
+  assert.equal(headless.options['--no-wait'], true);
+  assert.equal(headless.interactive, false);
+  assert.equal(headless.skipSavedWatch, null);
+  assert.equal(headless.agentBridge, false);
+
+  const antigravity = runSub({ ANTIGRAVITY_AGENT: '1' }, { '--page': true });
+  assert.equal(antigravity.options['--no-wait'], true);
+  assert.equal(antigravity.interactive, false);
+  assert.equal(antigravity.skipSavedWatch, null);
+
+  // --no-open alone (e.g. Linux SSH without a display) must NOT force non-interactive mode or skip saved-case collection.
+  const noOpenHuman = runSub({}, { '--no-open': true });
+  assert.equal(noOpenHuman.options['--no-wait'], undefined);
+  assert.equal(noOpenHuman.interactive, null);
+  assert.equal(noOpenHuman.skipSavedWatch, null);
+
+  const optedIn = runSub({ CODEX_THREAD_ID: 'thread-123' }, { '--page': true, '--interactive': true });
+  assert.equal(optedIn.options['--no-wait'], undefined);
+  assert.equal(optedIn.options['--interactive'], true);
+  assert.equal(optedIn.interactive, true);
 });

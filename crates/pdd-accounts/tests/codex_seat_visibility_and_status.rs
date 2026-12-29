@@ -886,9 +886,12 @@ fn accounts_status_0154_schema_layout_read_only_offline_symlinks_sanitization_an
     );
     assert_eq!(format_expiry_remaining(None, base_ms), "unknown");
     assert_eq!(format_status_quota(None, None, None, None), "-");
-    assert_eq!(
-        format_status_quota(Some(0.0), None, Some(27.0), Some("2026-11-27T23:38:00Z")),
-        "5h 100% left | 7d 73% left (resets 2026-11-27 23:38 UTC)"
+    let formatted_quota =
+        format_status_quota(Some(0.0), None, Some(27.0), Some("2026-11-27T23:38:00Z"));
+    assert!(
+        formatted_quota.starts_with("5h 100% left | 7d 73% left (resets ")
+            && !formatted_quota.contains("2026-11-27T23:38:00Z"),
+        "{formatted_quota}"
     );
 
     let tmp = tempdir().unwrap();
@@ -1160,7 +1163,8 @@ fn accounts_status_0154_schema_layout_read_only_offline_symlinks_sanitization_an
         "{text_live}"
     );
     assert!(
-        text_live.contains("5h 100% left | 7d 73% left (resets 2026-11-27 23:38 UTC)"),
+        text_live.contains("5h 100% left | 7d 73% left (resets ")
+            && text_live.contains("1d 23h left)"),
         "{text_live}"
     );
     assert!(text_live.contains("valid (9d left)"), "{text_live}");

@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/code-transports.prompt.md
 
-//! Pure-Rust port of `src/core/code-transports.mjs` (`#3650`, `#3651`, `#3777`):
+//! Language-agnostic code target transports:
 //! Executes CLI (`shell: false`), stateful HTTP (managed child server or pre-running URL),
 //! and stdio MCP (`initialize` with `clientInfo.version = 0.1.57` + `tools/call`) code targets
 //! while preserving exact arbitrary-precision integers end-to-end.
@@ -104,6 +104,17 @@ pub fn run_cli_step(
         .get("stdin")
         .and_then(ExactValue::as_str)
         .unwrap_or("");
+    if base_env.get("PDD_JIT_VERIFY").map(String::as_str) == Some("1") {
+        return run_sandboxed_jit_cli_step(
+            &words[0],
+            &args,
+            cwd,
+            extra_env,
+            base_env,
+            stdin.as_bytes(),
+            timeout_ms.unwrap_or(DEFAULT_CLI_TIMEOUT_MS),
+        );
+    }
     let mut merged_env = base_env.clone();
     for (k, v) in extra_env {
         merged_env.insert(k.clone(), v.clone());
@@ -144,6 +155,166 @@ pub fn run_cli_step(
             (
                 "stderr".to_string(),
                 ExactValue::String(out.stderr().to_string()),
+            ),
+        ]),
+    }
+}
+
+fn jit_verify_repo_root(base_env: &BTreeMap<String, String>) -> Option<std::path::PathBuf> {
+    base_env
+        .get("PDD_JIT_VERIFY_REPO_ROOT")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn run_sandboxed_jit_cli_step(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    extra_env: &BTreeMap<String, String>,
+    base_env: &BTreeMap<String, String>,
+    stdin_bytes: &[u8],
+    timeout_ms: u64,
+) -> TransportOutcome {
+    let Ok(scratch) = tempfile::Builder::new().prefix("pdd-jit-cli-").tempdir() else {
+        return TransportOutcome::NotRun {
+            reason: "Failed to allocate verification scratch directory.".to_string(),
+        };
+    };
+    let mut target_env: Vec<(String, String)> = extra_env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(td) = base_env.get("CARGO_TARGET_DIR") {
+        target_env.push(("CARGO_TARGET_DIR".to_string(), td.clone()));
+    }
+    let limit = crate::code_jit::sandbox::resolve_verify_code_sandbox(
+        cwd,
+        scratch.path(),
+        program,
+        dirs::home_dir().as_deref(),
+        jit_verify_repo_root(base_env).as_deref(),
+        crate::code_jit::sandbox::NetworkPolicy::DenyAll,
+        target_env,
+    );
+    let mut cmd = match crate::code_jit::sandbox::prepare_builder_command(program, args, &limit) {
+        Ok(c) => c,
+        Err(e) => {
+            return TransportOutcome::NotRun {
+                reason: format!("Command did not complete: {e}"),
+            };
+        }
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return TransportOutcome::NotRun {
+                reason: format!("Command did not complete: {e}"),
+            };
+        }
+    };
+    if let Some(mut sin) = child.stdin.take() {
+        let bytes = stdin_bytes.to_vec();
+        thread::spawn(move || {
+            let _ = sin.write_all(&bytes);
+        });
+    }
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = p.read(&mut chunk) {
+                if n == 0 || buf.len() >= MAX_OUTPUT_BYTES {
+                    break;
+                }
+                let take = n.min(MAX_OUTPUT_BYTES - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        let _ = out_tx.send(buf);
+    });
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = p.read(&mut chunk) {
+                if n == 0 || buf.len() >= MAX_OUTPUT_BYTES {
+                    break;
+                }
+                let take = n.min(MAX_OUTPUT_BYTES - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        let _ = err_tx.send(buf);
+    });
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    unsafe {
+                        let pgid = child.id() as libc::pid_t;
+                        if pgid > 1 {
+                            libc::kill(-pgid, libc::SIGKILL);
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return TransportOutcome::NotRun {
+                        reason: "Command did not complete: timed out".to_string(),
+                    };
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return TransportOutcome::NotRun {
+                    reason: format!("Command did not complete: {e}"),
+                };
+            }
+        }
+    };
+    #[cfg(unix)]
+    unsafe {
+        let pgid = child.id() as libc::pid_t;
+        if pgid > 1 {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let rem = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(250));
+    let stdout_bytes = out_rx.recv_timeout(rem).unwrap_or_default();
+    let stderr_bytes = err_rx.recv_timeout(rem).unwrap_or_default();
+    let Some(code) = status.code() else {
+        return TransportOutcome::NotRun {
+            reason: "Command did not complete: terminated by signal".to_string(),
+        };
+    };
+    TransportOutcome::Ok {
+        result: ExactValue::Object(vec![
+            (
+                "exit_code".to_string(),
+                ExactValue::Int(BigInt::from_i64(code as i64)),
+            ),
+            (
+                "stdout".to_string(),
+                ExactValue::String(String::from_utf8_lossy(&stdout_bytes).into_owned()),
+            ),
+            (
+                "stderr".to_string(),
+                ExactValue::String(String::from_utf8_lossy(&stderr_bytes).into_owned()),
             ),
         ]),
     }
@@ -450,17 +621,52 @@ impl HttpSession {
                         .replace("{PORT}", &port.to_string())
                 })
                 .collect();
-            let mut cmd = Command::new(&argv[0]);
-            cmd.args(&argv[1..])
-                .current_dir(cwd)
-                .env_clear()
-                .envs(base_env)
-                .envs(&binding.env)
-                .env("PORT", port.to_string())
-                .env("HOST", "127.0.0.1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
+            let _jit_scratch: Option<tempfile::TempDir>;
+            let mut cmd = if base_env.get("PDD_JIT_VERIFY").map(String::as_str) == Some("1") {
+                let scratch = tempfile::Builder::new()
+                    .prefix("pdd-jit-http-")
+                    .tempdir()
+                    .map_err(|e| format!("HTTP sandbox scratch failed: {e}"))?;
+                let mut target_env: Vec<(String, String)> = binding
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                target_env.push(("PORT".to_string(), port.to_string()));
+                target_env.push(("HOST".to_string(), "127.0.0.1".to_string()));
+                let limit = crate::code_jit::sandbox::resolve_verify_code_sandbox(
+                    cwd,
+                    scratch.path(),
+                    &argv[0],
+                    dirs::home_dir().as_deref(),
+                    jit_verify_repo_root(base_env).as_deref(),
+                    crate::code_jit::sandbox::NetworkPolicy::LoopbackTcpPort(port),
+                    target_env,
+                );
+                let mut c =
+                    crate::code_jit::sandbox::prepare_builder_command(&argv[0], &argv[1..], &limit)
+                        .map_err(|e| format!("HTTP server sandbox failed: {e}"))?;
+                c.current_dir(cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped());
+                _jit_scratch = Some(scratch);
+                c
+            } else {
+                _jit_scratch = None;
+                let mut c = Command::new(&argv[0]);
+                c.args(&argv[1..])
+                    .current_dir(cwd)
+                    .env_clear()
+                    .envs(base_env)
+                    .envs(&binding.env)
+                    .env("PORT", port.to_string())
+                    .env("HOST", "127.0.0.1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped());
+                c
+            };
             let mut spawned = cmd
                 .spawn()
                 .map_err(|e| format!("HTTP server failed to start: {e}"))?;
@@ -656,15 +862,48 @@ impl McpSession {
             .as_ref()
             .filter(|w| !w.is_empty())
             .ok_or_else(|| "MCP target requires command.".to_string())?;
-        let mut cmd = Command::new(&words[0]);
-        cmd.args(&words[1..])
-            .current_dir(cwd)
-            .env_clear()
-            .envs(base_env)
-            .envs(&binding.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let _jit_scratch: Option<tempfile::TempDir>;
+        let mut cmd = if base_env.get("PDD_JIT_VERIFY").map(String::as_str) == Some("1") {
+            let scratch = tempfile::Builder::new()
+                .prefix("pdd-jit-mcp-")
+                .tempdir()
+                .map_err(|e| format!("MCP sandbox scratch failed: {e}"))?;
+            let target_env: Vec<(String, String)> = binding
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let limit = crate::code_jit::sandbox::resolve_verify_code_sandbox(
+                cwd,
+                scratch.path(),
+                &words[0],
+                dirs::home_dir().as_deref(),
+                jit_verify_repo_root(base_env).as_deref(),
+                crate::code_jit::sandbox::NetworkPolicy::DenyAll,
+                target_env,
+            );
+            let mut c =
+                crate::code_jit::sandbox::prepare_builder_command(&words[0], &words[1..], &limit)
+                    .map_err(|e| format!("MCP server sandbox failed: {e}"))?;
+            c.current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            _jit_scratch = Some(scratch);
+            c
+        } else {
+            _jit_scratch = None;
+            let mut c = Command::new(&words[0]);
+            c.args(&words[1..])
+                .current_dir(cwd)
+                .env_clear()
+                .envs(base_env)
+                .envs(&binding.env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            c
+        };
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("MCP server failed to start: {e}"))?;

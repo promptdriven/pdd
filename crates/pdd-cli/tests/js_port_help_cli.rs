@@ -326,33 +326,49 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
             .unwrap_or_else(|| panic!("no exit {code} row"));
         assert!(row.to_lowercase().contains(state), "{row}");
     }
-    assert!(pdd(&sb, &[".", "--help"]).stdout.lines().count() <= 22);
-    for unknown_run in [
-        &["run"][..],
-        &["run", "--help"],
-        &["run", "prompts/inbox.prompt.md"],
+    let dot_help = pdd(&sb, &[".", "--help"]).stdout;
+    assert!(dot_help.lines().count() <= 22);
+    assert_lines_fit("pdd . --help", &dot_help, 79);
+    assert!(dot_help.contains("--no-wait"), "{dot_help}");
+    assert!(dot_help.contains("--interactive"), "{dot_help}");
+    for (word, unknown_args) in [
+        ("run", &["run"][..]),
+        ("run", &["run", "--help"]),
+        ("run", &["run", "prompts/inbox.prompt.md"]),
+        ("check", &["check"]),
+        ("check", &["check", "--lint"]),
+        ("try", &["try"]),
+        ("sim", &["sim"]),
+        ("simulate", &["simulate"]),
     ] {
-        let out = pdd(&sb, unknown_run);
-        assert_eq!(out.code, 2, "{unknown_run:?}");
-        assert_eq!(out.stdout, "", "{unknown_run:?}");
+        let out = pdd(&sb, unknown_args);
+        assert_eq!(out.code, 2, "{unknown_args:?}");
+        assert_eq!(out.stdout, "", "{unknown_args:?}");
         assert_eq!(
-            out.stderr, "Unknown command \"run\". Run pdd --help to see the commands.\n",
-            "{unknown_run:?}"
+            out.stderr,
+            format!("Unknown command \"{word}\". Run pdd --help to see the commands.\n"),
+            "{unknown_args:?}"
         );
-        assert!(!out.stderr.contains("was removed"), "{unknown_run:?}");
+        assert!(!out.stderr.contains("was removed"), "{unknown_args:?}");
     }
-    let help_run = pdd(&sb, &["help", "run"]);
     let help_foobar = pdd(&sb, &["help", "foobar"]);
-    assert_eq!(help_run.code, 2);
-    assert_eq!(help_run.stdout, "");
-    assert_eq!(
-        help_run.stderr,
-        "Unknown help command \"run\". Run pdd --help to see the commands.\n"
-    );
-    assert_eq!(
-        help_run.stderr.replace("\"run\"", "\"foobar\""),
-        help_foobar.stderr
-    );
+    for word in ["run", "check", "try", "sim", "simulate"] {
+        let help_word = pdd(&sb, &["help", word]);
+        assert_eq!(help_word.code, 2, "help {word}");
+        assert_eq!(help_word.stdout, "", "help {word}");
+        assert_eq!(
+            help_word.stderr,
+            format!("Unknown help command \"{word}\". Run pdd --help to see the commands.\n"),
+            "help {word}"
+        );
+        assert!(!help_word.stderr.contains("was removed"), "help {word}");
+        assert_eq!(
+            help_word
+                .stderr
+                .replace(&format!("\"{word}\""), "\"foobar\""),
+            help_foobar.stderr
+        );
+    }
     let setup_help = pdd(&sb, &["setup", "--help"]).stdout;
     assert_lines_fit("pdd setup --help", &setup_help, 79);
     assert!(setup_help.contains("--skills-dir PATH"));
@@ -439,8 +455,8 @@ fn single_dash_help_routes_and_unknown_command_names_are_clean() {
 
 /// `test/command-catalog.test.mjs`: `pdd test --max-total-calls` (1..999999) and
 /// `--no-restart-replacement` parse and show in help; `setup --skills-dir --update`,
-/// `status --changed`, direct prompt runs and `--stop` parse; `sim`/`simulate` point to
-/// `pdd <PROMPT.md|STORY>`.
+/// `status --changed`, direct prompt runs and `--stop` parse; `run`/`check`/`try`/`sim`/`simulate`
+/// are standard unknown commands.
 #[test]
 fn test_call_budget_setup_status_and_direct_run_parse() {
     let route = public_command_routes()
@@ -575,19 +591,16 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
         "{}",
         bad_direct.message
     );
-    for removed in ["sim", "simulate"] {
-        let err = parse_argv(&argv(&[removed, "my-story"]), |_| None).unwrap_err();
-        assert_eq!(err.exit_code, 2);
-        assert!(err.message.contains(&format!("pdd {removed} was removed")));
-        assert!(err.message.contains("pdd <PROMPT.md|STORY|.>"));
+    for unknown in ["run", "check", "try", "sim", "simulate"] {
+        let err = parse_argv(&argv(&[unknown, "my-story"]), |_| None).unwrap_err();
+        assert_eq!(err.exit_code, 2, "{unknown}");
+        assert_eq!(
+            err.message,
+            format!("Unknown command \"{unknown}\". Run pdd --help to see the commands."),
+            "{unknown}"
+        );
+        assert!(!err.message.contains("was removed"), "{unknown}");
     }
-    let unknown_run = parse_argv(&argv(&["run", "my-story"]), |_| None).unwrap_err();
-    assert_eq!(unknown_run.exit_code, 2);
-    assert_eq!(
-        unknown_run.message,
-        "Unknown command \"run\". Run pdd --help to see the commands."
-    );
-    assert!(!unknown_run.message.contains("was removed"));
 }
 
 /// `test/interpreter-build.vectors.test.mjs`: misused version flags exit 2 with one usage
@@ -884,17 +897,49 @@ fn canonical_pdd_run_help_passthrough_and_removed_targets() {
         dot_all.stdout
     );
 
-    // 3. Post-target --help passes through for prompt targets and after `--` for Story targets.
-    let prompt_help = parse_argv(&argv(&["prompts/a.prompt.md", "--help"]), rt).unwrap();
-    assert_eq!(prompt_help.local, "runtime-try");
-    assert_eq!(prompt_help.operands, vec!["prompts/a.prompt.md", "--help"]);
-    let slug_help = parse_argv(&argv(&["todo", "--help"]), rt).unwrap();
-    assert_eq!(slug_help.local, "runtime-try");
-    assert_eq!(slug_help.operands, vec!["prompts/todo.prompt.md", "--help"]);
-
+    // 3. Bare post-target --help/-h shows focused CLI help (0 runtime calls); `-- --help` passes through.
+    for words in [
+        &["prompts/a.prompt.md", "--help"][..],
+        &["prompts/a.prompt.md", "-h"],
+        &["todo", "--help"],
+        &["my-story", "--help"],
+    ] {
+        let p = parse_argv(&argv(words), rt).unwrap();
+        assert_eq!(p.local, "help", "{words:?}");
+        assert_eq!(p.help_prefix, vec![".".to_string()], "{words:?}");
+        assert!(!p.show_all, "{words:?}");
+    }
+    let prompt_passthrough =
+        parse_argv(&argv(&["prompts/a.prompt.md", "--", "--help"]), rt).unwrap();
+    assert_eq!(prompt_passthrough.local, "runtime-try");
+    assert_eq!(
+        prompt_passthrough.operands,
+        vec!["prompts/a.prompt.md", "--help"]
+    );
+    let slug_passthrough = parse_argv(&argv(&["todo", "--", "--help"]), rt).unwrap();
+    assert_eq!(slug_passthrough.local, "runtime-try");
+    assert_eq!(
+        slug_passthrough.operands,
+        vec!["prompts/todo.prompt.md", "--help"]
+    );
     let story_passthrough = parse_argv(&argv(&["my-story", "--", "--help"]), rt).unwrap();
     assert_eq!(story_passthrough.local, "runtime-try");
     assert_eq!(story_passthrough.operands, vec!["my-story", "--help"]);
+
+    // Real binary check: `pdd prompts/a.prompt.md --help` / `-h` exits 0 offline with 0 runtime calls.
+    for help_args in [
+        &["prompts/a.prompt.md", "--help"][..],
+        &["prompts/a.prompt.md", "-h"],
+    ] {
+        let out = pdd(&sb, help_args);
+        assert_eq!(out.code, 0, "{help_args:?}: {}", out.stderr);
+        assert_eq!(out.stderr, "", "{help_args:?}");
+        assert!(
+            out.stdout.contains("<PROMPT.md|STORY|.>"),
+            "{help_args:?}: {}",
+            out.stdout
+        );
+    }
 
     // 4. Unknown `run` (no special tombstone), retired `app-map.json`, and `pdd product` fail (exit 2).
     for words in [
@@ -959,10 +1004,7 @@ fn cli_ux_polish_parser_errors_inline_values_and_focused_help() {
             &["lint", "--diff", "--diff"],
             &["--diff", "more than once", "pdd lint --help"],
         ),
-        (
-            &["accounts", "bogus"],
-            &["bogus", "Valid subcommands:", "pdd accounts --help"],
-        ),
+        (&["accounts", "foo", "bar"], &["bar", "pdd accounts --help"]),
         (
             &["vector", "bogus"],
             &["bogus", "export", "pdd vector --help"],
@@ -1115,14 +1157,6 @@ fn cli_ux_polish_parser_errors_inline_values_and_focused_help() {
         (
             &["accounts", "reset", "--help"],
             &["Usage: pdd accounts reset LABEL", "--dry-run"],
-        ),
-        (
-            &["accounts", "codex", "--help"],
-            &["Usage: pdd accounts codex", "--pdd-help"],
-        ),
-        (
-            &["accounts", "sync", "--help"],
-            &["Usage: pdd accounts sync", "--timeout-ms"],
         ),
         (
             &["accounts", "pause", "--help"],

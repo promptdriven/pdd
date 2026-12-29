@@ -1,10 +1,9 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Shell auto-switch cleanup and status inspection for `pdd accounts auto off|status`.
+//! Legacy shell auto-switch block detection and post-upgrade cleanup.
 //! PDD never writes shell wrappers or emits `unalias` / `functions -e` for stock commands.
 
 use crate::cloud::state::resolve_home_dir;
-use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use pdd_infra::fs_safe::{open_options_mode, open_options_nofollow, set_unix_mode};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -100,7 +99,6 @@ fn write_atomic_preserving_symlink_and_mode(
 
 pub const AUTO_BEGIN: &str = "# >>> pdd accounts auto >>>";
 pub const AUTO_END: &str = "# <<< pdd accounts auto <<<";
-pub const AUTO_ON_REMOVED_MESSAGE: &str = "pdd accounts auto on was removed. PDD does not override stock codex or claude commands; use pdd-codex or pdd-claude (or pdd codex / pdd claude) instead.";
 
 fn line_body(line: &str) -> &str {
     line.strip_suffix("\r\n")
@@ -256,60 +254,4 @@ pub fn format_auto_switch_cleanup_notice(removed: &[PathBuf]) -> Option<String> 
         "Removed PDD shell auto-switch block from {}. Use pdd-codex or pdd-claude for PDD Cloud seats.",
         paths.join(", ")
     ))
-}
-
-pub fn run_auto_command(mode: Option<&str>, env: &BTreeMap<String, String>) -> (i32, String) {
-    let targets = shell_profile_entries(env, false);
-    match mode {
-        Some("status") => {
-            let active: Vec<String> = targets
-                .iter()
-                .filter(|e| {
-                    fs::read_to_string(&e.path)
-                        .map(|s| has_auto_switch_block(&s))
-                        .unwrap_or(false)
-                })
-                .map(|e| e.path.display().to_string())
-                .collect();
-            if active.is_empty() {
-                (0, "Terminal auto-switch: off (default).".to_string())
-            } else {
-                (
-                    0,
-                    format!(
-                        "Terminal auto-switch: on ({}). Run `pdd accounts auto off` to remove it.",
-                        active.join(", ")
-                    ),
-                )
-            }
-        }
-        Some("on") => (2, AUTO_ON_REMOVED_MESSAGE.to_string()),
-        Some("off") => {
-            for entry in targets {
-                let current = match fs::read_to_string(&entry.path) {
-                    Ok(s) => s,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => {
-                        return (1, format!("Failed to read {}: {e}", entry.path.display()));
-                    }
-                };
-                let updated = remove_auto_switch_block(&current);
-                if updated != current {
-                    if let Err(e) = write_atomic_preserving_symlink_and_mode(
-                        &entry.path,
-                        updated.as_bytes(),
-                        0o644,
-                    ) {
-                        return (1, format!("Failed to update {}: {e}", entry.path.display()));
-                    }
-                }
-            }
-            let _ = restore_local_claude_gateway_config(env, None, true);
-            (
-                0,
-                "Removed terminal auto-switch wrapper from ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish.".to_string(),
-            )
-        }
-        _ => (2, "Use pdd accounts auto off|status.".to_string()),
-    }
 }

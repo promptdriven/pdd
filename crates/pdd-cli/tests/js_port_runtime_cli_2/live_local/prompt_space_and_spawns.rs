@@ -10,6 +10,7 @@
 //!    -> `@promptdriven/runtime-client` `live-local-bridge.mjs` -> `SandboxExecBridge`
 //!    -> throwaway sandbox + real `git` + spawned Docker `postgres` & `redis`!
 
+use crate::cloud_stub::EphemeralCloudOkStub;
 use pdd_cli::live_local::sandbox::{
     ProxyApproval, SandboxBackend, SandboxMode, SandboxRunner, TestApiProxyRoute,
 };
@@ -400,11 +401,13 @@ fn linux_ubuntu_apparmor_bwrap_doctor_honesty_and_locked_docker_git_parity() {
     .unwrap();
     commit_all(&repo, "init");
 
+    let _cloud = EphemeralCloudOkStub::start();
     let out = Command::new(env!("CARGO_BIN_EXE_pdd"))
         .args(["doctor", "--json"])
         .current_dir(&repo)
         .env("HOME", &home)
         .env("PDD_STATE_DIR", &state)
+        .env("PDD_ACCOUNTS_URL", &_cloud.origin)
         .output()
         .unwrap();
     let code = out.status.code().unwrap_or(-1);

@@ -22,7 +22,7 @@ use checks::{
 use exact_json::{stringify_exact_json, stringify_exact_json_pretty, BigInt, ExactValue};
 use pdd_core::discovery::story_plan::{
     plan as plan_story_tests, summarize, PlanOptions, RunResults, StoryPlan, Verdict,
-    MIGRATION_WARNING,
+    NAMED_CRITERIA_WARNING,
 };
 use pdd_core::discovery::{
     discover_project, read_prompt, select_tests, AffectedCiMode, DiscoveredProject, MatchedTest,
@@ -51,6 +51,8 @@ pub struct CodeTestOptions {
     pub affected_mode: Option<AffectedCiMode>,
     pub selected_code_scenarios: Option<Vec<String>>,
     pub affected_fallback_reason: Option<String>,
+    pub exclude_fixture_projects: Option<bool>,
+    pub stale_summary: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -122,6 +124,7 @@ pub struct RecordedRunEntry {
 }
 
 pub struct CodeTestExecution {
+    executed: bool,
     legacy_criteria: bool,
     pub exit: i32,
     pub report: Option<ExactValue>,
@@ -131,6 +134,22 @@ pub struct CodeTestExecution {
     pub found: Option<DiscoveredProject>,
     pub selected: Vec<MatchedTest>,
     verification: Option<VerificationRun>,
+}
+
+pub(crate) fn merge_json_extra(raw_json: &str, extra: &Value) -> String {
+    if let (Ok(mut base), Some(extra_map)) =
+        (serde_json::from_str::<Value>(raw_json), extra.as_object())
+    {
+        if let Some(base_map) = base.as_object_mut() {
+            for (k, v) in extra_map {
+                base_map.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            if let Ok(out) = serde_json::to_string(&base) {
+                return out;
+            }
+        }
+    }
+    raw_json.to_string()
 }
 
 pub fn parse_safe_cli_command(command: &str) -> Option<Vec<String>> {
@@ -527,7 +546,7 @@ fn validate_resolved_input(plan: &StepPlan, resolved: &ExactValue) -> Option<Str
     }
 }
 
-fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue {
+pub(crate) fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue {
     let step_id = step
         .get("step_id")
         .and_then(ExactValue::as_str)
@@ -936,6 +955,7 @@ fn execute_code_test(
     record_verification: bool,
 ) -> CodeTestExecution {
     let fail = |msg: String| CodeTestExecution {
+        executed: false,
         legacy_criteria: false,
         exit: 2,
         report: None,
@@ -980,6 +1000,7 @@ fn execute_code_test(
         let groups: BTreeMap<String, Vec<(Option<String>, ExactValue)>> = BTreeMap::new();
         let (report, _) = build_story_entries_report(commit, dirty, opts, &groups);
         return CodeTestExecution {
+            executed: false,
             legacy_criteria: false,
             exit: 0,
             report: Some(report),
@@ -992,7 +1013,7 @@ fn execute_code_test(
         };
     }
 
-    let exclude_fixture_projects = words.is_empty();
+    let exclude_fixture_projects = opts.exclude_fixture_projects.unwrap_or(words.is_empty());
     let found = match discover_project(&real_root, exclude_fixture_projects) {
         Ok(f) => f,
         Err(err) => return fail(err.message().to_string()),
@@ -1115,6 +1136,7 @@ fn execute_code_test(
     }
 
     let mut runs = Vec::new();
+    let mut executed = false;
     let mut selected_owned = Vec::new();
 
     for test in selection.selected() {
@@ -1143,7 +1165,7 @@ fn execute_code_test(
             continue;
         };
 
-        // Native-only check precedes general admission refusal (matches src/compiled-test.mjs).
+        // Native-only check precedes general admission refusal.
         let mut native_reasons: Vec<String> = Vec::new();
         let mut seen_entries: HashSet<String> = HashSet::new();
         for step in doc
@@ -1353,6 +1375,7 @@ fn execute_code_test(
                 },
             };
 
+            executed |= !matches!(outcome, TransportOutcome::NotRun { .. });
             match outcome {
                 TransportOutcome::NotRun { reason } => {
                     prior_results.insert(step_id.to_string(), PriorStepOutcome::NotRun);
@@ -1442,8 +1465,9 @@ fn execute_code_test(
     } else {
         1
     };
-    let legacy_criteria = story_plan.migration_warning();
+    let legacy_criteria = story_plan.named_criteria_warning();
     CodeTestExecution {
+        executed,
         legacy_criteria,
         exit,
         report: Some(report),
@@ -1456,7 +1480,7 @@ fn execute_code_test(
     }
 }
 
-fn checked_scenarios(report: &ExactValue) -> BTreeSet<String> {
+pub(crate) fn checked_scenarios(report: &ExactValue) -> BTreeSet<String> {
     let steps = report
         .get("stories")
         .and_then(ExactValue::as_array)
@@ -1530,6 +1554,49 @@ pub fn run_compiled_test_with_verbose(
     )
 }
 
+/// Run compiled `--target code` tests and return `(exit_code, Option<json_report>)`
+/// without printing JSON stdout directly, allowing combined legacy+JIT `--json` output.
+pub fn run_compiled_test_captured(
+    cwd: &Path,
+    words: &[String],
+    ports: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    let opts = CodeTestOptions {
+        ports: ports.map(String::from),
+        ..CodeTestOptions::default()
+    };
+    let exec = execute_code_test(cwd, words, &opts, env, true);
+    if let Some(err) = exec.error {
+        write_stderr_safe(&format!("{err}\n"));
+        return (exec.exit, None);
+    }
+    if exec.executed {
+        write_stderr_safe("local code\n");
+    }
+    if exec.legacy_criteria {
+        write_stderr_safe(&format!("Warning: {NAMED_CRITERIA_WARNING}\n"));
+    }
+    let (Some(report), Some(repo_root)) = (exec.report, exec.root) else {
+        write_stderr_safe("The code run did not produce a report.\n");
+        return (1, None);
+    };
+    let pretty = format!("{}\n", stringify_exact_json_pretty(&report, 2));
+    if !write_local_report(&repo_root, &["code-test", "latest.json"], &pretty) {
+        return (1, None);
+    }
+    if exec.exit == 0 {
+        if let Some(verification) = exec.verification {
+            verification.save_passed(VerificationScope::Code, &checked_scenarios(&report));
+        }
+    } else if exec.exit == 1 {
+        if let Some(verification) = exec.verification {
+            verification.save_failed(VerificationScope::Code, &checked_scenarios(&report));
+        }
+    }
+    (exec.exit, Some(stringify_exact_json(&report)))
+}
+
 pub fn run_compiled_test_with_options(
     cwd: &Path,
     words: &[String],
@@ -1543,8 +1610,11 @@ pub fn run_compiled_test_with_options(
         write_stderr_safe(&format!("{err}\n"));
         return exec.exit;
     }
+    if exec.executed {
+        write_stderr_safe("local code\n");
+    }
     if exec.legacy_criteria {
-        write_stderr_safe(&format!("Warning: {MIGRATION_WARNING}\n"));
+        write_stderr_safe(&format!("Warning: {NAMED_CRITERIA_WARNING}\n"));
     }
     let (Some(report), Some(repo_root)) = (exec.report, exec.root) else {
         write_stderr_safe("The code run did not produce a report.\n");
@@ -1560,9 +1630,18 @@ pub fn run_compiled_test_with_options(
         if let Some(verification) = exec.verification {
             verification.save_passed(VerificationScope::Code, &checked_scenarios(&report));
         }
+    } else if exec.exit == 1 {
+        if let Some(verification) = exec.verification {
+            verification.save_failed(VerificationScope::Code, &checked_scenarios(&report));
+        }
     }
     if json {
-        let _ = write_stdout_epipe_safe(&format!("{}\n", stringify_exact_json(&report)));
+        let rendered = if let Some(ref extra) = opts.stale_summary {
+            merge_json_extra(&stringify_exact_json(&report), extra)
+        } else {
+            stringify_exact_json(&report)
+        };
+        let _ = write_stdout_epipe_safe(&format!("{rendered}\n"));
     } else {
         let raw_commit = report.get("commit").and_then(ExactValue::as_str);
         let commit_lbl = match raw_commit {

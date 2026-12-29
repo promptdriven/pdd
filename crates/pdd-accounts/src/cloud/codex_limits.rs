@@ -1,7 +1,6 @@
 // Prompt: prompts/cli/codex-limits.prompt.md
 
-//! Codex 5-hour and weekly rate-limit parsing and bounded stdio JSON-RPC app-server reader
-//! matching `src/codex-limits.mjs`.
+//! Codex 5-hour and weekly rate-limit parsing and bounded stdio JSON-RPC app-server reader.
 
 use crate::core::types::iso_from_epoch_ms;
 use serde_json::{json, Value};
@@ -372,11 +371,13 @@ fn exchange_codex_rate_limits(
     let limit_ms = if timeout_ms > 0 { timeout_ms } else { 10_000 };
     let deadline = Instant::now() + Duration::from_millis(limit_ms);
 
+    let mut child_env = env.clone();
+    crate::core::types::remove_herdr_pane_env(&mut child_env);
     let mut cmd = Command::new(command);
     cmd.args(["app-server", "--listen", "stdio://"])
         .current_dir(cwd)
         .env_clear()
-        .envs(env)
+        .envs(&child_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

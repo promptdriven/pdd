@@ -1,29 +1,21 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Quota and status formatting, account display state, JWT decoding, and label helpers
-//! matching `src/accounts/cli-format.mjs`.
+//! Quota and status formatting, account display state, JWT decoding, and label helpers.
 
 use crate::cloud::classify::{account_reauth_recovered, is_reauth_required_account};
 pub(crate) use crate::cloud::state::{account_provider_email, normalize_provider_email};
 use crate::core::types::{
     base64url_decode, iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms,
 };
+use chrono::{DateTime, Datelike, FixedOffset, Local, Timelike};
+use pdd_infra::redact::redact_secrets;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 pub fn format_short_reset(iso: Option<&str>) -> String {
-    static SEC_RE: OnceLock<Regex> = OnceLock::new();
-    let Some(raw) = iso.map(str::trim).filter(|s| !s.is_empty()) else {
-        return String::new();
-    };
-    let Some(ms) = parse_iso_to_epoch_ms(raw) else {
-        return raw.chars().take(19).collect();
-    };
-    let formatted = iso_from_epoch_ms(ms);
-    let re = SEC_RE.get_or_init(|| Regex::new(r":\d{2}(?:\.\d+)?Z$").expect("re"));
-    re.replace(&formatted, "Z").into_owned()
+    format_local_timestamp_with_relative(iso, now_epoch_ms())
 }
 
 pub fn compute_left_percent(used_pct: Option<f64>) -> Option<i64> {
@@ -319,6 +311,362 @@ pub fn format_utc_timestamp(iso: Option<&str>) -> String {
     re.replace(&formatted, " UTC").into_owned()
 }
 
+pub(in crate::cli) fn detect_local_tz_name() -> Option<String> {
+    if let Ok(tz) = std::env::var("TZ") {
+        let trimmed = tz.trim().trim_start_matches(':');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(target) = std::fs::read_link("/etc/localtime") {
+            let s = target.to_string_lossy();
+            if let Some((_, zone)) = s.rsplit_once("zoneinfo/") {
+                if !zone.is_empty() {
+                    return Some(zone.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(in crate::cli) fn tz_abbr_from_name_and_offset(
+    tz_name: Option<&str>,
+    offset_secs: i32,
+) -> String {
+    if let Some(name) = tz_name {
+        let abbr = match (name, offset_secs) {
+            ("UTC" | "Etc/UTC" | "Etc/GMT" | "GMT" | "Z", 0) => Some("UTC"),
+            (
+                "America/Los_Angeles" | "US/Pacific" | "America/Vancouver" | "America/Tijuana",
+                -28_800,
+            ) => Some("PST"),
+            (
+                "America/Los_Angeles" | "US/Pacific" | "America/Vancouver" | "America/Tijuana",
+                -25_200,
+            ) => Some("PDT"),
+            (
+                "America/Denver" | "US/Mountain" | "America/Phoenix" | "America/Edmonton",
+                -25_200,
+            ) => Some("MST"),
+            ("America/Denver" | "US/Mountain" | "America/Edmonton", -21_600) => Some("MDT"),
+            (
+                "America/Chicago" | "US/Central" | "America/Mexico_City" | "America/Winnipeg",
+                -21_600,
+            ) => Some("CST"),
+            ("America/Chicago" | "US/Central" | "America/Winnipeg", -18_000) => Some("CDT"),
+            (
+                "America/New_York" | "US/Eastern" | "America/Toronto" | "America/Detroit",
+                -18_000,
+            ) => Some("EST"),
+            (
+                "America/New_York" | "US/Eastern" | "America/Toronto" | "America/Detroit",
+                -14_400,
+            ) => Some("EDT"),
+            ("America/Anchorage" | "US/Alaska", -32_400) => Some("AKST"),
+            ("America/Anchorage" | "US/Alaska", -28_800) => Some("AKDT"),
+            ("Pacific/Honolulu" | "US/Hawaii", -36_000) => Some("HST"),
+            ("Europe/London" | "Europe/Dublin", 0) => Some("GMT"),
+            ("Europe/London", 3_600) => Some("BST"),
+            ("Europe/Dublin", 3_600) => Some("IST"),
+            (
+                "Europe/Paris" | "Europe/Berlin" | "Europe/Amsterdam" | "Europe/Madrid"
+                | "Europe/Rome" | "Europe/Zurich" | "Europe/Stockholm" | "Europe/Warsaw",
+                3_600,
+            ) => Some("CET"),
+            (
+                "Europe/Paris" | "Europe/Berlin" | "Europe/Amsterdam" | "Europe/Madrid"
+                | "Europe/Rome" | "Europe/Zurich" | "Europe/Stockholm" | "Europe/Warsaw",
+                7_200,
+            ) => Some("CEST"),
+            ("Europe/Athens" | "Europe/Helsinki" | "Europe/Bucharest", 7_200) => Some("EET"),
+            ("Europe/Athens" | "Europe/Helsinki" | "Europe/Bucharest", 10_800) => Some("EEST"),
+            ("Asia/Tokyo", 32_400) => Some("JST"),
+            ("Asia/Seoul", 32_400) => Some("KST"),
+            ("Asia/Shanghai" | "Asia/Taipei", 28_800) => Some("CST"),
+            ("Asia/Hong_Kong", 28_800) => Some("HKT"),
+            ("Asia/Singapore", 28_800) => Some("SGT"),
+            ("Asia/Kolkata" | "Asia/Calcutta", 19_800) => Some("IST"),
+            ("Australia/Sydney" | "Australia/Melbourne" | "Australia/Brisbane", 36_000) => {
+                Some("AEST")
+            }
+            ("Australia/Sydney" | "Australia/Melbourne", 39_600) => Some("AEDT"),
+            ("Pacific/Auckland", 43_200) => Some("NZST"),
+            ("Pacific/Auckland", 46_800) => Some("NZDT"),
+            _ => None,
+        };
+        if let Some(a) = abbr {
+            return a.to_string();
+        }
+    }
+    if offset_secs == 0 {
+        return "UTC".to_string();
+    }
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs = offset_secs.unsigned_abs();
+    let hrs = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    if mins == 0 {
+        format!("UTC{sign}{hrs}")
+    } else {
+        format!("UTC{sign}{hrs}:{mins:02}")
+    }
+}
+
+fn local_tz_abbreviation(offset_secs: i32) -> String {
+    let tz_name = detect_local_tz_name();
+    tz_abbr_from_name_and_offset(tz_name.as_deref(), offset_secs)
+}
+
+fn format_datetime_parts(
+    dt: &DateTime<FixedOffset>,
+    now_dt: &DateTime<FixedOffset>,
+    ts_ms: i64,
+    now_ms: i64,
+    tz_label: &str,
+) -> String {
+    const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let wday = WEEKDAYS[dt.weekday().num_days_from_monday() as usize];
+    let mon = MONTHS[(dt.month().saturating_sub(1) as usize).min(11)];
+    let day = dt.day();
+    let (is_pm, hour12) = dt.hour12();
+    let ampm = if is_pm { "PM" } else { "AM" };
+    let include_year = dt.year() != now_dt.year() && (ts_ms - now_ms).abs() > 180_i64 * 86_400_000;
+    if include_year {
+        format!(
+            "{wday}, {mon} {day}, {} at {hour12}:{:02} {ampm} {tz_label}",
+            dt.year(),
+            dt.minute()
+        )
+    } else {
+        format!(
+            "{wday}, {mon} {day} at {hour12}:{:02} {ampm} {tz_label}",
+            dt.minute()
+        )
+    }
+}
+
+/// Deterministic helper for formatting an epoch-ms timestamp with independent target and
+/// reference timezone offsets (preserving accurate local calendar-year boundaries across DST).
+pub fn format_human_time_with_offsets(
+    ts_ms: i64,
+    now_ms: i64,
+    ts_offset_secs: i32,
+    now_offset_secs: i32,
+    tz_label: &str,
+    include_relative: bool,
+) -> String {
+    let (Some(ts_offset), Some(now_offset)) = (
+        FixedOffset::east_opt(ts_offset_secs),
+        FixedOffset::east_opt(now_offset_secs),
+    ) else {
+        return iso_from_epoch_ms(ts_ms);
+    };
+    let Some(utc_dt) = DateTime::from_timestamp_millis(ts_ms) else {
+        return iso_from_epoch_ms(ts_ms);
+    };
+    let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or(utc_dt);
+    let dt = utc_dt.with_timezone(&ts_offset);
+    let now_dt = now_utc.with_timezone(&now_offset);
+    let base = format_datetime_parts(&dt, &now_dt, ts_ms, now_ms, tz_label);
+    if !include_relative {
+        return base;
+    }
+    let delta = ts_ms - now_ms;
+    if delta > 0 {
+        format!("{base} ({} left)", format_human_duration(delta))
+    } else if -delta < 60_000 {
+        format!("{base} (just now)")
+    } else {
+        format!("{base} ({} ago)", format_human_duration(-delta))
+    }
+}
+
+/// Deterministic helper for formatting an epoch-ms timestamp in a fixed timezone offset + label.
+pub fn format_human_time_in_offset(
+    ts_ms: i64,
+    now_ms: i64,
+    offset_secs: i32,
+    tz_label: &str,
+    include_relative: bool,
+) -> String {
+    format_human_time_with_offsets(
+        ts_ms,
+        now_ms,
+        offset_secs,
+        offset_secs,
+        tz_label,
+        include_relative,
+    )
+}
+
+fn format_local_timestamp_ms_inner(ts_ms: i64, now_ms: i64, include_relative: bool) -> String {
+    let Some(utc_dt) = DateTime::from_timestamp_millis(ts_ms) else {
+        return iso_from_epoch_ms(ts_ms);
+    };
+    let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or(utc_dt);
+    let local_dt = utc_dt.with_timezone(&Local);
+    let local_now_dt = now_utc.with_timezone(&Local);
+    let ts_offset_secs = local_dt.offset().local_minus_utc();
+    let now_offset_secs = local_now_dt.offset().local_minus_utc();
+    let tz_label = local_tz_abbreviation(ts_offset_secs);
+    format_human_time_with_offsets(
+        ts_ms,
+        now_ms,
+        ts_offset_secs,
+        now_offset_secs,
+        &tz_label,
+        include_relative,
+    )
+}
+
+/// Format an epoch-ms timestamp in the user's local OS timezone (without relative suffix).
+pub fn format_local_timestamp_ms(ts_ms: i64, now_ms: i64) -> String {
+    format_local_timestamp_ms_inner(ts_ms, now_ms, false)
+}
+
+/// Format an epoch-ms timestamp in the user's local OS timezone with relative countdown/elapsed.
+pub fn format_local_timestamp_ms_with_relative(ts_ms: i64, now_ms: i64) -> String {
+    format_local_timestamp_ms_inner(ts_ms, now_ms, true)
+}
+
+/// Format an optional ISO-8601 timestamp in the user's local OS timezone (without relative suffix).
+pub fn format_local_timestamp(iso: Option<&str>, now_ms: i64) -> String {
+    let Some(raw) = iso.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let Some(ms) = parse_iso_to_epoch_ms(raw) else {
+        let clean = sanitize_status_text(Some(raw));
+        let truncated: String = clean.chars().take(19).collect();
+        return truncated.trim_end().to_string();
+    };
+    format_local_timestamp_ms(ms, now_ms)
+}
+
+/// Pre-resolved local timezone context captured at the CLI boundary so overview rendering
+/// executes the same deterministic offset path in production and tests.
+#[derive(Debug, Clone)]
+pub struct LocalTzContext {
+    pub tz_name: Option<String>,
+    pub offsets_by_ms: std::collections::BTreeMap<i64, (i32, String)>,
+    pub now_offset_secs: i32,
+}
+
+fn collect_iso_timestamps_from_value(value: &Value, out: &mut std::collections::BTreeSet<i64>) {
+    match value {
+        Value::String(s) => {
+            if let Some(ms) = parse_iso_to_epoch_ms(s) {
+                out.insert(ms);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_iso_timestamps_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_iso_timestamps_from_value(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolve the local OS timezone name, reference offset at `now_ms`, and per-timestamp
+/// `(offset_secs, tz_label)` offsets for every ISO-8601 timestamp in `accounts` once at the CLI
+/// boundary.
+pub fn resolve_local_tz_context(accounts: &[Value], now_ms: i64) -> LocalTzContext {
+    let tz_name = detect_local_tz_name();
+    let now_offset_secs = DateTime::from_timestamp_millis(now_ms)
+        .map(|u| u.with_timezone(&Local).offset().local_minus_utc())
+        .unwrap_or(0);
+    let mut timestamps = std::collections::BTreeSet::new();
+    for account in accounts {
+        collect_iso_timestamps_from_value(account, &mut timestamps);
+    }
+    let mut offsets_by_ms = std::collections::BTreeMap::new();
+    for ms in timestamps {
+        if let Some(utc) = DateTime::from_timestamp_millis(ms) {
+            let off_secs = utc.with_timezone(&Local).offset().local_minus_utc();
+            let label = tz_abbr_from_name_and_offset(tz_name.as_deref(), off_secs);
+            offsets_by_ms.insert(ms, (off_secs, label));
+        }
+    }
+    LocalTzContext {
+        tz_name,
+        offsets_by_ms,
+        now_offset_secs,
+    }
+}
+
+/// Format an optional ISO-8601 timestamp using a pre-resolved timezone name and optional
+/// per-timestamp `(offset_secs, tz_label)` map. When `tz_overrides_ms` contains `ms` and
+/// `now_offset_override` is `Some`, no OS timezone lookup occurs; otherwise it falls back to
+/// `chrono::Local`.
+pub fn format_timestamp_with_tz_and_relative(
+    iso: Option<&str>,
+    now_ms: i64,
+    tz_name: Option<&str>,
+    tz_overrides_ms: Option<&std::collections::BTreeMap<i64, (i32, String)>>,
+    now_offset_override: Option<i32>,
+) -> String {
+    let Some(raw) = iso.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let Some(ms) = parse_iso_to_epoch_ms(raw) else {
+        let clean = sanitize_status_text(Some(raw));
+        let truncated: String = clean.chars().take(19).collect();
+        return truncated.trim_end().to_string();
+    };
+    if let Some((ts_offset, tz_label)) = tz_overrides_ms.and_then(|m| m.get(&ms)) {
+        let now_off = now_offset_override.unwrap_or(*ts_offset);
+        return format_human_time_with_offsets(ms, now_ms, *ts_offset, now_off, tz_label, true);
+    }
+    if tz_overrides_ms.is_some() {
+        if let Some(fallback_off) = now_offset_override {
+            let tz_label = tz_abbr_from_name_and_offset(tz_name, fallback_off);
+            return format_human_time_with_offsets(
+                ms,
+                now_ms,
+                fallback_off,
+                fallback_off,
+                &tz_label,
+                true,
+            );
+        }
+    }
+    let Some(utc_dt) = DateTime::from_timestamp_millis(ms) else {
+        return iso_from_epoch_ms(ms);
+    };
+    let now_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or(utc_dt);
+    let local_dt = utc_dt.with_timezone(&Local);
+    let local_now_dt = now_utc.with_timezone(&Local);
+    let ts_offset_secs = local_dt.offset().local_minus_utc();
+    let now_offset_secs =
+        now_offset_override.unwrap_or_else(|| local_now_dt.offset().local_minus_utc());
+    let tz_label = tz_abbr_from_name_and_offset(tz_name, ts_offset_secs);
+    format_human_time_with_offsets(ms, now_ms, ts_offset_secs, now_offset_secs, &tz_label, true)
+}
+
+/// Format an optional ISO-8601 timestamp in the user's local OS timezone with relative countdown/elapsed.
+pub fn format_local_timestamp_with_relative(iso: Option<&str>, now_ms: i64) -> String {
+    let Some(raw) = iso.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let Some(ms) = parse_iso_to_epoch_ms(raw) else {
+        let clean = sanitize_status_text(Some(raw));
+        let truncated: String = clean.chars().take(19).collect();
+        return truncated.trim_end().to_string();
+    };
+    format_local_timestamp_ms_with_relative(ms, now_ms)
+}
+
 pub fn format_human_duration(ms: i64) -> String {
     if ms <= 0 || ms < 60_000 {
         return "<1m".to_string();
@@ -346,9 +694,9 @@ pub fn format_human_duration(ms: i64) -> String {
     }
 }
 
-fn format_status_window(pct: Option<f64>, reset_at: Option<&str>) -> Option<String> {
+fn format_status_window(pct: Option<f64>, reset_at: Option<&str>, now_ms: i64) -> Option<String> {
     let left = compute_left_percent(pct)?;
-    let reset = format_utc_timestamp(reset_at);
+    let reset = format_local_timestamp_with_relative(reset_at, now_ms);
     if reset.is_empty() {
         Some(format!("{left}% left"))
     } else {
@@ -362,8 +710,24 @@ pub fn format_status_quota(
     weekly_used: Option<f64>,
     weekly_reset_at: Option<&str>,
 ) -> String {
-    let five_h = format_status_window(five_hour_used, five_hour_reset_at);
-    let seven_d = format_status_window(weekly_used, weekly_reset_at);
+    format_status_quota_at(
+        five_hour_used,
+        five_hour_reset_at,
+        weekly_used,
+        weekly_reset_at,
+        now_epoch_ms(),
+    )
+}
+
+pub fn format_status_quota_at(
+    five_hour_used: Option<f64>,
+    five_hour_reset_at: Option<&str>,
+    weekly_used: Option<f64>,
+    weekly_reset_at: Option<&str>,
+    now_ms: i64,
+) -> String {
+    let five_h = format_status_window(five_hour_used, five_hour_reset_at, now_ms);
+    let seven_d = format_status_window(weekly_used, weekly_reset_at, now_ms);
     if five_h.is_none() && seven_d.is_none() {
         return "-".to_string();
     }
@@ -509,6 +873,77 @@ pub fn extract_codex_email(auth_json: &Value) -> String {
         }
     }
     String::new()
+}
+
+pub(crate) fn sanitize_enrolled_email(raw: &str) -> Option<String> {
+    let normalized = normalize_provider_email(raw)?;
+    let sanitized = sanitize_status_text(Some(&normalized));
+    if sanitized.is_empty() || pdd_infra::redact::redact_secrets(&sanitized, &[]) != sanitized {
+        return None;
+    }
+    Some(sanitized)
+}
+
+pub(crate) fn extract_agy_email(bundle: &Value) -> Option<String> {
+    for candidate in [
+        bundle.get("id_token_email").and_then(Value::as_str),
+        bundle.get("provider_email").and_then(Value::as_str),
+        bundle.get("email").and_then(Value::as_str),
+        bundle.get("account_email").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(email) = sanitize_enrolled_email(candidate) {
+            return Some(email);
+        }
+    }
+    if let Some(claims) = decode_jwt_payload(
+        bundle
+            .pointer("/token/id_token")
+            .or_else(|| bundle.get("id_token"))
+            .and_then(Value::as_str),
+    ) {
+        if let Some(email) = claims
+            .get("email")
+            .and_then(Value::as_str)
+            .and_then(sanitize_enrolled_email)
+        {
+            return Some(email);
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_account_response_email(account: &Value) -> Option<String> {
+    for key in ["provider_email", "email", "account_email", "id_token_email"] {
+        if let Some(email) = account
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(sanitize_enrolled_email)
+        {
+            return Some(email);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_enrolled_email(local_email: Option<&str>, account: &Value) -> Option<String> {
+    local_email
+        .and_then(sanitize_enrolled_email)
+        .or_else(|| extract_account_response_email(account))
+}
+
+pub(crate) fn format_enrolled_email_suffix(
+    final_label: &str,
+    display_email: Option<&str>,
+) -> String {
+    match display_email {
+        Some(email) if !email.is_empty() && !final_label.eq_ignore_ascii_case(email) => {
+            format!(" ({email})")
+        }
+        _ => String::new(),
+    }
 }
 
 pub fn derive_email_base_label(auth_json: &Value) -> String {
@@ -715,6 +1150,196 @@ pub fn extract_reset_credits_mode(account: &Value) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+const MAX_REAUTH_REASON_DISPLAY_CHARS: usize = 80;
+const MAX_REAUTH_FIELD_CHARS: usize = 256;
+
+fn sanitize_reauth_field(raw: Option<&str>) -> Option<String> {
+    let clean = sanitize_status_text(raw);
+    let safe: String = redact_secrets(&clean, &[])
+        .trim()
+        .chars()
+        .take(MAX_REAUTH_FIELD_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string();
+    (!safe.is_empty()).then_some(safe)
+}
+
+/// Extract sanitized `reauth_reason` from an account payload (`None` when absent, null, or blank).
+pub fn extract_reauth_reason(account: &Value) -> Option<String> {
+    sanitize_reauth_field(account.get("reauth_reason").and_then(Value::as_str))
+}
+
+/// Extract sanitized RFC 3339 `reauth_at` from an account payload verbatim
+/// (`None` when absent, null, blank, or not a valid RFC 3339 timestamp).
+pub fn extract_reauth_at(account: &Value) -> Option<String> {
+    let safe = sanitize_reauth_field(account.get("reauth_at").and_then(Value::as_str))?;
+    parse_iso_to_epoch_ms(&safe).map(|_| safe)
+}
+
+/// Extract the effective re-auth reason for human display: `reauth_reason` first,
+/// falling back to owner-only `last_refresh_error` only when `owned` is true.
+pub fn extract_effective_reauth_reason(account: &Value, owned: bool) -> Option<String> {
+    extract_reauth_reason(account).or_else(|| {
+        owned
+            .then(|| {
+                sanitize_reauth_field(account.get("last_refresh_error").and_then(Value::as_str))
+            })
+            .flatten()
+    })
+}
+
+/// Normalize and sanitize server-supplied `reauth_reason` and `reauth_at` on a JSON
+/// account object (preserving omission for older servers that do not send them, and
+/// clearing them to `null` when `display_state != "reauth_required"`), while removing
+/// owner-only `last_refresh_error` for borrowed seats.
+pub fn insert_reauth_json_fields(
+    obj: &mut Map<String, Value>,
+    source: &Value,
+    display_state: &str,
+    owned: bool,
+) {
+    if source.get("reauth_reason").is_some() {
+        let val = if display_state == "reauth_required" {
+            extract_reauth_reason(source).map_or(Value::Null, Value::String)
+        } else {
+            Value::Null
+        };
+        obj.insert("reauth_reason".to_string(), val);
+    }
+    if source.get("reauth_at").is_some() {
+        let val = if display_state == "reauth_required" {
+            extract_reauth_at(source).map_or(Value::Null, Value::String)
+        } else {
+            Value::Null
+        };
+        obj.insert("reauth_at".to_string(), val);
+    }
+    if !owned {
+        obj.remove("last_refresh_error");
+    }
+}
+
+fn canonical_reauth_reason_key(raw: &str) -> String {
+    let lower = sanitize_status_text(Some(raw)).trim().to_ascii_lowercase();
+    for prefix in [
+        "codex_oauth_",
+        "agy_oauth_",
+        "claude_oauth_",
+        "codex_",
+        "agy_",
+        "claude_",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if matches!(
+                rest,
+                "refresh_token_reused"
+                    | "refresh_token_invalidated"
+                    | "refresh_token_expired"
+                    | "token_revoked"
+                    | "oauth_token_revoked"
+                    | "invalid_grant"
+                    | "oauth_not_allowed_for_organization"
+                    | "oauth_org_not_allowed"
+                    | "refresh_outcome_uncertain"
+                    | "oauth_unauthorized"
+                    | "unknown"
+            ) {
+                return rest.to_string();
+            }
+        }
+    }
+    lower
+}
+
+/// Convert a sanitized `reauth_reason` (or owner-only `last_refresh_error` fallback)
+/// into a concise, single-line human-readable label.
+pub fn humanize_reauth_reason(raw: &str) -> String {
+    let Some(safe) = sanitize_reauth_field(Some(raw)) else {
+        return String::new();
+    };
+    match canonical_reauth_reason_key(&safe).as_str() {
+        "refresh_token_reused" => "refresh token reused".to_string(),
+        "refresh_token_invalidated" => "refresh token invalidated".to_string(),
+        "refresh_token_expired" => "refresh token expired".to_string(),
+        "token_revoked" | "oauth_token_revoked" => "token revoked".to_string(),
+        "invalid_grant" => "invalid grant".to_string(),
+        "oauth_not_allowed_for_organization" | "oauth_org_not_allowed" => {
+            "org OAuth not allowed".to_string()
+        }
+        "refresh_outcome_uncertain" => "refresh outcome uncertain".to_string(),
+        "oauth_unauthorized" => "OAuth unauthorized".to_string(),
+        "unknown" => "unknown".to_string(),
+        _ => {
+            let spaced = sanitize_status_text(Some(&safe.replace('_', " ")));
+            let redacted = redact_secrets(&spaced, &[]);
+            redacted
+                .trim()
+                .chars()
+                .take(MAX_REAUTH_REASON_DISPLAY_CHARS)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+    }
+}
+
+/// Return a crisp actionable hint for specific re-auth causes, or `None` when the
+/// standard re-sign-in command is already sufficient.
+pub fn reauth_reason_action_hint(raw: &str, provider: Option<&str>) -> Option<String> {
+    let safe = sanitize_reauth_field(Some(raw))?;
+    let prov = match provider.map(|p| p.trim().to_ascii_lowercase()).as_deref() {
+        Some("claude") => "claude",
+        Some("agy") => "agy",
+        _ => "codex",
+    };
+    match canonical_reauth_reason_key(&safe).as_str() {
+        "refresh_token_reused" => Some(format!(
+            "Check for older pdd versions or stock {prov} logins on machines sharing this seat."
+        )),
+        "refresh_token_invalidated" => Some(format!(
+            "The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider {prov} --label <label> --replace."
+        )),
+        "oauth_not_allowed_for_organization" | "oauth_org_not_allowed" => {
+            Some("Check organization/workspace OAuth settings.".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Format optional `Re-auth:` / `Hint:` lines appended to `pdd accounts show` when a seat
+/// requires sign-in.
+pub fn format_reauth_show_lines(account: &Value, display_state: &str, owned: bool) -> String {
+    if display_state != "reauth_required" {
+        return String::new();
+    }
+    let raw_reason = extract_effective_reauth_reason(account, owned);
+    let since = extract_reauth_at(account)
+        .as_deref()
+        .map(|iso| format_local_timestamp_with_relative(Some(iso), now_epoch_ms()))
+        .filter(|s| !s.is_empty());
+    let mut out = String::new();
+    if let Some(raw) = raw_reason {
+        let human = humanize_reauth_reason(&raw);
+        if !human.is_empty() {
+            match since {
+                Some(ts) => out.push_str(&format!("\nRe-auth:       {human} (since {ts})")),
+                None => out.push_str(&format!("\nRe-auth:       {human}")),
+            }
+            if let Some(hint) =
+                reauth_reason_action_hint(&raw, account.get("provider").and_then(Value::as_str))
+            {
+                out.push_str(&format!("\nHint:          {hint}"));
+            }
+        } else if let Some(ts) = since {
+            out.push_str(&format!("\nRe-auth since: {ts}"));
+        }
+    } else if let Some(ts) = since {
+        out.push_str(&format!("\nRe-auth since: {ts}"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1057,6 +1682,312 @@ mod tests {
             );
             let other = json!({ "account_id": "agy-2", "state": "cooling" });
             assert_eq!(account_display_state(&other, None, Some(&marks)), "cooling");
+        }
+
+        #[test]
+        fn reauth_reason_humanizes_enum_aliases_sanitizes_and_scopes_hints() {
+            use super::super::{
+                extract_effective_reauth_reason, extract_reauth_at, extract_reauth_reason,
+                format_reauth_show_lines, humanize_reauth_reason, insert_reauth_json_fields,
+                reauth_reason_action_hint,
+            };
+
+            let cases = [
+                ("refresh_token_reused", "refresh token reused"),
+                ("refresh_token_invalidated", "refresh token invalidated"),
+                ("refresh_token_expired", "refresh token expired"),
+                ("token_revoked", "token revoked"),
+                ("oauth_token_revoked", "token revoked"),
+                ("invalid_grant", "invalid grant"),
+                ("agy_oauth_invalid_grant", "invalid grant"),
+                ("codex_invalid_grant", "invalid grant"),
+                (
+                    "oauth_not_allowed_for_organization",
+                    "org OAuth not allowed",
+                ),
+                ("oauth_org_not_allowed", "org OAuth not allowed"),
+                ("refresh_outcome_uncertain", "refresh outcome uncertain"),
+                ("oauth_unauthorized", "OAuth unauthorized"),
+                ("unknown", "unknown"),
+                ("future_policy_block", "future policy block"),
+            ];
+            for (raw, expected) in cases {
+                assert_eq!(humanize_reauth_reason(raw), expected, "{raw}");
+            }
+
+            assert_eq!(
+                reauth_reason_action_hint("refresh_token_reused", Some("codex")).as_deref(),
+                Some("Check for older pdd versions or stock codex logins on machines sharing this seat.")
+            );
+            for (prov, expected_prov) in [
+                (Some("codex"), "codex"),
+                (Some("claude"), "claude"),
+                (Some("agy"), "agy"),
+                (None, "codex"),
+            ] {
+                let hint = reauth_reason_action_hint("refresh_token_invalidated", prov)
+                    .expect("invalidated hint");
+                assert_eq!(
+                    hint,
+                    format!(
+                        "The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider {expected_prov} --label <label> --replace."
+                    )
+                );
+                assert!(!hint.contains("older pdd"));
+                assert!(!hint.contains("stock "));
+            }
+            assert_eq!(
+                reauth_reason_action_hint("oauth_not_allowed_for_organization", Some("codex"))
+                    .as_deref(),
+                Some("Check organization/workspace OAuth settings.")
+            );
+            assert_eq!(
+                reauth_reason_action_hint("token_revoked", Some("codex")),
+                None
+            );
+            assert_eq!(reauth_reason_action_hint("unknown", Some("codex")), None);
+
+            // ANSI CSI sequences, control chars, and bearer secrets are stripped/redacted.
+            let hostile = "\x1b[31mfuture_err\x1b[0m\nAuthorization: Bearer ghp_SYNTHETIC_FIXTURE";
+            let humanized = humanize_reauth_reason(hostile);
+            assert!(humanized.contains("future err"), "{humanized}");
+            assert!(!humanized.contains('\x1b'));
+            assert!(!humanized.contains('\n'));
+            assert!(!humanized.contains("SYNTHETIC_FIXTURE"));
+            assert!(humanized.chars().count() <= 80);
+
+            // Oversized reauth_reason is bounded to 256 chars and invalid reauth_at is dropped.
+            let huge = json!({
+                "state": "reauth_required",
+                "reauth_reason": "x".repeat(500),
+                "reauth_at": "not-a-timestamp",
+            });
+            assert_eq!(extract_reauth_reason(&huge).unwrap().chars().count(), 256);
+            assert_eq!(extract_reauth_at(&huge), None);
+
+            // Owner-only fallback to last_refresh_error when reauth_reason is null/absent.
+            let legacy = json!({
+                "state": "reauth_required",
+                "reauth_reason": null,
+                "reauth_at": null,
+                "last_refresh_error": "refresh_token_reused",
+                "provider": "codex"
+            });
+            assert_eq!(extract_reauth_reason(&legacy), None);
+            assert_eq!(extract_reauth_at(&legacy), None);
+            assert_eq!(
+                extract_effective_reauth_reason(&legacy, true).as_deref(),
+                Some("refresh_token_reused")
+            );
+            assert_eq!(extract_effective_reauth_reason(&legacy, false), None);
+
+            // insert_reauth_json_fields strips last_refresh_error for non-owners and clears fields on healthy seats.
+            let mut obj = legacy.as_object().unwrap().clone();
+            insert_reauth_json_fields(&mut obj, &legacy, "reauth_required", false);
+            assert_eq!(obj.get("reauth_reason"), Some(&Value::Null));
+            assert_eq!(obj.get("reauth_at"), Some(&Value::Null));
+            assert!(!obj.contains_key("last_refresh_error"));
+
+            let with_reason = json!({
+                "state": "reauth_required",
+                "provider": "codex",
+                "reauth_reason": "refresh_token_reused",
+                "reauth_at": "2026-12-14T10:30:00Z"
+            });
+            let show_lines = format_reauth_show_lines(&with_reason, "reauth_required", true);
+            assert!(
+                show_lines.contains("Re-auth:       refresh token reused (since ")
+                    && !show_lines.contains("2026-12-14T10:30:00Z"),
+                "{show_lines}"
+            );
+            assert!(show_lines.contains("Hint:          Check for older pdd versions or stock codex logins on machines sharing this seat."), "{show_lines}");
+            let with_inv = json!({
+                "state": "reauth_required",
+                "provider": "codex",
+                "reauth_reason": "refresh_token_invalidated",
+                "reauth_at": "2026-12-14T10:45:00Z"
+            });
+            let inv_lines = format_reauth_show_lines(&with_inv, "reauth_required", true);
+            assert!(
+                inv_lines.contains("Re-auth:       refresh token invalidated (since ")
+                    && !inv_lines.contains("2026-12-14T10:45:00Z"),
+                "{inv_lines}"
+            );
+
+            // Deterministic local-timezone human formatting with relative countdown:
+            let ts_ms = crate::core::types::parse_iso_to_epoch_ms("2027-01-11T00:00:00Z").unwrap();
+            let now_ms = crate::core::types::parse_iso_to_epoch_ms("2026-12-24T00:00:00Z").unwrap();
+            assert_eq!(
+                super::super::format_human_time_in_offset(ts_ms, now_ms, -8 * 3600, "PST", true),
+                "Sun, Jan 10 at 4:00 PM PST (18d left)"
+            );
+            let past_ms =
+                crate::core::types::parse_iso_to_epoch_ms("2026-12-23T22:00:00Z").unwrap();
+            assert_eq!(
+                super::super::format_human_time_in_offset(past_ms, now_ms, -8 * 3600, "PST", true),
+                "Wed, Dec 23 at 2:00 PM PST (2h ago)"
+            );
+            let far_ms = crate::core::types::parse_iso_to_epoch_ms("2099-01-01T12:00:00Z").unwrap();
+            assert!(
+                super::super::format_human_time_in_offset(far_ms, now_ms, 0, "UTC", true)
+                    .starts_with("Thu, Jan 1, 2099 at 12:00 PM UTC ("),
+            );
+            // Safe DST & unknown-zone abbreviation resolution (zero unsafe libc):
+            assert_eq!(
+                super::super::tz_abbr_from_name_and_offset(Some("America/Los_Angeles"), -28_800),
+                "PST"
+            );
+            assert_eq!(
+                super::super::tz_abbr_from_name_and_offset(Some("America/Los_Angeles"), -25_200),
+                "PDT"
+            );
+            assert_eq!(
+                super::super::tz_abbr_from_name_and_offset(Some("America/New_York"), -18_000),
+                "EST"
+            );
+            assert_eq!(
+                super::super::tz_abbr_from_name_and_offset(Some("America/New_York"), -14_400),
+                "EDT"
+            );
+            assert_eq!(
+                super::super::tz_abbr_from_name_and_offset(Some("Europe/London"), 0),
+                "GMT"
+            );
+            assert_eq!(
+                super::super::tz_abbr_from_name_and_offset(Some("Europe/London"), 3_600),
+                "BST"
+            );
+            assert_eq!(
+                super::super::tz_abbr_from_name_and_offset(Some("Asia/Singapore"), 28_800),
+                "SGT"
+            );
+            assert_eq!(
+                super::super::tz_abbr_from_name_and_offset(Some("Asia/Hong_Kong"), 28_800),
+                "HKT"
+            );
+            assert_eq!(
+                super::super::tz_abbr_from_name_and_offset(Some("Custom/Zone"), 19_800),
+                "UTC+5:30"
+            );
+            assert_eq!(super::super::tz_abbr_from_name_and_offset(None, 0), "UTC");
+            // Summer PDT instant formats with daylight offset (-7h):
+            let summer_ts =
+                crate::core::types::parse_iso_to_epoch_ms("2026-07-15T20:30:00Z").unwrap();
+            let summer_now =
+                crate::core::types::parse_iso_to_epoch_ms("2026-07-15T18:00:00Z").unwrap();
+            assert_eq!(
+                super::super::format_human_time_in_offset(
+                    summer_ts,
+                    summer_now,
+                    -7 * 3600,
+                    "PDT",
+                    true
+                ),
+                "Wed, Jul 15 at 1:30 PM PDT (2h 30m left)"
+            );
+            // Cross-DST calendar-year boundary: in Los Angeles, 2027-01-01T07:30:00Z is still
+            // Dec 31, 2026 PST (-8h), while July 2027 is PDT (-7h) >180d away -> must include 2027.
+            let dec31_pst_now =
+                crate::core::types::parse_iso_to_epoch_ms("2027-01-01T07:30:00Z").unwrap();
+            let jul_pdt_ts =
+                crate::core::types::parse_iso_to_epoch_ms("2027-07-15T20:00:00Z").unwrap();
+            assert!(super::super::format_human_time_with_offsets(
+                jul_pdt_ts,
+                dec31_pst_now,
+                -7 * 3600,
+                -8 * 3600,
+                "PDT",
+                false
+            )
+            .contains("Jul 15, 2027 at 1:00 PM PDT"));
+            // Platform-independent local wall-clock verification via chrono::Local:
+            let local_rendered =
+                super::super::format_local_timestamp_ms_with_relative(summer_ts, summer_now);
+            let expected_local = chrono::DateTime::from_timestamp_millis(summer_ts)
+                .unwrap()
+                .with_timezone(&chrono::Local);
+            let (is_pm, h12) = chrono::Timelike::hour12(&expected_local);
+            let expected_clock = format!(
+                "{h12}:{:02} {}",
+                chrono::Timelike::minute(&expected_local),
+                if is_pm { "PM" } else { "AM" }
+            );
+            assert!(
+                local_rendered.contains(&expected_clock)
+                    && local_rendered.ends_with("(2h 30m left)"),
+                "expected local wall clock {expected_clock} in {local_rendered}"
+            );
+            assert!(
+                inv_lines.contains("Hint:          The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."),
+                "{inv_lines}"
+            );
+            assert!(!inv_lines.contains("older pdd"));
+            assert_eq!(format_reauth_show_lines(&with_reason, "ready", true), "");
+        }
+
+        #[test]
+        fn resolve_and_format_enrolled_email_sanitizes_and_dedupes() {
+            use super::super::{
+                extract_agy_email, format_enrolled_email_suffix, resolve_enrolled_email,
+            };
+            use base64::Engine;
+
+            // Local email takes precedence over server email and is normalized/sanitized.
+            let acc = json!({ "provider_email": "old@example.com" });
+            assert_eq!(
+                resolve_enrolled_email(Some("\x1b[31mMaya@Example.com\x1b[0m"), &acc),
+                Some("maya@example.com".to_string())
+            );
+
+            // Falls back to server acc fields when local email is missing or invalid.
+            for (field, val) in [
+                ("provider_email", "Maya@Example.com"),
+                ("email", "maya2@example.com"),
+                ("account_email", "maya3@example.com"),
+                ("id_token_email", "maya4@example.com"),
+            ] {
+                let server_acc = json!({ field: val });
+                assert_eq!(
+                    resolve_enrolled_email(None, &server_acc),
+                    Some(val.to_ascii_lowercase()),
+                    "fallback field {field}"
+                );
+            }
+
+            // Rejects non-email / secret-shaped values cleanly.
+            let secret_acc = json!({
+                "provider_email": "sk-ant-oat01-SYNTHETIC_SECRET_TOKEN_123456"
+            });
+            assert_eq!(resolve_enrolled_email(None, &secret_acc), None);
+            assert_eq!(
+                resolve_enrolled_email(Some("not-an-email"), &json!({})),
+                None
+            );
+
+            // Antigravity email extracts id_token_email and falls back to JWT /token/id_token.
+            assert_eq!(
+                extract_agy_email(&json!({ "id_token_email": "Maya@Example.com" })),
+                Some("maya@example.com".to_string())
+            );
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"email":"jwt-maya@example.com"}"#);
+            let fake_jwt = format!("eyJhbGciOiJub25lIn0.{payload}.sig");
+            assert_eq!(
+                extract_agy_email(&json!({ "token": { "id_token": fake_jwt } })),
+                Some("jwt-maya@example.com".to_string())
+            );
+
+            // Suffix formatting: includes email when distinct, omits when missing or equal to label.
+            assert_eq!(
+                format_enrolled_email_suffix("maya-work", Some("maya@example.com")),
+                " (maya@example.com)"
+            );
+            assert_eq!(format_enrolled_email_suffix("maya-work", None), "");
+            assert_eq!(format_enrolled_email_suffix("maya-work", Some("")), "");
+            assert_eq!(
+                format_enrolled_email_suffix("Maya@Example.com", Some("maya@example.com")),
+                ""
+            );
         }
     }
 }

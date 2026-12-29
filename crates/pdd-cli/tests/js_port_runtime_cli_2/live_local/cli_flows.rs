@@ -6,6 +6,7 @@
 //! - Optional `--command-manifest` narrowing & fresh write confirmation
 //! - Clause × Runtime-Part coverage matrix, `Failed` (1) vs `Not proved` (3) vs `Proved` (0)
 
+use crate::cloud_stub::EphemeralCloudOkStub;
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
@@ -47,12 +48,16 @@ fn run_pdd_with_stdin(
     extra_env: &[(&str, &str)],
     stdin_bytes: Option<&[u8]>,
 ) -> (i32, String, String) {
+    let _cloud = (args.first().copied() == Some("doctor")).then(EphemeralCloudOkStub::start);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd"));
     cmd.args(args)
         .current_dir(repo)
         .env("HOME", home)
-        .env("PDD_STATE_DIR", state)
-        .env_remove("GH_TOKEN")
+        .env("PDD_STATE_DIR", state);
+    if let Some(ref cloud) = _cloud {
+        cmd.env("PDD_ACCOUNTS_URL", &cloud.origin);
+    }
+    cmd.env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .env_remove("SSH_AUTH_SOCK")
         .env_remove("AWS_ACCESS_KEY_ID")

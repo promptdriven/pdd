@@ -391,8 +391,19 @@ fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
     let table = fx.invoke(&["accounts"], &[]);
     let table_elapsed_ms = now_epoch_ms().saturating_sub(now);
     let lines: Vec<_> = table.lines().collect();
-    assert!(lines[0].ends_with("  CHECKED"), "{table}");
-    let full = |label: &str| *lines.iter().find(|l| l.contains(label)).unwrap();
+    assert!(lines[0].starts_with("Cached ("), "{table}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("CODEX") && l.ends_with("  CHECKED")),
+        "{table}"
+    );
+    let full = |label: &str| {
+        *lines
+            .iter()
+            .find(|l| l.trim_start().starts_with(label))
+            .unwrap()
+    };
     for (label, status, checked) in [
         ("maya-agy", "cooling", "quota 20m old · sign-in 2h old"),
         ("fresh-agy", "ready", "quota 3m · sign-in 2h"),

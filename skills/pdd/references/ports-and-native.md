@@ -10,13 +10,13 @@ For example, a reservation handler uses `stock.get`, `stock.put`, and `audit.emi
 
 ## Checkable CLIs
 
-Use `# <cmd>`, avoiding `pdd`, `node`, `gh`, and `git` for the command name. Put `` Entry: `main({ argv, stdin? })` `` below `## Commands` and above the table. Return `{ exit_code, stdout, stderr }`, end output lines with `\n`, and never use exit `125`. Use the real command in the Story and drive `main` with `argv` in Prompt Space. The [CLI example](story-harnesses.md#cli-example) checks output, exit status, and writes.
+Use `# <cmd>`, avoiding `pdd`, `node`, `gh`, and `git` for the command name. Put `` Entry: `main({ argv, stdin? })` `` below `## Commands` and above the table. Return `{ exit_code, stdout, stderr }`, end output lines with `\n`, and never use exit `125`. Use the real command in the Story and drive `main` with `argv` in Prompt Space — for a single headless probe, run `pdd prompts/<cmd>.prompt.md --call main --input '{"argv":[...]}' --json` (or `pdd prompts/<cmd>.prompt.md -- <args...>` when forwarding flags such as `--help`). The [CLI example](story-harnesses.md#cli-example) checks output, exit status, and writes.
 
 ## Native-only adapters
 
 Use YAML frontmatter for physical or OS effects that bound ports cannot reproduce, such as live sockets, fsync, OS signals, subprocess TTYs, or native cryptography. Set `kind: native-only` and a `reason:` that names the effect. An adapter has zero Stories. Put behavioral decisions in a checkable domain prompt and link it from the adapter, following the [dependency rules](prompting.md#3-dependency-declarations-and-kind-native-only).
 
-For repository artifacts without code headers, declare actual paths in `owns:` (a single path or YAML list), an `` Own `path` `` body line, or a relative Markdown link to the artifact. Use exact case. Reserve dependency links for the prompts and contracts the module uses. Bare output paths in tables and generated URLs do not declare ownership.
+For repository artifacts without code headers, declare exact repo-relative paths in YAML frontmatter `owns:` (a single path or list), an `` Own `path` `` body line, or a relative Markdown link to the artifact. Use exact case, and prefer frontmatter `owns:` (or a `./` prefix) for root dotfiles or uncommon extensions. Reserve `## Dependencies` for prompts and contracts the module uses; bare output paths in tables and URLs do not declare ownership.
 
 Keep the same page and plain domain headings. Give enough detail to build the adapter from its prompt alone.
 

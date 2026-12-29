@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Run your prompts before code exists.</strong><br>
-  Use Prompt Space in Codex, Claude Code, Gemini CLI, or Antigravity to program and verify behavior in plain English.
+  Use Prompt Space in Codex, Claude Code, or Antigravity to program and verify behavior in plain English.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 
 ## How it works
 
-- **Runs inside your coding agent:** Keep working in Codex, Claude Code, Gemini CLI, or Antigravity with `/pdd` (`$pdd` in Codex) and `/autopilot` (`$autopilot` in Codex).
+- **Runs inside your coding agent:** Keep working in Codex, Claude Code, or Antigravity with `/pdd` (`$pdd` in Codex) and `/autopilot` (`$autopilot` in Codex).
 - **Test behavior before writing code:** Run live previews on the Prompt Interpreter (`pdd .`, `pdd test`) and adjust prompts until every Story passes.
 - **Ship verified code:** Once your prompts feel right, build the code, run `pdd lint`, `pdd draw --check`, and `pdd prove`, and open a PR when ready.
 
@@ -41,7 +41,7 @@
 
 2. **Sign in for live previews:** Run `gh auth login`, then run `pdd request-access` to apply for PDD Cloud access. Check your approval with `pdd request-access --status`. Offline PDD commands need no account.
 
-3. **Open a new chat in Codex, Claude Code, Gemini CLI, or Antigravity and run:**
+3. **Open a new chat in Codex, Claude Code, or Antigravity and run:**
 
    ```text
    /pdd Build a Tic-Tac-Toe game with turn tracking, win highlighting, and a New Game button
@@ -74,7 +74,7 @@ pdd codex
 
 ## Runtime requirements
 
-- **Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) and **PDD Accounts** (`pdd accounts`, `pdd codex`, `pdd claude`, `pdd agy`) run natively from the compiled Rust binary in the wheel with **no Node.js required** by PDD itself.
+- **Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`), read-only **`pdd doctor`** (local checks, OS hosts-file check, and bounded unauthenticated strict-TLS Cloud Accounts probe), and **PDD Accounts** (`pdd accounts`, `pdd codex`, `pdd claude`, `pdd agy`) run natively from the compiled Rust binary in the wheel with **no Node.js required** by PDD itself.
 - **Hosted Prompt Interpreter & Client JIT commands** (`pdd test`, `pdd <PROMPT.md|STORY|.>`, `pdd lint --remote`, `pdd mcp`, `pdd jit ...`, `pdd test --jit`) require **Node.js >= 22.16.0** (`pdd setup` pre-stages `@promptdriven/runtime-client`). Client JIT also uses the local host from the npm package (`runtime-jit/`), or `PDD_JIT_BRIDGE_PATH` pointing to its `runtime-jit/bridge.mjs`.
 
 ## Docs

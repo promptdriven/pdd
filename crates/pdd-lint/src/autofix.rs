@@ -1,16 +1,20 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
-//! Safe, deterministic mechanical auto-fixes for offline `pdd lint --fix`.
+//! Safe, deterministic mechanical auto-fixes for offline `pdd lint` and `pdd lint --fix`.
 //!
-//! Strictly fail-closed: only fixes unambiguous mechanical issues (missing/stale
-//! prompt cards via `pdd-draw`, missing `product/design.md` dependency links on
-//! UI screen prompts when `product/design.md` exists, unambiguous relative link
-//! path/case normalization, and trailing newlines). Never weakens lint rules or
-//! touches Stories, scenario tests, contracts, `pdd.json`, or source code.
+//! Strictly fail-closed: default local `pdd lint` (`explicit_fix: false`) applies only
+//! zero-semantic-risk fixes (missing/stale prompt cards via `pdd-draw` honoring
+//! `SparseCardFilter`, trailing newlines preserving LF/CRLF, and unambiguous relative
+//! link path/case normalization when `unique_case_match` finds a single exact file).
+//! Explicit `--fix` (`explicit_fix: true`) additionally inserts missing `product/design.md`
+//! dependency links on UI screen prompts and rewrites unambiguous repo-root links.
+//! Never weakens lint rules or touches Stories, scenario tests, contracts, `pdd.json`,
+//! or source code.
 
 use crate::rules::config::LintPolicy;
 use crate::rules::diff_spotlight::find_conflict_markers;
 use crate::rules::prompt_rules::{find_exact_case_on_disk, relative_posix_path};
+use crate::rules::SparseCardFilter;
 use pdd_core::prompt_meta::{
     extract_relative_markdown_links, scan_markdown_lines_and_fences,
     strip_frontmatter_preserving_lines,
@@ -149,6 +153,7 @@ impl<'a> RepoIndex<'a> {
         prompt_path: &str,
         prompt_dir: &str,
         raw_path: &str,
+        explicit_fix: bool,
     ) -> Option<(String, &'static str, String)> {
         let slashed = raw_path.replace('\\', "/");
         let resolved = join_posix(prompt_dir, &slashed);
@@ -194,7 +199,11 @@ impl<'a> RepoIndex<'a> {
         }
 
         // 3. Unambiguous repo-root-relative link (e.g., `contracts/orders.md` from inside `prompts/`).
-        if !self.file_set.contains(resolved_clean) && !self.dir_set.contains(resolved_clean) {
+        // Kept behind explicit `--fix` only so default local `pdd lint` stays zero-semantic-risk.
+        if explicit_fix
+            && !self.file_set.contains(resolved_clean)
+            && !self.dir_set.contains(resolved_clean)
+        {
             let root_candidate = slashed
                 .strip_prefix("./")
                 .unwrap_or(&slashed)
@@ -227,12 +236,16 @@ impl<'a> RepoIndex<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_safe_lint_fixes(
     root: &Path,
     target_prompts: &[String],
     all_visible_files: &[String],
     lint_policy: &LintPolicy,
     workspace_policy: &WorkspacePolicy,
+    sync_prompt_cards: bool,
+    sparse_card_filter: &SparseCardFilter,
+    explicit_fix: bool,
 ) -> Result<Vec<LintFixApplied>, String> {
     let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut index = RepoIndex::build(&real_root, all_visible_files, workspace_policy);
@@ -260,11 +273,18 @@ pub(crate) fn apply_safe_lint_fixes(
         let mut working = original.clone();
         let mut prompt_fixes: Vec<LintFixApplied> = Vec::new();
 
-        // 1. Safe deterministic relative link normalization & exact-case/root-relative fixes.
-        working = normalize_prompt_links(&working, prompt_path, &mut index, &mut prompt_fixes);
+        // 1. Safe deterministic relative link normalization & exact-case fixes
+        // (repo-root link rewrites only under explicit `--fix`).
+        working = normalize_prompt_links(
+            &working,
+            prompt_path,
+            &mut index,
+            explicit_fix,
+            &mut prompt_fixes,
+        );
 
-        // 2. Missing product/design.md dependency link on UI screen prompts.
-        if index.has_design_doc() && prompt_path.starts_with("prompts/") {
+        // 2. Missing product/design.md dependency link on UI screen prompts (explicit `--fix` only).
+        if explicit_fix && index.has_design_doc() && prompt_path.starts_with("prompts/") {
             if let Some((updated, rel_design)) =
                 ensure_ui_design_dependency_link(&working, prompt_path)
             {
@@ -300,18 +320,107 @@ pub(crate) fn apply_safe_lint_fixes(
     }
 
     // 4. Sync missing or stale .pdd/cards/*.prompt.svg cards via pdd-draw AFTER prompt edits.
-    if !draw_targets.is_empty() {
-        let report = draw_paths_in(&real_root, &draw_targets, &DrawOptions::default())
-            .map_err(|e| e.message)?;
-        for card in report.cards {
-            if card.status == CardStatus::Written {
-                let svg_rel = repo_rel_posix(&real_root, &card.svg_path);
-                let prompt_rel = repo_rel_posix(&real_root, &card.prompt_path);
-                applied.push(LintFixApplied::new(
-                    svg_rel,
-                    "prompt-card-sync",
-                    format!("Synced prompt card for {prompt_rel}"),
-                ));
+    // Single-writer rule: scoped slice workers and sparse checkouts excluding `.pdd/cards` never write cards.
+    if sync_prompt_cards && !draw_targets.is_empty() {
+        let missing_disabled = !explicit_fix
+            && (lint_policy.disabled.contains("prompt-card-missing")
+                || lint_policy
+                    .severities
+                    .get("prompt-card-missing")
+                    .map(String::as_str)
+                    == Some("off"));
+        let stale_disabled = !explicit_fix
+            && (lint_policy.disabled.contains("prompt-card-stale")
+                || lint_policy
+                    .severities
+                    .get("prompt-card-stale")
+                    .map(String::as_str)
+                    == Some("off"));
+        if !(missing_disabled && stale_disabled) {
+            // In default auto-fix mode (`!explicit_fix`), always preview read-only first so clean
+            // repos do zero write passes and each pending card is written individually without
+            // losing earlier `CardStatus::Written` records if a later target fails to write.
+            let needs_preview_filter = !explicit_fix
+                || !sparse_card_filter.is_empty()
+                || missing_disabled
+                || stale_disabled;
+            let filtered_targets: Vec<PathBuf> = if !needs_preview_filter {
+                draw_targets
+            } else {
+                let check_opts = DrawOptions {
+                    check: true,
+                    ..DrawOptions::default()
+                };
+                let filter_preview = |preview: pdd_draw::DrawReport| -> Vec<PathBuf> {
+                    preview
+                        .cards
+                        .into_iter()
+                        .filter_map(|card| {
+                            let wants_sync = match card.status {
+                                CardStatus::Missing => !missing_disabled,
+                                CardStatus::Stale => !stale_disabled,
+                                _ => false,
+                            };
+                            if !wants_sync {
+                                return None;
+                            }
+                            let svg_rel = repo_rel_posix(&real_root, &card.svg_path);
+                            if sparse_card_filter.excludes_card(&svg_rel) {
+                                None
+                            } else {
+                                Some(PathBuf::from(repo_rel_posix(&real_root, &card.prompt_path)))
+                            }
+                        })
+                        .collect()
+                };
+                match draw_paths_in(&real_root, &draw_targets, &check_opts) {
+                    Ok(preview) => filter_preview(preview),
+                    Err(_) => {
+                        // Fail closed on preview errors: retry individually and only write targets
+                        // whose card destination is proven eligible and non-excluded.
+                        let mut safe_targets = Vec::new();
+                        for target in &draw_targets {
+                            if let Ok(preview) =
+                                draw_paths_in(&real_root, std::slice::from_ref(target), &check_opts)
+                            {
+                                safe_targets.extend(filter_preview(preview));
+                            }
+                        }
+                        safe_targets
+                    }
+                }
+            };
+            if !filtered_targets.is_empty() {
+                let record_written =
+                    |cards: Vec<pdd_draw::CardReport>, applied: &mut Vec<LintFixApplied>| {
+                        for card in cards {
+                            if card.status == CardStatus::Written {
+                                let svg_rel = repo_rel_posix(&real_root, &card.svg_path);
+                                let prompt_rel = repo_rel_posix(&real_root, &card.prompt_path);
+                                applied.push(LintFixApplied::new(
+                                    svg_rel,
+                                    "prompt-card-sync",
+                                    format!("Synced prompt card for {prompt_rel}"),
+                                ));
+                            }
+                        }
+                    };
+                if explicit_fix {
+                    let report =
+                        draw_paths_in(&real_root, &filtered_targets, &DrawOptions::default())
+                            .map_err(|e| e.message)?;
+                    record_written(report.cards, &mut applied);
+                } else {
+                    for target in &filtered_targets {
+                        if let Ok(report) = draw_paths_in(
+                            &real_root,
+                            std::slice::from_ref(target),
+                            &DrawOptions::default(),
+                        ) {
+                            record_written(report.cards, &mut applied);
+                        }
+                    }
+                }
             }
         }
     }
@@ -499,6 +608,7 @@ fn normalize_prompt_links(
     content: &str,
     prompt_path: &str,
     index: &mut RepoIndex<'_>,
+    explicit_fix: bool,
     fixes: &mut Vec<LintFixApplied>,
 ) -> String {
     static INLINE_RE: OnceLock<Regex> = OnceLock::new();
@@ -548,7 +658,7 @@ fn normalize_prompt_links(
                 continue;
             }
             if let Some((new_rel, code, desc)) =
-                index.resolve_safe_link_fix(prompt_path, prompt_dir, raw_path)
+                index.resolve_safe_link_fix(prompt_path, prompt_dir, raw_path, explicit_fix)
             {
                 replacements.push((path_match.start(), path_match.end(), new_rel, code, desc));
             }
@@ -751,6 +861,9 @@ mod tests {
             &visible,
             &policy,
             &ws,
+            true,
+            &SparseCardFilter::default(),
+            true,
         )
         .unwrap();
 
@@ -788,6 +901,9 @@ mod tests {
             &visible2,
             &policy,
             &ws,
+            true,
+            &SparseCardFilter::default(),
+            true,
         )
         .unwrap();
         assert!(
@@ -830,6 +946,9 @@ mod tests {
             &visible,
             &LintPolicy::default(),
             &WorkspacePolicy::default(),
+            true,
+            &SparseCardFilter::default(),
+            true,
         )
         .unwrap();
         assert!(fixes.is_empty(), "{fixes:?}");
@@ -884,6 +1003,9 @@ mod tests {
             &visible,
             &LintPolicy::default(),
             &WorkspacePolicy::default(),
+            true,
+            &SparseCardFilter::default(),
+            true,
         )
         .unwrap();
         assert!(
@@ -897,5 +1019,249 @@ mod tests {
             .unwrap();
         let close_pos = text.find("</details>").unwrap();
         assert!(deps_pos < link_pos && link_pos < close_pos, "{text}");
+    }
+
+    #[test]
+    fn autofix_sparse_preview_failure_fails_closed_and_never_writes_excluded_cards() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let drawable = concat!(
+            "# Alpha\n\nHandles alpha.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n",
+            "## Interface\n\n| Operation | Takes | Returns | Errors |\n|---|---|---|---|\n",
+            "| `run` | `{ id: text }` | `{ ok: bool }` | `invalid` |\n\n</details>\n"
+        );
+        write(root, "prompts/alpha.prompt.md", drawable);
+        write(
+            root,
+            "prompts/beta.prompt.md",
+            &drawable.replace("Alpha", "Beta").replace("alpha", "beta"),
+        );
+        write(
+            root,
+            "prompts/broken.prompt.md",
+            &drawable
+                .replace("Alpha", "Broken")
+                .replace("alpha", "broken"),
+        );
+        // Induce CardStatus::Failed on broken's destination (directory instead of regular SVG file).
+        fs::create_dir_all(root.join(".pdd/cards/broken.prompt.svg")).unwrap();
+
+        let visible = vec![
+            "prompts/alpha.prompt.md".to_string(),
+            "prompts/beta.prompt.md".to_string(),
+            "prompts/broken.prompt.md".to_string(),
+        ];
+        let fixes = apply_safe_lint_fixes(
+            root,
+            &[
+                "prompts/alpha.prompt.md".to_string(),
+                "prompts/beta.prompt.md".to_string(),
+                "prompts/broken.prompt.md".to_string(),
+            ],
+            &visible,
+            &LintPolicy::default(),
+            &WorkspacePolicy::default(),
+            true,
+            &SparseCardFilter {
+                excluded_paths: vec![".pdd/cards/alpha.prompt.svg".to_string()],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert!(
+            !root.join(".pdd/cards/alpha.prompt.svg").exists(),
+            "sparse-excluded card must never be written"
+        );
+        assert!(
+            root.join(".pdd/cards/beta.prompt.svg").is_file(),
+            "non-excluded card must still be synced: {fixes:?}"
+        );
+    }
+
+    #[test]
+    fn default_autofix_skips_ui_design_link_and_preserves_crlf_and_lf_newlines() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "product/design.md", "# Design\n\nPalette: #111827.\n");
+        write(
+            root,
+            "contracts/orders.md",
+            "# Orders\n\n## Order\n\n| Field | Type | Req | Rules |\n|---|---|---|---|\n| id | text | yes | Unique |\n",
+        );
+        write(
+            root,
+            "prompts/views/home.ui.svg",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 600\"></svg>\n",
+        );
+        write(
+            root,
+            "prompts/home.prompt.md",
+            concat!(
+                "# Home\r\n\r\n",
+                "Shows the home screen.\r\n\r\n",
+                "![Home](./views/home.ui.svg)\r\n\r\n",
+                "<details>\r\n",
+                "<summary>Inputs, outputs &amp; dependencies</summary>\r\n\r\n",
+                "## Controls\r\n\r\n",
+                "| Control | Takes | Returns |\r\n",
+                "|---|---|---|\r\n",
+                "| `Refresh` | `{}` | `{ ok: bool }` |\r\n\r\n",
+                "## Dependencies\r\n\r\n",
+                "- [Order](../contracts/Orders.md#order)\r\n",
+                "- [Root](contracts/orders.md#order)\r\n\r\n",
+                "</details>"
+            ),
+        );
+        write(root, "prompts/lf.prompt.md", "# LF\n\nBody without newline");
+
+        let visible = vec![
+            "product/design.md".to_string(),
+            "contracts/orders.md".to_string(),
+            "prompts/views/home.ui.svg".to_string(),
+            "prompts/home.prompt.md".to_string(),
+            "prompts/lf.prompt.md".to_string(),
+        ];
+        let fixes = apply_safe_lint_fixes(
+            root,
+            &[
+                "prompts/home.prompt.md".to_string(),
+                "prompts/lf.prompt.md".to_string(),
+            ],
+            &visible,
+            &LintPolicy::default(),
+            &WorkspacePolicy::default(),
+            true,
+            &SparseCardFilter::default(),
+            false,
+        )
+        .unwrap();
+
+        let codes: Vec<&str> = fixes.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains(&"prompt-card-sync"), "{fixes:?}");
+        assert!(codes.contains(&"link-path-normalize"), "{fixes:?}");
+        assert!(codes.contains(&"link-case-fix"), "{fixes:?}");
+        assert!(codes.contains(&"trailing-newline"), "{fixes:?}");
+        assert!(
+            !codes.contains(&"ui-design-link"),
+            "default autofix must NOT insert ui-design-link: {fixes:?}"
+        );
+        assert!(
+            !codes.contains(&"relative-link-fix"),
+            "default autofix must NOT rewrite repo-root links: {fixes:?}"
+        );
+
+        let home_text = fs::read_to_string(root.join("prompts/home.prompt.md")).unwrap();
+        assert!(
+            !home_text.contains("product/design.md"),
+            "ui-design-link must stay behind explicit --fix: {home_text}"
+        );
+        assert!(
+            home_text.contains("![Home](views/home.ui.svg)"),
+            "{home_text}"
+        );
+        assert!(
+            home_text.contains("- [Order](../contracts/orders.md#order)"),
+            "{home_text}"
+        );
+        assert!(
+            home_text.contains("- [Root](contracts/orders.md#order)"),
+            "repo-root rewrite must stay behind explicit --fix: {home_text}"
+        );
+        assert!(
+            home_text.ends_with("\r\n"),
+            "CRLF must be preserved: {home_text:?}"
+        );
+
+        let lf_text = fs::read_to_string(root.join("prompts/lf.prompt.md")).unwrap();
+        assert!(
+            lf_text.ends_with('\n') && !lf_text.ends_with("\r\n"),
+            "LF must be preserved: {lf_text:?}"
+        );
+    }
+
+    #[test]
+    fn default_autofix_skips_ambiguous_case_collisions() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "contracts/Orders.md", "# Orders A\n");
+        write(root, "contracts/orders.md", "# Orders B\n");
+        let original = "# A\n\n## Dependencies\n\n- [Order](../contracts/ORDERS.md)\n";
+        write(root, "prompts/a.prompt.md", original);
+
+        let visible = vec![
+            "contracts/Orders.md".to_string(),
+            "contracts/orders.md".to_string(),
+            "prompts/a.prompt.md".to_string(),
+        ];
+        let fixes = apply_safe_lint_fixes(
+            root,
+            &["prompts/a.prompt.md".to_string()],
+            &visible,
+            &LintPolicy::default(),
+            &WorkspacePolicy::default(),
+            false,
+            &SparseCardFilter::default(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            fixes.is_empty(),
+            "ambiguous case match must never be rewritten: {fixes:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("prompts/a.prompt.md")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn default_autofix_records_healthy_written_card_even_when_sibling_card_destination_fails() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let drawable = concat!(
+            "# Alpha\n\nHandles alpha.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n",
+            "## Interface\n\n| Operation | Takes | Returns | Errors |\n|---|---|---|---|\n",
+            "| `run` | `{ id: text }` | `{ ok: bool }` | `invalid` |\n\n</details>\n"
+        );
+        write(root, "prompts/alpha.prompt.md", drawable);
+        write(
+            root,
+            "prompts/broken.prompt.md",
+            &drawable
+                .replace("Alpha", "Broken")
+                .replace("alpha", "broken"),
+        );
+        // Make broken's destination a directory so its card cannot be written.
+        fs::create_dir_all(root.join(".pdd/cards/broken.prompt.svg")).unwrap();
+
+        let visible = vec![
+            "prompts/alpha.prompt.md".to_string(),
+            "prompts/broken.prompt.md".to_string(),
+        ];
+        let fixes = apply_safe_lint_fixes(
+            root,
+            &[
+                "prompts/alpha.prompt.md".to_string(),
+                "prompts/broken.prompt.md".to_string(),
+            ],
+            &visible,
+            &LintPolicy::default(),
+            &WorkspacePolicy::default(),
+            true,
+            &SparseCardFilter::default(),
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            root.join(".pdd/cards/alpha.prompt.svg").is_file(),
+            "healthy card must be written"
+        );
+        assert!(
+            fixes.iter().any(|f| f.code == "prompt-card-sync"
+                && f.path == ".pdd/cards/alpha.prompt.svg"),
+            "healthy written card must remain recorded in fixes_applied even when a sibling fails: {fixes:?}"
+        );
     }
 }

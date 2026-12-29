@@ -9,13 +9,12 @@ use pdd_core::ownership::changed_map::reminder_for_module;
 use pdd_core::ownership::git_diff::extract_diff_summary;
 use pdd_core::ownership::{
     find_owners, find_test_prompt_violations, header_entries, header_hash_state, header_prompts,
-    is_test_owned_path, is_test_prompt_path, module_content_hash, prompt_claims,
-    prompt_header_hash, update_header_hash,
+    is_test_prompt_path, module_content_hash, prompt_header_hash, update_header_hash,
 };
 use pdd_infra::glob_regex::sha256_hex;
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -102,6 +101,8 @@ impl Repo {
             .env("PDD_RUNTIME_URL", "invalid")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
             .output()
             .unwrap();
         (
@@ -388,9 +389,9 @@ fn status_changed_refuses_unsafe_scopes_and_files_with_exit_2() {
     );
     repo.rm("logo.bin");
 
-    // An owner list and symlinked config files fail closed.
+    // A leftover pdd-bindings.json is ignored while symlinked config files still fail closed.
     repo.write("pdd-bindings.json", "{not-json");
-    assert_eq!(repo.code(&["status", "--changed", "src/core.mjs"]), 2);
+    assert_eq!(repo.code(&["status", "--changed", "src/core.mjs"]), 0);
     repo.rm("pdd-bindings.json");
     for cfg in ["pdd.json", "pdd-workspace.json"] {
         repo.link("prompts/core.prompt.md", cfg);
@@ -1466,522 +1467,126 @@ fn prove_pdd(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, S
 }
 
 #[test]
-fn migrate_writes_owner_lines_preserves_preambles_and_can_be_repeated() {
-    const OWNER: &str = "prompts/queue.prompt.md";
-    let files = [
-        ("queue.rs", "fn main() {}\n", "// Prompt: prompts/queue.prompt.md\n\nfn main() {}\n"),
-        ("worker.py", "#!/usr/bin/env python3\nprint(\"ready\")\n", "#!/usr/bin/env python3\n# Prompt: prompts/queue.prompt.md\n\nprint(\"ready\")\n"),
-        ("site.css", "body { margin: 0; }\n", "/* Prompt: prompts/queue.prompt.md */\n\nbody { margin: 0; }\n"),
-        ("inline.css", "@charset \"UTF-8\";body{margin:0}", "@charset \"UTF-8\";\n/* Prompt: prompts/queue.prompt.md */\n\nbody{margin:0}"),
-        ("service.toml", "name = \"queue\"\n", "# Prompt: prompts/queue.prompt.md\n\nname = \"queue\"\n"),
-        ("queue.service", "[Service]\r\nExecStart=/bin/true\r\n", "# Prompt: prompts/queue.prompt.md\r\n\r\n[Service]\r\nExecStart=/bin/true\r\n"),
-        ("queue.timer", "[Timer]\nOnBootSec=1m\n", "# Prompt: prompts/queue.prompt.md\n\n[Timer]\nOnBootSec=1m\n"),
-        ("Caddyfile", ":8080 {}\n", "# Prompt: prompts/queue.prompt.md\n\n:8080 {}\n"),
-        ("site.xml", "\u{FEFF}<?xml version=\"1.0\"?>\n<site />\n", "\u{FEFF}<?xml version=\"1.0\"?>\n<!-- Prompt: prompts/queue.prompt.md -->\n\n<site />\n"),
-        ("doc.md", "---\ntitle: Queue\n---\n# Queue\n", "---\ntitle: Queue\n---\n<!-- Prompt: prompts/queue.prompt.md -->\n\n# Queue\n"),
-        ("guide.md", "+++\ntitle = \"Queue\"\n+++\n# Queue\n", "+++\ntitle = \"Queue\"\n+++\n<!-- Prompt: prompts/queue.prompt.md -->\n\n# Queue\n"),
-        ("encoded.py", "#!/usr/bin/env python3\n# coding: utf-8\nprint(1)", "#!/usr/bin/env python3\n# coding: utf-8\n# Prompt: prompts/queue.prompt.md\n\nprint(1)"),
-        ("queue_linux.go", "//go:build linux\n\npackage queue\n", "//go:build linux\n\n// Prompt: prompts/queue.prompt.md\n\npackage queue\n"),
-        ("retry.rs", "// Prompt: prompts/queue.prompt.md\n\nfn retry() {}\n", "// Prompt: prompts/queue.prompt.md\n\nfn retry() {}\n"),
-    ];
-    let repo = Repo::new(&[
-        (OWNER, "# Queue\n"),
-        ("settings.json", "{}\n"),
-        ("rows.csv", "id,name\n"),
-        ("plain.txt", "# Prompt: prompts/queue.prompt.md\n"),
-    ]);
-    for (path, source, _) in files {
-        repo.write(path, source);
-    }
-    fs::set_permissions(repo.path("worker.py"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(repo.path("blob.rs"), b"\0\x01").unwrap();
-    let modules: Vec<_> = files
-        .iter()
-        .map(|(path, _, _)| *path)
-        .chain([
-            "settings.json",
-            "rows.csv",
-            "plain.txt",
-            "blob.rs",
-            "queue.rs",
-        ])
-        .map(|path| json!({"module": path, "prompt": OWNER}))
-        .collect();
-    let list = json!({"schema_version": "pdd.bindings.v1", "modules": modules});
-    repo.write("pdd-bindings.json", &list.to_string());
-    fs::create_dir(repo.path("subdir")).unwrap();
+fn migrate_is_unknown_command_and_absent_from_help() {
+    let repo = Repo::new(&[]);
+    let (code, out, err) = repo.pdd(&["--help"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!out.contains("pdd migrate"), "{out}");
 
-    for args in [
-        &["owner", "../queue.rs", "--json"][..],
-        &["status", "--json"],
-        &["test", "--affected", "--files"],
-    ] {
-        assert_eq!(
-            repo.pdd_in(&repo.path("subdir"), args),
-            (
-                2,
-                String::new(),
-                "This repo uses the old owner list. Run `pdd migrate` once.\n".to_string()
-            )
-        );
-    }
-
-    assert_eq!(
-        repo.pdd_in(&repo.path("subdir"), &["migrate"]),
-        (
-            0,
-            "Unowned: blob.rs\nUnowned: plain.txt\nUnowned: rows.csv\nUnowned: settings.json\n"
-                .into(),
-            String::new()
-        )
-    );
-    assert!(!repo.path("pdd-bindings.json").exists());
-    assert_eq!(
-        fs::read_to_string(repo.path("settings.json")).unwrap(),
-        "{}\n"
-    );
-    assert_eq!(
-        fs::read_to_string(repo.path("rows.csv")).unwrap(),
-        "id,name\n"
-    );
-    assert_eq!(
-        fs::read_to_string(repo.path("plain.txt")).unwrap(),
-        "# Prompt: prompts/queue.prompt.md\n"
-    );
-    assert_eq!(fs::read(repo.path("blob.rs")).unwrap(), b"\0\x01");
-    assert_eq!(
-        fs::metadata(repo.path("worker.py"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o755
-    );
-
-    for (path, _, expected) in files {
-        assert_eq!(
-            fs::read_to_string(repo.path(path)).unwrap(),
-            expected,
-            "{path}"
-        );
-        let (code, out, err) = repo.pdd(&["owner", path]);
-        assert_eq!(
-            (code, out, err),
-            (0, format!("{path}: {OWNER} (header)\n"), String::new())
-        );
-    }
-    for path in ["settings.json", "plain.txt", "rows.csv", "blob.rs"] {
-        let (code, out, err) = repo.pdd(&["owner", path]);
-        assert_eq!(
-            (code, out, err),
-            (0, format!("{path}: no owner\n"), String::new())
-        );
-    }
-    let after = repo.git(&["status", "--porcelain", "--untracked-files=all"]);
     assert_eq!(
         repo.pdd(&["migrate"]),
-        (0, "No pdd-bindings.json found.\n".into(), String::new())
+        (
+            2,
+            String::new(),
+            "Unknown command \"migrate\". Run pdd --help to see the commands.\n".to_string()
+        )
     );
     assert_eq!(
-        repo.git(&["status", "--porcelain", "--untracked-files=all"]),
-        after
+        repo.pdd(&["help", "migrate"]),
+        (
+            2,
+            String::new(),
+            "Unknown help command \"migrate\". Run pdd --help to see the commands.\n".to_string()
+        )
     );
-    for (path, _, expected) in files {
-        assert_eq!(
-            fs::read_to_string(repo.path(path)).unwrap(),
-            expected,
-            "{path}"
-        );
-    }
-    repo.commit("save owner lines");
-    repo.write(OWNER, "# Queue\n\nSort by arrival time.\n");
-    let status = repo.map(&["status", "--changed", "--json"], 0);
-    for path in [
-        "site.css",
-        "service.toml",
-        "queue.service",
-        "Caddyfile",
-        "doc.md",
-    ] {
-        assert_eq!(by_path(&status, path)["status"], "prompt-changed", "{path}");
-    }
 }
 
 #[test]
-fn migrate_keeps_the_list_and_leaves_files_untouched_after_validation_errors() {
-    let repo = Repo::new(&[
-        ("prompts/queue.prompt.md", "# Queue\n"),
-        ("a.rs", "fn main() {}\n"),
-        ("conflict.rs", "// Prompt: prompts/other.prompt.md\n"),
-    ]);
-    repo.link("a.rs", "link.rs");
-
-    for (list, expected) in [
-        (
-            "{not-json".to_string(),
-            "Invalid owner list: pdd-bindings.json.",
-        ),
-        (
-            migration_list_with("conflict.rs"),
-            "Conflicting owners for conflict.rs.",
-        ),
-        (
-            migration_list_with("link.rs"),
-            "Cannot read owned file: link.rs.",
-        ),
-        (
-            migration_list_with("../outside.rs"),
-            "The owner list contains an unsafe module path.",
-        ),
-    ] {
-        repo.write("pdd-bindings.json", &list);
-        assert_eq!(
-            repo.pdd(&["migrate"]),
-            (2, String::new(), format!("{expected}\n"))
-        );
-        assert_eq!(
-            fs::read_to_string(repo.path("a.rs")).unwrap(),
-            "fn main() {}\n"
-        );
-        assert_eq!(
-            fs::read_to_string(repo.path("pdd-bindings.json")).unwrap(),
-            list
-        );
-    }
-}
-
-#[test]
-fn migrate_preserves_long_v1_context_and_interleaved_checks() {
-    let path = "tests/orders.json";
-    let original = json!({
-        "schema_version": "prompt-runtime.program-scenario.v1",
-        "story_path": "user_stories/orders.md",
-        "criteria": [
-            {"id": "AC1", "text": "Return the order status."},
-            {"id": "AC2", "text": "Store the order total."}
-        ],
-        "initial_world": {"orders": {}, "clock": {"now": "2030-01-01T00:00:00Z"}},
-        "simulation": {"clock.now": {"action": "clock.now", "result_template": {"now": null}, "result_value_pointer": "/now"}, "orders.write": {"action": "world.write", "world_pointer": "/orders", "result_template": {"ok": true}, "result_value_pointer": "/ok"}},
-        "context": ["notes/menu.md"],
-        "steps": [
-            {
-                "step_id": "first-order", "entry_path": "prompts/orders.prompt.md", "operation": "place",
-                "input": {"id": 1, "total": 7},
-                "checks": [
-                    {"criterion_id": "AC1", "target": "result", "path": "/status", "op": "equals", "value": "placed"},
-                    {"criterion_id": "AC2", "target": "world", "path": "/orders/1/total", "op": "equals", "value": 7},
-                    {"criterion_id": "AC1", "target": "result", "path": "/message", "op": "equals", "value": "Order 1, placed."},
-                    {"criterion_id": "AC2", "target": "calls", "path": "/resources/orders-clock-now", "op": "equals", "value": 1}
-                ]
-            },
-            {
-                "step_id": "second-order", "entry_path": "prompts/orders.prompt.md", "operation": "place",
-                "input": {"id": 2, "total": 9},
-                "checks": [
-                    {"criterion_id": "AC2", "target": "world", "path": "/orders/2/total", "op": "equals", "value": 9}
-                ]
-            }
-        ]
-    });
-    let repo = Repo::new(&[
-        ("prompts/orders.prompt.md", "# Orders\n\n## Operations\n\n- `place`: Places an order.\n"),
-        ("user_stories/orders.md", "# Orders\n\nAs a cook, I want incoming orders tracked, so that I can prepare them.\n\n## Acceptance criteria\n\n1. Return the order status.\n2. Store the order total.\n"),
-        ("notes/menu.md", "# Menu\n"),
-        (path, &original.to_string()),
-    ]);
-    let (code, out, err) = repo.pdd(&["lint", "--json"]);
-    assert_eq!(code, 0, "{out}{err}");
-    let (code, out, err) = repo.pdd(&["migrate"]);
-    assert_eq!(code, 0, "{out}{err}");
-    let text = fs::read_to_string(repo.path(path)).unwrap();
-    let converted: Value = serde_json::from_str(&text).unwrap();
-    for key in ["context", "initial_world", "simulation"] {
-        assert_eq!(converted[key], original[key], "{key}");
-    }
-    for key in ["schema_version", "story_path", "criteria"] {
-        assert!(converted.get(key).is_none(), "{key}");
-    }
-    let before = original["steps"].as_array().unwrap();
-    let after = converted["steps"].as_array().unwrap();
-    assert_eq!(before.len(), after.len());
-    for (before, after) in before.iter().zip(after) {
-        for key in ["step_id", "entry_path", "operation", "input"] {
-            assert_eq!(after[key], before[key], "{key}");
-        }
-    }
-    assert_eq!(
-        after[0]["checks"],
-        json!({
-            "return-the-order": [
-                ["result", "/status", "=", "placed"],
-                ["result", "/message", "=", "Order 1, placed."]
-            ],
-            "store-the-order": [
-                ["world", "/orders/1/total", "=", 7],
-                {"target": "calls", "path": "/resources/orders-clock-now", "op": "equals", "value": 1}
-            ]
-        })
-    );
-    assert!(
-        text.contains(r#"["result", "/message", "=", "Order 1, placed."]"#),
-        "{text}"
-    );
-    let (code, out, err) = repo.pdd(&["lint", "--json"]);
-    assert_eq!(code, 0, "{out}{err}");
-    repo.commit("migrated");
-    assert_eq!(repo.code(&["migrate"]), 0);
-    assert!(repo.git(&["status", "--porcelain"]).is_empty());
-}
-
-#[test]
-fn migrate_names_unfinished_stories_and_converts_their_valid_tests() {
-    let draft_story = "user_stories/draft.md";
-    let ready_story = "user_stories/ready.md";
-    let draft_test = "tests/draft.json";
-    let ready_test = "tests/ready.json";
-    let repo = Repo::new(&[
-        ("prompts/tickets.prompt.md", "# Tickets\n\n## Operations\n\n- `print`: Prints a ticket.\n"),
-        (draft_story, "# Draft ticket\n\nAs a clerk, I want a draft ticket, so that I can check its details.\n\n## Acceptance criteria\n\n1. Print the title.\n2. Print the date.\n3. Print the total.\n"),
-        (ready_story, "# Ready ticket\n\nAs a clerk, I want a ready ticket, so that I can send it.\n\n## Acceptance criteria\n\n1. Print the ticket.\n"),
-        (draft_test, r#"{"entry_path":"prompts/tickets.prompt.md","steps":[{"op":"print","checks":{"1":[["result","/title","=","Draft"]]}}]}"#),
-        (ready_test, r#"{"entry_path":"prompts/tickets.prompt.md","steps":[{"op":"print","checks":{"1":[["result","/title","=","Ready"]]}}]}"#),
-    ]);
-    let (code, out, err) = repo.pdd(&["migrate"]);
-    assert_eq!(code, 0, "{out}{err}");
-    let draft = fs::read_to_string(repo.path(draft_story)).unwrap();
-    for line in [
-        "1. **print-the-title** Print the title.",
-        "2. **print-the-date** Print the date.",
-        "3. **print-the-total** Print the total.",
-    ] {
-        assert!(draft.contains(line), "{draft}");
-    }
-    assert!(fs::read_to_string(repo.path(ready_story))
-        .unwrap()
-        .contains("1. **print-the-ticket** Print the ticket."));
-    for (path, name) in [
-        (draft_test, "print-the-title"),
-        (ready_test, "print-the-ticket"),
-    ] {
-        let doc: Value =
-            serde_json::from_str(&fs::read_to_string(repo.path(path)).unwrap()).unwrap();
-        let checks = doc["steps"][0]["checks"].as_object().unwrap();
-        assert_eq!(
-            checks.keys().map(String::as_str).collect::<Vec<_>>(),
-            [name]
-        );
-    }
-    let (code, out, err) = repo.pdd(&["lint", "--json"]);
-    assert_eq!(code, 1, "{out}{err}");
-    let lint: Value = serde_json::from_str(&out).unwrap();
-    let findings = lint["findings"].as_array().unwrap();
-    assert_eq!(findings.len(), 1, "{out}");
-    assert_eq!(findings[0]["code"], "unchecked-criteria");
-    assert_eq!(findings[0]["path"], draft_story);
-    repo.commit("migrated");
-    assert_eq!(repo.code(&["migrate"]), 0);
-    assert!(repo.git(&["status", "--porcelain"]).is_empty());
-}
-
-#[test]
-fn migrate_validates_named_companions_when_finishing_a_partially_named_story() {
-    let story = "user_stories/tickets.md";
-    let test = "tests/tickets.json";
-    let valid_test = r#"{"entry_path":"prompts/tickets.prompt.md","steps":[{"op":"print","checks":{"print-title":[["result","/title","=","Draft"]]}}]}"#;
-    let original_story = "# Ticket\n\nAs a clerk, I want a printed ticket, so that I can send it.\n\n## Acceptance criteria\n\n1. **print-title** Print the title.\n2. Print the date.\n";
-    let repo = Repo::new(&[
-        (
-            "prompts/tickets.prompt.md",
-            "# Tickets\n\n## Operations\n\n- `print`: Prints a ticket.\n",
-        ),
-        (story, original_story),
-        (test, valid_test),
-        (
-            "tests/tickets.date.json",
-            r#"{"entry_path":"prompts/tickets.prompt.md","check_exemptions":[{"criterion_id":"AC1","reason":"Verified manually."}],"steps":[{"op":"print","checks":{"2":[["result","/date","=","2030-01-01"]]}}]}"#,
-        ),
-    ]);
-    for (source, diagnostic) in [
-        ("{".to_string(), "invalid JSON"),
-        (
-            valid_test.replace("print-title", "stale-name"),
-            "no criterion named \"stale-name\"",
-        ),
-        (
-            valid_test.replace("print-title", "print-the-date"),
-            "a name the Story did not declare",
-        ),
-    ] {
-        repo.write(test, &source);
-        let (code, out, err) = repo.pdd(&["migrate"]);
-        assert_eq!(code, 2, "{out}{err}");
-        assert!(err.contains(diagnostic), "{err}");
-        assert_eq!(
-            fs::read_to_string(repo.path(story)).unwrap(),
-            original_story
-        );
-        assert_eq!(fs::read_to_string(repo.path(test)).unwrap(), source);
-    }
-    repo.write(test, valid_test);
-    let (code, out, err) = repo.pdd(&["migrate"]);
-    assert_eq!(code, 0, "{out}{err}");
-    assert!(fs::read_to_string(repo.path(story))
-        .unwrap()
-        .contains("2. **print-the-date** Print the date."));
-    assert_eq!(fs::read_to_string(repo.path(test)).unwrap(), valid_test);
-    let (code, out, err) = repo.pdd(&["lint", "--json"]);
-    assert_eq!(code, 0, "{out}{err}");
-}
-
-#[test]
-fn migrate_refuses_to_remove_coverage_provided_only_by_a_legacy_exemption() {
-    let story = "user_stories/tickets.md";
-    let test = "tests/tickets.json";
-    let scenario = json!({
-        "entry_path": "prompts/tickets.prompt.md",
-        "check_exemptions": [{"criterion_id": "AC2", "reason": "Verified manually."}],
-        "steps": [{"op": "print", "checks": {"1": [["result", "/title", "=", "Draft"]]}}]
-    });
-    let repo = Repo::new(&[
-        ("prompts/tickets.prompt.md", "# Tickets\n\n## Operations\n\n- `print`: Prints a ticket.\n"),
-        (story, "# Ticket\n\nAs a clerk, I want a printed ticket, so that I can send it.\n\n## Acceptance criteria\n\n1. Print the title.\n2. Print the date.\n3. Print the total.\n"),
-        (test, &scenario.to_string()),
-    ]);
-    let (code, out, err) = repo.pdd(&["migrate"]);
-    assert_eq!(code, 2, "{out}{err}");
-    assert!(err.contains("has uncovered criteria: AC2."), "{err}");
-    assert!(repo.git(&["status", "--porcelain"]).is_empty());
-}
-
-fn migration_list_with(second_module: &str) -> String {
-    json!({
-        "schema_version": "pdd.bindings.v1",
-        "modules": [
-            {"module": "a.rs", "prompt": "prompts/queue.prompt.md"},
-            {"module": second_module, "prompt": "prompts/queue.prompt.md"},
-        ],
-    })
-    .to_string()
-}
-
-#[test]
-fn migrate_isolates_bad_calls_and_skips_fixture_projects() {
-    let scenario: Value = serde_json::from_str(include_str!(
-        "../../../test/runtime/owner-migrate.groups.json"
-    ))
-    .unwrap();
-    let files = scenario["initial_world"]["files"].as_object().unwrap();
-    let mut inputs: Vec<_> = files
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str().unwrap()))
-        .collect();
-    let fixture = "test/fixtures/nested/user_stories/demo.md";
-    let source = "# Demo\n\n## Acceptance criteria\n\n1. Keep me.\n";
-    inputs.extend([
-        (fixture, source),
-        ("test/fixtures/nested/tests/demo.json", "{}"),
-        ("test/fixtures/nested/prompts/demo.prompt.md", "# Demo\n"),
-    ]);
-    let repo = Repo::new(&inputs);
-    let (code, out, err) = repo.pdd(&["migrate"]);
-    assert_eq!(code, 2, "{out}{err}");
-    assert!(err.contains("tests/broken.json"), "{err}");
-    for path in [
-        "pdd-bindings.json",
-        "user_stories/broken.md",
-        "tests/broken.json",
-    ] {
-        assert_eq!(fs::read_to_string(repo.path(path)).unwrap(), files[path]);
-    }
-    assert_eq!(fs::read_to_string(repo.path(fixture)).unwrap(), source);
-    assert!(fs::read_to_string(repo.path("user_stories/echo.md"))
-        .unwrap()
-        .contains("**return-red**"));
-    assert!(fs::read_to_string(repo.path("tests/echo.json"))
-        .unwrap()
-        .contains("return-red"));
-}
-
-#[test]
-fn migrate_preserves_story_markup_and_pure_long_v1_links() {
-    let doc = json!({"schema_version":"prompt-runtime.program-scenario.v1","story_path":"user_stories/demo.md","initial_world":{},"criteria":[{"id":"AC1","text":"Return red."}],"steps":[{"step_id":"red","operation":"echo","entry_path":"prompts/demo.prompt.md","input":{},"checks":[{"criterion_id":"AC1","target":"result","path":"/label","op":"equals","value":"red"}]}]});
-    for marker in ["-", "*", "+", "1."] {
-        let source=format!("\u{feff}---\r\ntitle: Demo\r\n---\r\n# Demo\r\n\r\n### Acceptance criteria\r\n\r\n{marker} Return red.\r\n\r\n## Examples\r\n1. Leave this alone.\r\n");
-        let repo = Repo::new(&[
-            ("user_stories/demo.md", &source),
-            ("tests/demo.json", &doc.to_string()),
-            (
-                "prompts/demo.prompt.md",
-                "# Demo\n\n### `echo`\n\nReturn red.\n",
-            ),
-        ]);
-        let (code, out, err) = repo.pdd(&["migrate"]);
-        assert_eq!(code, 0, "{out}{err}");
-        assert_eq!(
-            fs::read_to_string(repo.path("user_stories/demo.md")).unwrap(),
-            source.replace("Return red.", "**return-red** Return red.")
-        );
-        let saved: Value =
-            serde_json::from_str(&fs::read_to_string(repo.path("tests/demo.json")).unwrap())
-                .unwrap();
-        assert_eq!(saved["steps"][0]["checks"]["return-red"][0][3], "red");
-        assert_eq!(repo.pdd(&["migrate"]).0, 0);
-    }
-}
-
-#[test]
-fn retired_binding_flag_directs_authors_to_migrate() {
+fn retired_binding_flag_directs_authors_to_named_criteria() {
     let (code, _, err) = Repo::new(&[]).pdd(&["test", "--bind-criteria"]);
     assert_eq!(code, 2);
     assert!(
-        err.contains("--bind-criteria was removed. Run pdd migrate instead."),
+        err.contains("--bind-criteria was removed. Use named Story criteria instead."),
         "{err}"
     );
 }
 
 #[test]
-fn story_apply_failure_preserves_owner_list_and_concurrent_edit() {
-    use pdd_core::{
-        discovery::story_migrate,
-        ownership::migrate::{migrate_with_stories, MigrationError},
-    };
-    let list = r#"{"schema_version":"pdd.bindings.v1","modules":[]}"#;
-    let story = "user_stories/edit.md";
+fn leftover_pdd_bindings_does_not_block_status_owner_lint_or_scoped_test() {
+    let huge_contract = format!("# Huge Contract\n\n{}\n", "x".repeat(70_000));
+    let bindings = json!({
+        "schema_version": "pdd.bindings.v1",
+        "modules": [
+            {"module": "src/queue.rs", "prompt": "prompts/queue.prompt.md"},
+            {"module": "src/unowned.rs", "prompt": "prompts/queue.prompt.md"},
+            {"module": "tests/queue.test.rs", "prompt": "prompts/queue.prompt.md"}
+        ]
+    });
     let repo = Repo::new(&[
-        ("pdd-bindings.json", list),
-        (story, "# Edit\n\n## Acceptance criteria\n\n1. Save.\n"),
-    ]);
-    let plan = story_migrate::prepare(&repo.root()).unwrap();
-    repo.write(story, "concurrent edit");
-    let result = migrate_with_stories(&repo.root(), || plan.apply(&repo.root()));
-    assert!(matches!(result, Err(MigrationError::Write(_))));
-    assert_eq!(
-        fs::read_to_string(repo.path(story)).unwrap(),
-        "concurrent edit"
-    );
-    assert_eq!(
-        fs::read_to_string(repo.path("pdd-bindings.json")).unwrap(),
-        list
-    );
-}
-
-#[test]
-fn duplicate_companions_block_owner_removal_even_for_named_stories() {
-    let list = r#"{"schema_version":"pdd.bindings.v1","modules":[]}"#;
-    let repo = Repo::new(&[
-        ("pdd-bindings.json", list),
         (
-            "user_stories/demo.md",
-            "# Demo\n\n## Acceptance criteria\n\n1. **keep** Keep.\n",
+            "prompts/queue.prompt.md",
+            "# Queue\n\nTracks queued jobs.\n\nJobs stay in order.\n\n**In short**\n- Starts when a job is queued.\n- Limits: none.\n- Failure: never fails.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `enqueue` | `{ id: text }` | `{ ok: bool }` | — | — |\n\n</details>\n\n## Enqueuing\n\nSam calls `enqueue` and gets `ok: true`.\n\n### `enqueue`\n\n**Returns `ok: true`.**\n",
         ),
-        ("test/demo.json", "{}"),
-        ("tests/demo.json", "{}"),
+        (
+            "user_stories/queue.md",
+            "# Enqueue a job\n\nAs an operator, I want to enqueue a job, so that workers pick it up.\n\n## Acceptance criteria\n\n1. **enqueue-ok** Calling `enqueue` returns `ok: true`.\n",
+        ),
+        (
+            "tests/queue.json",
+            r#"{"entry_path":"prompts/queue.prompt.md","steps":[{"id":"s1","op":"enqueue","input":{"id":"j1"},"checks":{"enqueue-ok":[["result","/ok","=",true]]}}]}"#,
+        ),
+        (
+            "src/queue.rs",
+            "// Prompt: prompts/queue.prompt.md\n\npub fn enqueue() -> bool { true }\n",
+        ),
+        ("src/unowned.rs", "pub fn helper() -> bool { true }\n"),
+        ("tests/queue.test.rs", "// plain native test\n"),
+        ("contracts/huge.md", &huge_contract),
+        (
+            "prompts/oversized.prompt.md",
+            "# Oversized\n\nReferences a large contract.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `run` | `{}` | `{ ok: bool }` | — | — |\n\n## Dependencies\n\n- [Huge](../contracts/huge.md)\n\n</details>\n\n## Running\n\n### `run`\n\n**Returns `ok: true`.**\n",
+        ),
+        (
+            "user_stories/oversized.md",
+            "# Oversized story\n\nAs an operator, I want an unrelated large prompt, so that scoped checks stay unblocked.\n\n## Acceptance criteria\n\n1. **run-ok** Calling `run` returns `ok: true`.\n",
+        ),
+        (
+            "tests/oversized.json",
+            r#"{"entry_path":"prompts/oversized.prompt.md","steps":[{"id":"s1","op":"run","input":{},"checks":{"run-ok":[["result","/ok","=",true]]}}]}"#,
+        ),
+        ("pdd-bindings.json", &bindings.to_string()),
     ]);
-    let (code, _, err) = repo.pdd(&["migrate"]);
-    assert_eq!(code, 2, "{err}");
-    assert!(err.contains("2 files named demo.json"), "{err}");
-    assert_eq!(
-        fs::read_to_string(repo.path("pdd-bindings.json")).unwrap(),
-        list
-    );
+    fs::create_dir(repo.path("subdir")).unwrap();
+
+    for bindings_text in [bindings.to_string(), "{not-json".to_string()] {
+        repo.write("pdd-bindings.json", &bindings_text);
+
+        let (code, out, err) = repo.pdd_in(&repo.path("subdir"), &["status", "--json"]);
+        assert_eq!(code, 0, "status blocked:\n{out}\n{err}");
+        let status: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(status["schema_version"], "pdd.status.v1");
+        assert_eq!(status["counts"]["prompts"], 2);
+
+        assert_eq!(
+            repo.pdd_in(&repo.path("subdir"), &["owner", "../src/queue.rs"]),
+            (
+                0,
+                "src/queue.rs: prompts/queue.prompt.md (header)\n".to_string(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            repo.pdd_in(&repo.path("subdir"), &["owner", "../src/unowned.rs"]),
+            (0, "src/unowned.rs: no owner\n".to_string(), String::new())
+        );
+
+        let (code, out, err) = repo.pdd(&["lint", "tests/queue.json", "--json"]);
+        assert_eq!(code, 0, "scoped lint blocked:\n{out}\n{err}");
+        let lint: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(lint["problems"], json!([]), "{out}");
+
+        let (code, out, err) =
+            repo.pdd(&["test", "--files", "tests/queue.json", "--no-open", "--json"]);
+        assert_eq!(code, 0, "scoped test --files blocked:\n{out}\n{err}");
+        let files_report: Value = serde_json::from_str(&out).unwrap();
+        let files: Vec<&str> = files_report["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().or_else(|| v["path"].as_str()))
+            .collect();
+        assert!(files.contains(&"tests/queue.json"), "{out}");
+        assert!(files.contains(&"prompts/queue.prompt.md"), "{out}");
+        assert!(!files.contains(&"pdd-bindings.json"), "{out}");
+    }
 }

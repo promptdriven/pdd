@@ -1,0 +1,37 @@
+{
+  "entry_path": "prompts/cli/file-owner.prompt.md",
+  "steps": [
+    {
+      "id": "resolve-owners-ignores-bindings-file",
+      "op": "resolve_owners",
+      "input": {
+        "paths": ["src/queue.rs", "src/unowned.rs"],
+        "all_paths": [
+          "prompts/queue.prompt.md",
+          "src/queue.rs",
+          "src/unowned.rs",
+          "pdd-bindings.json"
+        ],
+        "heads": {
+          "src/queue.rs": "// Prompt: prompts/queue.prompt.md\n\nfn main() {}\n",
+          "src/unowned.rs": "fn helper() {}\n",
+          "pdd-bindings.json": "{\"schema_version\":\"pdd.bindings.v1\",\"modules\":[{\"module\":\"src/unowned.rs\",\"prompt\":\"prompts/queue.prompt.md\"}]}"
+        },
+        "prompts": ["prompts/queue.prompt.md"]
+      },
+      "checks": {
+        "owner-ignores-bindings": [
+          ["result", "/schema_version", "=", "pdd.owner.v1"],
+          ["result", "/files/0/path", "=", "src/queue.rs"],
+          ["result", "/files/0/owner", "=", "prompts/queue.prompt.md"],
+          ["result", "/files/0/source", "=", "header"],
+          ["result", "/files/0/certain", "=", true],
+          ["result", "/files/1/path", "=", "src/unowned.rs"],
+          ["result", "/files/1/owner", "=", null],
+          ["result", "/files/1/owners", "=", []],
+          ["result", "/files/1/source", "=", null]
+        ]
+      }
+    }
+  ]
+}

@@ -2,8 +2,7 @@
 
 //! Pure-Rust SVG reference validation, part/order comparison, look comparison,
 //! report formatting, and headless Chrome CDP `--remote-debugging-pipe` runner
-//! implementing the complete `0.1.54` Screen Door Readiness Protocol
-//! (`src/core/ui/screen-compare.mjs` & `src/core/ui/screen-snapshot.mjs`).
+//! implementing the Screen Door Readiness Protocol.
 
 use crate::ui::screen_snapshot_js::{
     build_capture_page_expr, build_prepare_reference_expr, build_reference_snapshot_expr,
@@ -15,9 +14,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -1236,9 +1234,48 @@ struct CdpPipe {
 }
 
 #[cfg(unix)]
+fn open_unix_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `libc::pipe` succeeded and initialized both valid descriptors.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: libc::c_int) -> std::io::Result<()> {
+    let flags = loop {
+        let rc = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if rc >= 0 {
+            break rc;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    };
+    loop {
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
 impl CdpPipe {
-    fn new(writer: File, reader: File) -> Self {
-        Self {
+    fn new(writer: File, reader: File) -> Result<Self, ScreenCompareError> {
+        set_nonblocking(writer.as_raw_fd()).map_err(|err| {
+            ScreenCompareError::unavailable(format!(
+                "Failed to configure Chrome command pipe: {err}"
+            ))
+        })?;
+        Ok(Self {
             writer,
             reader,
             buf: Vec::with_capacity(8192),
@@ -1249,7 +1286,7 @@ impl CdpPipe {
             main_frame: None,
             document_status: 0,
             load_event_fired: false,
-        }
+        })
     }
 
     fn handle_event(&mut self, msg: &Value) {
@@ -1352,6 +1389,80 @@ impl CdpPipe {
         }
     }
 
+    fn write_all_with_deadline(
+        &self,
+        data: &[u8],
+        cmd_deadline: Option<Instant>,
+        timeout_msg: &str,
+    ) -> Result<(), ScreenCompareError> {
+        let overall_deadline = self.started + self.overall_limit;
+        let mut written = 0usize;
+        while written < data.len() {
+            let now = Instant::now();
+            if now >= overall_deadline {
+                return Err(ScreenCompareError::unavailable(
+                    "Screen comparison exceeded its 60 second browser limit.",
+                ));
+            }
+            let mut remaining = overall_deadline.saturating_duration_since(now);
+            if let Some(deadline) = cmd_deadline {
+                if now >= deadline {
+                    return Err(ScreenCompareError::unavailable(timeout_msg.to_string()));
+                }
+                remaining = remaining.min(deadline.saturating_duration_since(now));
+            }
+            let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: self.writer.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ScreenCompareError::unavailable(format!(
+                    "Chrome command pipe failed: {err}"
+                )));
+            }
+            if rc == 0 {
+                continue;
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Err(ScreenCompareError::unavailable(
+                    "Chrome closed before the comparison finished.",
+                ));
+            }
+            let n = unsafe {
+                libc::write(
+                    self.writer.as_raw_fd(),
+                    data[written..].as_ptr() as *const libc::c_void,
+                    data.len() - written,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted
+                    || err.kind() == std::io::ErrorKind::WouldBlock
+                {
+                    continue;
+                }
+                return Err(ScreenCompareError::unavailable(format!(
+                    "Chrome command pipe failed: {err}"
+                )));
+            }
+            if n == 0 {
+                return Err(ScreenCompareError::unavailable(
+                    "Chrome command pipe failed: zero-byte write",
+                ));
+            }
+            written += n as usize;
+        }
+        Ok(())
+    }
+
     fn send_with_timeout(
         &mut self,
         method: &str,
@@ -1359,6 +1470,8 @@ impl CdpPipe {
         use_session: bool,
         cmd_timeout: Option<Duration>,
     ) -> Result<Value, ScreenCompareError> {
+        let deadline = cmd_timeout.map(|d| Instant::now() + d);
+        let timeout_msg = format!("Chrome timed out during {method}.");
         self.serial += 1;
         let id = self.serial;
         let mut msg = json!({ "id": id, "method": method, "params": params });
@@ -1368,13 +1481,8 @@ impl CdpPipe {
             }
         }
         let encoded = format!("{msg}\0");
-        self.writer.write_all(encoded.as_bytes()).map_err(|e| {
-            ScreenCompareError::unavailable(format!("Chrome command pipe failed: {e}"))
-        })?;
-        let _ = self.writer.flush();
+        self.write_all_with_deadline(encoded.as_bytes(), deadline, &timeout_msg)?;
 
-        let deadline = cmd_timeout.map(|d| Instant::now() + d);
-        let timeout_msg = format!("Chrome timed out during {method}.");
         loop {
             let reply = self.read_frame(deadline, &timeout_msg)?;
             self.handle_event(&reply);
@@ -1437,25 +1545,37 @@ fn cleanup_chrome_process(child: &mut Child, pipe: &mut Option<CdpPipe>, profile
             Some(TEARDOWN_CLOSE_TIMEOUT),
         );
     }
+    // Signal the confirmed isolated process group (established by `setsid()` in `pre_exec`)
+    // BEFORE any `try_wait()`, while the group leader is still unreaped and `pid` cannot be
+    // recycled by the kernel.
     let pid = child.id();
-    let exited_cleanly = child.try_wait().ok().flatten().is_some();
-    if !exited_cleanly {
-        let _ = child.kill();
-        let wait_deadline = Instant::now() + TEARDOWN_CLOSE_TIMEOUT;
-        while Instant::now() < wait_deadline {
-            if child.try_wait().ok().flatten().is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    // End isolated Chrome process group before deleting user-data-dir.
     if pid > 0 {
         unsafe {
             libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
         }
+    } else {
+        let _ = child.kill();
     }
-    let _ = child.try_wait();
+    let wait_deadline = Instant::now() + TEARDOWN_CLOSE_TIMEOUT;
+    let mut reaped = false;
+    let mut wait_failed = false;
+    while Instant::now() < wait_deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                reaped = true;
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                wait_failed = true;
+                break;
+            }
+        }
+    }
+    if !reaped && !wait_failed {
+        let _ = child.kill();
+        let _ = child.try_wait();
+    }
     for attempt in 0..5 {
         if !profile_path.exists() || fs::remove_dir_all(profile_path).is_ok() {
             break;
@@ -1675,19 +1795,25 @@ pub fn run_screen_compare_with_options(
             )))
         })?;
 
-    let mut to_chrome = [0i32; 2];
-    let mut from_chrome = [0i32; 2];
-    unsafe {
-        if libc::pipe(to_chrome.as_mut_ptr()) != 0 || libc::pipe(from_chrome.as_mut_ptr()) != 0 {
-            return Err(format_cli_screen_error(ScreenCompareError::unavailable(
-                "Failed to open Chrome CDP pipes.",
-            )));
-        }
-    }
-    let child_r = to_chrome[0];
-    let parent_w = to_chrome[1];
-    let parent_r = from_chrome[0];
-    let child_w = from_chrome[1];
+    let (child_r_fd, parent_w_fd) = open_unix_pipe().map_err(|_| {
+        format_cli_screen_error(ScreenCompareError::unavailable(
+            "Failed to open Chrome CDP pipes.",
+        ))
+    })?;
+    let (parent_r_fd, child_w_fd) = open_unix_pipe().map_err(|_| {
+        format_cli_screen_error(ScreenCompareError::unavailable(
+            "Failed to open Chrome CDP pipes.",
+        ))
+    })?;
+    set_nonblocking(parent_w_fd.as_raw_fd()).map_err(|e| {
+        format_cli_screen_error(ScreenCompareError::unavailable(format!(
+            "Failed to configure Chrome command pipe: {e}"
+        )))
+    })?;
+    let child_r = child_r_fd.as_raw_fd();
+    let parent_w = parent_w_fd.as_raw_fd();
+    let parent_r = parent_r_fd.as_raw_fd();
+    let child_w = child_w_fd.as_raw_fd();
 
     let mut cmd = Command::new(&chrome);
     cmd.args([
@@ -1713,7 +1839,9 @@ pub fn run_screen_compare_with_options(
 
     unsafe {
         cmd.pre_exec(move || {
-            libc::setsid();
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
             libc::close(parent_w);
             libc::close(parent_r);
             wire_cdp_child_fds(child_r, child_w)
@@ -1721,25 +1849,21 @@ pub fn run_screen_compare_with_options(
     }
 
     let mut child = cmd.spawn().map_err(|e| {
-        unsafe {
-            libc::close(child_r);
-            libc::close(child_w);
-            libc::close(parent_w);
-            libc::close(parent_r);
-        }
         format_cli_screen_error(ScreenCompareError::unavailable(format!(
             "Chrome could not start: {e}"
         )))
     })?;
-    unsafe {
-        libc::close(child_r);
-        libc::close(child_w);
-    }
+    drop(child_r_fd);
+    drop(child_w_fd);
 
-    let mut pipe = Some(CdpPipe::new(
-        unsafe { File::from_raw_fd(parent_w) },
-        unsafe { File::from_raw_fd(parent_r) },
-    ));
+    let mut pipe = match CdpPipe::new(File::from(parent_w_fd), File::from(parent_r_fd)) {
+        Ok(pipe) => Some(pipe),
+        Err(err) => {
+            let mut none_pipe = None;
+            cleanup_chrome_process(&mut child, &mut none_pipe, profile.path());
+            return Err(format_cli_screen_error(err));
+        }
+    };
     let drawing_str = abs_drawing.to_string_lossy().into_owned();
     let outcome = pipe.as_mut().expect("pipe").run_session(
         &svg_source,
@@ -1789,5 +1913,162 @@ fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
     #[cfg(not(unix))]
     {
         meta.is_file()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cdp_write_deadline_tests {
+    use super::*;
+
+    fn make_pipe() -> (File, File) {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
+    #[test]
+    fn set_nonblocking_fails_closed_on_invalid_fd() {
+        assert!(set_nonblocking(-1).is_err());
+    }
+
+    #[test]
+    fn stalled_cdp_write_respects_command_and_overall_deadlines() {
+        let (_child_r_keep_open, parent_w) = make_pipe();
+        let (parent_r, _child_w_keep_open) = make_pipe();
+        let mut pipe = CdpPipe::new(parent_w, parent_r).expect("configure nonblocking pipe");
+        pipe.overall_limit = Duration::from_secs(5);
+
+        // Payload well above the kernel pipe capacity (64 KiB on Linux) so write stalls when unread.
+        let huge = "x".repeat(512 * 1024);
+        let t0 = Instant::now();
+        let err = pipe
+            .send_with_timeout(
+                "Runtime.evaluate",
+                json!({ "expression": huge }),
+                false,
+                Some(Duration::from_millis(120)),
+            )
+            .expect_err("stalled CDP write must time out");
+        let elapsed = t0.elapsed();
+        assert_eq!(err.exit_code, 5);
+        assert!(
+            err.message
+                .contains("Chrome timed out during Runtime.evaluate."),
+            "{}",
+            err.message
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "write timeout took too long: {elapsed:?}"
+        );
+
+        // Also enforce overall_limit when cmd_timeout is None (such as cold Target.createTarget).
+        pipe.started = Instant::now();
+        pipe.overall_limit = Duration::from_millis(120);
+        let t1 = Instant::now();
+        let overall_err = pipe
+            .send_with_timeout(
+                "Target.createTarget",
+                json!({ "url": "x".repeat(512 * 1024) }),
+                false,
+                None,
+            )
+            .expect_err("stalled CDP write must respect overall browser limit");
+        assert_eq!(overall_err.exit_code, 5);
+        assert!(
+            overall_err.message.contains("60 second browser limit"),
+            "{}",
+            overall_err.message
+        );
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "overall write timeout took too long: {:?}",
+            t1.elapsed()
+        );
+    }
+
+    #[test]
+    fn teardown_terminates_unresponsive_child_and_process_group_even_with_full_pipe() {
+        let profile = tempfile::Builder::new()
+            .prefix("pdd-screen-teardown-")
+            .tempdir()
+            .unwrap();
+        let profile_path = profile.path().to_path_buf();
+        let (child_r_fd, parent_w_fd) = open_unix_pipe().unwrap();
+        let (parent_r_fd, child_w_fd) = open_unix_pipe().unwrap();
+        let (live_r_fd, live_w_fd) = open_unix_pipe().unwrap();
+        let (child_r, parent_w) = (child_r_fd.as_raw_fd(), parent_w_fd.as_raw_fd());
+        let (parent_r, child_w) = (parent_r_fd.as_raw_fd(), child_w_fd.as_raw_fd());
+        let live_r = live_r_fd.as_raw_fd();
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "trap '' TERM; sleep 60 & exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close(parent_w);
+                libc::close(parent_r);
+                libc::close(live_r);
+                wire_cdp_child_fds(child_r, child_w)
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn mock unresponsive child");
+        drop(child_r_fd);
+        drop(child_w_fd);
+        drop(live_w_fd);
+        let pid = child.id() as libc::pid_t;
+
+        let mut pipe = CdpPipe::new(File::from(parent_w_fd), File::from(parent_r_fd))
+            .expect("configure nonblocking pipe");
+        // Pre-fill the write pipe and set a tight overall limit so Browser.close hits stalled write cleanly.
+        pipe.overall_limit = Duration::from_millis(120);
+        let _ = pipe.write_all_with_deadline(
+            &vec![b'a'; 512 * 1024],
+            Some(Instant::now() + Duration::from_millis(60)),
+            "prefill",
+        );
+
+        let mut pipe_opt = Some(pipe);
+        let t0 = Instant::now();
+        cleanup_chrome_process(&mut child, &mut pipe_opt, &profile_path);
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "cleanup took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "unresponsive child must be terminated and reaped"
+        );
+        // Liveness pipe reaches EOF once both leader and grandchild close their inherited write-end.
+        let mut pfd = libc::pollfd {
+            fd: live_r_fd.as_raw_fd(),
+            events: libc::POLLIN | libc::POLLHUP,
+            revents: 0,
+        };
+        let poll_rc = unsafe { libc::poll(&mut pfd, 1, 2_000) };
+        assert!(poll_rc > 0, "descendants still hold liveness pipe open");
+        let mut probe = [0u8; 1];
+        let read_rc = unsafe { libc::read(live_r_fd.as_raw_fd(), probe.as_mut_ptr() as *mut _, 1) };
+        assert_eq!(read_rc, 0, "expected EOF on descendant liveness pipe");
+        // Bounded poll for process group disappearance so asynchronous zombie reaping cannot flake.
+        let pg_deadline = Instant::now() + Duration::from_secs(2);
+        let mut pg_gone = false;
+        while Instant::now() < pg_deadline {
+            if unsafe { libc::kill(-pid, 0) != 0 } {
+                pg_gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pg_gone, "process group -{pid} should be completely gone");
+        assert!(!profile_path.exists(), "disposable profile must be removed");
+        // Release TempDir without panicking since profile_path was already removed.
+        let _ = profile.keep();
     }
 }

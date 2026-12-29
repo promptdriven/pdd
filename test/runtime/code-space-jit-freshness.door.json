@@ -1,0 +1,54 @@
+{
+  "entry_path": "prompts/cli/code-space-jit.prompt.md",
+  "steps": [
+    {
+      "id": "javascript",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready", "ready"], "kind": "door", "language": "JS", "start": "node cart.js", "warm": true,
+        "door_check": {
+          "id": 7, "reply_id": 7, "stderr": "diagnostic", "invoke": "tax",
+          "actions": ["key-value.get", "collection.put", "clock.now", "compute", "sql.execute"],
+          "statement": "save_cart", "params": [1000]
+        }
+      },
+      "checks": {
+        "share-door": [
+          ["result", "/execute", "=", true], ["result", "/protocol", "=", "pdd.door.v2"],
+          ["result", "/pool", "=", "DoorPool"], ["result", "/lifetime", "=", "session"],
+          ["result", "/transport", "=", "NDJSON"], ["result", "/plugin", "=", false],
+          ["result", "/invoked", "=", "tax"], ["result", "/transaction", "=", "retain"],
+          ["result", "/actions", "=", ["key-value.get", "collection.put", "clock.now", "compute", "sql.execute"]]
+        ],
+        "start-artifact": [["result", "/commands", "=", ["node cart.js"]]]
+      }
+    },
+    {
+      "id": "python",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready"], "kind": "door", "language": "Python", "start": "python cart.py", "warm": true,
+        "door_check": {"id": 8, "reply_id": 8, "actions": ["sql.execute"], "statement": "save_cart", "params": [900], "failed": true}
+      },
+      "checks": {"share-door": [["result", "/protocol", "=", "pdd.door.v2"], ["result", "/pool", "=", "DoorPool"], ["result", "/plugin", "=", false], ["result", "/transaction", "=", "rollback"]]}
+    },
+    {
+      "id": "wrong-id",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready"], "kind": "door", "start": "./cart", "warm": true, "door_check": {"id": 9, "reply_id": 8}},
+      "checks": {"share-door": [["result", "/execute", "=", false], ["result", "/reason", "=", "door-invalid-frame"]]}
+    },
+    {
+      "id": "string-id",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready"], "kind": "door", "start": "./cart", "warm": true, "door_check": {"id": 9, "reply_id": "9"}},
+      "checks": {"share-door": [["result", "/execute", "=", false], ["result", "/reason", "=", "door-invalid-frame"]]}
+    },
+    {
+      "id": "missing-params",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready"], "kind": "door", "start": "./cart", "warm": true, "door_check": {"id": 10, "reply_id": 10, "actions": ["sql.execute"], "statement": "save_cart"}},
+      "checks": {"share-door": [["result", "/execute", "=", false], ["result", "/reason", "=", "door-invalid-action"]]}
+    }
+  ]
+}
