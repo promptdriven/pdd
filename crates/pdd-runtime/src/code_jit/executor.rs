@@ -780,6 +780,26 @@ impl Executor {
                 &self.binding().build,
                 &self.binding().start,
             )
+            || is_go_door_binary(
+                &self.binding().kind,
+                &self.binding().build,
+                &self.binding().start,
+            )
+            || is_java_door_jar(
+                &self.binding().kind,
+                &self.binding().build,
+                &self.binding().start,
+            )
+            || is_csharp_door_binary(
+                &self.binding().kind,
+                &self.binding().build,
+                &self.binding().start,
+            )
+            || is_cpp_door_binary(
+                &self.binding().kind,
+                &self.binding().build,
+                &self.binding().start,
+            )
     }
     pub fn usage(&self) -> Use {
         self.usage
@@ -1227,6 +1247,33 @@ fn artifact_index_for_script_interpreter(
     None
 }
 
+fn artifact_index_for_dotnet(args: &[String], base: usize) -> Option<usize> {
+    let mut options = args.iter().enumerate().skip(base + 1);
+    while let Some((i, arg)) = options.next() {
+        match arg.as_str() {
+            "exec" => continue,
+            "--additionalprobingpath"
+            | "--additional-deps"
+            | "--depsfile"
+            | "--fx-version"
+            | "--roll-forward"
+            | "--runtimeconfig" => {
+                options.next()?;
+            }
+            "--" => {
+                return options
+                    .next()
+                    .filter(|(_, a)| a.to_ascii_lowercase().ends_with(".dll"))
+                    .map(|(i, _)| i)
+            }
+            _ if arg.starts_with('-') => continue,
+            _ if arg.to_ascii_lowercase().ends_with(".dll") => return Some(i),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn artifact_index_for(args: &[String]) -> Option<usize> {
     let base = unwrap_command_wrappers(args).ok()?;
     let first = args.get(base)?;
@@ -1237,6 +1284,7 @@ fn artifact_index_for(args: &[String]) -> Option<usize> {
             .iter()
             .position(|arg| arg == "-jar")
             .and_then(|rel| args.get(base + rel + 1).map(|_| base + rel + 1)),
+        "dotnet" => artifact_index_for_dotnet(args, base),
         "node" | "python" | "python3" | "py" | "deno" | "ruby" | "bash" | "sh" => {
             artifact_index_for_script_interpreter(args, base, &name)
         }
@@ -1326,6 +1374,168 @@ fn is_rust_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
         || trimmed.ends_with("/target/pdd-door/target/debug/pdd_door.exe")
         || trimmed.ends_with("/target/pdd-door/target/release/pdd_door")
         || trimmed.ends_with("/target/pdd-door/target/release/pdd_door.exe")
+}
+
+fn is_go_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
+    if kind != "door" {
+        return false;
+    }
+    if !build.is_empty() {
+        if let Ok(build_cmd_idx) = unwrap_command_wrappers(build) {
+            if build
+                .get(build_cmd_idx)
+                .is_some_and(|exe| is_pdd_executable_name(exe))
+                && build.get(build_cmd_idx + 1).map(String::as_str)
+                    == Some(crate::code_jit::DOOR_BUILD_GO_ARG)
+            {
+                return true;
+            }
+        }
+    }
+    let Ok(cmd_idx) = unwrap_command_wrappers(args) else {
+        return false;
+    };
+    let Some(program) = args.get(cmd_idx) else {
+        return false;
+    };
+    let norm = program.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    let segs: Vec<&str> = trimmed.split('/').collect();
+    if segs.len() >= 4 {
+        let n = segs.len();
+        if segs[n - 4] == "target"
+            && (segs[n - 3] == "pdd-door-go" || segs[n - 3].starts_with("pdd-door-go-"))
+            && segs[n - 2] == "bin"
+            && matches!(segs[n - 1], "pdd_door" | "pdd_door.exe")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_java_door_jar(kind: &str, build: &[String], args: &[String]) -> bool {
+    if kind != "door" {
+        return false;
+    }
+    if !build.is_empty() {
+        if let Ok(build_cmd_idx) = unwrap_command_wrappers(build) {
+            if build
+                .get(build_cmd_idx)
+                .is_some_and(|exe| is_pdd_executable_name(exe))
+                && build.get(build_cmd_idx + 1).map(String::as_str)
+                    == Some(super::door_java::DOOR_BUILD_JAVA_ARG)
+            {
+                return true;
+            }
+        }
+    }
+    let Ok(cmd_idx) = unwrap_command_wrappers(args) else {
+        return false;
+    };
+    let Some(exe) = args.get(cmd_idx) else {
+        return false;
+    };
+    let stem = Path::new(exe)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if stem.as_deref() != Some("java") {
+        return false;
+    }
+    let Some(jar_rel) = args[cmd_idx..]
+        .iter()
+        .position(|a| a == "-jar")
+        .and_then(|pos| args.get(cmd_idx + pos + 1))
+    else {
+        return false;
+    };
+    let norm = jar_rel.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    trimmed == super::door_java::JAVA_DOOR_JAR_REL_PATH
+        || trimmed.ends_with(&format!("/{}", super::door_java::JAVA_DOOR_JAR_REL_PATH))
+}
+
+fn is_csharp_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
+    if kind != "door" {
+        return false;
+    }
+    if !build.is_empty() {
+        if let Ok(build_cmd_idx) = unwrap_command_wrappers(build) {
+            if build
+                .get(build_cmd_idx)
+                .is_some_and(|exe| is_pdd_executable_name(exe))
+                && build.get(build_cmd_idx + 1).map(String::as_str)
+                    == Some(super::door_csharp::DOOR_BUILD_CSHARP_ARG)
+            {
+                return true;
+            }
+        }
+    }
+    let Some(target_idx) = artifact_index_for(args) else {
+        return false;
+    };
+    let Some(artifact) = args.get(target_idx) else {
+        return false;
+    };
+    let norm = artifact.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    matches!(
+        trimmed,
+        "obj/pdd-door/out/pdd_door"
+            | "obj/pdd-door/out/pdd_door.exe"
+            | "obj/pdd-door/out/pdd_door.dll"
+    ) || trimmed.ends_with("/obj/pdd-door/out/pdd_door")
+        || trimmed.ends_with("/obj/pdd-door/out/pdd_door.exe")
+        || trimmed.ends_with("/obj/pdd-door/out/pdd_door.dll")
+}
+
+fn is_cpp_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
+    if kind != "door" {
+        return false;
+    }
+    if !build.is_empty() {
+        if let Ok(build_cmd_idx) = unwrap_command_wrappers(build) {
+            if build
+                .get(build_cmd_idx)
+                .is_some_and(|exe| is_pdd_executable_name(exe))
+                && build.get(build_cmd_idx + 1).map(String::as_str)
+                    == Some(super::door_cpp::DOOR_BUILD_CPP_ARG)
+            {
+                return true;
+            }
+        }
+    }
+    let Ok(cmd_idx) = unwrap_command_wrappers(args) else {
+        return false;
+    };
+    let Some(program) = args.get(cmd_idx) else {
+        return false;
+    };
+    let norm = program.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    let matches_cpp_tail = |path: &str| {
+        let Some(rest) = path.strip_prefix("target/pdd-door-cpp") else {
+            return false;
+        };
+        let rest = match rest.strip_prefix('/') {
+            Some(r) => r,
+            None => match rest.strip_prefix('-').and_then(|s| s.split_once('/')) {
+                Some((_, r)) => r,
+                None => return false,
+            },
+        };
+        matches!(rest, "pdd_door" | "pdd_door.exe")
+            || rest.ends_with("/pdd_door")
+            || rest.ends_with("/pdd_door.exe")
+    };
+    if matches_cpp_tail(trimmed) {
+        return true;
+    }
+    if let Some(idx) = trimmed.rfind("/target/pdd-door-cpp") {
+        return matches_cpp_tail(&trimmed[idx + 1..]);
+    }
+    false
 }
 
 /// Strictly parses launch-side arguments after a bundled JS/Python door script (before the Host
@@ -2932,5 +3142,91 @@ mod versioned_python_stem_tests {
             ];
             assert_eq!(artifact_index_for(&args), Some(2), "exe={exe}");
         }
+    }
+
+    #[test]
+    fn dotnet_artifact_and_csharp_door_detection() {
+        let dll_args = vec![
+            "dotnet".to_owned(),
+            "obj/pdd-door/out/pdd_door.dll".to_owned(),
+        ];
+        assert_eq!(artifact_index_for(&dll_args), Some(1));
+        assert!(is_csharp_door_binary("door", &[], &dll_args));
+
+        let exec_args = vec![
+            "dotnet".to_owned(),
+            "exec".to_owned(),
+            "--roll-forward".to_owned(),
+            "LatestMajor".to_owned(),
+            "obj/pdd-door/out/pdd_door.dll".to_owned(),
+        ];
+        assert_eq!(artifact_index_for(&exec_args), Some(4));
+        assert!(is_csharp_door_binary("door", &[], &exec_args));
+
+        let apphost_args = vec!["obj/pdd-door/out/pdd_door".to_owned()];
+        assert!(is_csharp_door_binary("door", &[], &apphost_args));
+
+        let build_args = vec![
+            "pdd".to_owned(),
+            crate::code_jit::DOOR_BUILD_CSHARP_ARG.to_owned(),
+        ];
+        assert!(is_csharp_door_binary(
+            "door",
+            &build_args,
+            &["obj/pdd-door-custom/out/pdd_door".to_owned()]
+        ));
+
+        let run_args = vec!["dotnet".to_owned(), "run".to_owned()];
+        assert_eq!(artifact_index_for(&run_args), None);
+        assert!(!is_csharp_door_binary("door", &[], &run_args));
+
+        let dotnet_dd_run = vec!["dotnet".to_owned(), "--".to_owned(), "run".to_owned()];
+        assert_eq!(artifact_index_for(&dotnet_dd_run), None);
+
+        let dotnet_dd_dll = vec![
+            "dotnet".to_owned(),
+            "--".to_owned(),
+            "obj/pdd-door/out/pdd_door.dll".to_owned(),
+        ];
+        assert_eq!(artifact_index_for(&dotnet_dd_dll), Some(2));
+        assert!(is_csharp_door_binary("door", &[], &dotnet_dd_dll));
+
+        let node_dd_script = vec!["node".to_owned(), "--".to_owned(), "app.mjs".to_owned()];
+        assert_eq!(artifact_index_for(&node_dd_script), Some(2));
+        let py_dd_script = vec![
+            "python3".to_owned(),
+            "--".to_owned(),
+            "door-v2-py.py".to_owned(),
+        ];
+        assert_eq!(artifact_index_for(&py_dd_script), Some(2));
+    }
+
+    #[test]
+    fn go_door_binary_detection() {
+        assert!(is_go_door_binary(
+            "door",
+            &["pdd".into(), crate::code_jit::DOOR_BUILD_GO_ARG.into()],
+            &["./custom_bin".into()]
+        ));
+        assert!(is_go_door_binary(
+            "door",
+            &[],
+            &["./target/pdd-door-go/bin/pdd_door".into()]
+        ));
+        assert!(is_go_door_binary(
+            "door",
+            &[],
+            &[r"target\pdd-door-go\bin\pdd_door.exe".into()]
+        ));
+        assert!(!is_go_door_binary(
+            "door",
+            &["python3".into(), crate::code_jit::DOOR_BUILD_GO_ARG.into()],
+            &["python3".into(), "legacy.py".into()]
+        ));
+        assert!(!is_go_door_binary(
+            "cli",
+            &["pdd".into(), crate::code_jit::DOOR_BUILD_GO_ARG.into()],
+            &["./target/pdd-door-go/bin/pdd_door".into()]
+        ));
     }
 }

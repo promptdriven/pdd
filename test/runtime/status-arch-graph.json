@@ -1,0 +1,143 @@
+{
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": {
+    "unused": [],
+    "files": {
+      "/repo/prompts/orders.prompt.md": {
+        "kind": "file",
+        "content": "# Orders\n\nTracks orders.\n\n## Dependencies\n\n- [Order](../contracts/orders.md#order)\n"
+      },
+      "/repo/contracts/orders.md": {
+        "kind": "file",
+        "content": "# Orders\n\n## Records\n\n### Order\nAn order.\n"
+      }
+    }
+  },
+  "simulation": {
+    "package.readVersion": "port.write(/unused)",
+    "skills.findSkills": "port.write(/unused)",
+    "diagnostics.pathDiagnostic": "port.write(/unused)",
+    "setup.setupSkills": "port.write(/unused)",
+    "setup.setupProject": "port.write(/unused)",
+    "setup.setupAgentMcp": "port.write(/unused)",
+    "dispatch.prove": "port.write(/unused)",
+    "dispatch.startRun": "port.write(/unused)",
+    "dispatch.requestUptake": "port.write(/unused)",
+    "agents.checkWorkflowAgents": "port.write(/unused)",
+    "git.files": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": { "cwd": "/repo", "no_git": true },
+          "result": { "files": ["contracts/orders.md", "prompts/orders.prompt.md"] }
+        }
+      ]
+    },
+    "fs.read": "kv.get(/files, key=/path)"
+  },
+  "steps": [
+    {
+      "id": "status-help-lists-graph",
+      "op": "runPdd",
+      "input": { "argv": ["status", "--help"] },
+      "checks": {
+        "status-help-lists-graph": [
+          ["result", "/stdout", "contains", "pdd status --graph"],
+          ["result", "/stdout", "contains", "--no-git"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "lint-graph-points-to-status",
+      "op": "runPdd",
+      "input": { "argv": ["lint", "--graph"] },
+      "checks": {
+        "lint-graph-removed-pointer": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "pdd lint --graph was removed. Run pdd status --graph instead.\n"],
+          ["result", "/exit_code", "=", 2],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "lint-no-git-graph-points-to-status",
+      "op": "runPdd",
+      "input": { "argv": ["lint", "--no-git", "--graph"] },
+      "checks": {
+        "lint-graph-removed-pointer": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "pdd lint --graph was removed. Run pdd status --graph instead.\n"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "help-lint-graph-points-to-status",
+      "op": "runPdd",
+      "input": { "argv": ["help", "lint", "--graph"] },
+      "checks": {
+        "lint-graph-removed-pointer": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "pdd lint --graph was removed. Run pdd status --graph instead.\n"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "status-graph-rejects-targets",
+      "op": "runPdd",
+      "input": { "argv": ["status", "--graph", "prompts/app.prompt.md"] },
+      "checks": {
+        "status-graph-flag-guards": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--graph"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "status-graph-rejects-files-flag",
+      "op": "runPdd",
+      "input": { "argv": ["status", "--graph", "--files"] },
+      "checks": {
+        "status-graph-flag-guards": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--graph"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "status-no-git-requires-graph",
+      "op": "runPdd",
+      "input": { "argv": ["status", "--no-git"] },
+      "checks": {
+        "status-graph-flag-guards": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--no-git"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "arch-graph-emits-json",
+      "entry_path": "prompts/cli/arch-graph.prompt.md",
+      "op": "run_arch_graph",
+      "input": { "cwd": "/repo", "no_git": true },
+      "checks": {
+        "status-graph-emits-json": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/schema_version", "=", "pdd.arch-graph.v1"],
+          ["result", "/stdout#json:/nodes/0/id", "=", "contracts/orders.md"],
+          ["result", "/stdout#json:/nodes/1/id", "=", "prompts/orders.prompt.md"],
+          ["result", "/stdout#json:/edges/0/from", "=", "prompts/orders.prompt.md"],
+          ["result", "/stdout#json:/edges/0/to", "=", "contracts/orders.md"]
+        ]
+      }
+    }
+  ]
+}

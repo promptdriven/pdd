@@ -62,6 +62,8 @@
           "crates/pdd-runtime/tests/code_jit.rs",
           "crates/pdd-runtime/tests/code_jit_door_v2.rs",
           "crates/pdd-runtime/tests/code_jit_door_v2_adapters.rs",
+          "crates/pdd-runtime/tests/code_jit_door_v2_cpp.rs",
+          "crates/pdd-runtime/tests/code_jit_door_v2_go.rs",
           "runtime-jit/door-v2-js.mjs",
           "runtime-jit/door-v2-py.py",
           "runtime-jit/runtime-runner.mjs",
@@ -71,7 +73,42 @@
           "test/runtime/code-space-jit-*.json"
         ],
         "needs": ["cargo", "node", "python3"],
-        "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && cargo test --locked -p pdd-runtime --test code_jit_door_v2 --test code_jit_door_v2_adapters && node --test test/door-v2-js.test.mjs test/door-v2-py.test.mjs"
+        "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && cargo test --locked -p pdd-runtime --test code_jit_door_v2 --test code_jit_door_v2_adapters --test code_jit_door_v2_go --test code_jit_door_v2_cpp && node --test test/door-v2-js.test.mjs test/door-v2-py.test.mjs"
+      },
+      {
+        "id": "code-space-jit-java",
+        "name": "Java pdd.door.v2 adapter build, runtime and CLI integration",
+        "when": [
+          "crates/pdd-runtime/src/code_jit/door_java.rs",
+          "crates/pdd-runtime/src/code_jit/executor.rs",
+          "crates/pdd-runtime/src/code_jit/mod.rs",
+          "crates/pdd-cli/src/main.rs",
+          "crates/pdd-runtime/tests/code_jit_door_v2_java.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_java_door_cli.rs",
+          "prompts/cli/code-space-jit.prompt.md",
+          "test/runtime/code-space-jit-freshness.java-adapter.json"
+        ],
+        "needs": ["cargo", "git", "javac", "java"],
+        "run": "cargo test --locked -p pdd-runtime --test code_jit_door_v2_java && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 code_jit_java_door_cli"
+      },
+      {
+        "id": "code-space-jit-csharp",
+        "name": "C# (.NET) mixed-mode door adapter on shared pdd.door.v2 Host",
+        "when": [
+          "crates/pdd-cli/src/main.rs",
+          "crates/pdd-cli/tests/code_jit_csharp_cli.rs",
+          "crates/pdd-runtime/src/code_jit/door.rs",
+          "crates/pdd-runtime/src/code_jit/door_csharp.rs",
+          "crates/pdd-runtime/src/code_jit/door_sql.rs",
+          "crates/pdd-runtime/src/code_jit/executor.rs",
+          "crates/pdd-runtime/src/code_jit/mod.rs",
+          "crates/pdd-runtime/tests/code_jit_door_v2_csharp.rs",
+          "runtime-jit/runtime-runner.mjs",
+          "prompts/cli/code-space-jit.prompt.md",
+          "test/runtime/code-space-jit-freshness.csharp-adapter.json"
+        ],
+        "needs": ["cargo", "dotnet"],
+        "run": "cargo test --locked -p pdd-runtime --test code_jit_door_v2_csharp && cargo test --locked -p pdd-cli --test code_jit_csharp_cli"
       },
       {
         "id": "sparse-checkout-cli",

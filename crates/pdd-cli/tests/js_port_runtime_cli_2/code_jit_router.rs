@@ -7527,3 +7527,582 @@ fn compiled_pdd_binary_runs_python_and_rust_door_v2_adapters() {
         assert_eq!(cv["result"]["epoch"], 1781519400, "{cv}");
     }
 }
+
+#[test]
+fn compiled_pdd_binary_runs_go_door_v2_adapter() {
+    use sha2::{Digest, Sha256};
+
+    let Some(go_bin) = pdd_runtime::code_jit::find_go_binary() else {
+        eprintln!("skipping compiled_pdd_binary_runs_go_door_v2_adapter: go toolchain not present");
+        return;
+    };
+    let go_bin_dir = go_bin.parent().unwrap().to_path_buf();
+    let sha =
+        |path: &std::path::Path| -> String { hex::encode(Sha256::digest(fs::read(path).unwrap())) };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("go_repo");
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(repo.join("prompts")).unwrap();
+    fs::create_dir_all(repo.join("user_stories")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+
+    let owner = "prompts/greeter.prompt.md";
+    fs::write(repo.join(owner), "# Greeter\n\nGreets with fixed clock.\n").unwrap();
+    fs::write(
+        repo.join("go.mod"),
+        "module example.com/gogreeter\n\ngo 1.21\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pkg/greeter.go"),
+        "// Prompt: prompts/greeter.prompt.md\npackage pkg\n\nimport (\n\t\"fmt\"\n\t\"time\"\n)\n\nfunc Greet(name string, greeting *string) map[string]interface{} {\n\tg := \"Hello\"\n\tif greeting != nil {\n\t\tg = *greeting\n\t}\n\treturn map[string]interface{}{\n\t\t\"msg\": fmt.Sprintf(\"%s, %s!\", g, name),\n\t\t\"now\": time.Now().UTC().Format(time.RFC3339),\n\t}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/greeter.md"),
+        "# Greeter\n\nAs a user, I want a Go greeting, so that I verify Go door.\n\n## Acceptance criteria\n\n1. **greet-default** Greets Ada with default greeting and fixed clock.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/greeter.json"),
+        json!({
+            "entry_path": owner,
+            "steps": [{
+                "id": "s1",
+                "op": "greet",
+                "input": {"name": "Ada"},
+                "checks": {
+                    "greet-default": [
+                        ["result", "/msg", "=", "Hello, Ada!"],
+                        ["result", "/now", "=", "2026-06-15T10:30:00Z"]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let gomod_hash = sha(&repo.join("go.mod"));
+    let go_hash = sha(&repo.join("pkg/greeter.go"));
+    let bin_rel = pdd_runtime::code_jit::go_door_binary_rel_path();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (owner): {
+                        "kind": "door",
+                        "build": [BIN, pdd_runtime::code_jit::DOOR_BUILD_GO_ARG],
+                        "start": [bin_rel],
+                        "inputs": ["go.mod"],
+                        "env": ["PATH", "HOME", "GOPATH", "GOMODCACHE"],
+                        "setup": {
+                            "modules": {
+                                (owner): {
+                                    "file": "pkg/greeter.go",
+                                    "operations": {"greet": ["name", "greeting"]}
+                                }
+                            },
+                            "file_hashes": {
+                                "go.mod": gomod_hash,
+                                "pkg/greeter.go": go_hash
+                            },
+                            "fixed_time": "2026-06-15T10:30:00Z"
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| test_path());
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let go_path = format!("{}{sep}{base_path}", go_bin_dir.to_string_lossy());
+    let run_go = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", &go_path)
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .output()
+            .unwrap()
+    };
+
+    let test_out = run_go(&["test", "--approve-workspace"]);
+    assert!(
+        test_out.status.success(),
+        "go test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&test_out.stdout),
+        stderr(&test_out)
+    );
+
+    let call_out = run_go(&[
+        owner,
+        "--call",
+        "greet",
+        "--input",
+        r#"{"name":"Ada"}"#,
+        "--json",
+    ]);
+    assert!(
+        call_out.status.success(),
+        "go call failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&call_out.stdout),
+        stderr(&call_out)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&call_out.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["engine"], "local code", "{v}");
+    assert_eq!(v["result"]["msg"], "Hello, Ada!", "{v}");
+    assert_eq!(v["result"]["now"], "2026-06-15T10:30:00Z", "{v}");
+
+    let check_out = run_go(&[
+        "door",
+        "check",
+        owner,
+        "--call",
+        "greet",
+        "--input",
+        r#"{"name":"Grace","greeting":"Hi"}"#,
+        "--json",
+    ]);
+    assert!(
+        check_out.status.success(),
+        "go door check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_out.stdout),
+        stderr(&check_out)
+    );
+    let cv: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(cv["ok"], true, "{cv}");
+    assert_eq!(cv["result"]["msg"], "Hi, Grace!", "{cv}");
+    assert_eq!(cv["result"]["now"], "2026-06-15T10:30:00Z", "{cv}");
+}
+
+#[test]
+fn compiled_pdd_binary_runs_c_and_cpp_door_v2_adapters() {
+    use sha2::{Digest, Sha256};
+
+    let sha =
+        |path: &std::path::Path| -> String { hex::encode(Sha256::digest(fs::read(path).unwrap())) };
+    let inherited_path = std::env::var("PATH").unwrap_or_else(|_| test_path());
+
+    // 1. Real C project built & executed via compiled `pdd` CLI (`pdd __pdd-door-build-cpp`)
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("c_repo");
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.join("prompts")).unwrap();
+        fs::create_dir_all(repo.join("user_stories")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::create_dir_all(repo.join("include")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        passed(
+            &Command::new("git")
+                .current_dir(&repo)
+                .args(["init", "-q"])
+                .output()
+                .unwrap(),
+        );
+
+        let owner = "prompts/greeter.prompt.md";
+        fs::write(
+            repo.join(owner),
+            "# Greeter\n\nGreets from C with fixed clock.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("Makefile"),
+            "CFLAGS := -std=c11 -Iinclude -DC_GREET_TAG=11\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("include/greeter.h"),
+            "#ifndef GREETER_H\n#define GREETER_H\n#include \"pdd_door.h\"\npdd_json_t* greet(const char* name, const char* greeting);\n#endif\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/greeter.c"),
+            "// Prompt: prompts/greeter.prompt.md\n#include \"greeter.h\"\n#include <stdio.h>\n#include <time.h>\n\npdd_json_t* greet(const char* name, const char* greeting) {\n    char buf[256];\n    const char* g = greeting ? greeting : \"Hello\";\n    snprintf(buf, sizeof(buf), \"%s, %s!\", g, name ? name : \"\");\n    pdd_json_t* out = pdd_json_object();\n    pdd_json_object_set(out, \"msg\", pdd_json_string(buf));\n    pdd_json_object_set(out, \"epoch\", pdd_json_int((int64_t)time(NULL)));\n    pdd_json_object_set(out, \"tag\", pdd_json_int(C_GREET_TAG));\n    return out;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("user_stories/greeter.md"),
+            "# Greeter\n\nAs a user, I want a C greeting, so that I verify the C door adapter.\n\n## Acceptance criteria\n\n1. **greet-default** Greets Ada with default greeting and fixed clock.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/greeter.json"),
+            json!({
+                "entry_path": owner,
+                "steps": [{
+                    "id": "s1",
+                    "op": "greet",
+                    "input": {"name": "Ada"},
+                    "checks": {
+                        "greet-default": [
+                            ["result", "/msg", "=", "Hello, Ada!"],
+                            ["result", "/epoch", "=", 1781519400],
+                            ["result", "/tag", "=", 11]
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mk_hash = sha(&repo.join("Makefile"));
+        let hdr_hash = sha(&repo.join("include/greeter.h"));
+        let c_hash = sha(&repo.join("src/greeter.c"));
+        let bin_rel = pdd_runtime::code_jit::cpp_door_binary_rel_path();
+        fs::write(
+            repo.join("pdd.json"),
+            json!({
+                "code": {
+                    "targets": {
+                        (owner): {
+                            "kind": "door",
+                            "build": [BIN, pdd_runtime::code_jit::DOOR_BUILD_CPP_ARG],
+                            "start": [bin_rel],
+                            "inputs": ["Makefile", "include/greeter.h"],
+                            "env": [
+                                "PATH",
+                                "HOME",
+                                "CC",
+                                "PDD_DOOR_CC",
+                                "SystemRoot",
+                                "TEMP",
+                                "TMP",
+                                "LOCALAPPDATA",
+                                "USERPROFILE",
+                                "INCLUDE",
+                                "LIB",
+                                "LIBPATH",
+                                "COMSPEC",
+                                "VCINSTALLDIR",
+                                "VCToolsInstallDir"
+                            ],
+                            "setup": {
+                                "modules": {
+                                    (owner): {
+                                        "file": "src/greeter.c",
+                                        "operations": {"greet": ["name", "greeting"]}
+                                    }
+                                },
+                                "file_hashes": {
+                                    "Makefile": mk_hash,
+                                    "include/greeter.h": hdr_hash,
+                                    "src/greeter.c": c_hash
+                                },
+                                "fixed_time": "2026-06-15T10:30:00Z"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let run_c = |args: &[&str]| {
+            let mut cmd = Command::new(BIN);
+            cmd.args(args)
+                .current_dir(&repo)
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", &inherited_path)
+                .env("PDD_RUNTIME_RUNNER_PATH", "/missing");
+            #[cfg(windows)]
+            for k in [
+                "SystemRoot",
+                "TEMP",
+                "TMP",
+                "LOCALAPPDATA",
+                "USERPROFILE",
+                "INCLUDE",
+                "LIB",
+                "LIBPATH",
+                "COMSPEC",
+                "VCINSTALLDIR",
+                "VCToolsInstallDir",
+            ] {
+                if let Ok(val) = std::env::var(k) {
+                    cmd.env(k, val);
+                }
+            }
+            for k in ["CC", "PDD_DOOR_CC"] {
+                if let Ok(val) = std::env::var(k) {
+                    cmd.env(k, val);
+                }
+            }
+            cmd.output().unwrap()
+        };
+
+        let test_out = run_c(&["test", "--approve-workspace"]);
+        assert!(
+            test_out.status.success(),
+            "c test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&test_out.stdout),
+            stderr(&test_out)
+        );
+
+        let call_out = run_c(&[
+            owner,
+            "--call",
+            "greet",
+            "--input",
+            r#"{"name":"Ada"}"#,
+            "--json",
+        ]);
+        assert!(
+            call_out.status.success(),
+            "c call failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&call_out.stdout),
+            stderr(&call_out)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&call_out.stdout).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["engine"], "local code", "{v}");
+        assert_eq!(v["result"]["msg"], "Hello, Ada!", "{v}");
+        assert_eq!(v["result"]["epoch"], 1781519400, "{v}");
+        assert_eq!(v["result"]["tag"], 11, "{v}");
+
+        let check_out = run_c(&[
+            "door",
+            "check",
+            owner,
+            "--call",
+            "greet",
+            "--input",
+            r#"{"greeting":"Hi","name":"Grace"}"#,
+            "--json",
+        ]);
+        assert!(
+            check_out.status.success(),
+            "c door check failed: {}",
+            stderr(&check_out)
+        );
+        let cv: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+        assert_eq!(cv["ok"], true, "{cv}");
+        assert_eq!(cv["result"]["msg"], "Hi, Grace!", "{cv}");
+        assert_eq!(cv["result"]["epoch"], 1781519400, "{cv}");
+    }
+
+    // 2. Real C++ project built & executed via compiled `pdd` CLI (`pdd __pdd-door-build-cpp`)
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("cpp_repo");
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.join("prompts")).unwrap();
+        fs::create_dir_all(repo.join("user_stories")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::create_dir_all(repo.join("include")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        passed(
+            &Command::new("git")
+                .current_dir(&repo)
+                .args(["init", "-q"])
+                .output()
+                .unwrap(),
+        );
+
+        let owner = "prompts/greeter.prompt.md";
+        fs::write(
+            repo.join(owner),
+            "# Greeter\n\nGreets from C++ with fixed clock.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("CMakeLists.txt"),
+            "set(CMAKE_CXX_STANDARD 17)\ninclude_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)\nadd_compile_definitions(CPP_GREET_TAG=22)\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("include/greeter.hpp"),
+            "#pragma once\n#include \"pdd_door.hpp\"\n#include <optional>\n#include <string>\npdd::Json greet(const std::string& name, std::optional<std::string> greeting = std::nullopt);\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/greeter.cpp"),
+            "// Prompt: prompts/greeter.prompt.md\n#include \"greeter.hpp\"\n#include <chrono>\n\npdd::Json greet(const std::string& name, std::optional<std::string> greeting) {\n    std::string g = greeting.value_or(\"Hello\");\n    auto epoch = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();\n    return pdd::Json::object({{\"msg\", g + \", \" + name + \"!\"}, {\"epoch\", static_cast<long long>(epoch)}, {\"tag\", CPP_GREET_TAG}});\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("user_stories/greeter.md"),
+            "# Greeter\n\nAs a user, I want a C++ greeting, so that I verify the C++ door adapter.\n\n## Acceptance criteria\n\n1. **greet-default** Greets Ada with default greeting and fixed clock.\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tests/greeter.json"),
+            json!({
+                "entry_path": owner,
+                "steps": [{
+                    "id": "s1",
+                    "op": "greet",
+                    "input": {"name": "Ada"},
+                    "checks": {
+                        "greet-default": [
+                            ["result", "/msg", "=", "Hello, Ada!"],
+                            ["result", "/epoch", "=", 1781519400],
+                            ["result", "/tag", "=", 22]
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cm_hash = sha(&repo.join("CMakeLists.txt"));
+        let hdr_hash = sha(&repo.join("include/greeter.hpp"));
+        let cpp_hash = sha(&repo.join("src/greeter.cpp"));
+        let bin_rel = pdd_runtime::code_jit::cpp_door_binary_rel_path();
+        fs::write(
+            repo.join("pdd.json"),
+            json!({
+                "code": {
+                    "targets": {
+                        (owner): {
+                            "kind": "door",
+                            "build": [BIN, pdd_runtime::code_jit::DOOR_BUILD_CPP_ARG],
+                            "start": [bin_rel],
+                            "inputs": ["CMakeLists.txt", "include/greeter.hpp"],
+                            "env": [
+                                "PATH",
+                                "HOME",
+                                "CC",
+                                "CXX",
+                                "PDD_DOOR_CC",
+                                "PDD_DOOR_CXX",
+                                "SystemRoot",
+                                "TEMP",
+                                "TMP",
+                                "LOCALAPPDATA",
+                                "USERPROFILE",
+                                "INCLUDE",
+                                "LIB",
+                                "LIBPATH",
+                                "COMSPEC",
+                                "VCINSTALLDIR",
+                                "VCToolsInstallDir"
+                            ],
+                            "setup": {
+                                "modules": {
+                                    (owner): {
+                                        "file": "src/greeter.cpp",
+                                        "operations": {"greet": ["name", "greeting"]}
+                                    }
+                                },
+                                "file_hashes": {
+                                    "CMakeLists.txt": cm_hash,
+                                    "include/greeter.hpp": hdr_hash,
+                                    "src/greeter.cpp": cpp_hash
+                                },
+                                "fixed_time": "2026-06-15T10:30:00Z"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let run_cpp = |args: &[&str]| {
+            let mut cmd = Command::new(BIN);
+            cmd.args(args)
+                .current_dir(&repo)
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", &inherited_path)
+                .env("PDD_RUNTIME_RUNNER_PATH", "/missing");
+            #[cfg(windows)]
+            for k in [
+                "SystemRoot",
+                "TEMP",
+                "TMP",
+                "LOCALAPPDATA",
+                "USERPROFILE",
+                "INCLUDE",
+                "LIB",
+                "LIBPATH",
+                "COMSPEC",
+                "VCINSTALLDIR",
+                "VCToolsInstallDir",
+            ] {
+                if let Ok(val) = std::env::var(k) {
+                    cmd.env(k, val);
+                }
+            }
+            for k in ["CC", "CXX", "PDD_DOOR_CC", "PDD_DOOR_CXX"] {
+                if let Ok(val) = std::env::var(k) {
+                    cmd.env(k, val);
+                }
+            }
+            cmd.output().unwrap()
+        };
+
+        let test_out = run_cpp(&["test", "--approve-workspace"]);
+        assert!(
+            test_out.status.success(),
+            "cpp test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&test_out.stdout),
+            stderr(&test_out)
+        );
+
+        let call_out = run_cpp(&[
+            owner,
+            "--call",
+            "greet",
+            "--input",
+            r#"{"name":"Ada"}"#,
+            "--json",
+        ]);
+        assert!(
+            call_out.status.success(),
+            "cpp call failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&call_out.stdout),
+            stderr(&call_out)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&call_out.stdout).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["engine"], "local code", "{v}");
+        assert_eq!(v["result"]["msg"], "Hello, Ada!", "{v}");
+        assert_eq!(v["result"]["epoch"], 1781519400, "{v}");
+        assert_eq!(v["result"]["tag"], 22, "{v}");
+
+        let check_out = run_cpp(&[
+            "door",
+            "check",
+            owner,
+            "--call",
+            "greet",
+            "--input",
+            r#"{"greeting":"Hi","name":"Grace"}"#,
+            "--json",
+        ]);
+        assert!(
+            check_out.status.success(),
+            "cpp door check failed: {}",
+            stderr(&check_out)
+        );
+        let cv: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+        assert_eq!(cv["ok"], true, "{cv}");
+        assert_eq!(cv["result"]["msg"], "Hi, Grace!", "{cv}");
+        assert_eq!(cv["result"]["epoch"], 1781519400, "{cv}");
+    }
+}

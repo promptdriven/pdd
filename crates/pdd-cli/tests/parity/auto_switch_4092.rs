@@ -99,7 +99,7 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .unwrap()
         .contains("# >>> pdd accounts auto >>>"));
 
-    // 3b. Read-only & --json commands (`pdd --version`, `pdd lint --graph`, `pdd accounts status --json`)
+    // 3b. Read-only & --json commands (`pdd --version`, `pdd status --graph`, `pdd accounts status --json`)
     //     MUST NEVER rewrite shell rc files or pollute stdout JSON.
     let ver_ro = Command::new(pdd_bin())
         .arg("--version")
@@ -119,7 +119,7 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .contains("# >>> pdd accounts auto >>>"));
 
     let graph_out = Command::new(pdd_bin())
-        .args(["lint", "--graph", "--no-git"])
+        .args(["status", "--graph", "--no-git"])
         .current_dir(tmp.path())
         .env("HOME", &home)
         .env_remove("XDG_CONFIG_HOME")
@@ -130,7 +130,7 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
     assert_eq!(graph_out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&graph_out.stderr), "");
     let graph_json: Value = serde_json::from_slice(&graph_out.stdout)
-        .expect("pdd lint --graph stdout must remain pure JSON");
+        .expect("pdd status --graph stdout must remain pure JSON");
     assert_eq!(graph_json["schema_version"], "pdd.arch-graph.v1");
     assert!(fs::read_to_string(home.join(".zshrc"))
         .unwrap()

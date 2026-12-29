@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/target-both.prompt.md
 
-//! Pure-Rust port of `src/core/target-both.mjs` (`#3650`, `#3651`, `#3777`):
+//! Cross-space target-both runner:
 //! Runs declared code targets (`--target code`), then runs the interpreter (`pdd test`),
 //! and compares every step and criterion with exact arbitrary-precision `BigInt` equality.
 

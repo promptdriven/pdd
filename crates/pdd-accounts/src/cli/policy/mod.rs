@@ -5,7 +5,7 @@
 
 mod all;
 
-use super::format::{extract_reset_credits_mode, format_credit_amount, sanitize_status_text};
+use super::format::{extract_reset_credits_mode, sanitize_status_text};
 use super::share::resolve_account;
 use super::AccountsCliResult;
 use crate::cloud::client::update_cloud_account_policy;
@@ -26,8 +26,6 @@ pub struct PolicyCommandInput<'a> {
     pub extra_credits: Option<&'a str>,
     pub shared_extra_credits: Option<&'a str>,
     pub reset_credits: Option<&'a str>,
-    pub daily_cap: Option<&'a str>,
-    pub balance_floor: Option<&'a str>,
     pub free_credits_until: Option<&'a str>,
     pub json: bool,
     pub cwd: &'a Path,
@@ -70,19 +68,6 @@ fn parse_reset_credits_mode(raw: &str) -> Result<&'static str, String> {
             "Invalid --reset-credits value \"{raw}\": expected \"auto\", \"expiring\", or \"manual\"."
         )),
     }
-}
-
-fn parse_non_negative_amount(flag: &str, raw: &str) -> Result<f64, String> {
-    let trimmed = raw.trim();
-    let parsed: f64 = trimmed
-        .parse()
-        .map_err(|_| format!("Invalid {flag} value \"{raw}\": expected a non-negative number."))?;
-    if !parsed.is_finite() || parsed < 0.0 {
-        return Err(format!(
-            "Invalid {flag} value \"{raw}\": expected a finite non-negative number."
-        ));
-    }
-    Ok(parsed)
 }
 
 /// `18d`, `36h`, `2mo` or `1d6h` in milliseconds. None for any other text.
@@ -234,24 +219,11 @@ fn refuses_unknown_free_until(err: &CloudAccountsError) -> bool {
         .any(|sign| text.contains(sign))
 }
 
-fn json_number_from_f64(value: f64) -> Value {
-    let rounded = value.round();
-    if (value - rounded).abs() < 1e-9 && rounded >= 0.0 && rounded <= (i64::MAX as f64) {
-        Value::from(rounded as i64)
-    } else {
-        serde_json::Number::from_f64(value)
-            .map(Value::Number)
-            .unwrap_or(Value::Null)
-    }
-}
-
 #[derive(Debug, Default)]
 struct ResolvedPolicyView {
     paid_credits_enabled: Option<bool>,
     allow_shared_overage: Option<bool>,
     reset_credits_mode: Option<String>,
-    max_daily_spend_delta: Option<f64>,
-    min_balance_floor: Option<f64>,
     free_until: Option<String>,
     funding_mode: Option<String>,
 }
@@ -282,33 +254,6 @@ fn extract_policy_view(sources: &[&Value]) -> ResolvedPolicyView {
         None
     };
 
-    let lookup_num = |keys: &[&str]| -> Option<f64> {
-        for src in sources {
-            for container in [
-                Some(*src),
-                src.get("policy"),
-                src.get("paid_credits_policy"),
-                src.get("account"),
-                src.pointer("/account/policy"),
-                src.pointer("/account/paid_credits_policy"),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                for key in keys {
-                    if let Some(n) = container
-                        .get(*key)
-                        .and_then(Value::as_f64)
-                        .filter(|v| v.is_finite())
-                    {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-        None
-    };
-
     view.paid_credits_enabled = lookup_bool(&["paid_credits_enabled", "enabled"]);
     view.allow_shared_overage = lookup_bool(&["allow_shared_overage"]);
     for src in sources {
@@ -319,8 +264,6 @@ fn extract_policy_view(sources: &[&Value]) -> ResolvedPolicyView {
             break;
         }
     }
-    view.max_daily_spend_delta = lookup_num(&["max_daily_spend_delta"]);
-    view.min_balance_floor = lookup_num(&["min_balance_floor"]);
     view.free_until = sources
         .iter()
         .find_map(|src| policy_field(src, "free_until"))
@@ -339,6 +282,24 @@ fn extract_policy_view(sources: &[&Value]) -> ResolvedPolicyView {
         }
     }
     view
+}
+
+fn strip_removed_policy_fields(value: &mut Value) {
+    match value {
+        Value::Object(obj) => {
+            obj.remove("max_daily_spend_delta");
+            obj.remove("min_balance_floor");
+            for child in obj.values_mut() {
+                strip_removed_policy_fields(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_removed_policy_fields(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn render_policy_lines(
@@ -361,22 +322,11 @@ fn render_policy_lines(
     };
     let reset_mode =
         sanitize_status_text(Some(view.reset_credits_mode.as_deref().unwrap_or("auto")));
-    let daily_cap = view
-        .max_daily_spend_delta
-        .map(format_credit_amount)
-        .unwrap_or_else(|| "none".to_string());
-    let floor = view
-        .min_balance_floor
-        .map(format_credit_amount)
-        .unwrap_or_else(|| "none".to_string());
-
     let mut lines = vec![
         format!("{heading} \"{clean_label}\" ({clean_provider}):"),
         format!("  {:<22} {}", "Extra credits:", extra),
         format!("  {:<22} {}", "Shared extra credits:", shared),
         format!("  {:<22} {}", "Reset credits mode:", reset_mode),
-        format!("  {:<22} {}", "Daily cap:", daily_cap),
-        format!("  {:<22} {}", "Balance floor:", floor),
     ];
     if let Some(ms) = view.free_until.as_deref().and_then(parse_iso_to_epoch_ms) {
         let iso = iso_from_epoch_ms(ms);
@@ -417,8 +367,6 @@ pub fn run_policy_command(
         input.provider,
         input.extra_credits,
         input.shared_extra_credits,
-        input.daily_cap,
-        input.balance_floor,
         input.free_credits_until,
     ];
     let Some(raw) = input
@@ -461,22 +409,6 @@ fn run_policy_for_label(
                     "reset_credits_mode".to_string(),
                     Value::String(mode.to_string()),
                 );
-            }
-            Err(msg) => return Ok((2, redact_secrets(&msg, &[]))),
-        }
-    }
-    if let Some(raw) = input.daily_cap {
-        match parse_non_negative_amount("--daily-cap", raw) {
-            Ok(v) => {
-                paid.insert("max_daily_spend_delta".to_string(), json_number_from_f64(v));
-            }
-            Err(msg) => return Ok((2, redact_secrets(&msg, &[]))),
-        }
-    }
-    if let Some(raw) = input.balance_floor {
-        match parse_non_negative_amount("--balance-floor", raw) {
-            Ok(v) => {
-                paid.insert("min_balance_floor".to_string(), json_number_from_f64(v));
             }
             Err(msg) => return Ok((2, redact_secrets(&msg, &[]))),
         }
@@ -528,8 +460,6 @@ fn run_policy_for_label(
                     "paid_credits_enabled": view.paid_credits_enabled.unwrap_or(false),
                     "allow_shared_overage": view.allow_shared_overage.unwrap_or(false),
                     "reset_credits_mode": view.reset_credits_mode.as_deref().unwrap_or("auto"),
-                    "max_daily_spend_delta": view.max_daily_spend_delta,
-                    "min_balance_floor": view.min_balance_floor,
                     "free_until": view.free_until,
                 },
             });
@@ -565,7 +495,9 @@ fn run_policy_for_label(
     }
 
     if input.json {
-        let body = serde_json::to_string_pretty(&redact_json_value(&reply, &[]))
+        let mut clean_reply = reply.clone();
+        strip_removed_policy_fields(&mut clean_reply);
+        let body = serde_json::to_string_pretty(&redact_json_value(&clean_reply, &[]))
             .unwrap_or_else(|_| "{}".to_string());
         return Ok((0, body));
     }
