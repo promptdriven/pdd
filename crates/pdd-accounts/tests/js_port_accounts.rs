@@ -1058,7 +1058,7 @@ fn local_pool_discovery_order_and_refusals() {
     let pdd_pool = home.join(".pdd/pool.json");
     write_json(
         &pdd_pool,
-        &json!({ "logins": [{ "id": "gemini-main", "kind": "gemini" }] }),
+        &json!({ "logins": [{ "id": "agy-main", "kind": "agy" }] }),
     );
     assert_eq!(resolve_pool_path(&cwd, &env, None).unwrap(), Some(pdd_pool));
     let xdg_pool = home.join(".config/pdd/pool.json");

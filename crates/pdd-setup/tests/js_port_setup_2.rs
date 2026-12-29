@@ -277,7 +277,7 @@ struct McpHome {
     _tmp: tempfile::TempDir,
     home: PathBuf,
     env: BTreeMap<String, String>,
-    files: [PathBuf; 4],
+    files: [PathBuf; 3],
 }
 
 /// HOME with custom CODEX_HOME and CLAUDE_CONFIG_DIR, and Antigravity installed.
@@ -302,7 +302,6 @@ fn mcp_home() -> McpHome {
     let files = [
         codex.join("config.toml"),
         claude.join(".claude.json"),
-        home.join(".gemini/settings.json"),
         home.join(".gemini/config/mcp_config.json"),
     ];
     McpHome {
@@ -360,10 +359,6 @@ fn mcp_setup_previews_compactly_and_writes_only_after_consent() {
     );
     write(
         &f.files[2],
-        r#"{"theme":"light","mcpServers":{"other":{"command":"other"}}}"#,
-    );
-    write(
-        &f.files[3],
         r#"{"mcpServers":{"other":{"command":"other"}}}"#,
     );
     let untouched_at_prompt = Cell::new(true);
@@ -377,12 +372,11 @@ fn mcp_setup_previews_compactly_and_writes_only_after_consent() {
     assert!(untouched_at_prompt.get());
     let (summary, rest) = out.split_once("[y/N/d] ").expect("compact prompt");
     assert!(summary.contains("MCP tools to register (pdd mcp):"));
-    assert!(summary.contains("Register PDD MCP tools in these 4 configs?"));
+    assert!(summary.contains("Register PDD MCP tools in these 3 configs?"));
     for shown in [
         "• Codex",
         "~/custom-codex/config.toml",
         "~/custom-claude/.claude.json",
-        "~/.gemini/settings.json",
         "~/.gemini/config/mcp_config.json",
     ] {
         assert!(summary.contains(shown), "{shown}: {summary}");
@@ -412,10 +406,7 @@ fn mcp_setup_previews_compactly_and_writes_only_after_consent() {
         claude["mcpServers"]["pdd"],
         json!({"type": "stdio", "command": PDD_CMD, "args": ["mcp"]})
     );
-    let gemini = read_json(&f.files[2]);
-    assert_eq!(gemini["theme"], "light");
-    assert_eq!(gemini["mcpServers"]["pdd"]["trust"], true);
-    let agy = read_json(&f.files[3]);
+    let agy = read_json(&f.files[2]);
     assert_eq!(agy["mcpServers"]["other"]["command"], "other");
     assert_eq!(
         agy["mcpServers"]["pdd"],
@@ -436,7 +427,7 @@ fn mcp_setup_previews_compactly_and_writes_only_after_consent() {
     assert_eq!(f.files.iter().map(|p| read(p)).collect::<Vec<_>>(), before);
 }
 
-// test/agent-mcp-setup.test.mjs: decline on anything but y; --yes; no false Gemini/Antigravity detection.
+// test/agent-mcp-setup.test.mjs: decline on anything but y; --yes; no false Antigravity detection.
 #[test]
 fn mcp_setup_declines_without_an_explicit_y_and_detects_agents_conservatively() {
     let f = mcp_home();
@@ -460,7 +451,7 @@ fn mcp_setup_declines_without_an_explicit_y_and_detects_agents_conservatively() 
     );
     assert!(none_written());
 
-    // --yes writes directly; a bare ~/.gemini is not Gemini CLI.
+    // --yes writes directly for Codex, Claude Code, and Antigravity; ~/.gemini/settings.json is never created.
     let (code, out, err) = run_mcp(&f.env, Cursor::new(Vec::new()), false, true, false);
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -469,7 +460,8 @@ fn mcp_setup_declines_without_an_explicit_y_and_detects_agents_conservatively() 
     );
     assert!(!out.contains("Append exactly:") && !out.contains("[y/N"));
     let exists: Vec<bool> = f.files.iter().map(|p| p.exists()).collect();
-    assert_eq!(exists, [true, true, false, true]);
+    assert_eq!(exists, [true, true, true]);
+    assert!(!f.home.join(".gemini/settings.json").exists());
 
     // A bare ~/.gemini/config/skills is not Antigravity.
     let (_tmp, clean) = temp_root();
@@ -491,7 +483,7 @@ fn mcp_setup_isolates_malformed_conflicting_and_symlinked_configs() {
     assert_eq!(code, 1);
     assert!(err.contains("malformed TOML"), "{err}");
     assert_eq!(read(&f.files[0]), "[broken");
-    assert!(f.files[1].exists() && f.files[3].exists());
+    assert!(f.files[1].exists() && f.files[2].exists());
 
     let conflict = "[mcp_servers.pdd]\ncommand = \"different\"\n";
     write(&f.files[0], conflict);
@@ -567,16 +559,13 @@ fn mcp_setup_refuses_to_write_when_a_config_changed_after_the_preview() {
 #[test]
 fn mcp_update_only_refreshes_registered_entries_silently() {
     let f = mcp_home();
-    let bin = f.home.join("bin");
-    make_exec(&bin.join("gemini"), "#!/bin/sh\nexit 0\n");
-    let mut env = f.env.clone();
-    env.insert("PATH".into(), s(&bin));
+    let env = f.env.clone();
     write(&f.files[0], "[mcp_servers.pdd]\ncommand = \"/old/node\"\nargs = [\"/old/pdd/bin/pdd.mjs\", \"mcp\"]\nenv = { KEEP = \"codex\" }\n");
     write(
         &f.files[1],
         &json!({"theme": "dark", "mcpServers": {"pdd": {"type": "stdio", "command": "/old/node", "args": ["/old/pdd/bin/pdd.mjs", "mcp"], "env": {"KEEP": "claude"}}}}).to_string(),
     );
-    write(&f.files[3], "");
+    write(&f.files[2], "");
     let never = || Answers::new(&[], |_| panic!("update only never asks"));
     let (code, out, err) = run_mcp(&env, never(), true, false, true);
     assert_eq!((code, err.as_str()), (0, ""));
@@ -587,8 +576,8 @@ fn mcp_update_only_refreshes_registered_entries_silently() {
     let claude = read_json(&f.files[1]);
     assert_eq!(claude["mcpServers"]["pdd"]["args"], json!(["mcp"]));
     assert_eq!(claude["theme"], "dark");
-    assert_eq!(read(&f.files[3]), "");
-    assert!(!f.files[2].exists());
+    assert_eq!(read(&f.files[2]), "");
+    assert!(!f.home.join(".gemini/settings.json").exists());
     assert!(
         !out.contains("Register PDD") && !out.contains("No config change"),
         "{out}"
@@ -603,9 +592,22 @@ fn mcp_update_only_refreshes_registered_entries_silently() {
         (0, String::new(), String::new())
     );
 
-    // Unregistered malformed, symlinked, non-object and not-a-folder configs are skipped silently.
+    // Detected active agents whose config files do not yet exist are never created by update_only.
+    let missing = mcp_home();
+    assert_eq!(
+        run_mcp(&missing.env, never(), true, false, true),
+        (0, String::new(), String::new())
+    );
+    assert!(missing.files.iter().all(|p| !p.exists()));
+
+    // Unregistered malformed JSONC, symlinked, non-object and not-a-folder configs are skipped silently.
+    let jsonc = mcp_home();
+    write(&jsonc.files[2], "{ /* jsonc */ \"theme\": \"dark\", }\n");
+    assert_eq!(
+        run_mcp(&jsonc.env, never(), false, false, true),
+        (0, String::new(), String::new())
+    );
     let bad = mcp_home();
-    write(&bad.files[2], "{ /* jsonc */ \"theme\": \"dark\", }\n");
     let ext = bad.home.join("dotfiles-claude.json");
     write(&ext, "{\"theme\":\"light\"}\n");
     symlink(&ext, &bad.files[1]).unwrap();
@@ -618,7 +620,7 @@ fn mcp_update_only_refreshes_registered_entries_silently() {
     );
     let shape = mcp_home();
     write(&shape.files[1], "[]\n");
-    write(&shape.files[3], "{\"mcpServers\":null}\n");
+    write(&shape.files[2], "{\"mcpServers\":null}\n");
     assert_eq!(
         run_mcp(&shape.env, never(), false, false, true),
         (0, String::new(), String::new())
@@ -634,7 +636,7 @@ fn agent_definitions_come_from_the_user_file_and_errors_never_show_values() {
     let ids = |list: &[pdd_setup::mcp::AgentDefinition]| -> Vec<String> {
         list.iter().map(|a| a.id.clone()).collect()
     };
-    let defaults = ["codex", "claude", "gemini", "agy"];
+    let defaults = ["codex", "claude", "agy"];
 
     let list = load_agent_definitions(&env).unwrap();
     assert_eq!(ids(&list), defaults);
@@ -652,7 +654,7 @@ fn agent_definitions_come_from_the_user_file_and_errors_never_show_values() {
     );
     let list = load_agent_definitions(&env).unwrap();
     let names: Vec<&str> = list.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(names, ["Work", "Codex", "Claude", "Gemini", "Antigravity"]);
+    assert_eq!(names, ["Work", "Codex", "Claude", "Antigravity"]);
     assert!(Path::new(&list[0].command)
         .components()
         .eq(home.join(".config/pdd/bin/launcher").components()));
@@ -1026,7 +1028,7 @@ fn doctor_report_dedupes_the_mcp_fix_line_and_lists_retired_skills() {
     let cwd = root.join("repo");
     write(&home.join(".codex/config.toml"), "");
     write(&home.join(".claude.json"), "");
-    write(&home.join(".gemini/settings.json"), "");
+    write(&home.join(".gemini/config/mcp_config.json"), "");
     write(
         &home.join(".agents/skills/pdd-bug/SKILL.md"),
         "---\nname: pdd-bug\nmetadata:\n  pdd-skills: 0.1.39\n---\n",

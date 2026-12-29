@@ -87,7 +87,7 @@ When `findings` is empty and `present` is `true`, compute each run's 1-based wav
 - Non-journey run (`is_journey: false`): `["pdd lint --diff", "pdd test --affected --no-open"]`
 - Journey run (`is_journey: true`): `["pdd lint --diff", "pdd test --journeys --no-open"]`
 
-Per-slice verification intentionally uses plain `pdd lint --diff` (never `pdd draw` or `pdd lint --fix`) because `.pdd/` is frozen to prevent concurrent card conflicts; plain `pdd lint --diff` exits `0` on advisory `prompt-card-missing` warnings for newly authored slice prompts, and the post-wave `rollup_commands` regenerate all cards cleanly with `pdd draw` before full `pdd lint`.
+Per-slice verification intentionally uses plain `pdd lint --diff` (never `pdd draw` or `pdd lint --fix`) because `.pdd/` is frozen to prevent concurrent card conflicts; scoped slice workers stay strictly read-only (never auto-fixing `.pdd/cards/` and suppressing local missing/stale prompt-card `Info` advisories), and the post-wave `rollup_commands` regenerate all cards cleanly with `pdd draw` / `pdd lint` before full checks.
 
 Set `rollup_commands` to `["pdd draw", "pdd lint", "pdd test --no-open", "pdd test --journeys --no-open"]` when any run has `is_journey: true`, or `["pdd draw", "pdd lint", "pdd test --no-open"]` otherwise.
 

@@ -27,7 +27,6 @@ fn default_agents() -> Vec<AgentDefinition> {
     [
         ("codex", "Codex"),
         ("claude", "Claude"),
-        ("gemini", "Gemini"),
         ("agy", "Antigravity"),
     ]
     .into_iter()
@@ -195,7 +194,7 @@ pub fn load_agent_definitions(
         let Some(kind) = entry.get("kind").and_then(Value::as_str) else {
             return Err("Invalid agents configuration: unknown agent kind.".to_string());
         };
-        if !matches!(kind, "codex" | "claude" | "gemini" | "agy") {
+        if !matches!(kind, "codex" | "claude" | "agy") {
             return Err("Invalid agents configuration: unknown agent kind.".to_string());
         }
         let Some(raw_cmd) = entry.get("command").and_then(Value::as_str) else {

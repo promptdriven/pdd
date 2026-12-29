@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Top-level `pdd accounts ...` subcommand dispatch matching `src/accounts/cli-dispatch.mjs`.
+//! Top-level `pdd accounts ...` subcommand dispatch.
 
 pub mod agy_auth;
 pub mod auto_switch;
@@ -1388,20 +1388,41 @@ fn dispatch_accounts_inner(
         }
         "use" => handle_use(input),
         "next" => handle_next(input),
-        "policy" => run_policy_command(&PolicyCommandInput {
-            label: input.operands.first().map(String::as_str),
-            all: opt_flag(input.options, "--all"),
-            provider: opt_str(input.options, "--provider"),
-            extra_credits: opt_str(input.options, "--extra-credits"),
-            shared_extra_credits: opt_str(input.options, "--shared-extra-credits"),
-            reset_credits: opt_str(input.options, "--reset-credits"),
-            daily_cap: opt_str(input.options, "--daily-cap"),
-            balance_floor: opt_str(input.options, "--balance-floor"),
-            free_credits_until: opt_str(input.options, "--free-credits-until"),
-            json: opt_flag(input.options, "--json"),
-            cwd: input.cwd,
-            env: input.env,
-        }),
+        "policy" => {
+            if let Some(unknown) = input.options.keys().find(|k| {
+                !matches!(
+                    k.as_str(),
+                    "--all"
+                        | "--provider"
+                        | "--extra-credits"
+                        | "--shared-extra-credits"
+                        | "--reset-credits"
+                        | "--free-credits-until"
+                        | "--json"
+                )
+            }) {
+                let clean_opt = sanitize_status_text(Some(unknown));
+                return Ok(AccountsCliResult::new(
+                    2,
+                    redact_secrets(
+                        &format!("Unknown option \"{clean_opt}\" for pdd accounts policy."),
+                        &[],
+                    ),
+                ));
+            }
+            run_policy_command(&PolicyCommandInput {
+                label: input.operands.first().map(String::as_str),
+                all: opt_flag(input.options, "--all"),
+                provider: opt_str(input.options, "--provider"),
+                extra_credits: opt_str(input.options, "--extra-credits"),
+                shared_extra_credits: opt_str(input.options, "--shared-extra-credits"),
+                reset_credits: opt_str(input.options, "--reset-credits"),
+                free_credits_until: opt_str(input.options, "--free-credits-until"),
+                json: opt_flag(input.options, "--json"),
+                cwd: input.cwd,
+                env: input.env,
+            })
+        }
         "why" => {
             let (listed, stale) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
             let is_json = opt_flag(input.options, "--json");
