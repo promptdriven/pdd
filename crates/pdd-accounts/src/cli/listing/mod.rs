@@ -893,9 +893,7 @@ pub fn render_accounts_table_with_usage(
                 .trim()
                 .to_string();
             let clean_label = redact_secrets(label, &[]).trim().to_string();
-            let command = if clean_provider == "agy" {
-                "pdd accounts use <seat> --provider agy".to_string()
-            } else if clean_provider.is_empty() {
+            let command = if clean_provider.is_empty() {
                 "pdd accounts next".to_string()
             } else {
                 format!("pdd accounts next --provider {clean_provider}")

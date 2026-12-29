@@ -645,7 +645,8 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         "expected target line in stdout={aff_stdout}"
     );
 
-    // 9. Unique prompt stem (`pdd adder --help`) from subdirectory `sub/` resolves `prompts/adder.prompt.md` cleanly.
+    // 9. Unique prompt stem (`pdd adder -- --help`) from subdirectory `sub/` resolves `prompts/adder.prompt.md` cleanly,
+    // while bare `pdd adder --help` shows focused CLI help with exit 0 and zero runtime calls.
     // Use `kind: native-only` frontmatter so `@promptdriven/runtime-client` (2.2.0 through 2.4.0+)
     // rejects the non-CLI prompt offline with exit 125 without requiring hosted `gh auth` admission.
     fs::write(
@@ -665,8 +666,30 @@ Non-CLI test fixture.
     fs::write(sub_dir.join("README.md"), "subdir\n").unwrap();
     commit_all(tmp.path());
     for dir in [tmp.path(), sub_dir.as_path()] {
-        let stem_help = Command::new(pdd_bin)
+        let cli_help = Command::new(pdd_bin)
             .args(["adder", "--help"])
+            .current_dir(dir)
+            .env("HOME", home.path())
+            .env("PDD_STATE_DIR", state.path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .output()
+            .unwrap();
+        assert_eq!(
+            cli_help.status.code(),
+            Some(0),
+            "cwd={} stderr={}",
+            dir.display(),
+            String::from_utf8_lossy(&cli_help.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&cli_help.stdout).contains("<PROMPT.md|STORY|.>"),
+            "cwd={} stdout={}",
+            dir.display(),
+            String::from_utf8_lossy(&cli_help.stdout)
+        );
+
+        let stem_help = Command::new(pdd_bin)
+            .args(["adder", "--", "--help"])
             .current_dir(dir)
             .env("HOME", home.path())
             .env("PDD_STATE_DIR", state.path())

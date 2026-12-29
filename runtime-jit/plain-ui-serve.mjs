@@ -715,43 +715,140 @@ export async function createPlainUiHttpServer({
   server.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MS;
   server.headersTimeout = 15_000;
 
-  await new Promise((done, reject) => {
-    server.once('error', reject);
-    server.listen(serveConfig.port, '127.0.0.1', done);
+  let resolveClosed;
+  let rejectClosed;
+  let closedSettled = false;
+  const closed = new Promise((resolve, reject) => {
+    resolveClosed = () => {
+      if (!closedSettled) {
+        closedSettled = true;
+        resolve();
+      }
+    };
+    rejectClosed = err => {
+      if (!closedSettled) {
+        closedSettled = true;
+        reject(err);
+      }
+    };
   });
+  // Avoid unhandledRejection before a caller awaits `handle.closed`; awaiting `closed` still rejects.
+  closed.catch(() => {});
 
-  const boundPort = server.address().port;
-  const localUrl = `http://127.0.0.1:${boundPort}`;
-  const opsLabel = operations.join(', ');
-  stdout.write(`Try is serving at ${localUrl} (local)\n`);
-  stdout.write(`  UI screen: ${promptPath} (${opsLabel})\n`);
-  stdout.write('Ctrl-C closes this server. The Try session keeps its saved data.\n');
-  if (serveConfig.trustProxy) stdout.write('Proxy: trusting forwarded Host headers (still bound to 127.0.0.1).\n');
-  if (serveConfig.allowOrigins.size) stdout.write(`Allowed origins: ${[...serveConfig.allowOrigins].join(', ')}\n`);
-  if (serveConfig.serveToken) {
-    stdout.write(`Auth gate: enabled (${serveConfig.serveHeaderDisplay ? `header ${serveConfig.serveHeaderDisplay}` : 'Authorization: Bearer <token> or X-PDD-Serve-Token'}).\n`);
-  }
+  let binding = false;
+  let bindDone = Promise.resolve();
+  let abortRequested = false;
+  let rejectBind = null;
 
   let stopping;
   const close = () => {
-    stopping ??= new Promise(done => {
+    stopping ??= (async () => {
       stopped = true;
-      server.close(() => done());
-      server.closeIdleConnections?.();
-      server.closeAllConnections?.();
-    });
+      if (binding) {
+        abortRequested = true;
+        await bindDone.catch(() => {});
+      }
+      if (!server.listening) {
+        resolveClosed();
+        return;
+      }
+      await new Promise(done => {
+        server.close(() => done());
+        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
+      });
+      resolveClosed();
+    })();
     return stopping;
   };
 
-  if (signal) {
-    if (signal.aborted) await close();
-    else signal.addEventListener('abort', () => { void close(); }, { once: true });
+  const onServerError = err => {
+    if (binding && rejectBind) {
+      const reject = rejectBind;
+      rejectBind = null;
+      reject(err);
+      return;
+    }
+    rejectClosed(err);
+    void close();
+  };
+  server.on('error', onServerError);
+  server.once('close', resolveClosed);
+
+  let abortListener = null;
+  const cleanupListeners = () => {
+    server.off('error', onServerError);
+    if (signal && abortListener) {
+      signal.removeEventListener('abort', abortListener);
+      abortListener = null;
+    }
+  };
+  closed.then(cleanupListeners, cleanupListeners);
+
+  if (signal?.aborted) {
+    stopped = true;
+    resolveClosed();
+    return { server, port: 0, url: null, aborted: true, close, closed };
   }
 
-  if (typeof onReady === 'function') {
-    await onReady({ server, port: boundPort, url: localUrl, close });
+  if (signal) {
+    abortListener = () => {
+      abortRequested = true;
+      stopped = true;
+      if (binding) return;
+      void close();
+    };
+    signal.addEventListener('abort', abortListener, { once: true });
   }
-  return { server, port: boundPort, url: localUrl, close };
+
+  binding = true;
+  bindDone = new Promise((done, reject) => {
+    rejectBind = reject;
+    server.once('listening', () => {
+      rejectBind = null;
+      done();
+    });
+    server.listen(serveConfig.port, '127.0.0.1');
+  });
+
+  try {
+    await bindDone;
+  } catch (err) {
+    binding = false;
+    await close();
+    throw err;
+  } finally {
+    binding = false;
+    rejectBind = null;
+  }
+
+  if (signal?.aborted || abortRequested) {
+    await close();
+    return { server, port: 0, url: null, aborted: true, close, closed };
+  }
+
+  let boundPort;
+  let localUrl;
+  try {
+    boundPort = server.address().port;
+    localUrl = `http://127.0.0.1:${boundPort}`;
+    const opsLabel = operations.join(', ');
+    stdout.write(`Try is serving at ${localUrl} (local)\n`);
+    stdout.write(`  UI screen: ${promptPath} (${opsLabel})\n`);
+    stdout.write('Ctrl-C closes this server. The Try session keeps its saved data.\n');
+    if (serveConfig.trustProxy) stdout.write('Proxy: trusting forwarded Host headers (still bound to 127.0.0.1).\n');
+    if (serveConfig.allowOrigins.size) stdout.write(`Allowed origins: ${[...serveConfig.allowOrigins].join(', ')}\n`);
+    if (serveConfig.serveToken) {
+      stdout.write(`Auth gate: enabled (${serveConfig.serveHeaderDisplay ? `header ${serveConfig.serveHeaderDisplay}` : 'Authorization: Bearer <token> or X-PDD-Serve-Token'}).\n`);
+    }
+    if (typeof onReady === 'function') {
+      await onReady({ server, port: boundPort, url: localUrl, aborted: false, close, closed });
+    }
+  } catch (err) {
+    await close();
+    throw err;
+  }
+  return { server, port: boundPort, url: localUrl, aborted: false, close, closed };
 }
 
 export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, env = process.env }) {
@@ -905,8 +1002,9 @@ export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, 
   const onSignal = () => controller.abort();
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
+  let handle = null;
   try {
-    const handle = await createPlainUiHttpServer({
+    handle = await createPlainUiHttpServer({
       promptPath,
       title: candidate.title,
       operations,
@@ -917,12 +1015,14 @@ export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, 
       stderr: ports.stderr ?? process.stderr,
       signal: controller.signal,
     });
-    if (typeof ports.serve === 'function') {
-      await ports.serve(handle.server, handle);
-      await handle.close();
+    if (handle.aborted || controller.signal.aborted) {
       return 0;
     }
-    await new Promise(done => handle.server.once('close', done));
+    if (typeof ports.serve === 'function') {
+      await ports.serve(handle.server, handle);
+      return 0;
+    }
+    await handle.closed;
     return 0;
   } catch (error) {
     const msg = error?.code === 'EADDRINUSE'
@@ -933,6 +1033,9 @@ export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, 
     (ports.stderr ?? process.stderr).write(`pdd: ${msg}\n`);
     return 5;
   } finally {
+    if (handle) {
+      await handle.close();
+    }
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
   }
