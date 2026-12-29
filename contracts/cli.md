@@ -69,7 +69,7 @@ Writer: prompts/cli/agent-config.prompt.md. Local CLI settings and named agents 
 |---|---|---|---|
 | runtime_url | text | yes | HTTPS or loopback HTTP `PDD_RUNTIME_URL` (default `https://runtime.promptdriven.ai`); no credentials, query, fragment, or path. |
 | state_dir | text | yes | Local PDD state root from `PDD_STATE_DIR` or `~/.local/state/pdd`. |
-| default_agent | text | no | Named agent ID or `codex`, `claude`, `gemini`, `agy`. |
+| default_agent | text | no | Named agent ID or `codex`, `claude`, `agy`. |
 | agents | array | yes | Named agent entries `{ id, kind, command, env }` (`agents.json <= 64 KiB`, no control chars). |
 | release_notice_enabled | bool | yes | True on TTY non-JSON runs (excluding `setup`, `init`, `status`, `lint`, `prove`, `update`, `autopilot`); false when `PDD_NO_UPDATE_CHECK=1`. |
 | node_min_version | text | yes | `Node.js >= 22.16.0` required by the npm launcher (`bin/`), all hosted Prompt Interpreter commands (`pdd <PROMPT.md\|STORY\|.>`, `pdd test`, `pdd mcp`, `pdd jobs`, `pdd lint --remote`), and Client JIT commands (`pdd jit`, `pdd test --jit`). |

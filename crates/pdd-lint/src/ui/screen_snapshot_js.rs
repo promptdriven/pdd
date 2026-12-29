@@ -1,8 +1,6 @@
 // Prompt: prompts/cli/screen-compare.prompt.md
 
-//! Self-contained browser DOM/SVG evaluator scripts for `pdd test --screen`
-//! matching `promptdriven/pdd@0.1.54` (`src/core/ui/screen-snapshot.mjs` and
-//! `src/core/ui/screen-compare.mjs`).
+//! Self-contained browser DOM/SVG evaluator scripts for `pdd test --screen`.
 
 /// Inert SVG parser, CSP sandbox installer, and viewport extractor executed in
 /// an initially blank browser document via CDP `Runtime.evaluate`.

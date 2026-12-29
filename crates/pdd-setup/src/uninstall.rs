@@ -1381,7 +1381,7 @@ pub fn plan_uninstall_with_skills_dirs(
         }
     }
 
-    // 2. MCP registrations across Codex, Claude Code, Gemini, and Antigravity.
+    // 2. MCP registrations across Codex, Claude Code, and Antigravity.
     if !home.as_os_str().is_empty() || claude_env.is_some() || codex_env.is_some() {
         let codex_file = codex_env
             .clone()
@@ -1391,13 +1391,11 @@ pub fn plan_uninstall_with_skills_dirs(
             Some(dir) => dir.join(".claude.json"),
             None => home.join(".claude.json"),
         };
-        let gemini_file = home.join(".gemini/settings.json");
         let agy_file = home.join(".gemini/config/mcp_config.json");
 
         for (agent, file, is_toml) in [
             ("Codex", codex_file, true),
             ("Claude Code", claude_file, false),
-            ("Gemini", gemini_file, false),
             ("Antigravity", agy_file, false),
         ] {
             if has_pdd_mcp_entry(&file, is_toml) {

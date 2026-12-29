@@ -1,0 +1,406 @@
+{
+  "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md",
+  "initial_world": {
+    "peer_calls": [],
+    "files": {
+      "/local-autofix/product/design.md": {
+        "kind": "file",
+        "content": "# Design\n\nPalette: #111827.\n"
+      },
+      "/local-autofix/contracts/orders.md": {
+        "kind": "file",
+        "content": "# Orders\n\n## Order\n\n| Field | Type | Req | Rules |\n|---|---|---|---|\n| id | text | yes | Unique id |\n"
+      },
+      "/local-autofix/prompts/views/home.ui.svg": {
+        "kind": "file",
+        "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 600\"></svg>\n"
+      },
+      "/local-autofix/prompts/home.prompt.md": {
+        "kind": "file",
+        "content": "# Home\n\nShows home.\n\n![Home](views/home.ui.svg)\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Controls\n\n| Control | Takes | Returns |\n|---|---|---|\n| `Refresh` | `{}` | `{ ok: bool }` |\n\n## Dependencies\n\n- [Order](../contracts/Orders.md#order)\n\n</details>"
+      },
+      "/local-cards/prompts/alpha.prompt.md": {
+        "kind": "file",
+        "content": "# Alpha\n\nComputes alpha.\n\n![Alpha](../.pdd/cards/alpha.prompt.svg)\n"
+      },
+      "/local-cards/prompts/beta.prompt.md": {
+        "kind": "file",
+        "content": "# Beta\n\nComputes beta.\n\n![Beta](../.pdd/cards/beta.prompt.svg)\n"
+      },
+      "/slice-worker/product/plan.md": {
+        "kind": "file",
+        "content": "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-api | api | Orders | S01 | \u2014 | prompts/api/** |\n"
+      },
+      "/slice-worker/prompts/api/orders.prompt.md": {
+        "kind": "file",
+        "content": "# Orders\n\nHandles orders.\n\n![Orders](../../.pdd/cards/api/orders.prompt.svg)\n"
+      }
+    }
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "fs.write": "kv.put(/files, key=/path, value=/file)",
+    "git.exec": "port.write(/peer_calls)",
+    "prompt-draw.draw_paths_in": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "cwd": "/local-autofix",
+            "paths": [
+              "prompts/home.prompt.md"
+            ],
+            "check": false,
+            "theme": "auto"
+          },
+          "result": {
+            "ok": true,
+            "written": 1,
+            "unchanged": 0,
+            "fresh": 0,
+            "stale": 0,
+            "missing": 0,
+            "orphan": 0,
+            "failed": 0,
+            "cards": [
+              {
+                "prompt_path": "/local-autofix/prompts/home.prompt.md",
+                "svg_path": "/local-autofix/.pdd/cards/home.prompt.svg",
+                "status": "written",
+                "problems": []
+              }
+            ],
+            "skipped": [],
+            "warnings": []
+          }
+        }
+      ]
+    },
+    "lint_files.walk": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "path": "/local-autofix"
+          },
+          "result": {
+            "paths": [
+              "/local-autofix/product/design.md",
+              "/local-autofix/contracts/orders.md",
+              "/local-autofix/prompts/views/home.ui.svg",
+              "/local-autofix/prompts/home.prompt.md"
+            ]
+          }
+        },
+        {
+          "args": {
+            "path": "/local-cards"
+          },
+          "result": {
+            "paths": [
+              "/local-cards/prompts/alpha.prompt.md",
+              "/local-cards/prompts/beta.prompt.md"
+            ]
+          }
+        },
+        {
+          "args": {
+            "path": "/slice-worker"
+          },
+          "result": {
+            "paths": [
+              "/slice-worker/product/plan.md",
+              "/slice-worker/prompts/api/orders.prompt.md"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "local-default-autofix-safe-only",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/local-autofix",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "auto-fix-cards-by-default-locally": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/fixes_applied",
+            "count",
+            3
+          ],
+          [
+            "result",
+            "/fixes_applied/0/code",
+            "=",
+            "prompt-card-sync"
+          ],
+          [
+            "result",
+            "/fixes_applied/0/path",
+            "=",
+            ".pdd/cards/home.prompt.svg"
+          ],
+          [
+            "result",
+            "/fixes_applied/1/code",
+            "=",
+            "link-case-fix"
+          ],
+          [
+            "result",
+            "/fixes_applied/2/code",
+            "=",
+            "trailing-newline"
+          ],
+          [
+            "world",
+            "/files/~1local-autofix~1prompts~1home.prompt.md/content",
+            "contains",
+            "../contracts/orders.md#order"
+          ],
+          [
+            "world",
+            "/files/~1local-autofix~1prompts~1home.prompt.md/content",
+            "not_contains",
+            "product/design.md"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "local-cards-no-fix-json-and-summary",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/local-cards",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0,
+        "no_fix": true
+      },
+      "checks": {
+        "one-line-info-summary-excluded-from-fail-on-warning": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/warnings",
+            "count",
+            0
+          ],
+          [
+            "result",
+            "/infos",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/infos/0",
+            "contains",
+            "2 prompt cards are missing/stale. Run pdd lint --fix. CI checks this."
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "prompt-draw.draw_paths_in",
+            "=",
+            0
+          ]
+        ],
+        "preserve-per-file-json-details": [
+          [
+            "result",
+            "/findings",
+            "count",
+            2
+          ],
+          [
+            "result",
+            "/findings/0/code",
+            "=",
+            "prompt-card-missing"
+          ],
+          [
+            "result",
+            "/findings/0/severity",
+            "=",
+            "info"
+          ],
+          [
+            "result",
+            "/findings/1/code",
+            "=",
+            "prompt-card-missing"
+          ],
+          [
+            "result",
+            "/findings/1/severity",
+            "=",
+            "info"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ci-cards-read-only-and-blocking",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/local-cards",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "ci": true
+      },
+      "checks": {
+        "ci-read-only-and-blocking": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/findings",
+            "count",
+            2
+          ],
+          [
+            "result",
+            "/findings/0/code",
+            "=",
+            "prompt-card-missing"
+          ],
+          [
+            "result",
+            "/findings/0/severity",
+            "=",
+            "error"
+          ],
+          [
+            "result",
+            "/findings/1/code",
+            "=",
+            "prompt-card-missing"
+          ],
+          [
+            "result",
+            "/findings/1/severity",
+            "=",
+            "error"
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "prompt-draw.draw_paths_in",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "slice-worker-suppresses-card-drift",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/slice-worker",
+        "targets": [
+          "prompts/api/orders.prompt.md"
+        ],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "suppress-for-scoped-slice-workers": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/warnings",
+            "count",
+            0
+          ],
+          [
+            "result",
+            "/findings",
+            "count",
+            0
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "prompt-draw.draw_paths_in",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

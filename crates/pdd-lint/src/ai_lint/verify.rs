@@ -549,7 +549,7 @@ pub fn verify_candidate_findings(
     }
 }
 
-/// Step 5 Adaptive Gate (`src/cli/ai-lint-engine.mjs::shouldRunSecondEyesVerifier` parity):
+/// Step 5 Adaptive Gate (`should_run_second_eyes_verifier`):
 /// - `single` mode or 0 verified findings -> false
 /// - explicit `verify_min_override >= 1` -> `verified.len() >= n`
 /// - `>= 2` verified findings -> true
