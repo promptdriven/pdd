@@ -74,6 +74,22 @@
         "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && cargo test --locked -p pdd-runtime --test code_jit_door_v2 --test code_jit_door_v2_adapters && node --test test/door-v2-js.test.mjs test/door-v2-py.test.mjs"
       },
       {
+        "id": "code-space-jit-java",
+        "name": "Java pdd.door.v2 adapter build, runtime and CLI integration",
+        "when": [
+          "crates/pdd-runtime/src/code_jit/door_java.rs",
+          "crates/pdd-runtime/src/code_jit/executor.rs",
+          "crates/pdd-runtime/src/code_jit/mod.rs",
+          "crates/pdd-cli/src/main.rs",
+          "crates/pdd-runtime/tests/code_jit_door_v2_java.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_java_door_cli.rs",
+          "prompts/cli/code-space-jit.prompt.md",
+          "test/runtime/code-space-jit-freshness.java-adapter.json"
+        ],
+        "needs": ["cargo", "git", "javac", "java"],
+        "run": "cargo test --locked -p pdd-runtime --test code_jit_door_v2_java && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 code_jit_java_door_cli"
+      },
+      {
         "id": "sparse-checkout-cli",
         "name": "Lint, draw, and status in a Git sparse checkout",
         "when": [
