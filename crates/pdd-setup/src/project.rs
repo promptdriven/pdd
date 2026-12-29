@@ -30,7 +30,7 @@ pub const PDD_BLOCK: &str = concat!(
     "Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.\n",
     "Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\n",
     "If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\n",
-    "Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n",
+    "Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code and Antigravity).\n",
     "<!-- pdd:end -->",
 );
 
@@ -584,7 +584,7 @@ pub struct GlobalInstructionError {
 /// Mapping:
 /// - `codex` -> `$CODEX_HOME/AGENTS.md` (when absolute) or `<home>/.codex/AGENTS.md`
 /// - `claude` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` (when absolute) or `<home>/.claude/CLAUDE.md`
-/// - `gemini` / `agy` -> `<home>/.gemini/GEMINI.md`
+/// - `agy` -> `<home>/.gemini/GEMINI.md`
 pub fn global_prompt_space_targets(
     home: &Path,
     env: &BTreeMap<String, String>,
@@ -618,7 +618,7 @@ pub fn global_prompt_space_targets(
                     push_unique(home.join(".claude").join("CLAUDE.md"));
                 }
             }
-            "gemini" | "agy" if has_home => {
+            "agy" if has_home => {
                 push_unique(home.join(".gemini").join("GEMINI.md"));
             }
             _ => {}

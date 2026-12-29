@@ -1,0 +1,145 @@
+name: External contributor alert
+
+# Metadata-only Discord notification when a non-member external contributor
+# opens an issue or pull request (including fork PRs via pull_request_target).
+# SECURITY: Never check out PR code, never execute untrusted code, and keep
+# GITHUB_TOKEN permissions empty.
+on:
+  issues:
+    types: [opened]
+  pull_request_target:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  notify-discord:
+    name: Notify Discord on external issue or PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    if: >-
+      (
+        github.event_name == 'issues' &&
+        !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) &&
+        github.event.issue.user.type != 'Bot' &&
+        !endsWith(github.event.issue.user.login, '[bot]') &&
+        github.event.sender.type != 'Bot' &&
+        !endsWith(github.event.sender.login, '[bot]')
+      ) || (
+        github.event_name == 'pull_request_target' &&
+        !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) &&
+        github.event.pull_request.user.type != 'Bot' &&
+        !endsWith(github.event.pull_request.user.login, '[bot]') &&
+        github.event.sender.type != 'Bot' &&
+        !endsWith(github.event.sender.login, '[bot]')
+      )
+    steps:
+      - name: Post external contributor notification to Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.EXTERNAL_CONTRIB_DISCORD_WEBHOOK }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+          ISSUE_ASSOC: ${{ github.event.issue.author_association }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_ASSOC: ${{ github.event.pull_request.author_association }}
+          PR_IS_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${DISCORD_WEBHOOK:-}" ]]; then
+            echo "skipping: secret not configured yet (EXTERNAL_CONTRIB_DISCORD_WEBHOOK)"
+            exit 0
+          fi
+
+          if [[ ! "$DISCORD_WEBHOOK" =~ ^https://(discord|discordapp|ptb\.discord|canary\.discord)\.com/api/(v[0-9]+/)?webhooks/[0-9]+/[A-Za-z0-9._-]+(\?[A-Za-z0-9._=&-]+)?$ ]]; then
+            echo "::error::EXTERNAL_CONTRIB_DISCORD_WEBHOOK does not match an expected Discord webhook URL."
+            exit 1
+          fi
+
+          payload_file="$RUNNER_TEMP/external-contrib-discord.json"
+          python3 - "$payload_file" <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          out_path = sys.argv[1]
+          event_name = os.environ.get("EVENT_NAME", "")
+          repo = os.environ.get("REPO", "").strip()
+
+          if event_name == "pull_request_target":
+              number = os.environ.get("PR_NUMBER", "").strip()
+              raw_title = os.environ.get("PR_TITLE", "")
+              url = os.environ.get("PR_URL", "").strip()
+              raw_author = os.environ.get("PR_AUTHOR", "unknown")
+              raw_assoc = os.environ.get("PR_ASSOC", "NONE")
+              is_draft = os.environ.get("PR_IS_DRAFT", "").lower() == "true"
+              kind = "Draft PR" if is_draft else "Pull Request"
+              kind_label = "draft PR" if is_draft else "pull request"
+              color = 0x5865F2
+          else:
+              number = os.environ.get("ISSUE_NUMBER", "").strip()
+              raw_title = os.environ.get("ISSUE_TITLE", "")
+              url = os.environ.get("ISSUE_URL", "").strip()
+              raw_author = os.environ.get("ISSUE_AUTHOR", "unknown")
+              raw_assoc = os.environ.get("ISSUE_ASSOC", "NONE")
+              kind = "Issue"
+              kind_label = "issue"
+              color = 0x0891B2
+
+          def clean(text: str, limit: int) -> str:
+              cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+              cleaned = " ".join(cleaned.split())
+              if len(cleaned) > limit:
+                  return cleaned[: limit - 3] + "..."
+              return cleaned
+
+          title = clean(raw_title, 200) or "(untitled)"
+          author = clean(raw_author.replace("`", ""), 100) or "unknown"
+          assoc = clean(raw_assoc.replace("`", ""), 40) or "NONE"
+          safe_repo = clean(repo.replace("`", ""), 120) or "promptdriven/pdd"
+
+          if not url.startswith(f"https://github.com/{safe_repo}/"):
+              url = f"https://github.com/{safe_repo}"
+
+          embed = {
+              "title": clean(f"External {kind} #{number}: {title}", 256),
+              "url": url,
+              "color": color,
+              "fields": [
+                  {"name": "Author", "value": f"`@{author}` ({assoc})", "inline": True},
+                  {"name": "Repo", "value": f"`{safe_repo}`", "inline": True},
+              ],
+          }
+
+          payload = {
+              "content": f"New external **{kind_label}** in `{safe_repo}` by `@{author}`",
+              "embeds": [embed],
+              "allowed_mentions": {"parse": []},
+          }
+
+          with open(out_path, "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, ensure_ascii=False)
+          PY
+
+          rc=0
+          http_code=$(curl -s --max-time 15 \
+            -o /dev/null \
+            -w "%{http_code}" \
+            -H "Content-Type: application/json" \
+            --data-binary "@$payload_file" \
+            "$DISCORD_WEBHOOK") || rc=$?
+
+          if [[ "$rc" -ne 0 || "$http_code" != 2* ]]; then
+            echo "::error::Discord webhook request failed (curl exit $rc, HTTP ${http_code:-000})."
+            exit 1
+          fi
+
+          echo "Posted external contributor alert (HTTP $http_code)."

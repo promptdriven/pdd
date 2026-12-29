@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/login-pool.prompt.md
 
 //! Claude gateway settings overlay, local cleanup, step environment, and active overlay
-//! cleanup registry matching `src/accounts/claude-config.mjs`.
+//! cleanup registry.
 
 use crate::cloud::state::{
     claude_token_fingerprint, local_claude_paths, managed_claude_settings_path,

@@ -36,12 +36,12 @@ Still stuck? Find your message in the tables below.
 
 | You see | Do this |
 |---|---|
-| Agent does not recognize `/pdd` or `/autopilot` | Run `pdd setup`, then start a brand-new chat so **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** loads the updated skills. |
+| Agent does not recognize `/pdd` or `/autopilot` | Run `pdd setup`, then start a brand-new chat so **Codex**, **Claude Code**, or **Antigravity** loads the updated skills. |
 | `/pdd` or `/autopilot` does nothing in Codex | In Codex, invoke `$pdd` or `$autopilot`. |
 | Antigravity (`agy`) is missing skills or MCP registration | Confirm `agy` is on `PATH` (or `~/.gemini/config/mcp_config.json` exists) and run `pdd setup`. `pdd setup` installs skills into `~/.gemini/skills/` and `~/.gemini/config/skills/` and registers `mcpServers.pdd` in `~/.gemini/config/mcp_config.json`. |
 | Agent uses an outdated PDD skill | Run `pdd update` (or `pdd setup`) and start a new chat. `pdd doctor` highlights stale or retired skill folders. |
 | `/autopilot` does not detect Herdr Mission-Control | Install Herdr with `pdd install herdr` (pass `--dry-run` to preview). In a Herdr pane, run `pdd autopilot --json` and check `herdr_detected`, `herdr_session_active`, and `active_runner`. Check for `--no-herdr` or a profile that selects another runner. |
-| `pdd` says an agent is not installed or signed in | Install and sign in to your agent (`codex login`, `claude`, `gemini`, or `agy`), or pass `--provider NAME` (for `pdd lint --ai`) or `--agent NAME` (for `pdd test --blind-build`). |
+| `pdd` says an agent is not installed or signed in | Install and sign in to your agent (`codex login`, `claude`, or `agy`), or pass `--provider NAME` (for `pdd lint --ai`) or `--agent NAME` (for `pdd test --blind-build`). |
 | Cloud seat error with `pdd codex`, `pdd claude`, or `pdd agy` | Run `pdd accounts status` to inspect lease health, cooling windows, or `reauth_required` seats, then re-authenticate or switch seats with `pdd accounts add` / `pdd accounts use`. |
 | `pdd doctor` flags a legacy shell auto-switch block | Remove the `# >>> pdd accounts auto >>>` ... `# <<< pdd accounts auto <<<` block from `~/.zshrc`, `~/.bashrc`, or `~/.config/fish/config.fish` (or run `pdd uninstall` to remove all PDD artifacts). |
 | `Cloud Accounts unreachable (wrong TLS certificate ...)` or `/etc/hosts ... overrides ...` | Run `pdd doctor`. Remove any stale `accounts.promptdriven.ai` entry in `/etc/hosts` (or `C:\Windows\System32\drivers\etc\hosts`), sign in to a captive Wi-Fi portal, or disconnect a VPN/proxy intercepting TLS. PDD refuses invalid certificates and keeps Cloud wrappers closed on TLS errors. |

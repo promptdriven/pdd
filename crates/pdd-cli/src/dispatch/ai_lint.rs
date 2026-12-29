@@ -57,7 +57,7 @@ impl CliAiLintRunner<'_> {
             tempfile::tempdir().map_err(|e| format!("Failed to create AI lint temp dir: {e}"))?;
         let output_file = (self.kind == "codex").then(|| scratch.path().join("last-message.json"));
         let (default_bin, args) =
-            build_readonly_agent_args(self.kind, self.model, false, output_file.as_deref(), None)?;
+            build_readonly_agent_args(self.kind, self.model, false, output_file.as_deref())?;
         let bin = if self.command.trim().is_empty() {
             default_bin.as_str()
         } else {
@@ -206,12 +206,6 @@ fn detect_host_session_provider(env: &BTreeMap<String, String>) -> Option<&'stat
     if in_codex {
         return Some("codex");
     }
-    let in_gemini = env.iter().any(|(k, v)| {
-        k.to_ascii_uppercase().starts_with("GEMINI_CLI_SESSION") && !v.trim().is_empty()
-    });
-    if in_gemini {
-        return Some("gemini");
-    }
     None
 }
 
@@ -335,7 +329,7 @@ fn resolve_ai_provider(
                 });
             }
         }
-        for cand in ["codex", "claude", "gemini"] {
+        for cand in ["codex", "claude"] {
             if command_on_path(cand, env) {
                 return Ok(ResolvedAiProvider {
                     available: true,
@@ -356,7 +350,7 @@ fn resolve_ai_provider(
             provider_mode: None,
             extra_env: BTreeMap::new(),
             unavailable_reason: Some(
-                "No supported AI CLI provider (codex, claude, gemini) found on PATH; offline checks passed (advisory exit 0).".to_string()
+                "No supported AI CLI provider (codex, claude) found on PATH; offline checks passed (advisory exit 0).".to_string()
             ),
         });
     }

@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/code-binding.prompt.md
 
-//! Pure-Rust port of `src/core/code-binding.mjs` (`#3650`, `#3651`):
+//! Code target binding resolver:
 //! Unified `pdd.json` `code.targets` / `code.entries` / `code.commands` and interface
 //! `entry.implementation` resolution (`cli`, `http`, `mcp`, `door`), with `shell: false`
 //! command spec validation and glob specificity matching.

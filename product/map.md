@@ -10,13 +10,13 @@ Size: large (14 CORE Stories, 3 parts)
 |---|---|---|
 | cli | prompts/cli | Headless 10-crate Rust CLI workspace (`pdd`, `pdd-codex`, `pdd-claude`, `pdd-agy`) and npm/PyPI launchers (`bin/`): command routing, offline lint, deterministic SVG prompt cards (`pdd draw`), stateless proofs (`pdd prove`), machine/repo setup, `pdd install herdr`, and doctor (`pdd setup`, `pdd init`, `pdd doctor`), Cloud account pool (`pdd accounts`), lean `pdd autopilot` guide, throughput metrics (`pdd metrics`), and Prompt Interpreter/MCP bridge (`pdd .`, `pdd test`, `pdd mcp`). |
 | jit-host | runtime-jit | Headless local Client JIT host (`Node.js >= 22.16.0`, Python `sim-ast` sandbox, and SQLite artifact inventory) running validated prompt operations locally with zero AI calls. |
-| skills | skills | Headless bundled agent skill packages (`/pdd` with six reference guides and `/autopilot` with playbooks, templates, and automatic Herdr Mission-Control selection inside a live Herdr session) embedded into `pdd-setup` and installed into Codex, Claude Code, Gemini, and Antigravity user skill roots. |
+| skills | skills | Headless bundled agent skill packages (`/pdd` with six reference guides and `/autopilot` with playbooks, templates, and automatic Herdr Mission-Control selection inside a live Herdr session) embedded into `pdd-setup` and installed into Codex, Claude Code, and Antigravity user skill roots. |
 
 ## Stories
 
 | Id | Part | Story | Tag |
 |---|---|---|---|
-| S01 | cli | As a developer, I want `pdd setup` and `pdd init` to install `/pdd` and `/autopilot` skills, register `pdd mcp`, and add the four-line Prompt Space block to repository instructions without touching personal agent profiles, so that Codex, Claude Code, Gemini, and Antigravity start in Prompt Space. | CORE |
+| S01 | cli | As a developer, I want `pdd setup` and `pdd init` to install `/pdd` and `/autopilot` skills, register `pdd mcp`, and add the four-line Prompt Space block to repository instructions without touching personal agent profiles, so that Codex, Claude Code, and Antigravity start in Prompt Space. | CORE |
 | S02 | skills | As a developer, I want bundled `/pdd` and `/autopilot` skills to stay synchronized across user skill roots and clean up retired PDD skill folders without altering non-PDD skills or git checkout symlinks, so that my agents always follow current workflow rules. | CORE |
 | S03 | cli | As a developer, I want `pdd doctor`, `pdd update`, `pdd install herdr`, and `pdd uninstall` to check `git`, `Node.js >= 22.16.0`, `gh`, PATH splits, and MCP configs read-only, update cleanly across npm, Volta, uv, or pipx, install Herdr Mission-Control, or uninstall cleanly, so that my local toolchain stays healthy. | CORE |
 | S04 | cli | As a developer, I want `pdd --help`, `pdd help prompting`, `pdd autopilot`, `pdd status`, `pdd owner`, and `pdd -VV` to teach every command, point to `/autopilot` and `pdd install herdr`, show offline prompt ownership and changed-code maps, and report the Prompt Interpreter build version, so that I always know what owns each file and which engine runs. | CORE |

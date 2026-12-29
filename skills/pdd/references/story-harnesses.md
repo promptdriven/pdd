@@ -24,7 +24,7 @@ Mock each external operation under top-level `simulation`. Unspecified or `null`
 | Peer / adapter prompt | `"fake.prompt(prompts/svc.prompt.md#op)"`, `"http.prompt(target#op)"`, `"port.prompt(target#op)"` | Optional `, max_calls=10` (target under `## Dependencies`; full object form supports `request_mapping`/`response_mapping`) |
 | Deterministic hash | `compute` (`compute.hash_utf8`, `compute.hash_json`) | Built-in `compute.*` ops are auto-bound *(keep keyed crypto/HMAC native)* |
 
-For example, `"simulation": {"clock.now": "clock.now", "mail.send": "port.write(/events)", "svc.get": "fake.prompt(prompts/svc.prompt.md#get)"}` binds a clock, a write log, and a peer prompt.
+For example, `"simulation": {"clock.now": "clock.now", "mail.send": "port.write(/events)", "svc.get": "fake.prompt(prompts/svc.prompt.md#get)"}` binds a clock, a write log, and a peer prompt. To combine exact-argument reads (`fixture.lookup`) with `port.write` (or `port.prompt` / `clock.now`) on the same `<resource>.*` prefix across one or more directly entered modules, use indexed `fixture.lookup` (a `0`-seeded counter at `world_pointer` plus explicit one-based `call_index` per case) so both operations share kind `port` without renaming prefixes.
 
 ### Call counts
 

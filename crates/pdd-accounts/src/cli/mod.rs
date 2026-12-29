@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Top-level `pdd accounts ...` subcommand dispatch matching `src/accounts/cli-dispatch.mjs`.
+//! Top-level `pdd accounts ...` subcommand dispatch.
 
 pub mod agy_auth;
 pub mod auto_switch;
