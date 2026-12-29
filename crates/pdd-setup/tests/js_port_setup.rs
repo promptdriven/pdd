@@ -1187,7 +1187,7 @@ struct McpHome {
     _tmp: tempfile::TempDir,
     home: PathBuf,
     env: BTreeMap<String, String>,
-    files: [PathBuf; 4],
+    files: [PathBuf; 3],
 }
 
 /// HOME with custom CODEX_HOME and CLAUDE_CONFIG_DIR, and Antigravity installed.
@@ -1212,7 +1212,6 @@ fn mcp_home() -> McpHome {
     let files = [
         codex.join("config.toml"),
         claude.join(".claude.json"),
-        home.join(".gemini/settings.json"),
         home.join(".gemini/config/mcp_config.json"),
     ];
     McpHome {

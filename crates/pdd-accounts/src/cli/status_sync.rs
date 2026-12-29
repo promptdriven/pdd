@@ -1,16 +1,16 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Sync, listed-state reconciliation, status report, and removal cleanup
-//! matching `src/accounts/cli-status-sync.mjs`.
+//! Listed-state reconciliation, status report, and removal cleanup.
 
 use super::auto_switch::{has_auto_switch_block, shell_profile_entries};
-use super::enroll::{apply_materialized_lease, has_local_materialized_file};
 use super::format::{
     account_display_state, account_display_state_with_saved_marks, account_email_metadata,
-    extract_extra_credits_display, extract_reset_credits_mode, format_expiry_remaining,
-    format_seat_access, format_status_quota, format_utc_timestamp, sanitize_label,
-    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields,
-    ExtraCreditsIndicator,
+    account_provider_email, extract_effective_reauth_reason, extract_extra_credits_display,
+    extract_reauth_at, extract_reauth_reason, extract_reset_credits_mode, format_expiry_remaining,
+    format_local_timestamp, format_local_timestamp_with_relative, format_seat_access,
+    format_status_quota_at, humanize_reauth_reason, insert_reauth_json_fields,
+    reauth_reason_action_hint, sanitize_label, sanitize_status_text, with_left_percent_active_map,
+    with_left_percent_fields, ExtraCreditsIndicator,
 };
 use super::listing::sessions::{
     collect_live_local_sessions_with_checker, format_live_local_sessions_section, LiveLocalSession,
@@ -19,15 +19,14 @@ use super::reset_advisory::{
     extract_account_billing_status, extract_account_reset_credits, summarize_accounts_reset_status,
     AccountBillingStatus, ResetStatusSummary,
 };
-use super::share::fetch_accounts_list;
+use super::share::{fetch_accounts_list, is_owned_account};
 use crate::cloud::classify::{
-    cloud_renewal_at, extract_error_account_id, is_account_reauth_unresolved,
-    is_reauth_required_account, is_reauth_required_error, plausible_renewal_ms,
+    cloud_renewal_at, is_account_reauth_unresolved, is_reauth_required_account,
+    plausible_renewal_ms,
 };
 use crate::cloud::state::{
-    is_cloud_accounts_active, lock_cloud_accounts_state, managed_codex_auth_path,
-    managed_codex_config_path, mark_local_account_reauth_required, pdd_managed_codex_home,
-    read_cloud_accounts_state, reauth_recorded_since, write_cloud_accounts_state,
+    lock_cloud_accounts_state, managed_codex_auth_path, managed_codex_config_path,
+    pdd_managed_codex_home, read_cloud_accounts_state, reauth_recorded_since,
     write_locked_cloud_accounts_state, write_locked_cloud_accounts_state_pruning_clearances,
     CloudAccountsState, StateUpdate,
 };
@@ -35,7 +34,6 @@ use crate::codex_proxy::codex_cache_dir_path;
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
 use crate::core::types::{iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms};
-use crate::leases::{lease_cloud_account, LeaseRequest};
 use crate::wrappers::claude::{
     resolve_claude_runtime_root, shared_claude_runtime_dir, SHARED_CLAUDE_RUNTIME_VERSION,
 };
@@ -52,248 +50,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-
-pub struct SyncCommandInput<'a> {
-    pub provider: Option<&'a str>,
-    pub quiet: bool,
-    pub print_codex_home: bool,
-    pub timeout_ms: i64,
-    pub cwd: &'a Path,
-    pub env: &'a BTreeMap<String, String>,
-    pub now_ms: Option<i64>,
-}
-
-pub fn run_sync_command(input: &SyncCommandInput<'_>) -> (i32, String) {
-    let now = input.now_ms.unwrap_or_else(now_epoch_ms);
-    let saved = read_cloud_accounts_state(input.env);
-    let mut providers: Vec<String> = if let Some(req_p) = input.provider.filter(|s| !s.is_empty()) {
-        vec![req_p.to_string()]
-    } else if !saved.providers().is_empty() {
-        saved.providers().to_vec()
-    } else {
-        vec!["codex".to_string()]
-    };
-
-    if input.quiet || input.print_codex_home {
-        let base_list: Vec<String> = if let Some(req_p) = input.provider.filter(|s| !s.is_empty()) {
-            vec![req_p.to_string()]
-        } else {
-            saved.providers().to_vec()
-        };
-        providers = base_list
-            .into_iter()
-            .filter(|p| is_cloud_accounts_active(input.env, None, Some(p)))
-            .collect();
-        if providers.is_empty() {
-            return (0, String::new());
-        }
-    }
-
-    let mut messages = Vec::new();
-    let mut codex_healthy_home = String::new();
-
-    for provider in providers.into_iter().filter(|provider| provider != "agy") {
-        let cached = saved.active_for(&provider);
-        let cached_acc_id = cached
-            .and_then(|c| c.get("account_id").and_then(Value::as_str))
-            .filter(|s| !s.is_empty());
-        let expires_ms = cached
-            .and_then(|c| c.get("expires_at").and_then(Value::as_str))
-            .and_then(parse_iso_to_epoch_ms);
-        let token_expires_ms = cached
-            .and_then(|c| c.get("access_token_expires_at").and_then(Value::as_str))
-            .and_then(parse_iso_to_epoch_ms);
-        let token_fresh_enough = token_expires_ms.is_none_or(|ms| ms - now > 5 * 60 * 1000);
-        let five_h = cached
-            .and_then(|c| c.get("five_hour_used_percent").and_then(Value::as_f64))
-            .unwrap_or(0.0);
-        let seven_d = cached
-            .and_then(|c| c.get("weekly_used_percent").and_then(Value::as_f64))
-            .unwrap_or(0.0);
-        let cached_state = cached
-            .and_then(|c| c.get("state").and_then(Value::as_str))
-            .unwrap_or("ready");
-        let is_revoked_cached = cached_state == "reauth_required"
-            || cached_acc_id.is_some_and(|id| saved.reauth().contains_key(id));
-
-        let valid_cache = cached_acc_id.is_some()
-            && cached.and_then(|c| c.get("materialized_local").and_then(Value::as_bool))
-                == Some(true)
-            && cached_state == "ready"
-            && !is_revoked_cached
-            && !saved.cooling().contains_key(&provider)
-            && expires_ms.is_some_and(|ms| ms - now > 15 * 60 * 1000)
-            && token_fresh_enough
-            && five_h < 100.0
-            && seven_d < 100.0
-            && has_local_materialized_file(&provider, input.env);
-
-        if valid_cache {
-            if provider == "codex" {
-                codex_healthy_home = pdd_managed_codex_home(input.env)
-                    .to_string_lossy()
-                    .into_owned();
-            }
-            if !input.quiet && !input.print_codex_home {
-                let lbl = cached
-                    .and_then(|c| c.get("label").and_then(Value::as_str))
-                    .unwrap_or("");
-                messages.push(format!("Active {provider} account \"{lbl}\" is fresh."));
-            }
-            continue;
-        }
-
-        let should_skip_cached =
-            (five_h >= 100.0 || seven_d >= 100.0 || is_revoked_cached) && cached_acc_id.is_some();
-        let skip_ids: Vec<String> = if should_skip_cached {
-            cached_acc_id
-                .map(|s| vec![s.to_string()])
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let req = LeaseRequest {
-            provider: &provider,
-            current_account_id: Some(if should_skip_cached {
-                None
-            } else {
-                cached_acc_id
-            }),
-            preferred_label: None,
-            skip_account_ids: &skip_ids,
-            holder_id: "terminal-sync",
-            update_state: false,
-            auto_rotate: None,
-            allow_cooling: false,
-            allow_paid_credits: None,
-            requested_pool: None,
-            previous_lease_id: None,
-            timeout_ms: input.timeout_ms,
-            max_retries: if input.quiet || input.print_codex_home {
-                Some(0)
-            } else {
-                None
-            },
-            now_ms: Some(now),
-        };
-
-        match lease_cloud_account(&req, input.cwd, input.env) {
-            Ok(reply) => {
-                let st = reply.get("state").and_then(Value::as_str);
-                let acc = reply.get("account");
-                if st == Some("leased") && !acc.is_some_and(is_reauth_required_account) {
-                    if apply_materialized_lease(&reply, input.env, Some(now)).is_ok() {
-                        if provider == "codex" && has_local_materialized_file("codex", input.env) {
-                            codex_healthy_home = pdd_managed_codex_home(input.env)
-                                .to_string_lossy()
-                                .into_owned();
-                        }
-                        if !input.quiet && !input.print_codex_home {
-                            let lbl = acc
-                                .and_then(|a| {
-                                    a.get("label")
-                                        .or_else(|| a.get("account_id"))
-                                        .and_then(Value::as_str)
-                                })
-                                .unwrap_or("");
-                            messages.push(format!("Synced {provider} account \"{lbl}\"."));
-                        }
-                    } else if !input.quiet && !input.print_codex_home {
-                        messages.push(format!(
-                            "Cloud sync skipped for {provider}; keeping current local credentials."
-                        ));
-                    }
-                } else if st == Some("leased") && acc.is_some_and(is_reauth_required_account) {
-                    if let Some(aid) = acc.and_then(|a| a.get("account_id").and_then(Value::as_str))
-                    {
-                        mark_local_account_reauth_required(aid, input.env, Some(now));
-                    }
-                    if !input.quiet && !input.print_codex_home {
-                        let lbl = acc
-                            .and_then(|a| {
-                                a.get("label")
-                                    .or_else(|| a.get("account_id"))
-                                    .and_then(Value::as_str)
-                            })
-                            .unwrap_or("");
-                        messages.push(format!("Account \"{lbl}\" requires re-authentication."));
-                    }
-                } else if st == Some("all_cooling") {
-                    let latest = read_cloud_accounts_state(input.env);
-                    if latest.enrolled() && latest.providers().iter().any(|p| p == &provider) {
-                        let mut next_cooling = latest.cooling().clone();
-                        next_cooling.insert(
-                            provider.clone(),
-                            json!({ "wake_at": reply.get("wake_at").and_then(Value::as_str) }),
-                        );
-                        let _ = write_cloud_accounts_state(
-                            &StateUpdate {
-                                enrolled: latest.enrolled(),
-                                providers: latest.providers().to_vec(),
-                                active: latest.active().clone(),
-                                cooling: next_cooling,
-                                reauth: Some(latest.reauth().clone()),
-                                managed_claude_token_hashes: Some(
-                                    latest.managed_claude_token_hashes().to_vec(),
-                                ),
-                            },
-                            input.env,
-                            Some(now),
-                        );
-                    }
-                    if !input.quiet && !input.print_codex_home {
-                        let wake = reply
-                            .get("wake_at")
-                            .and_then(Value::as_str)
-                            .map(|w| format!(" until {w}"))
-                            .unwrap_or_default();
-                        messages.push(format!(
-                            "All {provider} accounts are cooling{wake}; keeping current local credentials."
-                        ));
-                    }
-                }
-            }
-            Err(err) => {
-                let mut cached_marked_reauth = false;
-                if is_reauth_required_error(&err) {
-                    if let Some(eid) = extract_error_account_id(&err) {
-                        mark_local_account_reauth_required(&eid, input.env, Some(now));
-                        if cached_acc_id == Some(eid.as_str()) {
-                            cached_marked_reauth = true;
-                        }
-                    }
-                }
-                if provider == "codex"
-                    && codex_healthy_home.is_empty()
-                    && cached_acc_id.is_some()
-                    && !is_revoked_cached
-                    && !cached_marked_reauth
-                    && !is_reauth_required_error(&err)
-                    && expires_ms.is_some_and(|ms| ms > now)
-                    && fs::metadata(managed_codex_auth_path(input.env))
-                        .is_ok_and(|m| m.file_type().is_file())
-                {
-                    codex_healthy_home = pdd_managed_codex_home(input.env)
-                        .to_string_lossy()
-                        .into_owned();
-                }
-                if !input.quiet && !input.print_codex_home {
-                    messages.push(format!(
-                        "Cloud sync skipped for {provider}; keeping current local credentials."
-                    ));
-                }
-            }
-        }
-    }
-
-    if input.print_codex_home {
-        (0, codex_healthy_home)
-    } else if input.quiet {
-        (0, String::new())
-    } else {
-        (0, messages.join("\n"))
-    }
-}
 
 fn copy_optional_status_cache_fields(
     acc: &Value,
@@ -618,6 +374,8 @@ fn discard_superseded_rejection(account: &mut Value, selected_state: Option<&str
     };
     for key in [
         "needs_reauth",
+        "reauth_reason",
+        "reauth_at",
         "last_refresh_error",
         "auth_error",
         "error_code",
@@ -657,7 +415,10 @@ struct StatusRenderContext<'a> {
     now_ms: i64,
 }
 
-fn render_reset_credits_section(reset_summary: &ResetStatusSummary) -> Option<Vec<String>> {
+fn render_reset_credits_section(
+    reset_summary: &ResetStatusSummary,
+    now_ms: i64,
+) -> Option<Vec<String>> {
     if !reset_summary.has_any_reset_data() {
         return None;
     }
@@ -679,7 +440,7 @@ fn render_reset_credits_section(reset_summary: &ResetStatusSummary) -> Option<Ve
                 .unwrap_or(0);
             let count_str = format!("{count} reset{}", if count == 1 { "" } else { "s" });
             let exp_at = item.get("earliest_expires_at").and_then(Value::as_str);
-            let exp_utc = format_utc_timestamp(exp_at);
+            let exp_utc = format_local_timestamp(exp_at, now_ms);
             let exp_in = item.get("earliest_expires_in").and_then(Value::as_str);
             let exp_str = if count > 0 {
                 if let Some(in_text) = exp_in {
@@ -794,7 +555,7 @@ fn format_expiry_alert_tag(tier: &str) -> &'static str {
     }
 }
 
-fn render_expiry_alerts_section(expiry_alerts: &[Value]) -> Option<Vec<String>> {
+fn render_expiry_alerts_section(expiry_alerts: &[Value], now_ms: i64) -> Option<Vec<String>> {
     if expiry_alerts.is_empty() {
         return None;
     }
@@ -810,7 +571,7 @@ fn render_expiry_alerts_section(expiry_alerts: &[Value]) -> Option<Vec<String>> 
             .and_then(Value::as_i64)
             .unwrap_or(0);
         let count_str = format!("{count} reset{}", if count == 1 { "" } else { "s" });
-        let utc = format_utc_timestamp(alert.get("expires_at").and_then(Value::as_str));
+        let utc = format_local_timestamp(alert.get("expires_at").and_then(Value::as_str), now_ms);
         let exp_in = alert
             .get("expires_in")
             .and_then(Value::as_str)
@@ -1016,7 +777,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                         format_seat_access(&Value::Object((*entry).clone()))
                     }
                 };
-                let quota = format_status_quota(
+                let quota = format_status_quota_at(
                     live_acc
                         .and_then(|a| a.get("five_hour_used_percent").and_then(Value::as_f64))
                         .or_else(|| entry.get("five_hour_used_percent").and_then(Value::as_f64)),
@@ -1029,6 +790,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                     live_acc
                         .and_then(|a| a.get("weekly_reset_at").and_then(Value::as_str))
                         .or_else(|| entry.get("weekly_reset_at").and_then(Value::as_str)),
+                    ctx.now_ms,
                 );
                 let exp_iso = live_acc
                     .and_then(|a| a.get("access_token_expires_at").and_then(Value::as_str))
@@ -1155,7 +917,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
         sections.push(vec!["Active Seats".to_string(), "  None".to_string()]);
     }
 
-    if let Some(reset_section) = render_reset_credits_section(ctx.reset_summary) {
+    if let Some(reset_section) = render_reset_credits_section(ctx.reset_summary, ctx.now_ms) {
         sections.push(reset_section);
     }
 
@@ -1206,7 +968,9 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
         sections.push(pol_lines);
     }
 
-    if let Some(alert_section) = render_expiry_alerts_section(ctx.reset_summary.expiry_alerts()) {
+    if let Some(alert_section) =
+        render_expiry_alerts_section(ctx.reset_summary.expiry_alerts(), ctx.now_ms)
+    {
         sections.push(alert_section);
     }
 
@@ -1241,6 +1005,36 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             ));
             if let Some(email) = item["provider_email"].as_str() {
                 action_lines.push(format!("    Sign-in email: {email}"));
+            }
+            let item_id = item.get("account_id").and_then(Value::as_str);
+            let raw_reason = extract_reauth_reason(item).or_else(|| {
+                let acc = item_id.and_then(|id| {
+                    ctx.accessible
+                        .iter()
+                        .find(|a| a.get("account_id").and_then(Value::as_str) == Some(id))
+                })?;
+                let owned = account_provider_email(acc).is_some() || is_owned_account(acc);
+                extract_effective_reauth_reason(acc, owned)
+            });
+            let since = extract_reauth_at(item)
+                .as_deref()
+                .map(|iso| format_local_timestamp_with_relative(Some(iso), ctx.now_ms))
+                .filter(|s| !s.is_empty());
+            if let Some(raw) = raw_reason {
+                let human = humanize_reauth_reason(&raw);
+                if !human.is_empty() {
+                    match since {
+                        Some(ts) => action_lines.push(format!("    Reason: {human} (since {ts})")),
+                        None => action_lines.push(format!("    Reason: {human}")),
+                    }
+                    if let Some(hint) = reauth_reason_action_hint(&raw, Some(&prov)) {
+                        action_lines.push(format!("    Hint: {hint}"));
+                    }
+                } else if let Some(ts) = since {
+                    action_lines.push(format!("    Re-auth since: {ts}"));
+                }
+            } else if let Some(ts) = since {
+                action_lines.push(format!("    Re-auth since: {ts}"));
             }
         }
         for item in billing_issues {
@@ -1359,6 +1153,8 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                 "label": lbl,
                 "provider": prov,
                 "provider_email": account_email_metadata(acc),
+                "reauth_reason": extract_reauth_reason(acc),
+                "reauth_at": extract_reauth_at(acc),
             }));
         }
     }
@@ -1379,6 +1175,8 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                         "label": lbl,
                         "provider": prov,
                         "provider_email": entry.get("provider_email"),
+                        "reauth_reason": extract_reauth_reason(entry_val),
+                        "reauth_at": extract_reauth_at(entry_val),
                     }));
                 }
             }
@@ -1397,7 +1195,9 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
             let credits = extract_account_reset_credits(acc, now);
             let billing = extract_account_billing_status(acc);
             let mut obj = acc.as_object().cloned().unwrap_or_default();
-            obj.insert("state".to_string(), Value::String(disp_state));
+            obj.insert("state".to_string(), Value::String(disp_state.clone()));
+            let owned = account_provider_email(acc).is_some() || is_owned_account(acc);
+            insert_reauth_json_fields(&mut obj, acc, &disp_state, owned);
             if let Some(email) = account_email_metadata(acc) {
                 obj.insert("provider_email".to_string(), email);
             }

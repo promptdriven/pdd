@@ -1,0 +1,261 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "reauth": {},
+    "shared_leases": {},
+    "lease_requests": [],
+    "lock_calls": [],
+    "read_calls": [],
+    "writes": [],
+    "unlinks": [],
+    "spawn_calls": [],
+    "clock_reads": [],
+    "accounts_state": {"version": 1, "enrolled": true, "providers": ["codex", "claude", "agy"], "active": {}, "reauth": {}}
+  },
+  "simulation": {
+    "clock.now": {"action": "port.write", "world_pointer": "/clock_reads", "result_template": {"now_ms": 1797249600000}},
+    "accounts_state.read": "world.read(/accounts_state, result=/state)",
+    "accounts_state.write": "world.write(/accounts_state, value=/state, result=/state)",
+    "fs.clear_reauth": "kv.put(/reauth, key=/account_id, value=/value)",
+    "fs.unlink_shared_lease": "kv.put(/shared_leases, key=/provider, value=/value)",
+    "fs.lock": {"action": "port.write", "world_pointer": "/lock_calls", "result_template": {"ok": true}},
+    "fs.read": {"action": "port.write", "world_pointer": "/read_calls", "result_template": {"value": null}},
+    "fs.write": {"action": "port.write", "world_pointer": "/writes", "result_template": {"ok": true}},
+    "process.spawn": {"action": "port.write", "world_pointer": "/spawn_calls", "result_template": {"exit_code": 0, "stdout": "", "stderr": ""}},
+    "login-pool.lease_cloud_account": {"action": "port.write", "world_pointer": "/lease_requests", "result_template": {"ok": false, "state": "all_cooling"}},
+    "agy.sign_in": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"cwd": "/work", "env": {"PDD_STATE_DIR": "/state/agy-email"}},
+          "result": {"bundle": {"auth_method": "consumer", "id_token_email": "maya@example.com", "token": {"access_token": "synthetic-agy-access", "refresh_token": "synthetic-agy-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}}
+        },
+        {
+          "args": {"cwd": "/work", "env": {"PDD_STATE_DIR": "/state/agy-fresh"}},
+          "result": {"bundle": {"auth_method": "consumer", "id_token_email": "maya@example.com", "token": {"access_token": "synthetic-agy-access", "refresh_token": "synthetic-agy-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}}
+        },
+        {
+          "args": {"cwd": "/work", "env": {"PDD_STATE_DIR": "/state/agy-same-label"}},
+          "result": {"bundle": {"auth_method": "consumer", "id_token_email": "maya@example.com", "token": {"access_token": "synthetic-agy-access", "refresh_token": "synthetic-agy-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}}
+        }
+      ]
+    },
+    "credentials.read_bundle": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"provider": "codex"},
+          "result": {"bundle": {"auth_json": {"tokens": {"access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "sub_1"}}}}
+        },
+        {
+          "args": {"provider": "claude"},
+          "result": {"bundle": {"oauth_token": "synthetic-claude-sign-in"}}
+        },
+        {
+          "args": {"provider": "agy"},
+          "result": {"bundle": {"auth_method": "consumer", "id_token_email": "maya@example.com", "token": {"access_token": "synthetic-agy-access", "refresh_token": "synthetic-agy-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}}
+        }
+      ]
+    },
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/codex-email"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_cx_1", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "interpreter_enabled": true}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_cx_1/credentials", "env": {"PDD_STATE_DIR": "/state/codex-email"}, "body": {"provider": "codex", "bundle": {"auth_json": {"tokens": {"access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "sub_1"}}}, "plan": "pro"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_cx_1", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "provider_email": "maya@example.com", "interpreter_enabled": true}, "replaced": true}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/codex-no-email"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_cx_2", "label": "maya-plain", "provider": "codex", "state": "ready", "is_owner": true, "interpreter_enabled": true}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_cx_2/credentials", "env": {"PDD_STATE_DIR": "/state/codex-no-email"}, "body": {"provider": "codex", "bundle": {"auth_json": {"tokens": {"access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "sub_1"}}}, "plan": "pro"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_cx_2", "label": "maya-plain", "provider": "codex", "state": "ready", "is_owner": true, "interpreter_enabled": true}, "replaced": true}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/claude-fresh"}, "body": {"provider": "claude", "bundle": {"oauth_token": "synthetic-claude-sign-in"}, "plan": "max", "label": "maya-claude"}},
+          "result": {"status": 201, "data": {"account": {"account_id": "acc_cl_1", "label": "maya-claude", "provider": "claude", "state": "ready", "is_owner": true, "provider_email": "maya@example.com"}}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/claude-refresh"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_cl_1", "label": "maya-claude", "provider": "claude", "state": "ready", "is_owner": true}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_cl_1/credentials", "env": {"PDD_STATE_DIR": "/state/claude-refresh"}, "body": {"provider": "claude", "bundle": {"oauth_token": "synthetic-claude-sign-in"}, "plan": "max"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_cl_1", "label": "maya-claude", "provider": "claude", "state": "ready", "is_owner": true, "provider_email": "maya@example.com"}, "replaced": true}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/agy-email"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_agy_1", "label": "maya-agy", "provider": "agy", "state": "ready", "is_owner": true}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_agy_1/credentials", "env": {"PDD_STATE_DIR": "/state/agy-email"}, "body": {"provider": "agy", "bundle": {"auth_method": "consumer", "id_token_email": "maya@example.com", "token": {"access_token": "synthetic-agy-access", "refresh_token": "synthetic-agy-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}, "plan": "unknown"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_agy_1", "label": "maya-agy", "provider": "agy", "state": "ready", "is_owner": true}, "replaced": true}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/agy-fresh"}, "body": {"provider": "agy", "bundle": {"auth_method": "consumer", "id_token_email": "maya@example.com", "token": {"access_token": "synthetic-agy-access", "refresh_token": "synthetic-agy-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}, "plan": "unknown", "label": "maya-agy-new"}},
+          "result": {"status": 201, "data": {"account": {"account_id": "acc_agy_2", "label": "maya-agy-new", "provider": "agy", "state": "ready", "is_owner": true}}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/agy-same-label"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_agy_3", "label": "maya@example.com", "provider": "agy", "state": "ready", "is_owner": true}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_agy_3/credentials", "env": {"PDD_STATE_DIR": "/state/agy-same-label"}, "body": {"provider": "agy", "bundle": {"auth_method": "consumer", "id_token_email": "maya@example.com", "token": {"access_token": "synthetic-agy-access", "refresh_token": "synthetic-agy-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z"}}, "plan": "unknown"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_agy_3", "label": "maya@example.com", "provider": "agy", "state": "ready", "is_owner": true}, "replaced": true}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/sanitize-ansi"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_cl_ansi", "label": "maya-ansi", "provider": "claude", "state": "ready", "is_owner": true}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_cl_ansi/credentials", "env": {"PDD_STATE_DIR": "/state/sanitize-ansi"}, "body": {"provider": "claude", "bundle": {"oauth_token": "synthetic-claude-sign-in"}, "plan": "max"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_cl_ansi", "label": "maya-ansi", "provider": "claude", "state": "ready", "is_owner": true, "provider_email": "\u001b[31mMaya@Example.com\u001b[0m"}, "replaced": true}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/reject-token"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_cl_tok", "label": "maya-tok", "provider": "claude", "state": "ready", "is_owner": true}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_cl_tok/credentials", "env": {"PDD_STATE_DIR": "/state/reject-token"}, "body": {"provider": "claude", "bundle": {"oauth_token": "synthetic-claude-sign-in"}, "plan": "max"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_cl_tok", "label": "maya-tok", "provider": "claude", "state": "ready", "is_owner": true, "provider_email": "synthetic-token-not-an-email"}, "replaced": true}}
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "codex-replace-with-email",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.add", "operands": [], "options": {"--provider": "codex", "--plan": "pro", "--label": "maya-work", "--replace": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/codex-email"}},
+      "checks": {
+        "codex-refresh-email": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Already enrolled as maya-work (maya@example.com) — refreshed credentials. Existing shares remain active."],
+          ["result", "/message", "not_contains", "synthetic-codex-refresh"],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "codex-replace-without-email",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.add", "operands": [], "options": {"--provider": "codex", "--plan": "pro", "--label": "maya-plain", "--replace": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/codex-no-email"}},
+      "checks": {
+        "omit-missing-email": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Already enrolled as maya-plain — refreshed credentials. Existing shares remain active."],
+          ["result", "/message", "not_contains", "()"],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "claude-fresh-with-server-email",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.add", "operands": [], "options": {"--provider": "claude", "--label": "maya-claude"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/claude-fresh"}, "stdin_is_tty": false, "stdin_text": "synthetic-claude-sign-in\n"},
+      "checks": {
+        "claude-server-email": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Enrolled Claude account \"maya-claude\" (maya@example.com) in PDD Cloud."],
+          ["result", "/message", "not_contains", "synthetic-claude-sign-in"],
+          ["calls", "http.accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "claude-replace-with-server-email",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.add", "operands": [], "options": {"--provider": "claude", "--label": "maya-claude", "--replace": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/claude-refresh"}, "stdin_is_tty": false, "stdin_text": "synthetic-claude-sign-in\n"},
+      "checks": {
+        "claude-server-email": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Already enrolled as maya-claude (maya@example.com) — refreshed credentials. Existing shares remain active."],
+          ["result", "/message", "not_contains", "synthetic-claude-sign-in"],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "agy-replace-with-email",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.add", "operands": [], "options": {"--provider": "agy", "--label": "maya-agy", "--replace": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/agy-email"}},
+      "checks": {
+        "agy-email-and-dedupe": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Already enrolled as maya-agy (maya@example.com) — refreshed credentials. Existing shares remain active."],
+          ["result", "/message", "not_contains", "synthetic-agy-refresh"],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "agy-fresh-with-email",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.add", "operands": [], "options": {"--provider": "agy", "--label": "maya-agy-new"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/agy-fresh"}},
+      "checks": {
+        "agy-email-and-dedupe": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Enrolled agy account \"maya-agy-new\" (maya@example.com) in PDD Cloud."],
+          ["calls", "http.accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "agy-replace-same-label-no-dup",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.add", "operands": [], "options": {"--provider": "agy", "--label": "maya@example.com", "--replace": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/agy-same-label"}},
+      "checks": {
+        "agy-email-and-dedupe": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Already enrolled as maya@example.com — refreshed credentials. Existing shares remain active."],
+          ["result", "/message", "not_contains", "(maya@example.com)"],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "sanitize-ansi-email",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.add", "operands": [], "options": {"--provider": "claude", "--label": "maya-ansi", "--replace": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/sanitize-ansi"}, "stdin_is_tty": false, "stdin_text": "synthetic-claude-sign-in\n"},
+      "checks": {
+        "sanitize-no-token-leak": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Already enrolled as maya-ansi (maya@example.com) — refreshed credentials. Existing shares remain active."],
+          ["result", "/message", "not_contains", "\u001b["]
+        ]
+      }
+    },
+    {
+      "id": "reject-token-as-email",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.add", "operands": [], "options": {"--provider": "claude", "--label": "maya-tok", "--replace": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/reject-token"}, "stdin_is_tty": false, "stdin_text": "synthetic-claude-sign-in\n"},
+      "checks": {
+        "sanitize-no-token-leak": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Already enrolled as maya-tok — refreshed credentials. Existing shares remain active."],
+          ["result", "/message", "not_contains", "synthetic-token-not-an-email"],
+          ["result", "/message", "not_contains", "()"]
+        ]
+      }
+    }
+  ]
+}

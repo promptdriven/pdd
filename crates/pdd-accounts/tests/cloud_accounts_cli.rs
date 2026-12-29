@@ -341,6 +341,14 @@ fn route_mock_cloud(
                     "expires_at": "2030-01-01T23:59:59.000Z",
                     "auto_rotate": b.get("auto_rotate").and_then(Value::as_bool).unwrap_or(true),
                 })
+            } else if provider == "agy" {
+                json!({
+                    "lease_id": lease_id,
+                    "delivery_mode": "gateway_grant",
+                    "agy_gateway_url": format!("{origin}/v1/accounts/agy-gateway/{lease_id}"),
+                    "expires_at": "2030-01-01T23:59:59.000Z",
+                    "auto_rotate": b.get("auto_rotate").and_then(Value::as_bool).unwrap_or(true),
+                })
             } else {
                 json!({
                     "lease_id": lease_id,
@@ -884,7 +892,7 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
     // 3. List & status (table + --json)
     let (code_list, msg_list) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
     assert_eq!(code_list, 0);
-    assert!(msg_list.starts_with("CODEX"));
+    assert!(msg_list.contains("Pool Summary") && msg_list.contains("CODEX"));
     assert!(msg_list.contains("alice"));
     assert!(msg_list.contains("bob-pro"));
     assert!(msg_list.contains("cl-work"));
@@ -933,25 +941,21 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
     assert_eq!(code_next, 0, "next failed: {msg_next}");
     assert!(msg_next.contains("Switched codex account to \"bob-pro\""));
 
-    // 5. `sync`: fresh cache hit makes zero new HTTP requests!
+    // 5. `sync`, `auto`, and `codex` subcommands are removed (exit 2, zero new HTTP requests).
     let before_reqs = server.state.lock().unwrap().requests.len();
-    let (code_sync, msg_sync) = run_cmd(
-        "accounts.sync",
-        &[],
-        vec![
-            ("--provider", AccountsOptionValue::Text("codex".to_string())),
-            ("--print-codex-home", AccountsOptionValue::Flag(true)),
-        ],
-        tmp.path(),
-        &env,
-        None,
-    );
-    assert_eq!(code_sync, 0);
-    assert!(!msg_sync.trim().is_empty());
+    for (cmd_id, needle) in [
+        ("accounts.sync", "pdd accounts sync was removed"),
+        ("accounts.auto", "pdd accounts auto was removed"),
+        ("accounts.codex", "pdd accounts codex was removed"),
+    ] {
+        let (code_rem, msg_rem) = run_cmd(cmd_id, &[], vec![], tmp.path(), &env, None);
+        assert_eq!(code_rem, 2, "{cmd_id}: {msg_rem}");
+        assert!(msg_rem.contains(needle), "{cmd_id}: {msg_rem}");
+    }
     assert_eq!(
         server.state.lock().unwrap().requests.len(),
         before_reqs,
-        "fresh sync must be a 0ms cache hit with 0 HTTP calls"
+        "removed commands must make 0 HTTP calls"
     );
 
     // 6. `share`, `accept`, `unshare`, `leave`
@@ -1140,14 +1144,15 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
     env.insert("PDD_ACCOUNTS_URL".to_string(), server.origin.clone());
     env.insert("PDD_TOKEN".to_string(), "ghp_tok".to_string());
 
-    let (c0, m0) = run_cmd("accounts.auto", &["status"], vec![], tmp.path(), &env, None);
-    assert_eq!(c0, 0);
-    assert!(m0.contains("off (default)"));
-
-    // `pdd accounts auto on` is removed and makes zero profile mutations.
-    let (c1, m1) = run_cmd("accounts.auto", &["on"], vec![], tmp.path(), &env, None);
-    assert_eq!(c1, 2);
-    assert!(m1.contains("pdd-codex") && m1.contains("pdd-claude"));
+    // `pdd accounts auto` is removed and makes zero profile mutations.
+    for arg in ["status", "on", "off"] {
+        let (c1, m1) = run_cmd("accounts.auto", &[arg], vec![], tmp.path(), &env, None);
+        assert_eq!(c1, 2, "auto {arg}: {m1}");
+        assert!(
+            m1.contains("pdd accounts auto was removed"),
+            "auto {arg}: {m1}"
+        );
+    }
     assert!(fs::symlink_metadata(home.join(".zshrc"))
         .unwrap()
         .file_type()
@@ -1190,18 +1195,14 @@ fn auto_switch_preserves_stow_symlinks_permissions_and_cleans_legacy_blocks() {
     let cleaned_bash = fs::read_to_string(home.join(".bashrc")).unwrap();
     assert_eq!(cleaned_bash, "export KEEP=1\nexport AFTER=2\n");
 
-    // Pre-seed again to verify explicit `accounts.auto status` + `accounts.auto off`.
+    // Pre-seed again and verify direct cleanup helper removes legacy block while preserving Stow symlink and 0600 mode.
     fs::write(
         &target_zshrc,
         format!("export USER_ZSH=1\n\n{AUTO_BEGIN}\ncodex() {{ :; }}\n{AUTO_END}\n"),
     )
     .unwrap();
-    let (cs, ms) = run_cmd("accounts.auto", &["status"], vec![], tmp.path(), &env, None);
-    assert_eq!(cs, 0);
-    assert!(ms.contains("Terminal auto-switch: on ("));
-
-    let (c2, _m2) = run_cmd("accounts.auto", &["off"], vec![], tmp.path(), &env, None);
-    assert_eq!(c2, 0);
+    let removed = pdd_accounts::cli::auto_switch::cleanup_installed_auto_switch_blocks(&env);
+    assert_eq!(removed.len(), 1);
     let after_off = fs::read_to_string(&target_zshrc).unwrap();
     assert!(after_off.contains("export USER_ZSH=1"));
     assert!(!after_off.contains(AUTO_BEGIN));
@@ -1379,7 +1380,22 @@ fn accounts_use_and_next_for_agy_emit_quoted_pdd_agy_command_without_leasing_or_
         "acc_agy_legacy"
     );
 
-    // `accounts next --provider agy` still points to `pdd agy --account LABEL` with ordering hint.
+    // Zero lease POSTs were sent for `accounts use` — only read-only GET /v1/accounts lookups.
+    let reqs = server.state.lock().unwrap().requests.clone();
+    assert_eq!(reqs.len(), 2);
+    for req in &reqs {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/v1/accounts");
+    }
+
+    // Criterion 1 (next-agy-rotates): `accounts next --provider agy` skips the saved active
+    // agy seat (`acc_agy_legacy`), leases `acc_agy_simple` (`test-agy2`), updates active.agy
+    // with `materialized_local: false`, and clears the shared agy lease cache.
+    let shared_agy_dir = temp.path().join("agy-runtime");
+    fs::create_dir_all(&shared_agy_dir).unwrap();
+    let shared_agy_file = shared_agy_dir.join("shared.json");
+    fs::write(&shared_agy_file, r#"{"account_id":"acc_agy_legacy"}"#).unwrap();
+
     let (exit_next, msg_next) = run_cmd(
         "accounts.next",
         &[],
@@ -1388,18 +1404,121 @@ fn accounts_use_and_next_for_agy_emit_quoted_pdd_agy_command_without_leasing_or_
         &env,
         None,
     );
-    assert_eq!(exit_next, 2);
-    assert!(msg_next.starts_with("Select an agy account with: pdd agy --account LABEL\n"));
-    assert!(msg_next.contains("--conversation=ID"));
-    assert!(!msg_next.contains("pdd-agy"));
+    assert_eq!(exit_next, 0, "next --provider agy failed: {msg_next}");
+    assert!(
+        msg_next.contains("Switched agy account to \"test-agy2\""),
+        "unexpected next output: {msg_next}"
+    );
+    assert!(
+        !shared_agy_file.exists(),
+        "shared agy lease cache should be cleared on next"
+    );
+    let state_after_next: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        state_after_next["active"]["agy"]["account_id"],
+        "acc_agy_simple"
+    );
+    assert_eq!(state_after_next["active"]["agy"]["label"], "test-agy2");
+    assert_eq!(
+        state_after_next["active"]["agy"]["materialized_local"],
+        false
+    );
+    assert_eq!(
+        state_after_next["active"]["codex"]["account_id"],
+        "acc_codex_1"
+    );
+    let lease_req = server
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.path == "/v1/accounts/lease")
+        .cloned()
+        .expect("expected POST /v1/accounts/lease for agy");
+    let lease_body = lease_req.body.expect("lease body");
+    assert_eq!(lease_body["provider"], "agy");
+    assert_eq!(lease_body["skip_account_ids"], json!(["acc_agy_legacy"]));
 
-    // Zero lease POSTs were sent — only read-only GET /v1/accounts lookups.
-    let reqs = server.state.lock().unwrap().requests.clone();
-    assert_eq!(reqs.len(), 2);
-    for req in &reqs {
-        assert_eq!(req.method, "GET");
-        assert_eq!(req.path, "/v1/accounts");
+    // Criterion 2 (pause-agy-clears-active): `accounts pause test-agy2 --provider agy`
+    // pauses the seat in PDD Cloud, clears active.agy, and clears the shared agy lease cache.
+    fs::write(&shared_agy_file, r#"{"account_id":"acc_agy_simple"}"#).unwrap();
+    let (exit_pause, msg_pause) = run_cmd(
+        "accounts.pause",
+        &["test-agy2"],
+        vec![("--provider", AccountsOptionValue::Text("agy".to_string()))],
+        temp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(exit_pause, 0, "pause --provider agy failed: {msg_pause}");
+    assert_eq!(msg_pause, "Paused account \"test-agy2\".");
+    assert!(
+        !shared_agy_file.exists(),
+        "shared agy lease cache should be cleared on pause"
+    );
+    let state_after_pause: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert!(
+        state_after_pause["active"].get("agy").is_none(),
+        "active.agy must be cleared when pausing the active agy seat"
+    );
+    assert_eq!(
+        state_after_pause["active"]["codex"]["account_id"],
+        "acc_codex_1"
+    );
+
+    // Criterion 3 (unpause-agy-resumes): `accounts unpause test-agy2 --provider agy`
+    // resumes leasing in PDD Cloud and clears the shared agy lease cache.
+    fs::write(&shared_agy_file, r#"{"account_id":"acc_agy_legacy"}"#).unwrap();
+    let (exit_unpause, msg_unpause) = run_cmd(
+        "accounts.unpause",
+        &["test-agy2"],
+        vec![("--provider", AccountsOptionValue::Text("agy".to_string()))],
+        temp.path(),
+        &env,
+        None,
+    );
+    assert_eq!(
+        exit_unpause, 0,
+        "unpause --provider agy failed: {msg_unpause}"
+    );
+    assert_eq!(msg_unpause, "Unpaused account \"test-agy2\".");
+    assert!(
+        !shared_agy_file.exists(),
+        "shared agy lease cache should be cleared on unpause"
+    );
+
+    // Criterion 4 (invalid-provider-refused): unknown provider exits 2 with zero Cloud calls.
+    let req_count_before_bad = server.state.lock().unwrap().requests.len();
+    for (route, operands) in [
+        ("accounts.next", &[][..]),
+        ("accounts.pause", &["test-agy2"][..]),
+        ("accounts.unpause", &["test-agy2"][..]),
+    ] {
+        let (code, msg) = run_cmd(
+            route,
+            operands,
+            vec![(
+                "--provider",
+                AccountsOptionValue::Text("gemini".to_string()),
+            )],
+            temp.path(),
+            &env,
+            None,
+        );
+        assert_eq!(code, 2, "{route} with unknown provider must exit 2: {msg}");
+        assert!(
+            msg.contains("codex, claude, agy"),
+            "unexpected error: {msg}"
+        );
     }
+    assert_eq!(
+        server.state.lock().unwrap().requests.len(),
+        req_count_before_bad,
+        "unknown provider must fail before any Cloud request"
+    );
 }
 
 #[test]
@@ -1661,8 +1780,7 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
     assert_eq!(list_code1, 0);
     assert!(list_msg1
         .lines()
-        .next()
-        .is_some_and(|h| h.contains("RC EXPIRES") && h.contains("INTERPRETER")));
+        .any(|h| h.starts_with("CODEX") && h.contains("RC EXPIRES") && h.contains("INTERPRETER")));
     assert!(list_msg1
         .lines()
         .any(|l| l.contains("demo") && before_checked(l).ends_with("  on")));
@@ -1743,7 +1861,7 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
         None,
     );
     assert_eq!(code_re, 0);
-    assert!(msg_re.contains("Already enrolled as demo"));
+    assert!(msg_re.contains("Already enrolled as demo (demo@example.com) — refreshed credentials"));
     assert!(msg_re
         .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo"));
 }

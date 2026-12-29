@@ -95,7 +95,14 @@ fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
         &["--", "--lint"],
     ];
     let mut removed_checked = 0usize;
-    for cmd in ["check", "try", "simulate", "sim", "workflow", "approve"] {
+    for cmd in [
+        "workflow",
+        "approve",
+        "files",
+        "contracts",
+        "product",
+        "graph",
+    ] {
         for head in [&[][..], &["help"][..]] {
             for sample in option_samples {
                 let mut argv: Vec<String> = head.iter().map(|s| (*s).to_string()).collect();
@@ -109,21 +116,38 @@ fn formal_removed_commands_quiet_aliases_help_and_bash_completion() {
                     "argv={argv:?} msg={}",
                     err.message
                 );
-                if cmd == "check" {
-                    let has_lint = sample.contains(&"--lint");
-                    if has_lint {
-                        assert!(err.message.contains("pdd check --lint"));
-                        assert!(err.message.contains("pdd lint"));
-                    } else {
-                        assert!(err.message.contains("pdd check"));
-                        assert!(err.message.contains("pdd test"));
-                    }
-                }
                 removed_checked += 1;
             }
         }
     }
     assert!(removed_checked >= 100);
+
+    for cmd in ["check", "try", "sim", "simulate"] {
+        for head in [&[][..], &["help"][..]] {
+            for sample in option_samples {
+                let mut argv: Vec<String> = head.iter().map(|s| (*s).to_string()).collect();
+                argv.push(cmd.to_string());
+                argv.extend(sample.iter().map(|s| (*s).to_string()));
+                let err = parse_argv(&argv, |_| None).expect_err("unknown command must fail");
+                assert_eq!(err.exit_code, 2, "argv={argv:?}");
+                assert!(!err.message.contains('\n'), "single line: {}", err.message);
+                assert!(
+                    !err.message.contains("was removed"),
+                    "argv={argv:?} msg={}",
+                    err.message
+                );
+                let mut baseline: Vec<String> = head.iter().map(|s| (*s).to_string()).collect();
+                baseline.push("foobar".to_string());
+                baseline.extend(sample.iter().map(|s| (*s).to_string()));
+                let baseline_err = parse_argv(&baseline, |_| None).expect_err("foobar must fail");
+                assert_eq!(
+                    err.message,
+                    baseline_err.message.replace("foobar", cmd),
+                    "argv={argv:?}"
+                );
+            }
+        }
+    }
 
     // 2. Quiet aliases use the same route, options, help, and errors.
     for (alias, name) in [("-V", "--version"), ("upgrade", "update")] {
@@ -311,8 +335,6 @@ fn full_repo_end_to_end_cli_integration_across_all_subsystems_and_epipe() {
         &["lint", "--local", "--json"][..],
         &["jobs"][..],
         &["accounts", "status", "--json"][..],
-        &["accounts", "auto", "status"][..],
-        &["accounts", "sync", "--quiet"][..],
         &["metrics", "--repo", "acme/demo", "--offline", "--json"][..],
         &["autopilot"][..],
         &["autopilot", "--json"][..],
@@ -349,14 +371,13 @@ fn full_repo_end_to_end_cli_integration_across_all_subsystems_and_epipe() {
     assert!(String::from_utf8_lossy(&vv_out.stdout)
         .contains(&format!("PDD CLI: {}", env!("CARGO_PKG_VERSION"))));
 
-    // Invalid flags & removed commands exit 2 with single-line diagnostic on stderr
+    // Invalid flags & unknown commands exit 2 with single-line diagnostic on stderr
     for bad in [&["--bogus-flag"][..], &["check"][..]] {
         let out = run_pdd(bad);
         assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad:?}");
-        assert!(
-            !String::from_utf8_lossy(&out.stderr).trim().is_empty(),
-            "expected stderr for {bad:?}"
-        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.trim().is_empty(), "expected stderr for {bad:?}");
+        assert!(!stderr.contains("was removed"), "stderr={stderr}");
     }
 
     // Missing Git repository exits 2 with a clear stderr message

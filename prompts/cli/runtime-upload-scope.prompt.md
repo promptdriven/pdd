@@ -2,7 +2,7 @@
 
 Parses `pdd.json` hosted runtime settings (`runtime.root`, `runtime.upload_allowlist`, and `runtime.include`), resolves legacy `pdd-source.json` fallback with deprecation warnings, and decides fail-closed whether a repository path may be packaged or uploaded to the hosted Prompt Interpreter.
 
-Private repositories keep application code, deployment configs, and internal docs alongside PDD specs, and some repositories also need extra Git-visible files included in hosted uploads. Keeping upload boundaries and extra source includes together under `pdd.json` `runtime` removes root `pdd-source.json` sprawl while keeping `pdd.json` optional for standard repositories and keeping legacy `pdd-bindings.json` separate as a migration-only input for `pdd migrate`.
+Private repositories keep application code, deployment configs, and internal docs alongside PDD specs, and some repositories also need extra Git-visible files included in hosted uploads. Keeping upload boundaries and extra source includes together under `pdd.json` `runtime` removes root `pdd-source.json` sprawl while keeping `pdd.json` optional for standard repositories.
 
 **In short**
 - Starts when a hosted command (`pdd test`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, `pdd mcp`, or `pdd test --jit`) or `pdd lint` reads `pdd.json` or legacy `pdd-source.json`.
@@ -33,7 +33,7 @@ Private repositories keep application code, deployment configs, and internal doc
 
 ## Scoping hosted uploads from the repository root
 
-Nora keeps `src/billing.py`, `prompts/modules/billing.prompt.md`, and a hosted `runtime/` folder in one private repository. She adds `"runtime": {"root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**", "runtime/contracts/**", "runtime/data/**"], "include": ["runtime/data/menu.json"]}` to root `pdd.json`. When Nora runs `pdd lint`, `pdd status`, `pdd owner`, `pdd prove`, or `pdd test --target code` at the repository root, every local file remains visible. When she runs `pdd test --files`, `pdd test`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, or `pdd mcp`, only non-symlink files inside `runtime/` matching `upload_allowlist` can be packaged or uploaded, `runtime/data/menu.json` is included automatically via the virtual overlay without any root `pdd-source.json`, and `pdd-bindings.json` stays separate as a legacy migration file at the repository root. **Any symlink or path outside the configured `runtime` boundary stops the hosted run with exit `4` before any bytes leave the machine.**
+Nora keeps `src/billing.py`, `prompts/modules/billing.prompt.md`, and a hosted `runtime/` folder in one private repository. She adds `"runtime": {"root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**", "runtime/contracts/**", "runtime/data/**"], "include": ["runtime/data/menu.json"]}` to root `pdd.json`. When Nora runs `pdd lint`, `pdd status`, `pdd owner`, `pdd prove`, or `pdd test --target code` at the repository root, every local file remains visible. When she runs `pdd test --files`, `pdd test`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, or `pdd mcp`, only non-symlink files inside `runtime/` matching `upload_allowlist` can be packaged or uploaded, and `runtime/data/menu.json` is included automatically via the virtual overlay without any root `pdd-source.json`. **Any symlink or path outside the configured `runtime` boundary stops the hosted run with exit `4` before any bytes leave the machine.**
 
 ## Parsing `pdd.json` runtime scoping
 

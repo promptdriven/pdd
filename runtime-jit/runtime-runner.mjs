@@ -30,12 +30,14 @@ import {
   withJobContextHeaders,
 } from './hosted-context.mjs';
 import { redactHostedString, runHeadlessCall } from './headless-call.mjs';
+import { prepareManagedServeRun } from './managed-serve.mjs';
 import { maybeServePlainUiTry } from './plain-ui-serve.mjs';
 import {
   RuntimeScopeError,
   allowsUploadPath,
   assertCaptureAllowed,
   checkRegularNoSymlink,
+  installIgnoredBindingsOverlay,
   installRuntimeScopeOverlay,
   loadPhysicalWorkspaceAllowedPaths,
   loadRuntimeUploadPolicy,
@@ -43,10 +45,1116 @@ import {
 } from './runtime-scope.mjs';
 const RUNNER_PATH = fileURLToPath(import.meta.url);
 const LOCK_STALE_MS = 10 * 60 * 1000;
+const REAL_CODE_HANDOFF_SCHEMA_VERSION = 'pdd.real-code-handoff.v1';
+const REAL_CODE_KINDS = new Set(['door', 'cli', 'http', 'mcp']);
+const INDIRECT_LAUNCHERS = new Set(['cargo', 'go', 'npm', 'gradle', 'gradlew']);
+const SHELL_LAUNCHERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+const FORBIDDEN_HANDOFF_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const HANDOFF_DB_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const HANDOFF_ERROR_CODE_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const HANDOFF_RFC3339_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
+const HANDOFF_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64}|dirty:[0-9a-f]{32})$/;
+
+const NON_INTERACTIVE_ENV_VARS = [
+  'CI',
+  'CODEX_THREAD_ID',
+  'CLAUDECODE',
+  'ANTIGRAVITY_AGENT',
+  'GEMINI_CLI_SESSION',
+  'GEMINI_CLI_SESSION_ID',
+  'PDD_NO_OPEN',
+  'PDD_NONINTERACTIVE',
+];
+const FALSY_ENV_VALUES = new Set(['', '0', 'false', 'no', 'off']);
+
+function isTruthyEnvValue(value) {
+  return !FALSY_ENV_VALUES.has(String(value ?? '').trim().toLowerCase());
+}
+
+function isCiEnv(env) {
+  return isTruthyEnvValue(env?.CI);
+}
+
+export function hasNonInteractiveEnv(env) {
+  if (!env || typeof env !== 'object') return false;
+  if (NON_INTERACTIVE_ENV_VARS.some((key) => isTruthyEnvValue(env[key]))) return true;
+  return Object.keys(env).some((key) => key.toUpperCase().startsWith('GEMINI_CLI_SESSION') && isTruthyEnvValue(env[key]));
+}
+
+export function hasExplicitInteractiveOption(options) {
+  return Boolean(
+    options
+    && typeof options === 'object'
+    && (options['--interactive'] === true || options['--wait'] === true || options['--shell'] === true),
+  );
+}
+
+function isDirectCliPromptTarget(words, options) {
+  const list = Array.isArray(words) ? words : [];
+  const opts = options && typeof options === 'object' ? options : {};
+  const firstPrompt = typeof list[0] === 'string' && list[0].endsWith('.prompt.md');
+  if (!firstPrompt) return false;
+  if (list.length > 1 || opts['--show-data'] === true || opts['--quiet'] === true || opts['-q'] === true) {
+    return true;
+  }
+  return list.length === 1
+    && !opts['--page']
+    && !opts['--cli']
+    && !opts['--shell']
+    && opts['--serve'] === undefined
+    && !opts['--product']
+    && opts['--tab'] === undefined;
+}
+
+export function shouldAutoForwardNoWait(words, options, env) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (!hasNonInteractiveEnv(env) || hasExplicitInteractiveOption(opts)) return false;
+  if (opts['--no-wait'] !== undefined) return false;
+  if (
+    opts['--stop']
+    || opts['--save-last']
+    || opts['--live-local']
+    || opts['--host-mode'] !== undefined
+    || opts['--surfaces'] !== undefined
+    || opts['--agent'] !== undefined
+  ) {
+    return false;
+  }
+  return !isDirectCliPromptTarget(words, opts);
+}
+
+function isSafeHandoffRelPath(relPath) {
+  if (typeof relPath !== 'string' || relPath.length === 0 || relPath.length > 1024 || relPath.includes('\0')) {
+    return false;
+  }
+  if (isAbsolute(relPath) || relPath.startsWith('/') || relPath.startsWith('\\') || /^[a-zA-Z]:/.test(relPath)) {
+    return false;
+  }
+  return !relPath.split(/[\\/]/).includes('..');
+}
+
+function isStrictUtcRfc3339(isoString) {
+  if (typeof isoString !== 'string') return false;
+  const match = HANDOFF_RFC3339_UTC_RE.exec(isoString);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  const d = new Date(0);
+  d.setUTCFullYear(year, month - 1, day);
+  d.setUTCHours(hour, minute, second, 0);
+  return (
+    d.getUTCFullYear() === year
+    && d.getUTCMonth() === month - 1
+    && d.getUTCDate() === day
+    && d.getUTCHours() === hour
+    && d.getUTCMinutes() === minute
+    && d.getUTCSeconds() === second
+  );
+}
+
+function commandStem(arg) {
+  return basename(arg).replace(/\.[^.]+$/, '').toLowerCase();
+}
+
+function wrapperCommandName(arg) {
+  if (typeof arg !== 'string') return null;
+  const trimmed = arg.trim();
+  if (trimmed.length === 0) return null;
+  const hasSep = trimmed.includes('/') || trimmed.includes('\\');
+  if (hasSep) {
+    const isSystemPath = trimmed.startsWith('/usr/')
+      || trimmed.startsWith('/bin/')
+      || trimmed.startsWith('/sbin/')
+      || trimmed.startsWith('/opt/');
+    if (!isSystemPath) return null;
+  }
+  const fname = basename(trimmed).toLowerCase();
+  const base = fname.endsWith('.exe') ? fname.slice(0, -4) : fname;
+  if (['env', 'command', 'exec', 'nohup', 'time', 'nice', 'stdbuf', 'timeout'].includes(base)) {
+    return base;
+  }
+  return null;
+}
+
+function isShellExecutable(arg) {
+  if (typeof arg !== 'string') return false;
+  const fname = basename(arg.trim()).toLowerCase();
+  const base = fname.endsWith('.exe') ? fname.slice(0, -4) : fname;
+  return SHELL_LAUNCHERS.has(base);
+}
+
+function shellScriptHasIndirectLauncher(script) {
+  if (typeof script !== 'string') return false;
+  const tokens = script
+    .split(/[\s;&|()]+/)
+    .map(t => t.replace(/^['"]+|['"]+$/g, ''))
+    .filter(Boolean);
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (
+      INDIRECT_LAUNCHERS.has(commandStem(tokens[i]))
+      && tokens.slice(i + 1).some(a => a === 'run' || a === 'run-script')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function unwrapCommandWrappers(program, depth = 0) {
+  if (!Array.isArray(program) || program.length === 0 || depth > 8) return { ok: false, idx: -1, split: false };
+  let idx = 0;
+  let steps = 0;
+  while (idx < program.length && steps <= program.length) {
+    steps += 1;
+    const raw = program[idx];
+    if (typeof raw !== 'string' || raw.trim().length === 0) return { ok: false, idx: -1, split: false };
+    const wrapper = wrapperCommandName(raw);
+    if (!wrapper) return { ok: true, idx, split: false };
+    if (wrapper === 'env') {
+      idx += 1;
+      while (idx < program.length) {
+        const arg = program[idx];
+        if (typeof arg !== 'string') return { ok: false, idx: -1, split: false };
+        if (arg === '--') { idx += 1; break; }
+        if (arg === '--split-string') {
+          const splitVal = program[idx + 1];
+          if (typeof splitVal !== 'string') return { ok: false, idx: -1, split: true };
+          const expanded = [...splitVal.trim().split(/\s+/).filter(Boolean), ...program.slice(idx + 2)];
+          return { ok: !isIndirectLauncher(expanded, depth + 1), idx, split: true };
+        }
+        if (arg.startsWith('--split-string=')) {
+          const splitVal = arg.slice('--split-string='.length);
+          const expanded = [...splitVal.trim().split(/\s+/).filter(Boolean), ...program.slice(idx + 1)];
+          return { ok: !isIndirectLauncher(expanded, depth + 1), idx, split: true };
+        }
+        if (arg.startsWith('--')) {
+          if (['--unset', '--chdir', '--argv0'].includes(arg)) {
+            if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+            idx += 2;
+            continue;
+          }
+          if (
+            ['--ignore-environment', '--null', '--debug', '--list-signal-handling'].includes(arg)
+            || arg.startsWith('--unset=')
+            || arg.startsWith('--chdir=')
+            || arg.startsWith('--argv0=')
+            || arg.startsWith('--block-signal')
+            || arg.startsWith('--default-signal')
+            || arg.startsWith('--ignore-signal')
+          ) {
+            idx += 1;
+            continue;
+          }
+          return { ok: false, idx: -1, split: false };
+        }
+        if (arg.startsWith('-') && arg.length > 1) {
+          let consumedNext = false;
+          for (let ci = 1; ci < arg.length; ci += 1) {
+            const ch = arg[ci];
+            if (ch === 'i' || ch === '0' || ch === 'v') continue;
+            if (ch === 'u' || ch === 'C' || ch === 'P' || ch === 'a') {
+              if (ci + 1 === arg.length) {
+                if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+                consumedNext = true;
+              }
+              break;
+            }
+            if (ch === 'S') {
+              const attached = arg.slice(ci + 1);
+              const splitVal = attached.length > 0 ? attached : program[idx + 1];
+              if (typeof splitVal !== 'string') return { ok: false, idx: -1, split: true };
+              const restStart = attached.length > 0 ? idx + 1 : idx + 2;
+              const expanded = [...splitVal.trim().split(/\s+/).filter(Boolean), ...program.slice(restStart)];
+              return { ok: !isIndirectLauncher(expanded, depth + 1), idx, split: true };
+            }
+            return { ok: false, idx: -1, split: false };
+          }
+          idx += consumedNext ? 2 : 1;
+          continue;
+        }
+        if (/^[^-=][^=]*=/.test(arg)) { idx += 1; continue; }
+        break;
+      }
+      continue;
+    }
+    if (wrapper === 'command') {
+      idx += 1;
+      while (idx < program.length) {
+        const arg = program[idx];
+        if (arg === '--') { idx += 1; break; }
+        if (typeof arg === 'string' && arg.startsWith('-') && arg.length > 1) {
+          if (/^-[pvV]+$/.test(arg)) { idx += 1; continue; }
+          return { ok: false, idx: -1, split: false };
+        }
+        break;
+      }
+      continue;
+    }
+    if (wrapper === 'exec') {
+      idx += 1;
+      while (idx < program.length) {
+        const arg = program[idx];
+        if (arg === '--') { idx += 1; break; }
+        if (typeof arg === 'string' && arg.startsWith('-') && arg.length > 1) {
+          let consumedNext = false;
+          for (let ci = 1; ci < arg.length; ci += 1) {
+            const ch = arg[ci];
+            if (ch === 'c' || ch === 'l') continue;
+            if (ch === 'a') {
+              if (ci + 1 === arg.length) {
+                if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+                consumedNext = true;
+              }
+              break;
+            }
+            return { ok: false, idx: -1, split: false };
+          }
+          idx += consumedNext ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (wrapper === 'nohup') {
+      idx += 1;
+      if (program[idx] === '--') idx += 1;
+      else if (typeof program[idx] === 'string' && program[idx].startsWith('-')) {
+        return { ok: false, idx: -1, split: false };
+      }
+      continue;
+    }
+    if (wrapper === 'time') {
+      idx += 1;
+      while (idx < program.length) {
+        const arg = program[idx];
+        if (arg === '--') { idx += 1; break; }
+        if (typeof arg === 'string' && arg.startsWith('--')) {
+          if (arg === '--format' || arg === '--output') {
+            if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+            idx += 2;
+            continue;
+          }
+          if (
+            ['--portability', '--verbose', '--append', '--quiet'].includes(arg)
+            || arg.startsWith('--format=')
+            || arg.startsWith('--output=')
+          ) {
+            idx += 1;
+            continue;
+          }
+          return { ok: false, idx: -1, split: false };
+        }
+        if (typeof arg === 'string' && arg.startsWith('-') && arg.length > 1) {
+          let consumedNext = false;
+          for (let ci = 1; ci < arg.length; ci += 1) {
+            const ch = arg[ci];
+            if (ch === 'p' || ch === 'v' || ch === 'a' || ch === 'q') continue;
+            if (ch === 'f' || ch === 'o') {
+              if (ci + 1 === arg.length) {
+                if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+                consumedNext = true;
+              }
+              break;
+            }
+            return { ok: false, idx: -1, split: false };
+          }
+          idx += consumedNext ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (wrapper === 'nice') {
+      idx += 1;
+      while (idx < program.length) {
+        const arg = program[idx];
+        if (arg === '--') { idx += 1; break; }
+        if (arg === '--adjustment') {
+          if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+          idx += 2;
+          continue;
+        }
+        if (typeof arg === 'string' && arg.startsWith('--adjustment=')) { idx += 1; continue; }
+        if (typeof arg === 'string' && arg.startsWith('-') && arg.length > 1) {
+          if (arg === '-n') {
+            if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+            idx += 2;
+            continue;
+          }
+          if (arg.startsWith('-n') || /^-\+?\d+$/.test(arg)) { idx += 1; continue; }
+          return { ok: false, idx: -1, split: false };
+        }
+        break;
+      }
+      continue;
+    }
+    if (wrapper === 'stdbuf') {
+      idx += 1;
+      while (idx < program.length) {
+        const arg = program[idx];
+        if (arg === '--') { idx += 1; break; }
+        if (arg === '--input' || arg === '--output' || arg === '--error') {
+          if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+          idx += 2;
+          continue;
+        }
+        if (typeof arg === 'string' && (arg.startsWith('--input=') || arg.startsWith('--output=') || arg.startsWith('--error='))) {
+          idx += 1;
+          continue;
+        }
+        if (typeof arg === 'string' && /^-[ioe]/.test(arg)) {
+          if (arg.length === 2) {
+            if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+            idx += 2;
+          } else {
+            idx += 1;
+          }
+          continue;
+        }
+        if (typeof arg === 'string' && arg.startsWith('-')) return { ok: false, idx: -1, split: false };
+        break;
+      }
+      continue;
+    }
+    if (wrapper === 'timeout') {
+      idx += 1;
+      while (idx < program.length) {
+        const arg = program[idx];
+        if (arg === '--') { idx += 1; break; }
+        if (arg === '--kill-after' || arg === '--signal') {
+          if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+          idx += 2;
+          continue;
+        }
+        if (
+          ['--preserve-status', '--foreground', '--verbose'].includes(arg)
+          || (typeof arg === 'string' && (arg.startsWith('--kill-after=') || arg.startsWith('--signal=')))
+        ) {
+          idx += 1;
+          continue;
+        }
+        if (typeof arg === 'string' && arg.startsWith('-') && arg.length > 1) {
+          let consumedNext = false;
+          for (let ci = 1; ci < arg.length; ci += 1) {
+            const ch = arg[ci];
+            if (ch === 'v') continue;
+            if (ch === 'k' || ch === 's') {
+              if (ci + 1 === arg.length) {
+                if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+                consumedNext = true;
+              }
+              break;
+            }
+            return { ok: false, idx: -1, split: false };
+          }
+          idx += consumedNext ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      if (idx >= program.length) return { ok: false, idx: -1, split: false };
+      idx += 1; // duration argument
+      continue;
+    }
+    break;
+  }
+  return { ok: false, idx: -1, split: false };
+}
+
+function isIndirectLauncher(program, depth = 0) {
+  const unwrapped = unwrapCommandWrappers(program, depth);
+  if (!unwrapped.ok) return true;
+  if (unwrapped.split) return false;
+  const idx = unwrapped.idx;
+  if (idx < 0 || idx >= program.length) return true;
+  const eff = program.slice(idx);
+  const effFirst = eff[0];
+  if (typeof effFirst !== 'string' || effFirst.trim().length === 0) return true;
+  const effStem = commandStem(effFirst);
+  if (INDIRECT_LAUNCHERS.has(effStem) && eff.slice(1).some(arg => arg === 'run' || arg === 'run-script')) {
+    return true;
+  }
+  if (isShellExecutable(effFirst)) {
+    let i = 1;
+    let sawC = false;
+    while (i < eff.length) {
+      const arg = eff[i];
+      if (arg === '--') { i += 1; break; }
+      if (/^[+-][A-Za-z]+$/.test(arg)) {
+        const flags = arg.slice(1);
+        if (arg.startsWith('-') && flags.includes('c')) sawC = true;
+        if (flags.includes('o') || flags.includes('O')) i += 2;
+        else i += 1;
+        continue;
+      }
+      if (arg.startsWith('--')) { i += 1; continue; }
+      break;
+    }
+    if (sawC) {
+      return shellScriptHasIndirectLauncher(eff[i]);
+    }
+  }
+  return false;
+}
+
+function isStrictlySortedUtf8(arr) {
+  for (let i = 1; i < arr.length; i += 1) {
+    if (Buffer.compare(Buffer.from(arr[i - 1], 'utf8'), Buffer.from(arr[i], 'utf8')) >= 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findProgramArtifactIndex(program, cmdIdx) {
+  const exe = program[cmdIdx];
+  const exeStem = commandStem(exe);
+  if (exeStem === 'java') {
+    const jarPos = program.indexOf('-jar', cmdIdx + 1);
+    return (jarPos !== -1 && jarPos + 1 < program.length) ? jarPos + 1 : null;
+  }
+  if (exeStem === 'dotnet') {
+    for (let i = cmdIdx + 1; i < program.length; i += 1) {
+      const arg = program[i];
+      if (arg === 'exec') continue;
+      if ([
+        '--additionalprobingpath',
+        '--additional-deps',
+        '--depsfile',
+        '--fx-version',
+        '--roll-forward',
+        '--runtimeconfig',
+      ].includes(arg)) { i += 1; continue; }
+      if (arg === '--') return (i + 1 < program.length && program[i + 1].toLowerCase().endsWith('.dll')) ? i + 1 : null;
+      if (arg.startsWith('-')) continue;
+      return arg.toLowerCase().endsWith('.dll') ? i : null;
+    }
+    return null;
+  }
+  if (
+    ['node', 'python', 'python3', 'py', 'deno', 'ruby', 'bash', 'sh'].includes(exeStem)
+    || /^python3(?:\.?\d+)$/.test(exeStem)
+  ) {
+    for (let i = cmdIdx + 1; i < program.length; i += 1) {
+      const arg = program[i];
+      if (['-c', '-e', '--eval', '-m', '-'].includes(arg)) return null;
+      if (['-r', '--require', '--import', '--loader', '-W', '-X'].includes(arg)) { i += 1; continue; }
+      if (arg === '--') return (i + 1 < program.length) ? i + 1 : null;
+      if (arg === 'run' && exeStem === 'deno') continue;
+      if (arg.startsWith('-')) continue;
+      return i;
+    }
+    return null;
+  }
+  if (exe.includes('/') || exe.includes('\\')) {
+    return cmdIdx;
+  }
+  return null;
+}
+
+function isBundledPythonDoorWithoutFileTarget(realWorktree, kind, program) {
+  if (kind !== 'door') return false;
+  const unwrapped = unwrapCommandWrappers(program, 0);
+  if (!unwrapped.ok || unwrapped.split) return false;
+  const artifactIdx = findProgramArtifactIndex(program, unwrapped.idx);
+  if (artifactIdx === null || basename(program[artifactIdx]) !== 'door-v2-py.py') {
+    return false;
+  }
+  const idx = artifactIdx + 1;
+  let targetIdx = -1;
+  if (program[idx] === '--root') targetIdx = idx + 2;
+  else if (typeof program[idx] === 'string' && program[idx].startsWith('--root=')) targetIdx = idx + 1;
+  else return false;
+  if (targetIdx >= program.length) return true;
+  const raw = program[targetIdx];
+  if (typeof raw !== 'string' || raw.length === 0) return false;
+  const candidate = isAbsolute(raw) ? raw : resolve(realWorktree, raw);
+  try {
+    return statSync(realpathSync(candidate)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function collectSetupReferencedFiles(cleanSetup) {
+  const out = new Set();
+  if (typeof cleanSetup.file === 'string') {
+    out.add(cleanSetup.file.replace(/\\/g, '/'));
+  }
+  if (cleanSetup.modules && typeof cleanSetup.modules === 'object') {
+    for (const mod of Object.values(cleanSetup.modules)) {
+      if (!mod.swap && typeof mod.file === 'string') {
+        out.add(mod.file.replace(/\\/g, '/'));
+      }
+      if (mod.errors && typeof mod.errors === 'object') {
+        for (const targetType of Object.values(mod.errors)) {
+          const hashIdx = targetType.indexOf('#');
+          if (hashIdx > 0) {
+            out.add(targetType.slice(0, hashIdx).replace(/\\/g, '/'));
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function verifyHandoffLaunchFilesPinned(realWorktree, realCwd, kind, program, pinnedFileSet) {
+  const unwrapped = unwrapCommandWrappers(program, 0);
+  if (!unwrapped.ok || unwrapped.split) return false;
+  const cmdIdx = unwrapped.idx;
+  const exe = program[cmdIdx];
+  const artifactIdx = findProgramArtifactIndex(program, cmdIdx);
+
+  let bundledDoorScriptIdx = null;
+  let bundledDoorKind = null;
+  if (kind === 'door' && artifactIdx !== null) {
+    const scriptName = basename(program[artifactIdx]);
+    if (scriptName === 'door-v2-js.mjs') {
+      bundledDoorScriptIdx = artifactIdx;
+      bundledDoorKind = 'js';
+    } else if (scriptName === 'door-v2-py.py') {
+      bundledDoorScriptIdx = artifactIdx;
+      bundledDoorKind = 'python';
+    }
+  }
+
+  let doorTargetIdx = null;
+  if (bundledDoorScriptIdx !== null) {
+    const idx = bundledDoorScriptIdx + 1;
+    let rootArg = null;
+    let targetIdx = -1;
+    if (program[idx] === '--root') {
+      rootArg = program[idx + 1];
+      targetIdx = idx + 2;
+    } else if (typeof program[idx] === 'string' && program[idx].startsWith('--root=')) {
+      rootArg = program[idx].slice('--root='.length);
+      targetIdx = idx + 1;
+    } else {
+      return false;
+    }
+    if (typeof rootArg !== 'string') return false;
+    try {
+      if (realpathSync(rootArg) !== realWorktree) return false;
+    } catch {
+      return false;
+    }
+    if (program.slice(targetIdx).some(a => a === '--root' || (typeof a === 'string' && a.startsWith('--root=')))) {
+      return false;
+    }
+    if (targetIdx < program.length) {
+      if (program.length !== targetIdx + 1) return false;
+      if (typeof program[targetIdx] !== 'string' || program[targetIdx].startsWith('-')) return false;
+      doorTargetIdx = targetIdx;
+    } else if (bundledDoorKind === 'js') {
+      return false;
+    }
+  }
+
+  const checkPinnedFile = (raw, mustBeInWorktree) => {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0') || raw.split(/[\\/]/).includes('..')) {
+      return false;
+    }
+    const candidate = isAbsolute(raw) ? raw : resolve(realCwd, raw);
+    let canon;
+    try {
+      canon = realpathSync(candidate);
+      if (!statSync(canon).isFile()) return false;
+    } catch {
+      return false;
+    }
+    if (isContainedOrSameDir(realWorktree, canon) && canon !== realWorktree) {
+      const rel = relative(realWorktree, canon).split(sep).join('/');
+      return pinnedFileSet.has(rel);
+    }
+    return !mustBeInWorktree;
+  };
+
+  const checkPythonDoorTarget = (raw) => {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0') || raw.split(/[\\/]/).includes('..')) {
+      return false;
+    }
+    const candidate = isAbsolute(raw) ? raw : resolve(realWorktree, raw);
+    let canon;
+    let st;
+    try {
+      canon = realpathSync(candidate);
+      st = statSync(canon);
+    } catch {
+      return false;
+    }
+    if (!isContainedOrSameDir(realWorktree, canon)) return false;
+    if (st.isDirectory()) return true;
+    if (!st.isFile()) return false;
+    const rel = relative(realWorktree, canon).split(sep).join('/');
+    return pinnedFileSet.has(rel);
+  };
+
+  if (exe.includes('/') || exe.includes('\\')) {
+    if (!checkPinnedFile(exe, !isAbsolute(exe))) return false;
+  }
+  if (bundledDoorScriptIdx !== null) {
+    if (!checkPinnedFile(program[bundledDoorScriptIdx], !isAbsolute(program[bundledDoorScriptIdx]))) return false;
+    if (bundledDoorKind === 'js') {
+      if (!checkPinnedFile(program[doorTargetIdx], true)) return false;
+    } else if (doorTargetIdx !== null) {
+      if (!checkPythonDoorTarget(program[doorTargetIdx])) return false;
+    }
+  } else if (artifactIdx !== null && artifactIdx !== cmdIdx) {
+    if (!checkPinnedFile(program[artifactIdx], true)) return false;
+  }
+  return true;
+}
+
+function isContainedOrSameDir(worktree, candidateCwd) {
+  const rel = relative(worktree, candidateCwd);
+  if (rel === '') return true;
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+}
+
+function sanitizeDoorSubstitution(rawSub) {
+  if (!rawSub || typeof rawSub !== 'object' || Array.isArray(rawSub)) return undefined;
+  const allowed = new Set(['kind', 'prompt', 'resource']);
+  for (const k of Object.keys(rawSub)) {
+    if (FORBIDDEN_HANDOFF_KEYS.has(k) || !allowed.has(k)) return undefined;
+  }
+  if (rawSub.kind === 'prompt') {
+    if (
+      typeof rawSub.prompt !== 'string'
+      || rawSub.prompt.length === 0
+      || rawSub.prompt.length > 512
+      || rawSub.prompt.includes('\0')
+      || (rawSub.resource !== undefined && rawSub.resource !== null)
+    ) {
+      return undefined;
+    }
+    return { kind: 'prompt', prompt: rawSub.prompt };
+  }
+  if (rawSub.kind === 'database') {
+    if (
+      typeof rawSub.resource !== 'string'
+      || !HANDOFF_DB_IDENT_RE.test(rawSub.resource)
+      || (rawSub.prompt !== undefined && rawSub.prompt !== null)
+    ) {
+      return undefined;
+    }
+    return { kind: 'database', resource: rawSub.resource };
+  }
+  return undefined;
+}
+
+function sanitizeDoorSetup(rawSetup) {
+  if (!rawSetup || typeof rawSetup !== 'object' || Array.isArray(rawSetup)) return undefined;
+  const allowedKeys = new Set([
+    'modules', 'file', 'export', 'params', 'imports', 'substitutions',
+    'file_hashes', 'fixed_time', 'record', 'declared_errors',
+  ]);
+  for (const k of Object.keys(rawSetup)) {
+    if (FORBIDDEN_HANDOFF_KEYS.has(k) || !allowedKeys.has(k)) return undefined;
+  }
+  const clean = {};
+  if (rawSetup.file !== undefined) {
+    if (!isSafeHandoffRelPath(rawSetup.file)) return undefined;
+    clean.file = rawSetup.file;
+  }
+  if (rawSetup.export !== undefined) {
+    if (typeof rawSetup.export !== 'string' || rawSetup.export.length === 0 || rawSetup.export.length > 256 || rawSetup.export.includes('\0')) {
+      return undefined;
+    }
+    clean.export = rawSetup.export;
+  }
+  if (rawSetup.params !== undefined) {
+    if (
+      !Array.isArray(rawSetup.params)
+      || rawSetup.params.length > 64
+      || rawSetup.params.some(p => typeof p !== 'string' || p.length === 0 || p.length > 256 || p.includes('\0'))
+    ) {
+      return undefined;
+    }
+    clean.params = [...rawSetup.params];
+  }
+  if (rawSetup.imports !== undefined) {
+    if (!rawSetup.imports || typeof rawSetup.imports !== 'object' || Array.isArray(rawSetup.imports)) return undefined;
+    const entries = Object.entries(rawSetup.imports);
+    if (entries.length > 256) return undefined;
+    const cleanImports = {};
+    for (const [ik, iv] of entries) {
+      if (
+        FORBIDDEN_HANDOFF_KEYS.has(ik)
+        || ik.length === 0
+        || ik.length > 512
+        || ik.includes('\0')
+        || typeof iv !== 'string'
+        || iv.length === 0
+        || iv.length > 512
+        || iv.includes('\0')
+      ) {
+        return undefined;
+      }
+      cleanImports[ik] = iv;
+    }
+    clean.imports = cleanImports;
+  }
+  if (rawSetup.substitutions !== undefined) {
+    if (!rawSetup.substitutions || typeof rawSetup.substitutions !== 'object' || Array.isArray(rawSetup.substitutions)) {
+      return undefined;
+    }
+    const entries = Object.entries(rawSetup.substitutions);
+    if (entries.length > 256) return undefined;
+    const cleanSubs = {};
+    for (const [spec, sub] of entries) {
+      if (FORBIDDEN_HANDOFF_KEYS.has(spec) || spec.length === 0 || spec.length > 512 || spec.includes('\0')) {
+        return undefined;
+      }
+      const cleanSub = sanitizeDoorSubstitution(sub);
+      if (!cleanSub) return undefined;
+      cleanSubs[spec] = cleanSub;
+    }
+    clean.substitutions = cleanSubs;
+  }
+  if (rawSetup.modules !== undefined) {
+    if (!rawSetup.modules || typeof rawSetup.modules !== 'object' || Array.isArray(rawSetup.modules)) return undefined;
+    const entries = Object.entries(rawSetup.modules);
+    if (entries.length > 256) return undefined;
+    const allowedModKeys = new Set(['file', 'operations', 'swap', 'errors']);
+    const cleanMods = {};
+    for (const [promptKey, mod] of entries) {
+      if (FORBIDDEN_HANDOFF_KEYS.has(promptKey) || !isSafeHandoffRelPath(promptKey)) return undefined;
+      if (!mod || typeof mod !== 'object' || Array.isArray(mod)) return undefined;
+      for (const mk of Object.keys(mod)) {
+        if (FORBIDDEN_HANDOFF_KEYS.has(mk) || !allowedModKeys.has(mk)) return undefined;
+      }
+      if (!isSafeHandoffRelPath(mod.file)) return undefined;
+      const cleanMod = { file: mod.file };
+      if (mod.operations !== undefined) {
+        if (!mod.operations || typeof mod.operations !== 'object' || Array.isArray(mod.operations)) return undefined;
+        const opEntries = Object.entries(mod.operations);
+        if (opEntries.length > 256) return undefined;
+        const cleanOps = {};
+        for (const [opName, opParams] of opEntries) {
+          if (
+            FORBIDDEN_HANDOFF_KEYS.has(opName)
+            || opName.length === 0
+            || opName.length > 256
+            || opName.includes('\0')
+            || !Array.isArray(opParams)
+            || opParams.length > 64
+            || opParams.some(p => typeof p !== 'string' || p.length === 0 || p.length > 256 || p.includes('\0'))
+          ) {
+            return undefined;
+          }
+          cleanOps[opName] = [...opParams];
+        }
+        cleanMod.operations = cleanOps;
+      }
+      if (mod.swap !== undefined && mod.swap !== null) {
+        const cleanSwap = sanitizeDoorSubstitution(mod.swap);
+        if (!cleanSwap) return undefined;
+        cleanMod.swap = cleanSwap;
+      }
+      if (mod.errors !== undefined) {
+        if (!mod.errors || typeof mod.errors !== 'object' || Array.isArray(mod.errors)) return undefined;
+        const errEntries = Object.entries(mod.errors);
+        if (errEntries.length > 256) return undefined;
+        const cleanErrs = {};
+        for (const [code, targetType] of errEntries) {
+          if (
+            FORBIDDEN_HANDOFF_KEYS.has(code)
+            || !HANDOFF_ERROR_CODE_RE.test(code)
+            || code.startsWith('door-')
+            || typeof targetType !== 'string'
+            || targetType.length === 0
+            || targetType.length > 1024
+            || targetType.includes('\0')
+          ) {
+            return undefined;
+          }
+          const hashIdx = targetType.indexOf('#');
+          if (hashIdx <= 0 || hashIdx >= targetType.length - 1) return undefined;
+          const errFile = targetType.slice(0, hashIdx);
+          const errSym = targetType.slice(hashIdx + 1);
+          if (!isSafeHandoffRelPath(errFile) || errSym.length === 0) return undefined;
+          cleanErrs[code] = targetType;
+        }
+        cleanMod.errors = cleanErrs;
+      }
+      cleanMods[promptKey] = cleanMod;
+    }
+    clean.modules = cleanMods;
+  }
+  if (rawSetup.file_hashes !== undefined) {
+    if (!rawSetup.file_hashes || typeof rawSetup.file_hashes !== 'object' || Array.isArray(rawSetup.file_hashes)) {
+      return undefined;
+    }
+    const entries = Object.entries(rawSetup.file_hashes);
+    if (entries.length === 0 || entries.length > 256) return undefined;
+    const cleanSetupHashes = {};
+    for (const [fp, fh] of entries) {
+      if (
+        FORBIDDEN_HANDOFF_KEYS.has(fp)
+        || !isSafeHandoffRelPath(fp)
+        || typeof fh !== 'string'
+        || !/^[0-9a-fA-F]{64}$/.test(fh)
+      ) {
+        return undefined;
+      }
+      cleanSetupHashes[fp] = fh;
+    }
+    clean.file_hashes = cleanSetupHashes;
+  }
+  if (rawSetup.fixed_time !== undefined) {
+    if (!isStrictUtcRfc3339(rawSetup.fixed_time)) return undefined;
+    clean.fixed_time = rawSetup.fixed_time;
+  }
+  if (rawSetup.record !== undefined) {
+    if (typeof rawSetup.record !== 'boolean') return undefined;
+    clean.record = rawSetup.record;
+  }
+  if (rawSetup.declared_errors !== undefined) {
+    if (
+      !Array.isArray(rawSetup.declared_errors)
+      || rawSetup.declared_errors.length > 256
+      || rawSetup.declared_errors.some(c => typeof c !== 'string' || !HANDOFF_ERROR_CODE_RE.test(c) || c.startsWith('door-'))
+    ) {
+      return undefined;
+    }
+    clean.declared_errors = [...rawSetup.declared_errors];
+  }
+  return clean;
+}
+
+/**
+ * Validates and clones a host-to-client RealCodeHandoff (`payload.real_code`).
+ * Fails closed (returns `undefined`) whenever missing, empty, or malformed.
+ */
+export function sanitizeRealCodeHandoff(raw, { allowUnverified = false } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const allowedTop = new Set(['schema_version', 'commit', 'worktree', 'units']);
+  for (const k of Object.keys(raw)) {
+    if (FORBIDDEN_HANDOFF_KEYS.has(k) || !allowedTop.has(k)) return undefined;
+  }
+  if (raw.schema_version !== REAL_CODE_HANDOFF_SCHEMA_VERSION) return undefined;
+  if (typeof raw.commit !== 'string' || !HANDOFF_COMMIT_RE.test(raw.commit)) {
+    return undefined;
+  }
+  if (
+    typeof raw.worktree !== 'string'
+    || raw.worktree.length === 0
+    || raw.worktree.length > 1024
+    || raw.worktree.includes('\0')
+    || !isAbsolute(raw.worktree)
+  ) {
+    return undefined;
+  }
+  let realWorktree;
+  try {
+    realWorktree = realpathSync(raw.worktree);
+    if (!statSync(realWorktree).isDirectory()) return undefined;
+  } catch {
+    return undefined;
+  }
+  if (realWorktree.length > 1024) return undefined;
+  if (!raw.units || typeof raw.units !== 'object' || Array.isArray(raw.units)) return undefined;
+  const entries = Object.entries(raw.units);
+  if (entries.length === 0 || entries.length > 256) return undefined;
+  const cleanUnits = {};
+  const allowedUnit = new Set([
+    'prompt', 'state', 'kind', 'program', 'cwd', 'env', 'operations', 'files', 'file_hashes', 'setup',
+  ]);
+  for (const [key, unit] of entries) {
+    if (FORBIDDEN_HANDOFF_KEYS.has(key) || !isSafeHandoffRelPath(key)) return undefined;
+    if (!unit || typeof unit !== 'object' || Array.isArray(unit)) return undefined;
+    for (const k of Object.keys(unit)) {
+      if (FORBIDDEN_HANDOFF_KEYS.has(k) || !allowedUnit.has(k)) return undefined;
+    }
+    if (unit.prompt !== key) return undefined;
+    const stateOk = unit.state === 'ready'
+      || unit.state === 'declared-unowned'
+      || (allowUnverified && unit.state === 'unverified');
+    if (!stateOk) return undefined;
+    if (!REAL_CODE_KINDS.has(unit.kind)) return undefined;
+    if (
+      !Array.isArray(unit.program)
+      || unit.program.length === 0
+      || unit.program.some(a => typeof a !== 'string' || a.includes('\0'))
+      || isIndirectLauncher(unit.program)
+    ) {
+      return undefined;
+    }
+    if (
+      typeof unit.cwd !== 'string'
+      || unit.cwd.length === 0
+      || unit.cwd.length > 1024
+      || unit.cwd.includes('\0')
+      || !isAbsolute(unit.cwd)
+      || !isContainedOrSameDir(raw.worktree, unit.cwd)
+    ) {
+      return undefined;
+    }
+    let realCwd;
+    try {
+      realCwd = realpathSync(unit.cwd);
+      if (!statSync(realCwd).isDirectory() || !isContainedOrSameDir(realWorktree, realCwd)) {
+        return undefined;
+      }
+    } catch {
+      return undefined;
+    }
+    if (realCwd.length > 1024) return undefined;
+    if (!unit.env || typeof unit.env !== 'object' || Array.isArray(unit.env)) return undefined;
+    const cleanEnv = {};
+    for (const [ek, ev] of Object.entries(unit.env)) {
+      if (
+        FORBIDDEN_HANDOFF_KEYS.has(ek)
+        || ek.length === 0
+        || ek.includes('\0')
+        || ek.includes('=')
+        || typeof ev !== 'string'
+        || ev.includes('\0')
+      ) {
+        return undefined;
+      }
+      cleanEnv[ek] = ev;
+    }
+    if (
+      !Array.isArray(unit.operations)
+      || unit.operations.some(op => typeof op !== 'string' || op.length === 0 || op.length > 256 || op.includes('\0'))
+      || !isStrictlySortedUtf8(unit.operations)
+    ) {
+      return undefined;
+    }
+    if (!Array.isArray(unit.files) || !isStrictlySortedUtf8(unit.files)) return undefined;
+    const fileSet = new Set();
+    for (const f of unit.files) {
+      if (!isSafeHandoffRelPath(f) || fileSet.has(f)) return undefined;
+      fileSet.add(f);
+    }
+    if (!unit.file_hashes || typeof unit.file_hashes !== 'object' || Array.isArray(unit.file_hashes)) {
+      return undefined;
+    }
+    const cleanHashes = {};
+    const hashEntries = Object.entries(unit.file_hashes);
+    if (hashEntries.length !== fileSet.size) return undefined;
+    const MAX_HANDOFF_FILE_BYTES = 64 * 1024 * 1024;
+    for (const [fhPath, fhVal] of hashEntries) {
+      if (
+        FORBIDDEN_HANDOFF_KEYS.has(fhPath)
+        || !fileSet.has(fhPath)
+        || typeof fhVal !== 'string'
+        || !/^[0-9a-f]{64}$/.test(fhVal)
+      ) {
+        return undefined;
+      }
+      try {
+        const canonFile = realpathSync(resolve(realWorktree, fhPath));
+        if (!isContainedOrSameDir(realWorktree, canonFile) || canonFile === realWorktree) return undefined;
+        const st = statSync(canonFile);
+        if (!st.isFile() || st.size > MAX_HANDOFF_FILE_BYTES) return undefined;
+        const actual = createHash('sha256').update(readFileSync(canonFile)).digest('hex');
+        if (actual !== fhVal) return undefined;
+      } catch {
+        return undefined;
+      }
+      cleanHashes[fhPath] = fhVal;
+    }
+    if (!verifyHandoffLaunchFilesPinned(realWorktree, realCwd, unit.kind, unit.program, fileSet)) {
+      return undefined;
+    }
+    let cleanSetup;
+    if (unit.setup !== undefined) {
+      if (unit.kind !== 'door') return undefined;
+      cleanSetup = sanitizeDoorSetup(unit.setup);
+      if (!cleanSetup) return undefined;
+      const referenced = collectSetupReferencedFiles(cleanSetup);
+      for (const rf of referenced) {
+        if (!fileSet.has(rf)) return undefined;
+      }
+      if (cleanSetup.file_hashes) {
+        for (const [fp, fh] of Object.entries(cleanSetup.file_hashes)) {
+          const normFp = fp.replace(/\\/g, '/');
+          if (!Object.prototype.hasOwnProperty.call(cleanHashes, normFp)) return undefined;
+          if (cleanHashes[normFp].toLowerCase() !== fh.toLowerCase()) return undefined;
+        }
+      }
+    }
+    if (isBundledPythonDoorWithoutFileTarget(realWorktree, unit.kind, unit.program)) {
+      if (!cleanSetup || !cleanSetup.file_hashes) return undefined;
+      const referenced = collectSetupReferencedFiles(cleanSetup);
+      if (referenced.size === 0) return undefined;
+      const setupHashKeys = new Set(
+        Object.keys(cleanSetup.file_hashes).map((k) => k.replace(/\\/g, '/')),
+      );
+      for (const rf of referenced) {
+        if (!fileSet.has(rf) || !setupHashKeys.has(rf)) return undefined;
+      }
+    }
+    cleanUnits[key] = {
+      prompt: unit.prompt,
+      state: unit.state,
+      kind: unit.kind,
+      program: [...unit.program],
+      cwd: realCwd,
+      env: cleanEnv,
+      operations: [...unit.operations],
+      files: [...unit.files],
+      file_hashes: cleanHashes,
+      ...(cleanSetup !== undefined ? { setup: cleanSetup } : {}),
+    };
+  }
+  return {
+    schema_version: REAL_CODE_HANDOFF_SCHEMA_VERSION,
+    commit: raw.commit,
+    worktree: realWorktree,
+    units: cleanUnits,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // SemVer parsing and comparison (handles X.Y.Z and prerelease identifiers)
 // ---------------------------------------------------------------------------
+
+/**
+ * The interpreter checks `pdd test --target both` compares, one row per scenario.
+ * Each check keeps only what the interpreter reported: `actual` is left out when the
+ * check carried none, so a missing measurement is never mistaken for `null`.
+ * `authoredIds` holds, per test file, the authored criterion ID for each uploaded one.
+ */
+export function measuredChecks(rows, criterionNames = {}, authoredIds = {}) {
+  const own = (value, key) => value != null && Object.prototype.hasOwnProperty.call(value, key) && value[key] !== undefined;
+  return (Array.isArray(rows) ? rows : []).filter(row => typeof row?.test === 'string').map(row => ({
+    test: row.test,
+    all_checks: (Array.isArray(row.all_checks) ? row.all_checks : []).map(check => ({
+      step_id: check?.step_id ?? null,
+      criterion_id: authoredIds?.[row.test]?.[check?.criterion_id] ?? criterionNames?.[check?.criterion_id] ?? check?.criterion_id ?? null,
+      target: check?.target ?? null,
+      path: check?.path ?? null,
+      ...(typeof check?.json_path === 'string' ? { json_path: check.json_path } : {}),
+      ...(typeof check?.op === 'string' ? { op: check.op } : {}),
+      ...(own(check, 'expected') ? { expected: check.expected } : {}),
+      ...(own(check, 'actual') ? { actual: check.actual } : {}),
+      passed: check?.passed === true,
+    })),
+  }));
+}
+
+/** JSON text that writes BigInt values as exact integer digits. */
+export function stringifyExact(value) {
+  const marks = [];
+  const tag = `bigint-${randomUUID()}-`;
+  const text = JSON.stringify(value, (_key, item) => {
+    if (typeof item !== 'bigint') return item;
+    marks.push(item.toString());
+    return `${tag}${marks.length - 1}`;
+  });
+  return marks.length ? text.replace(new RegExp(`"${tag}(\\d+)"`, 'g'), (_match, index) => marks[Number(index)]) : text;
+}
 
 export function parseSemver(raw) {
   if (typeof raw !== 'string') return null;
@@ -1406,28 +2514,31 @@ export function createAuthoredLineCountPort({ forwardedCounts = null, preOverlay
   };
 }
 
-export function installCompiledScenarioOverlay(compiledMap) {
-  if (!compiledMap || typeof compiledMap !== 'object') return () => {};
-  const entries = Object.entries(compiledMap);
-  if (!entries.length) return () => {};
+export function installCompiledScenarioOverlay(compiledMap, { keepInstalled = false } = {}) {
   const stripVerbatim = path => path.startsWith('\\\\?\\UNC\\')
     ? '\\\\' + path.slice(8)
     : path.startsWith('\\\\?\\') ? path.slice(4) : path;
-  const documents = new Map();
-  for (const [originalPath, content] of entries) {
-    if (typeof content !== 'string') continue;
-    const bytes = Buffer.from(content, 'utf8');
-    for (const path of new Set([originalPath, stripVerbatim(originalPath)])) {
-      documents.set(path, bytes);
-      documents.set(resolve(path), bytes);
-      try { documents.set(realpathSync(path), bytes); } catch { /* Alias is unavailable. */ }
+  const buildDocuments = map => {
+    const next = new Map();
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return next;
+    for (const [originalPath, content] of Object.entries(map)) {
+      if (typeof content !== 'string') continue;
+      const bytes = Buffer.from(content, 'utf8');
+      for (const path of new Set([originalPath, stripVerbatim(originalPath)])) {
+        next.set(path, bytes);
+        next.set(resolve(path), bytes);
+        try { next.set(realpathSync(path), bytes); } catch { /* Alias is unavailable. */ }
+      }
     }
-  }
+    return next;
+  };
+  let documents = buildDocuments(compiledMap);
+  if (!keepInstalled && !documents.size) return () => {};
   const open = new Map();
   const names = ['lstatSync', 'statSync', 'fstatSync', 'openSync', 'closeSync', 'readSync', 'readFileSync'];
   const original = Object.fromEntries(names.map(name => [name, fs[name]]));
   const contentAt = path => {
-    if (typeof path !== 'string') return undefined;
+    if (!documents.size || typeof path !== 'string') return undefined;
     const stripped = stripVerbatim(path);
     const content = documents.get(path) ?? documents.get(resolve(path))
       ?? documents.get(stripped) ?? documents.get(resolve(stripped));
@@ -1496,8 +2607,50 @@ export function installCompiledScenarioOverlay(compiledMap) {
     Object.assign(fs, original);
     syncBuiltinESMExports();
   };
+  cleanup.replace = nextMap => {
+    if (restored) return;
+    documents = buildDocuments(nextMap);
+  };
   process.once('exit', cleanup);
   return cleanup;
+}
+
+export function createMcpSnapshotReloader({
+  runSnapshot,
+  restoreOverlay,
+  scopeOverlay = null,
+  origReadFileSync = fs.readFileSync,
+  authoredLinePort = null,
+  ports = null,
+  onPreOverlayCounts = null,
+}) {
+  return () => {
+    // Parse/validate the new snapshot and refresh upload scope in place while active guards remain intact.
+    // A failed parse or scope refresh must never tear down upload scoping or bindings guards.
+    const snapshot = runSnapshot();
+    if (!snapshot || snapshot.error || snapshot.status !== 0) {
+      const detail = snapshot?.error?.message ?? `exit status ${String(snapshot?.status)}`;
+      throw new Error(`MCP snapshot reload failed: ${detail}`);
+    }
+    const parsed = JSON.parse(snapshot.stdout);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid MCP snapshot payload: expected JSON object.');
+    }
+    const documents = parsed;
+    const nextPreOverlayAuthoredCounts = measurePreOverlayAuthoredLineCounts(documents, origReadFileSync);
+    if (typeof scopeOverlay?.refresh === 'function') {
+      scopeOverlay.refresh();
+    }
+    if (typeof restoreOverlay?.replace === 'function') {
+      restoreOverlay.replace(documents);
+    }
+    if (typeof onPreOverlayCounts === 'function') {
+      onPreOverlayCounts(nextPreOverlayAuthoredCounts);
+    }
+    authoredLinePort?.resetForwardedCounts?.(null);
+    if (ports) delete ports.authoredLineCounts;
+    return documents;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2089,10 +3242,15 @@ export function buildHostPorts({
   const guardedFetch = fetchGuardConfig
     ? withRuntimeScopeFetchGuard(baseFetch, fetchGuardConfig)
     : baseFetch;
+  const nonInteractiveHost = hasNonInteractiveEnv(env) && !hasExplicitInteractiveOption(payloadOptions);
   const basePorts = {
     env,
     stdout: outputPort(process.stdout),
     stderr: outputPort(process.stderr),
+    ...(nonInteractiveHost ? {
+      interactive: false,
+      ...(payloadOptions?.['--agent'] === undefined ? { agentBridge: false } : {}),
+    } : {}),
     gh: createGhPort(env),
     clientVersion: pkgVersion,
     fetch: guardedFetch,
@@ -2543,15 +3701,19 @@ async function main() {
     forwardedCounts: payload.authored_line_counts,
     preOverlayCounts: () => preOverlayAuthoredCounts,
   });
-  let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
   const scopeEnabledCommand = ['check', 'try', 'call', 'mcp', 'capture-source'].includes(command);
   const scopeBaseCwd = payload.root ?? payload.cwd ?? process.cwd();
   const scopeRoot = scopeEnabledCommand ? (findGitRoot(scopeBaseCwd) ?? scopeBaseCwd) : null;
-  const scopeOverlay = scopeRoot
-    ? installRuntimeScopeOverlay(scopeRoot)
-    : { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, cleanup: () => {} };
+  let restoreOverlay = () => {};
+  let scopeOverlay = { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, refresh: () => {}, cleanup: () => {} };
+  let bindingsOverlay = { cleanup: () => {} };
 
   try {
+    restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios, { keepInstalled: command === 'mcp' });
+    if (scopeRoot) {
+      scopeOverlay = installRuntimeScopeOverlay(scopeRoot);
+      bindingsOverlay = installIgnoredBindingsOverlay(scopeRoot);
+    }
   const opts = payload?.options ?? {};
   const stateNeedsWrite = (command === 'check' && !(opts['--files'] || opts['--explain-bindings'] || opts['--read']))
     || command === 'try'
@@ -2591,6 +3753,10 @@ async function main() {
     authoredLineCount: authoredLinePort.authoredLineCount,
     authoredLineCounts: authoredLinePort.authoredLineCounts,
   });
+
+  if (payload.interpreter_only === true) {
+    ports.clientJit = { enabled: false, interpreterOnly: true };
+  }
 
   if (command === 'check') {
     const { '--base': affectedBase, '--no-open': _noOpen, ...options } = payload.options ?? {};
@@ -2705,10 +3871,12 @@ async function main() {
       ports.stdout = filteredStdout;
     }
     let storyRows;
-    if (payload.report_story_results) {
+    let measuredRows;
+    if (payload.report_story_results || payload.report_measured_checks) {
       const exitFor = ports.exitCodeFor;
       ports.exitCodeFor = (rows, ...args) => {
-        storyRows = rows.map(row => ({
+        if (payload.report_measured_checks) measuredRows = measuredChecks(rows, payload.criterion_names, payload.authored_ids);
+        if (payload.report_story_results) storyRows = rows.map(row => ({
           test: row.test,
           state: row.state,
           checks: row.checks,
@@ -2732,6 +3900,25 @@ async function main() {
     const checkPorts = archGraphPath
       ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
       : ports;
+    const checkOpts = payload.options ?? {};
+    const checkRealCodeBlocked = Boolean(
+      checkOpts['--no-jit']
+      || checkOpts['--interpreter-only']
+      || checkOpts['--live-local']
+      || checkOpts['--target'] !== undefined
+      || checkOpts['--step'] !== undefined
+      || checkOpts['--lf']
+      || checkOpts['--journeys']
+      || checkOpts['--scenario-only']
+      || checkOpts['--lint']
+      || checkOpts['--local']
+      || checkOpts['--files']
+      || checkOpts['--read']
+      || checkOpts['--retry'],
+    );
+    const realCode = checkRealCodeBlocked
+      ? undefined
+      : sanitizeRealCodeHandoff(payload.real_code, { allowUnverified: false });
     let code;
     try {
       code = await mod.runCheck(
@@ -2742,6 +3929,7 @@ async function main() {
           cache: payload.cache !== false && !scenarioOnly && !readback && !scope.size,
           ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
           ...(archGraphPath ? { archGraphPath } : {}),
+          ...(realCode ? { realCode } : {}),
           client: {
             version: ports.clientVersion,
             pddVersion: ports.clientVersion,
@@ -2776,6 +3964,7 @@ async function main() {
       }
     }
     if (storyRows) process.stderr.write(`pdd: internal Story results ${JSON.stringify(storyRows)}\n`);
+    if (measuredRows) process.stderr.write(`pdd: internal measured checks ${stringifyExact(measuredRows)}\n`);
     return typeof code === 'number' ? code : 0;
   }
 
@@ -2798,36 +3987,81 @@ async function main() {
 
   if (command === 'try') {
     const root = findGitRoot(payload.cwd ?? process.cwd()) ?? (payload.cwd ?? process.cwd());
-    const plainUiCode = await maybeServePlainUiTry({
+    const managedServe = prepareManagedServeRun({
       mod,
       located,
       payload: { ...payload, root },
       ports,
       env: runEnv,
     });
-    if (plainUiCode !== null) {
-      return typeof plainUiCode === 'number' ? plainUiCode : 0;
+    if (!managedServe.ok) {
+      (ports.stderr ?? process.stderr).write(`${managedServe.message}\n`);
+      return managedServe.exitCode;
     }
-    // Reporting the parent's TTY must not implicitly start an agent on captured output.
-    if (!process.stdout.isTTY && payload.options?.['--agent'] === undefined) ports.agentBridge = false;
-    const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
-    if (websiteClose) ports.fetch = websiteClose.fetch;
+    if (!managedServe.managed) {
+      const plainUiCode = await maybeServePlainUiTry({
+        mod,
+        located,
+        payload: { ...payload, root },
+        ports,
+        env: runEnv,
+      });
+      if (plainUiCode !== null) {
+        return typeof plainUiCode === 'number' ? plainUiCode : 0;
+      }
+    }
+    const rawTryOpts = payload.options ?? {};
+    const effectiveOptions = managedServe.options ?? rawTryOpts;
+    const effectivePorts = managedServe.ports ?? ports;
+    const nonInteractiveHost = hasNonInteractiveEnv(runEnv) && !hasExplicitInteractiveOption(effectiveOptions);
+    const nonInteractiveTry = nonInteractiveHost || effectiveOptions['--no-wait'] === true;
+    // Reporting the parent's TTY must not implicitly start an agent on captured output,
+    // nor in headless/CI/agent environments unless explicit --interactive/--wait/--shell is set.
+    if ((!process.stdout.isTTY || nonInteractiveTry) && effectiveOptions['--agent'] === undefined) {
+      effectivePorts.agentBridge = false;
+    }
+    if (nonInteractiveTry) {
+      effectivePorts.interactive = false;
+    } else if (hasExplicitInteractiveOption(effectiveOptions)) {
+      effectivePorts.interactive = true;
+    }
+    const forwardedTryOpts = (!managedServe.managed && shouldAutoForwardNoWait(payload.words ?? [], effectiveOptions, runEnv))
+      ? { ...effectiveOptions, '--no-wait': true }
+      : effectiveOptions;
+    const websiteClose = typeof effectivePorts.fetch === 'function' ? watchTryClosedFromWebsite(effectivePorts.fetch) : null;
+    if (websiteClose) effectivePorts.fetch = websiteClose.fetch;
     const archGraphPath = typeof payload.arch_graph_path === 'string' && payload.arch_graph_path.trim()
       ? payload.arch_graph_path.trim()
       : undefined;
     const tryPorts = archGraphPath
-      ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
-      : ports;
+      ? { ...effectivePorts, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
+      : effectivePorts;
+    const tryRealCodeBlocked = Boolean(
+      forwardedTryOpts['--no-jit']
+      || forwardedTryOpts['--interpreter-only']
+      || forwardedTryOpts['--live-local']
+      || managedServe.managed
+      || rawTryOpts['--host-mode'] !== undefined
+      || rawTryOpts['--surfaces'] !== undefined
+      || forwardedTryOpts['--target'] !== undefined
+      || forwardedTryOpts['--stop']
+      || forwardedTryOpts['--save-last'],
+    );
+    const allowUnverified = payload.real_code_dev === true && !isCiEnv(runEnv) && !forwardedTryOpts['--ci'];
+    const realCode = tryRealCodeBlocked
+      ? undefined
+      : sanitizeRealCodeHandoff(payload.real_code, { allowUnverified });
     const code = await mod.runTry(
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
-        options: payload.options ?? {},
+        options: forwardedTryOpts,
         ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
         ...(archGraphPath ? { archGraphPath } : {}),
+        ...(realCode ? { realCode } : {}),
         client: {
-          version: ports.clientVersion,
-          pddVersion: ports.clientVersion,
+          version: effectivePorts.clientVersion,
+          pddVersion: effectivePorts.clientVersion,
           runtimeClientVersion: located.version,
         },
       },
@@ -2841,18 +4075,17 @@ async function main() {
 
   if (command === 'mcp') {
     if (payload.root && payload.compiled_scenarios && typeof mod.parseScenarioJson === 'function') {
-      const reload = payload.snapshot_executable && (() => {
-        const snapshot = spawnSync(payload.snapshot_executable, ['mcp'], {
+      const reload = payload.snapshot_executable && createMcpSnapshotReloader({
+        runSnapshot: () => spawnSync(payload.snapshot_executable, ['mcp'], {
           cwd: payload.root, env: { ...runEnv, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
           encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30000,
-        });
-        restoreOverlay();
-        const documents = snapshot.status === 0 ? JSON.parse(snapshot.stdout) : {};
-        preOverlayAuthoredCounts = measurePreOverlayAuthoredLineCounts(documents, origReadFileSync);
-        authoredLinePort.resetForwardedCounts(null);
-        delete ports.authoredLineCounts;
-        restoreOverlay = installCompiledScenarioOverlay(documents);
-        return documents;
+        }),
+        restoreOverlay,
+        scopeOverlay: scopeRoot ? scopeOverlay : null,
+        origReadFileSync,
+        authoredLinePort,
+        ports,
+        onPreOverlayCounts: counts => { preOverlayAuthoredCounts = counts; },
       });
       ports.stdin = namedCaseInput(mod, payload.compiled_scenarios, process.stdin, reload);
       if (reload && typeof mod.readTryOwner === 'function') {
@@ -2916,7 +4149,9 @@ async function main() {
   process.stderr.write(`Unknown runtime-runner command: ${String(command)}\n`);
   return 2;
   } finally {
+    bindingsOverlay.cleanup();
     scopeOverlay.cleanup();
+    restoreOverlay();
   }
 }
 

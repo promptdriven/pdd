@@ -1,0 +1,83 @@
+{
+  "entry_path": "prompts/cli/code-space-jit.prompt.md",
+  "steps": [
+    {
+      "id": "missed-on-open",
+      "op": "reconcile_edit",
+      "input": {"prior":{"unit":"cart","callers":["checkout"],"code":"c1","prompt":"p1","state":"ready","phase":"idle","regular":1000,"charges":0}, "event":"open", "code":"c2", "auto_generate":false},
+      "checks": {"limit-scope": [["result","/snapshot/state","=","unverified"], ["result","/jobs","=",["reverse-sync"]], ["result","/adopted","=",[]], ["result","/snapshot/charges","=",0]]}
+    },
+    {
+      "id": "missed-on-resume",
+      "op": "reconcile_edit",
+      "input": {"prior":{"unit":"cart","callers":["checkout"],"code":"c1","prompt":"p1","state":"ready","phase":"idle","regular":1000,"charges":0}, "event":"resume", "code":"c2"},
+      "checks": {"limit-scope": [["result","/invalidated","=",["cart","checkout"]], ["result","/jobs","=",["reverse-sync"]], ["result","/proof","=",false]]}
+    },
+    {
+      "id": "catch-before-dispatch",
+      "op": "reconcile_edit",
+      "input": {"prior":{"unit":"cart","callers":["checkout"],"code":"c1","prompt":"p1","state":"ready","phase":"idle","regular":1000,"charges":0}, "event":"dispatch", "code":"c2", "bound":true, "granted":true},
+      "checks": {"limit-scope": [["result","/snapshot/state","=","unverified"], ["result","/jobs","=",["reverse-sync"]], ["result","/route","=","local-dev"], ["result","/proof","=",false]]}
+    },
+    {
+      "id": "lost-owner",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"missed-on-open#/snapshot"}, "event":"save", "removed":"owner"},
+      "checks": {"limit-scope": [["result","/snapshot/state","=","missing-or-unknown"], ["result","/reason","=","missing-owner"], ["result","/route","=","blocked"], ["result","/jobs","=",[]], ["result","/adopted","=",[]], ["result","/writes","=",[]]]}
+    },
+    {
+      "id": "lost-code",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"missed-on-open#/snapshot"}, "event":"save", "removed":"implementation"},
+      "checks": {"limit-scope": [["result","/snapshot/state","=","missing-or-unknown"], ["result","/reason","=","missing-code"], ["result","/route","=","interpreter"], ["result","/jobs","=",[]], ["result","/adopted","=",[]], ["result","/writes","=",[]]]}
+    },
+    {
+      "id": "helper-only",
+      "op": "reconcile_edit",
+      "input": {"prior":{"unit":"cart","callers":["checkout"],"code":"c1","prompt":"p1","state":"ready","phase":"idle","regular":1000,"charges":0}, "event":"save", "dependency_changed":true},
+      "checks": {"limit-scope": [["result","/snapshot/state","=","unverified"], ["result","/reason","=","proof-changed"], ["result","/jobs","=",[]], ["result","/adopted","=",[]], ["result","/proof","=",false]]}
+    },
+    {
+      "id": "partial",
+      "op": "reconcile_edit",
+      "input": {"prior":{"unit":"cart","callers":["checkout"],"code":"c1","prompt":"p1","state":"ready","phase":"idle","regular":1000,"charges":0}, "event":"save", "code":"partial", "incomplete":true},
+      "checks": {"keep-pending": [["result","/snapshot/phase","=","held"], ["result","/reason","=","incomplete"], ["result","/snapshot/charges","=",0], ["result","/proof","=",false]]}
+    },
+    {
+      "id": "completed-save",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"partial#/snapshot"}, "event":"save", "code":"c3"},
+      "checks": {"keep-pending": [["result","/snapshot/code","=","c3"], ["result","/snapshot/phase","=","queued"], ["result","/jobs","=",["reverse-sync"]], ["result","/snapshot/charges","=",0]]}
+    },
+    {
+      "id": "no-grant",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"missed-on-open#/snapshot"}, "event":"dispatch", "bound":true, "granted":false},
+      "checks": {"keep-pending": [["result","/route","=","blocked"], ["result","/reason","=","permission"], ["result","/snapshot/charges","=",0], ["result","/proof","=",false]]}
+    },
+    {
+      "id": "offline",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"missed-on-open#/snapshot"}, "event":"capture", "worker_code":"c2", "hold":"offline"},
+      "checks": {"keep-pending": [["result","/reason","=","offline"], ["result","/snapshot/phase","=","held"], ["result","/snapshot/charges","=",0], ["result","/jobs","=",[]]]}
+    },
+    {
+      "id": "code-only",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"missed-on-open#/snapshot"}, "event":"capture", "worker_code":"c2", "hold":"code-only"},
+      "checks": {"keep-pending": [["result","/reason","=","code-only"], ["result","/snapshot/code","=","c2"], ["result","/snapshot/charges","=",0], ["result","/jobs","=",[]]]}
+    },
+    {
+      "id": "cap",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"missed-on-open#/snapshot"}, "event":"capture", "worker_code":"c2", "hold":"budget"},
+      "checks": {"keep-pending": [["result","/reason","=","budget"], ["result","/snapshot/phase","=","held"], ["result","/snapshot/charges","=",0], ["result","/jobs","=",[]]]}
+    },
+    {
+      "id": "no-resource",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"missed-on-open#/snapshot"}, "event":"capture", "worker_code":"c2", "hold":"resource"},
+      "checks": {"keep-pending": [["result","/reason","=","resource"], ["result","/snapshot/phase","=","held"], ["result","/snapshot/charges","=",0], ["result","/jobs","=",[]]]}
+    }
+  ]
+}

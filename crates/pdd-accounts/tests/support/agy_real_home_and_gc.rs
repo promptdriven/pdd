@@ -485,8 +485,8 @@ fn pdd_accounts_commands_succeed_inside_live_agy_session_home() {
     // 2. pdd accounts next --provider codex
     assert_eq!(run_cli("accounts.next", &[], opts.clone()), 0);
 
-    // 3. pdd accounts sync --provider codex
-    assert_eq!(run_cli("accounts.sync", &[], opts.clone()), 0);
+    // 3. removed pdd accounts sync fails closed with exit 2
+    assert_eq!(run_cli("accounts.sync", &[], opts.clone()), 2);
 
     // 4. pdd accounts pause codex-beta --provider codex
     assert_eq!(run_cli("accounts.pause", &["codex-beta"], opts.clone()), 0);

@@ -14,6 +14,81 @@ pub(crate) const OFFLINE_WITHOUT_JIT_MESSAGE: &str = "Use --offline only with pd
 pub(crate) const JIT_BOTH_FLAGS_MESSAGE: &str = "Use either --jit or --no-jit, not both.";
 pub(crate) const JIT_INVALIDATE_MESSAGE: &str =
     "Name one PROMPT or pass --all: pdd jit invalidate [PROMPT] [--all] [--json].";
+pub(crate) const JIT_INVALID_MODEL_MESSAGE: &str =
+    "--model must be a safe compiler model identifier (no leading \"-\", whitespace, control characters, paths, or secrets).";
+pub(crate) const JIT_INVALID_EFFORT_MESSAGE: &str =
+    "--effort must be a safe compiler effort identifier (no leading \"-\", whitespace, or control characters).";
+
+fn looks_like_secret_token(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "github_pat_",
+        "aiza",
+        "akia",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "bearer",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn has_windows_drive_prefix(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+fn valid_compiler_model(value: &str) -> bool {
+    if value.is_empty() || value.len() > 128 || value.eq_ignore_ascii_case("unknown") {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || has_windows_drive_prefix(value) {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'-'))
+    {
+        return false;
+    }
+    if value.ends_with('/')
+        || value.contains("..")
+        || value.contains("//")
+        || value.contains("://")
+        || value.contains("/home/")
+        || value.contains("/Users/")
+        || value.contains("/tmp/")
+        || value.contains("/var/")
+        || value.contains("/etc/")
+        || looks_like_secret_token(value)
+    {
+        return false;
+    }
+    true
+}
+
+fn valid_compiler_effort(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 64
+        || value.eq_ignore_ascii_case("unknown")
+        || looks_like_secret_token(value)
+    {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 fn has_flag(plan: &ParsedPlan, name: &str) -> bool {
     plan.options.get(name).is_some_and(OptionValue::is_flag)
@@ -41,10 +116,23 @@ pub fn jit_request_for_plan(plan: &ParsedPlan) -> Result<JitRequest, &'static st
     let command = match plan.command_id.as_str() {
         "jit.status" => JitCommand::Status,
         "jit.compile" => {
+            if let Some(model) = plan.options.get("--model").and_then(OptionValue::as_str) {
+                if !valid_compiler_model(model) {
+                    return Err(JIT_INVALID_MODEL_MESSAGE);
+                }
+            }
+            if let Some(effort) = plan.options.get("--effort").and_then(OptionValue::as_str) {
+                if !valid_compiler_effort(effort) {
+                    return Err(JIT_INVALID_EFFORT_MESSAGE);
+                }
+            }
             args.extend(plan.operands.iter().cloned());
             push_text(&mut args, plan, "--operation");
             push_flag(&mut args, plan, "--force");
             push_text(&mut args, plan, "--provider");
+            push_text(&mut args, plan, "--model");
+            push_text(&mut args, plan, "--effort");
+            push_flag(&mut args, plan, "--strict-compiler");
             JitCommand::Compile
         }
         "jit.invalidate" => {
@@ -104,6 +192,11 @@ pub(crate) fn dispatch_jit(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     };
     if matches!(request.command, JitCommand::Test) {
         if let Err(code) = check_fixture_indices(opts.cwd, &plan.operands, request.json) {
+            return code;
+        }
+    }
+    if plan.local == "runtime-check" {
+        if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
             return code;
         }
     }

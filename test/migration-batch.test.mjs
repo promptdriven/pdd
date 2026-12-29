@@ -449,12 +449,17 @@ test('a prompt that lists its calls gets tests with the answers the original cod
   assert.deepEqual(read('buy-two-of-three').simulation, {
     'inventory.reserve': answers([{ sku: 'tea', qty: 2 }, null]), 'pricing.quote': answers([{ lines: [tea(2, 7)] }, 14]),
   });
-  // The order that fails is never priced. The empty list says so: a prompt that prices it is refused.
+  // The order that fails is never priced. A prompt that prices it anyway is logged, and its call check fails.
   assert.deepEqual(read('buy-two-of-one').simulation, {
-    'inventory.reserve': answers([{ sku: 'tea', qty: 2 }, { error: 'OUT_OF_STOCK' }]), 'pricing.quote': answers(),
+    'inventory.reserve': answers([{ sku: 'tea', qty: 2 }, { error: { code: 'OUT_OF_STOCK' } }]), 'pricing.quote': { action: 'port.write', world_pointer: '/pdd_unexpected_calls', result_template: { ok: true } },
   });
   assert.deepEqual(read('two-single-lines').simulation['inventory.reserve'], answers([{ sku: 'tea', qty: 1 }, null]), 'the same call twice needs one answer');
-  assert.deepEqual(read('buy-two-of-one').initial_world, {});
+  assert.deepEqual(read('buy-two-of-one').initial_world, { pdd_unexpected_calls: [] });
+  // Every step says how often the original code made each call.
+  const counted = id => read(id).steps[0].checks.filter(c => c.target === 'calls').map(c => [c.path, c.value]);
+  assert.deepEqual(counted('buy-two-of-three'), [['/resources/checkout-inventory-reserve', 1], ['/resources/checkout-pricing-quote', 1]]);
+  assert.deepEqual(counted('buy-two-of-one'), [['/resources/checkout-inventory-reserve', 1], ['/resources/checkout-pricing-quote', 0]]);
+  assert.deepEqual(counted('two-single-lines'), [['/resources/checkout-inventory-reserve', 2], ['/resources/checkout-pricing-quote', 1]]);
   const local = JSON.parse(readFileSync(join(root, out.stage_dir, localComparisonPath('tests/runtime/checkout.buy-two-of-one.json')), 'utf8'));
   assert.deepEqual(local.steps[0].calls, CALLED.cases[1].steps[0].calls);
 });
@@ -467,7 +472,7 @@ test('an answer that changes from call to call is counted', async t => {
   const { read } = await stageCalls(t, cases);
   const { simulation, initial_world } = read('two-single-lines');
   assert.deepEqual(simulation['inventory.reserve'], { action: 'fixture.lookup', world_pointer: '/pdd_call_counts/inventory.reserve',
-    cases: [{ call_index: 1, args: { sku: 'tea', qty: 1 }, result: null }, { call_index: 2, args: { sku: 'tea', qty: 1 }, result: { error: 'OUT_OF_STOCK' } }],
+    cases: [{ call_index: 1, args: { sku: 'tea', qty: 1 }, result: null }, { call_index: 2, args: { sku: 'tea', qty: 1 }, result: { error: { code: 'OUT_OF_STOCK' } } }],
     result_template: null, result_value_pointer: '' });
   assert.deepEqual(initial_world, { pdd_call_counts: { 'inventory.reserve': 0 } });
 });

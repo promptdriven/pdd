@@ -359,3 +359,195 @@ fn try_options_forward_budget_above_1000_and_auto_rollover() {
     assert_eq!(map.get("--auto-rollover"), Some(&json!(true)));
     assert_eq!(map.get("--serve"), Some(&json!("0")));
 }
+
+#[test]
+fn try_options_forward_host_mode_and_surfaces() {
+    let ext = TryOptionsExt {
+        base: TryOptions {
+            serve: Some(4317),
+            no_open: true,
+            ..TryOptions::default()
+        },
+        serve_options: ServeOptions {
+            explicit_port: true,
+            host_mode: Some("mcp-app".to_string()),
+            surfaces: Some("player".to_string()),
+            ..ServeOptions::default()
+        },
+        ..TryOptionsExt::default()
+    };
+    let map = build_try_options_json(&ext, &words(&["."]), &display_env(true));
+    assert_eq!(map.get("--serve"), Some(&json!("4317")));
+    assert_eq!(map.get("--host-mode"), Some(&json!("mcp-app")));
+    assert_eq!(map.get("--surfaces"), Some(&json!("player")));
+
+    let plain = TryOptionsExt {
+        base: TryOptions {
+            serve: Some(0),
+            ..TryOptions::default()
+        },
+        ..TryOptionsExt::default()
+    };
+    let plain_map = build_try_options_json(&plain, &words(&["."]), &display_env(true));
+    assert!(!plain_map.contains_key("--host-mode"));
+    assert!(!plain_map.contains_key("--surfaces"));
+}
+
+#[test]
+fn non_interactive_env_auto_forwards_no_wait_and_disables_interactive_door() {
+    let clean = display_env(false);
+    let cli_ext = TryOptionsExt {
+        base: TryOptions {
+            cli: true,
+            ..TryOptions::default()
+        },
+        ..TryOptionsExt::default()
+    };
+    let page_ext = TryOptionsExt {
+        base: TryOptions {
+            page: true,
+            ..TryOptions::default()
+        },
+        ..TryOptionsExt::default()
+    };
+
+    // Human interactive terminal: interactive_door stays true for --cli and --no-wait is not injected.
+    assert!(should_use_interactive_door(&cli_ext, &clean, true));
+    assert!(
+        !build_try_options_json(&page_ext, &words(&["my-story"]), &clean).contains_key("--no-wait")
+    );
+
+    // Falsy env values keep human interactive behavior.
+    for falsy in ["", "0", "false", "FALSE", "no", "NO", "off", "OFF"] {
+        let mut env = clean.clone();
+        env.insert("CI".to_string(), falsy.to_string());
+        env.insert("PDD_NONINTERACTIVE".to_string(), falsy.to_string());
+        assert!(
+            should_use_interactive_door(&cli_ext, &env, true),
+            "falsy={falsy:?}"
+        );
+        assert!(
+            !build_try_options_json(&page_ext, &words(&["my-story"]), &env)
+                .contains_key("--no-wait"),
+            "falsy={falsy:?}"
+        );
+    }
+
+    // Truthy CI/agent/headless env vars disable interactive_door and auto-forward --no-wait.
+    for key in [
+        "CI",
+        "CODEX_THREAD_ID",
+        "CLAUDECODE",
+        "ANTIGRAVITY_AGENT",
+        "GEMINI_CLI_SESSION",
+        "GEMINI_CLI_SESSION_ID",
+        "PDD_NO_OPEN",
+        "PDD_NONINTERACTIVE",
+    ] {
+        let mut env = clean.clone();
+        env.insert(key.to_string(), "1".to_string());
+        assert!(
+            !should_use_interactive_door(&cli_ext, &env, true),
+            "{key} must disable interactive_door even on a PTY"
+        );
+        let map = build_try_options_json(&page_ext, &words(&["my-story"]), &env);
+        assert_eq!(
+            map.get("--no-wait"),
+            Some(&json!(true)),
+            "{key} must forward --no-wait"
+        );
+
+        // Explicit --interactive, --wait, or --shell opts back into interactive mode.
+        for explicit in [
+            TryOptions {
+                cli: true,
+                interactive: true,
+                ..TryOptions::default()
+            },
+            TryOptions {
+                cli: true,
+                wait: true,
+                ..TryOptions::default()
+            },
+            TryOptions {
+                shell: true,
+                ..TryOptions::default()
+            },
+        ] {
+            let ext = TryOptionsExt {
+                base: explicit,
+                ..TryOptionsExt::default()
+            };
+            assert!(
+                should_use_interactive_door(&ext, &env, true),
+                "{key} with explicit interactive flag must keep interactive_door"
+            );
+            let explicit_map = build_try_options_json(&ext, &words(&["my-story"]), &env);
+            assert!(
+                !explicit_map.contains_key("--no-wait"),
+                "{key} with explicit interactive flag must not inject --no-wait"
+            );
+        }
+
+        // Incompatible modes (--stop, --save-last, --live-local, direct CLI prompt) must not get --no-wait.
+        for (argv, ext) in [
+            (
+                words(&["my-story"]),
+                TryOptionsExt {
+                    base: TryOptions {
+                        stop: true,
+                        ..TryOptions::default()
+                    },
+                    ..TryOptionsExt::default()
+                },
+            ),
+            (
+                words(&["my-story"]),
+                TryOptionsExt {
+                    base: TryOptions {
+                        save_last: true,
+                        ..TryOptions::default()
+                    },
+                    ..TryOptionsExt::default()
+                },
+            ),
+            (
+                words(&["my-story"]),
+                TryOptionsExt {
+                    live_local: LiveLocalOptions {
+                        enabled: true,
+                        ..LiveLocalOptions::default()
+                    },
+                    ..TryOptionsExt::default()
+                },
+            ),
+            (
+                words(&["prompts/calc.prompt.md", "add", "1"]),
+                TryOptionsExt::default(),
+            ),
+            (
+                words(&["."]),
+                TryOptionsExt {
+                    base: TryOptions {
+                        serve: Some(4317),
+                        ..TryOptions::default()
+                    },
+                    serve_options: ServeOptions {
+                        explicit_port: true,
+                        host_mode: Some("mcp-app".to_string()),
+                        surfaces: Some("player".to_string()),
+                        ..ServeOptions::default()
+                    },
+                    ..TryOptionsExt::default()
+                },
+            ),
+            (words(&["prompts/calc.prompt.md"]), TryOptionsExt::default()),
+        ] {
+            let m = build_try_options_json(&ext, &argv, &env);
+            assert!(
+                !m.contains_key("--no-wait"),
+                "{key} must not inject --no-wait for {argv:?} / {ext:?}"
+            );
+        }
+    }
+}

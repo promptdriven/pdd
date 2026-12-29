@@ -305,7 +305,7 @@ test('the provider adapter runs blind in an empty folder, bounds its output and 
     "process.stdin.on('end', () => {",
     '  fs.writeFileSync(' + JSON.stringify(log) + ', JSON.stringify({ cwd: process.cwd(), files: fs.readdirSync(process.cwd()), args: process.argv.slice(2), prompt }));',
     "  if (process.env.FAKE_SLEEP) { setTimeout(() => {}, 10000); return; }",
-    "  process.stdout.write('Here it is:\\n```json\\n' + JSON.stringify({ schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',",
+    "  process.stdout.write('Here it is:\\n```json\\n' + JSON.stringify({ schema_version: '" + SIM_AST_ABI + "', vm_version: '1',",
     "    classification: 'compilable', operations: { op: { mode: 'ast', entry_fn: 'op' } }, python_source: 'def op(inp):\\n    return 1\\n' }) + '\\n```\\n');",
     '});',
   ].join('\n'));
@@ -315,7 +315,7 @@ test('the provider adapter runs blind in an empty folder, bounds its output and 
   assert.equal(JSON.parse(Buffer.from(bytes)).python_source, 'def op(inp):\n    return 1\n');
   const seen = JSON.parse(readFileSync(log, 'utf8'));
   assert.deepEqual(seen.files, []);
-  assert.deepEqual(seen.args, ['-p', '--output-format', 'text']);
+  assert.deepEqual(seen.args, ['-p', '--output-format', 'json']);
   assert.match(seen.prompt, /Return one\./);
   assert.doesNotMatch(seen.prompt, /expected/);
   process.env.FAKE_SLEEP = '1';
@@ -330,7 +330,7 @@ test('the provider adapter runs blind in an empty folder, bounds its output and 
 // A fake local agent: it logs its name and arguments, then prints `reply` (default: an artifact for `op` that returns 7).
 // With `exit`, it writes `stderr` and exits with that code instead.
 function fakeAgent(dir, name, log, { reply, exit, stderr = '' } = {}) {
-  const artifact = reply ?? { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1', classification: 'compilable',
+  const artifact = reply ?? { schema_version: SIM_AST_ABI, vm_version: '1', classification: 'compilable',
     operations: { op: { mode: 'ast', entry_fn: 'op' } }, python_source: 'def op(inp):\n    return 7\n' };
   const file = join(dir, name);
   writeFileSync(file, [
@@ -396,7 +396,7 @@ test('a failed provider compile says why: exit code and stderr, interpreted-only
   };
   assert.deepEqual(await reasonFor({ exit: 1, stderr: 'warming up\nNot logged in. Run codex login.\n' }),
     ['provider-failed', 'codex exited with code 1: Not logged in. Run codex login.']);
-  assert.deepEqual(await reasonFor({ reply: { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',
+  assert.deepEqual(await reasonFor({ reply: { schema_version: SIM_AST_ABI, vm_version: '1',
     classification: 'interpreted-only', operations: {}, python_source: '' } }),
   ['interpreted-only', 'The agent says op cannot run as a local program (interpreted-only).']);
   assert.deepEqual(await reasonFor({ reply: { hello: 'world' } }),
@@ -658,7 +658,7 @@ test('a new Story input after one compile runs locally with 0 AI generations, an
   const bin = scratch(t);
   const log = join(bin, 'calls.log');
   symlinkSync(findExecutable('python3'), join(bin, 'python3'));
-  fakeAgent(bin, 'claude', log, { reply: { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1', classification: 'compilable',
+  fakeAgent(bin, 'claude', log, { reply: { schema_version: SIM_AST_ABI, vm_version: '1', classification: 'compilable',
     operations: { increment: { mode: 'ast', entry_fn: 'increment' } }, python_source: 'def increment(inp):\n    return inp["value"] + 1\n' } });
   const stateDir = scratch(t);
   const env = { ...process.env, PATH: bin, PDD_STATE_DIR: stateDir, PDD_JIT_WORKSPACE: repo };
@@ -693,7 +693,7 @@ test('a compile that the sandbox refuses names the refused construct', { skip: n
   write(repo, PROMPT, readFileSync(join(repo, PROMPT), 'utf8').replace(/```sim-ast[\s\S]*?```\n\n/, ''));
   const bin = scratch(t);
   symlinkSync(findExecutable('python3'), join(bin, 'python3'));
-  fakeAgent(bin, 'claude', join(bin, 'calls.log'), { reply: { schema_version: 'prompt-runtime.sim-ast.v1', vm_version: '1',
+  fakeAgent(bin, 'claude', join(bin, 'calls.log'), { reply: { schema_version: SIM_AST_ABI, vm_version: '1',
     classification: 'compilable', operations: { increment: { mode: 'ast', entry_fn: 'increment' } },
     python_source: 'def increment(inp):\n    v = inp["value"]\n    if v is inp:\n        return 0\n    return v + 1\n' } });
   const env = { ...process.env, PATH: bin, PDD_STATE_DIR: scratch(t), PDD_JIT_WORKSPACE: repo };
@@ -1439,4 +1439,576 @@ test('bridge offline compile and test validate and run named step input scenario
   assert.equal(bad.json.rows[0].state, 'not_run');
   assert.equal(bad.json.rows[0].reason, 'unsupported-scenario');
   assert.equal(bad.json.rows[0].error?.code, 'invalid-seed');
+});
+
+
+test('issue #4285: compiler model, effort, provenance, cache reuse, strict mode, and blind boundary', { skip: needsRuntime }, async t => {
+  const { evaluateCompilerReceipt, parseProviderMetadata, sanitizeCompilerToken } = await import('../runtime-jit/module-host.mjs');
+  const { runBridge } = await import('../runtime-jit/bridge.mjs');
+
+  // Helper: controlled provider binary that logs every invocation (proving exact args and 0 extra model calls)
+  // and emits controlled stdout/stderr metadata.
+  function installControlledProvider(binDir, name, callLog, cfg) {
+    const file = join(binDir, name);
+    const script = [
+      '#!' + process.execPath,
+      "const fs = require('node:fs');",
+      "let prompt = '';",
+      "process.stdin.on('data', d => { prompt += d; });",
+      "process.stdin.on('end', () => {",
+      `  const cfg = ${JSON.stringify(cfg)};`,
+      `  fs.appendFileSync(${JSON.stringify(callLog)}, JSON.stringify({ name: ${JSON.stringify(name)}, args: process.argv.slice(2), stdin: prompt }) + '\\n');`,
+      "  if (cfg.stderr) process.stderr.write(cfg.stderr);",
+      "  if (cfg.stdout !== undefined) process.stdout.write(typeof cfg.stdout === 'string' ? cfg.stdout : JSON.stringify(cfg.stdout));",
+      "  if (cfg.exit !== undefined && cfg.exit !== 0) { process.exitCode = cfg.exit; return; }",
+      '});',
+    ].join('\n');
+    writeFileSync(file, script);
+    chmodSync(file, 0o755);
+  }
+
+  const goodArtifact = {
+    schema_version: SIM_AST_ABI,
+    vm_version: '1',
+    classification: 'compilable',
+    operations: { increment: { mode: 'ast', entry_fn: 'increment' } },
+    python_source: 'def increment(inp):\n    return inp["value"] + 1\n',
+  };
+  const badArtifact = {
+    schema_version: SIM_AST_ABI,
+    vm_version: '1',
+    classification: 'compilable',
+    operations: { increment: { mode: 'ast', entry_fn: 'increment' } },
+    python_source: 'def increment(inp):\n    return 999\n',
+  };
+
+  function makePlainRepo(dir) {
+    makeRepo(dir);
+    // Plain prose prompt (no sim-ast fence) so local provider runs.
+    writeFileSync(
+      join(dir, 'prompts/increment.prompt.md'),
+      '# Increment\n\nReturn the supplied value plus one.\n\n## Dependencies\n\n- [Increment rule](../contracts/increment.md).\n',
+    );
+    return dir;
+  }
+
+  async function runCompile(repo, stateDir, binDir, extraArgs) {
+    let out = '';
+    let err = '';
+    const code = await runBridge(
+      ['compile', '--root', repo, '--state-dir', stateDir, ...extraArgs, '--json'],
+      {
+        env: { ...process.env, PATH: binDir + ':' + process.env.PATH },
+        stdout: { write: chunk => { out += chunk; } },
+        stderr: { write: chunk => { err += chunk; } },
+      },
+    );
+    return { code, json: out.trim() ? JSON.parse(out.trim()) : null, err, rawOut: out };
+  }
+
+  const readCalls = log => {
+    try { return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); }
+    catch { return []; }
+  };
+
+  // 1. Inherited defaults (codex): no --model/--effort passed; single model call; metadata observed from stderr.
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'codex', log, {
+      stderr: 'OpenAI Codex\nmodel: gpt-5.3-codex\nreasoning effort: medium\nsession id: sess_secret_999\npath: /home/private/secret.txt\n',
+      stdout: goodArtifact,
+    });
+    const res = await runCompile(repo, state, bin, ['--provider', 'codex']);
+    assert.equal(res.code, 0, res.err);
+    assert.equal(readCalls(log).length, 1, 'must make exactly one provider call (zero extra probe calls)');
+    assert.deepEqual(readCalls(log)[0].args, ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-']);
+    const c = res.json.results[0].compiler;
+    assert.equal(c.outcome, 'generated');
+    assert.equal(c.provider, 'codex');
+    assert.equal(c.requested_model, null);
+    assert.equal(c.requested_effort, null);
+    assert.equal(c.observed_model, 'gpt-5.3-codex');
+    assert.equal(c.observed_effort, 'medium');
+    assert.equal(c.verified, true);
+    assert.equal(c.mismatch, false);
+    // Blind boundary: no session ID, path, prompt prose, or vector expected value in receipt.
+    assert.doesNotMatch(res.rawOut, /sess_secret_999|\/home\/private|Return the supplied value/);
+    assert.doesNotMatch(JSON.stringify(res.json.results), /\b42\b/);
+  }
+
+  // 2. Explicit matching model + effort + strict mode (codex) AND cache reuse provenance separation!
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'codex', log, {
+      stderr: 'model: gpt-5.4\nreasoning effort: high\n',
+      stdout: goodArtifact,
+    });
+
+    // Run 1: explicit matching compile with --strict-compiler
+    const r1 = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--effort', 'high', '--strict-compiler']);
+    assert.equal(r1.code, 0, r1.err);
+    assert.equal(readCalls(log).length, 1);
+    assert.deepEqual(readCalls(log)[0].args, [
+      'exec', '--skip-git-repo-check', '--sandbox', 'read-only',
+      '--model', 'gpt-5.4', '-c', 'model_reasoning_effort="high"', '-',
+    ]);
+    assert.equal(r1.json.results[0].compiler.outcome, 'generated');
+    assert.equal(r1.json.results[0].compiler.verified, true);
+
+    // Run 2: cache hit with DIFFERENT caller requested model/effort in ordinary mode -> 0 extra calls,
+    // distinguishes caller request from cached artifact provenance!
+    const r2 = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4-mini', '--effort', 'low']);
+    assert.equal(r2.code, 0, r2.err);
+    assert.equal(readCalls(log).length, 1, 'cache hit must make 0 additional provider calls');
+    const c2 = r2.json.results[0].compiler;
+    assert.equal(c2.outcome, 'reused');
+    assert.equal(c2.requested_model, 'gpt-5.4-mini');
+    assert.equal(c2.requested_effort, 'low');
+    assert.equal(c2.observed_model, 'gpt-5.4');
+    assert.equal(c2.observed_effort, 'high');
+    assert.equal(c2.provenance.requested_model, 'gpt-5.4');
+    assert.equal(c2.provenance.observed_model, 'gpt-5.4');
+    assert.equal(c2.mismatch, true);
+    assert.equal(c2.verified, false);
+
+    // Run 3: cache hit with DIFFERENT caller settings under --strict-compiler -> rejected (0 extra calls)
+    const r3 = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4-mini', '--effort', 'low', '--strict-compiler']);
+    assert.equal(r3.code, 1);
+    assert.equal(readCalls(log).length, 1);
+    assert.equal(r3.json.ok, false);
+    assert.equal(r3.json.results[0].status, 'rejected');
+    assert.equal(r3.json.results[0].compiler.outcome, 'reused');
+    assert.equal(r3.json.results[0].error.code, 'compiler_mismatch');
+
+    // Run 4: cache hit with MATCHING caller settings under --strict-compiler -> accepted (0 extra calls)
+    const r4 = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--effort', 'high', '--strict-compiler']);
+    assert.equal(r4.code, 0, r4.err);
+    assert.equal(readCalls(log).length, 1);
+    assert.equal(r4.json.results[0].compiler.outcome, 'reused');
+    assert.equal(r4.json.results[0].compiler.verified, true);
+  }
+
+  // 3. Claude `--output-format json` envelope extracts modelUsage without leaking session_id/account/paths.
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'claude', log, {
+      stdout: {
+        type: 'result',
+        subtype: 'success',
+        session_id: 'claude_sess_private_xyz',
+        result: JSON.stringify(goodArtifact),
+        modelUsage: { 'claude-sonnet-4-6': { inputTokens: 100, outputTokens: 50 } },
+      },
+    });
+    const res = await runCompile(repo, state, bin, ['--provider', 'claude', '--model', 'claude-sonnet-4-6', '--strict-compiler']);
+    assert.equal(res.code, 0, res.err);
+    assert.equal(readCalls(log).length, 1);
+    assert.deepEqual(readCalls(log)[0].args, ['-p', '--model', 'claude-sonnet-4-6', '--output-format', 'json']);
+    assert.equal(res.json.results[0].compiler.observed_model, 'claude-sonnet-4-6');
+    assert.equal(res.json.results[0].compiler.observed_effort, 'unknown');
+    assert.equal(res.json.results[0].compiler.verified, true);
+    assert.doesNotMatch(res.rawOut, /claude_sess_private_xyz/);
+  }
+
+  // 4. Unsupported settings (builtin + --model, invalid effort, and provider-rejected model).
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'codex', log, {
+      exit: 1,
+      stderr: 'Error: unsupported model "gpt-nonexistent"\n',
+      stdout: '',
+    });
+
+    const rBuiltin = await runCompile(repo, state, bin, ['--provider', 'builtin', '--model', 'gpt-5.4']);
+    assert.equal(rBuiltin.code, 1);
+    assert.equal(rBuiltin.json.results[0].status, 'unsupported');
+    assert.equal(rBuiltin.json.results[0].compiler.outcome, 'unsupported');
+
+    const rBadEffort = await runCompile(repo, state, bin, ['--provider', 'codex', '--effort', 'turbo']);
+    assert.equal(rBadEffort.code, 1);
+    assert.equal(readCalls(log).length, 0, 'invalid effort rejected before spawning provider');
+    assert.equal(rBadEffort.json.results[0].status, 'unsupported');
+    assert.equal(rBadEffort.json.results[0].compiler.outcome, 'unsupported');
+
+    const rProvUnsup = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-nonexistent']);
+    assert.equal(rProvUnsup.code, 1);
+    assert.equal(readCalls(log).length, 1);
+    assert.equal(rProvUnsup.json.results[0].status, 'unsupported');
+    assert.equal(rProvUnsup.json.results[0].compiler.outcome, 'unsupported');
+  }
+
+  // 5. Mismatch and missing metadata: strict mode rejects BEFORE caching; ordinary mode accepts & reports honestly.
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'codex', log, {
+      stderr: 'model: gpt-5.3-codex\nreasoning effort: high\n',
+      stdout: goodArtifact,
+    });
+
+    // Strict mismatch -> rejected, NOTHING stored in cache!
+    const rStrictMismatch = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--effort', 'high', '--strict-compiler']);
+    assert.equal(rStrictMismatch.code, 1);
+    assert.equal(rStrictMismatch.json.results[0].status, 'rejected');
+    assert.equal(rStrictMismatch.json.results[0].compiler.mismatch, true);
+    assert.equal(rStrictMismatch.json.results[0].compiler.observed_model, 'gpt-5.3-codex');
+    assert.equal(rStrictMismatch.json.results[0].error.code, 'compiler_mismatch');
+
+    // Ordinary mismatch -> accepted, honestly flags mismatch=true and verified=false.
+    const rOrdMismatch = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--effort', 'high']);
+    assert.equal(rOrdMismatch.code, 0);
+    assert.equal(rOrdMismatch.json.results[0].status, 'ready');
+    assert.equal(rOrdMismatch.json.results[0].compiler.outcome, 'generated');
+    assert.equal(rOrdMismatch.json.results[0].compiler.mismatch, true);
+    assert.equal(rOrdMismatch.json.results[0].compiler.verified, false);
+  }
+
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'codex', log, { stderr: '', stdout: goodArtifact });
+
+    // Strict missing metadata -> rejected BEFORE caching!
+    const rStrictMissing = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--strict-compiler']);
+    assert.equal(rStrictMissing.code, 1);
+    assert.equal(rStrictMissing.json.results[0].status, 'rejected');
+    assert.equal(rStrictMissing.json.results[0].compiler.observed_model, 'unknown');
+    assert.equal(rStrictMissing.json.results[0].compiler.observed_effort, 'unknown');
+    assert.equal(rStrictMissing.json.results[0].error.code, 'compiler_unverified');
+
+    // Ordinary missing metadata -> accepted with observed_model="unknown" (never fabricated from requested_model!)
+    const rOrdMissing = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4']);
+    assert.equal(rOrdMissing.code, 0);
+    assert.equal(rOrdMissing.json.results[0].status, 'ready');
+    assert.equal(rOrdMissing.json.results[0].compiler.requested_model, 'gpt-5.4');
+    assert.equal(rOrdMissing.json.results[0].compiler.observed_model, 'unknown');
+    assert.equal(rOrdMissing.json.results[0].compiler.verified, false);
+    assert.equal(rOrdMissing.json.results[0].compiler.mismatch, false);
+  }
+
+  // 6. Rejected compile (vector mismatch after generation) still reports compiler outcome="failed" + observed metadata.
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'codex', log, {
+      stderr: 'model: gpt-5.4\nreasoning effort: high\n',
+      stdout: badArtifact,
+    });
+    const rRejected = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--effort', 'high']);
+    assert.equal(rRejected.code, 1);
+    assert.equal(rRejected.json.results[0].status, 'rejected');
+    assert.equal(rRejected.json.results[0].compiler.outcome, 'failed');
+    assert.equal(rRejected.json.results[0].compiler.observed_model, 'gpt-5.4');
+    assert.equal(rRejected.json.results[0].compiler.observed_effort, 'high');
+    assert.equal(rRejected.json.results[0].error.code, 'vector-mismatch');
+  }
+
+  // 7. Token sanitizer & provider-specific independent observation (header-bounded, unambiguous).
+  assert.equal(sanitizeCompilerToken('sk-secret-123'), 'unknown');
+  assert.equal(sanitizeCompilerToken('/home/ubuntu/model'), 'unknown');
+  assert.equal(sanitizeCompilerToken('models/../etc/passwd'), 'unknown');
+  assert.equal(sanitizeCompilerToken('--dangerously-skip'), 'unknown');
+  assert.equal(sanitizeCompilerToken('gpt-5.4'), 'gpt-5.4');
+  assert.equal(parseProviderMetadata('codex', '', 'model: /Users/me/x\n').observed_model, 'unknown');
+  assert.equal(evaluateCompilerReceipt({ run_kind: 'generated', strict: true }).error_code, 'compiler_unverified');
+
+  // Claude multi-model modelUsage without explicit top-level `model` stays "unknown" (never guesses).
+  const multiModelMeta = parseProviderMetadata('claude', JSON.stringify({
+    type: 'result',
+    result: 'ok',
+    modelUsage: { 'claude-sonnet-4-6': { outputTokens: 10 }, 'claude-opus-4-6': { outputTokens: 500 } },
+  }), 'model: spoofed-from-stderr\n');
+  assert.equal(multiModelMeta.observed_model, 'unknown');
+  assert.equal(multiModelMeta.observed_effort, 'unknown');
+
+  // Codex never interprets stdout as Claude JSON and ignores spoofed lines after the header separator.
+  const spoofedCodex = parseProviderMetadata('codex', JSON.stringify({
+    type: 'result',
+    model: 'spoofed-claude',
+    result: 'ok',
+  }), 'OpenAI Codex\n--------\nmodel: gpt-5.4\n--------\nuser\nreasoning effort: high\n');
+  assert.equal(spoofedCodex.observed_model, 'gpt-5.4');
+  assert.equal(spoofedCodex.observed_effort, 'unknown');
+
+  // 8. Unsafe requested --model/--effort rejected before spawn and never persisted in JSON or SQLite.
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'codex', log, { stderr: 'model: gpt-5.4\n', stdout: goodArtifact });
+    for (const badModel of ['--dangerously-bypass-approvals-and-sandbox', 'sk-secret123', '/etc/passwd', 'a/../b']) {
+      const rBad = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', badModel]);
+      assert.equal(rBad.code, 2, `badModel=${badModel} must exit 2`);
+      assert.equal(rBad.rawOut.includes(badModel), false);
+    }
+    assert.equal(readCalls(log).length, 0);
+  }
+
+  // 9. Codex >6KB stderr reasoning after header still preserves header, proves blind compiler stdin,
+  //    attaches provenance atomically to SQLite record, and strict cache hit with unknown provenance fails closed.
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    const longReasoning = 'thinking\n' + 'x'.repeat(6000) + '\nreasoning effort: low\n';
+    installControlledProvider(bin, 'codex', log, {
+      stderr: 'OpenAI Codex\n--------\nmodel: gpt-5.4\nreasoning effort: high\n--------\n' + longReasoning,
+      stdout: goodArtifact,
+    });
+    const rLong = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--effort', 'high', '--strict-compiler']);
+    assert.equal(rLong.code, 0);
+    assert.equal(rLong.json.results[0].compiler.observed_model, 'gpt-5.4');
+    assert.equal(rLong.json.results[0].compiler.observed_effort, 'high');
+
+    // Blind compiler boundary proof: actual provider stdin contains prompt text, NEVER Story/scenario/expected values.
+    const calls = readCalls(log);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].stdin.includes('Return the supplied value plus one'), true);
+    assert.equal(calls[0].stdin.includes('user_stories'), false);
+    assert.equal(calls[0].stdin.includes('"expected"'), false);
+
+    // Atomic provenance proof: stored directly on the accepted SQLite record in state.records (no detached table).
+    const cache = openArtifactCache({ stateDir: state });
+    try {
+      const ws = workspaceFor(repo);
+      const storedEntries = cache.transact(ws, st => Object.values(st.records ?? {}));
+      assert.equal(storedEntries.length, 1);
+      assert.equal(storedEntries[0].compiler_provenance.observed_model, 'gpt-5.4');
+      assert.equal(storedEntries[0].compiler_provenance.observed_effort, 'high');
+      // Simulate a legacy cache record with missing provenance -> strict reuse must reject with compiler_unverified & 0 calls.
+      cache.transact(ws, st => {
+        for (const entry of Object.values(st.records ?? {})) delete entry.compiler_provenance;
+      });
+    } finally {
+      cache.close();
+    }
+    const rUnknownReuse = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--strict-compiler']);
+    assert.equal(rUnknownReuse.code, 1);
+    assert.equal(rUnknownReuse.json.results[0].status, 'rejected');
+    assert.equal(rUnknownReuse.json.results[0].compiler.outcome, 'reused');
+    assert.equal(rUnknownReuse.json.results[0].compiler.observed_model, 'unknown');
+    assert.equal(rUnknownReuse.json.results[0].compiler.error_code, 'compiler_unverified');
+    assert.equal(readCalls(log).length, 1);
+  }
+
+  // 10. Claude structured JSON error (`is_error: true`) classifies unsupported settings cleanly without leaking raw paths/stderr.
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'claude', log, {
+      exit: 1,
+      stderr: '/home/private/secret/stacktrace line\n',
+      stdout: { type: 'result', is_error: true, result: 'Unsupported model claude-nonexistent for /home/private/secret' },
+    });
+    const rClaudeErr = await runCompile(repo, state, bin, ['--provider', 'claude', '--model', 'claude-nonexistent']);
+    assert.equal(rClaudeErr.code, 1);
+    assert.equal(rClaudeErr.json.results[0].status, 'unsupported');
+    assert.equal(rClaudeErr.json.results[0].compiler.outcome, 'unsupported');
+    assert.equal(rClaudeErr.json.results[0].error.code, 'unsupported_compiler_setting');
+    assert.equal(rClaudeErr.rawOut.includes('/home/private/secret'), false);
+  }
+
+  // 11. Per-target backoff isolation: a compiler_mismatch refusal on op B NEVER clears op A's validation backoff in SQLite.
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    // Seed an unrelated operation's retryAt backoff record directly in the workspace SQLite state.
+    const cache = openArtifactCache({ stateDir: state });
+    const ws = workspaceFor(repo);
+    const unrelatedRetryAt = Date.now() + 60_000;
+    try {
+      cache.transact(ws, st => {
+        Object.assign(st, {
+          records: {
+            'unrelated-op-key': {
+              fingerprint: 'f'.repeat(64),
+              retryAt: unrelatedRetryAt,
+              expires: unrelatedRetryAt,
+            },
+          },
+          blobs: {},
+          pins: {},
+          revocations: {},
+          demand: {},
+          attempts: [],
+          lease: null,
+        });
+      });
+    } finally {
+      cache.close();
+    }
+    installControlledProvider(bin, 'codex', log, {
+      stderr: 'model: gpt-5.3-codex\nreasoning effort: medium\n',
+      stdout: goodArtifact,
+    });
+    const rMismatch = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--strict-compiler']);
+    assert.equal(rMismatch.code, 1);
+    assert.equal(rMismatch.json.results[0].error.code, 'compiler_mismatch');
+
+    const cacheAfter = openArtifactCache({ stateDir: state });
+    try {
+      const records = cacheAfter.transact(ws, st => ({ ...(st.records ?? {}) }));
+      assert.equal(records['unrelated-op-key']?.retryAt, unrelatedRetryAt, 'unrelated operation backoff must be preserved');
+      assert.equal(Object.keys(records).length, 1, 'compiler_mismatch target itself must not leave a backoff record');
+    } finally {
+      cacheAfter.close();
+    }
+  }
+
+  // 12. Round 3 security & correctness regressions:
+  //   a) Reserved sentinel "unknown", Windows drive paths, and direct createPddModuleHost invalid inputs fail closed.
+  assert.throws(() => createPddModuleHost({ provider: 'codex', model: 'unknown' }), /Invalid Client JIT compiler model/);
+  assert.throws(() => createPddModuleHost({ provider: 'codex', model: 'C:/work/private/model' }), /Invalid Client JIT compiler model/);
+  assert.throws(() => createPddModuleHost({ provider: 'codex', effort: 'unknown' }), /Invalid Client JIT compiler effort/);
+  assert.throws(() => createPddModuleHost({ provider: 'codex', effort: 'sk-secret123' }), /Invalid Client JIT compiler effort/);
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'codex', log, { stderr: 'model: gpt-5.4\n', stdout: goodArtifact });
+    const rUnk = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'unknown', '--strict-compiler']);
+    assert.equal(rUnk.code, 2);
+    const rWin = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'C:/work/private/model']);
+    assert.equal(rWin.code, 2);
+    assert.equal(readCalls(log).length, 0);
+  }
+
+  //   b) Unstructured leading diagnostic stderr before `model:` is ignored, case-insensitive "UNKNOWN"
+  //      normalizes to "unknown", and conflicting Codex header model/effort lines fail closed to "unknown".
+  assert.equal(
+    parseProviderMetadata('codex', '', 'Connecting to proxy...\nmodel: spoofed-model\nreasoning effort: high\n').observed_model,
+    'unknown',
+  );
+  assert.equal(sanitizeCompilerToken('UNKNOWN'), 'unknown');
+  assert.equal(sanitizeCompilerToken('Unknown'), 'unknown');
+  assert.equal(evaluateCompilerReceipt({ run_kind: 'generated', strict: true, observed_model: 'UNKNOWN' }).accepted, false);
+  assert.equal(evaluateCompilerReceipt({ run_kind: 'generated', strict: true, observed_model: 'UNKNOWN' }).error_code, 'compiler_unverified');
+  const conflictingCodex = parseProviderMetadata(
+    'codex',
+    '',
+    'OpenAI Codex\n--------\nmodel: gpt-5.4\nmodel: gpt-5.3-codex\nreasoning effort: high\nreasoning effort: low\n--------\n',
+  );
+  assert.equal(conflictingCodex.observed_model, 'unknown');
+  assert.equal(conflictingCodex.observed_effort, 'unknown');
+
+  //   c) Ordinary failure with private prompt prose + "invalid model" when NO --model/--effort was requested:
+  //      never leaks private prose and never misclassifies as unsupported_compiler_setting.
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'codex', log, {
+      exit: 1,
+      stderr: 'Private prompt quote discussing invalid model fallback\nSecret prose line: Return the supplied value plus one\n',
+    });
+    const rOrdFail = await runCompile(repo, state, bin, ['--provider', 'codex']);
+    assert.equal(rOrdFail.code, 1);
+    assert.equal(rOrdFail.json.results[0].status, 'rejected');
+    assert.equal(rOrdFail.json.results[0].compiler.outcome, 'failed');
+    assert.equal(rOrdFail.json.results[0].error.code, 'provider-failed');
+    assert.equal(rOrdFail.rawOut.includes('Private prompt quote'), false);
+    assert.equal(rOrdFail.rawOut.includes('Secret prose line'), false);
+  }
+
+  //   d) Identical artifact bytes across two distinct targets never cross-attach provenance!
+  {
+    const dir = scratch(t);
+    const repo = makePlainRepo(join(dir, 'repo'));
+    const state = join(dir, 'state');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const log = join(dir, 'calls.log');
+    installControlledProvider(bin, 'codex', log, {
+      stderr: 'OpenAI Codex\n--------\nmodel: gpt-5.4\nreasoning effort: high\n--------\n',
+      stdout: goodArtifact,
+    });
+    // First compile to obtain the real artifact_digest for goodArtifact.
+    const rFirst = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--effort', 'high', '--strict-compiler']);
+    assert.equal(rFirst.code, 0);
+    const cache = openArtifactCache({ stateDir: state });
+    const ws = workspaceFor(repo);
+    let realDigest;
+    try {
+      cache.transact(ws, st => {
+        const entries = Object.entries(st.records ?? {});
+        assert.equal(entries.length, 1);
+        const [realKey, realEntry] = entries[0];
+        realDigest = realEntry.record.artifact_digest;
+        // Replace with an older record for a DIFFERENT target that shares the EXACT SAME artifact_digest
+        // and has NO compiler_provenance, then force-recompile the real target.
+        const otherTargetEntry = structuredClone(realEntry);
+        otherTargetEntry.record.target = { path: 'prompts/other.prompt.md', operation: 'increment', semantic_digest: 'b'.repeat(64) };
+        delete otherTargetEntry.compiler_provenance;
+        st.records = { '0000-older-other-target': otherTargetEntry };
+        delete st.records[realKey];
+      });
+    } finally {
+      cache.close();
+    }
+    const rSecond = await runCompile(repo, state, bin, ['--provider', 'codex', '--model', 'gpt-5.4', '--effort', 'high', '--strict-compiler']);
+    assert.equal(rSecond.code, 0);
+    const cacheCheck = openArtifactCache({ stateDir: state });
+    try {
+      const records = cacheCheck.transact(ws, st => ({ ...(st.records ?? {}) }));
+      assert.equal(records['0000-older-other-target']?.compiler_provenance, undefined, 'older distinct target must NOT steal provenance');
+      const compiledEntries = Object.entries(records).filter(([k]) => k !== '0000-older-other-target');
+      assert.equal(compiledEntries.length, 1);
+      assert.equal(compiledEntries[0][1].record.artifact_digest, realDigest);
+      assert.equal(compiledEntries[0][1].compiler_provenance?.observed_model, 'gpt-5.4');
+    } finally {
+      cacheCheck.close();
+    }
+  }
 });

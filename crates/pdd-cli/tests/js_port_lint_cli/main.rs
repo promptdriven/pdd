@@ -742,7 +742,7 @@ fn lint_local_advisory_warnings_story_scope_and_removed_flags() {
 }
 
 #[test]
-fn migrate_names_numbered_checks_while_lint_stays_read_only() {
+fn lint_stays_read_only_on_numbered_checks_and_migrate_is_unknown() {
     let s = Sandbox::new();
     s.write("prompts/calc.prompt.md", "# Calc\n\nAdd two integers.\n");
     s.write("user_stories/calc.md", "# Calc\n\nAs a user, I want sums computed.\n\n## Acceptance criteria\n\n1. Adding 2 and 3 returns 5.\n");
@@ -760,23 +760,25 @@ fn migrate_names_numbered_checks_while_lint_stays_read_only() {
     let before = fs::read_to_string(s.repo.join("tests/calc.json")).unwrap();
     let r = s.run(&["lint"]);
     assert_eq!(r.code, 0, "{r:?}");
+    assert!(
+        r.stdout
+            .contains("Warning: Switch Story criteria and tests to named criteria"),
+        "{r:?}"
+    );
     assert_eq!(
         fs::read_to_string(s.repo.join("tests/calc.json")).unwrap(),
         before
     );
     let r = s.run(&["migrate"]);
-    assert_eq!(r.code, 0, "{r:?}");
-    let converted = fs::read_to_string(s.repo.join("tests/calc.json")).unwrap();
-    let doc: Value = serde_json::from_str(&converted).unwrap();
-    assert!(doc.get("schema_version").is_none());
+    assert_eq!(r.code, 2, "{r:?}");
+    assert_eq!(r.stdout, "");
     assert_eq!(
-        doc["steps"][0]["checks"]["adding-2-and"],
-        json!([["result", "/sum", "=", 5]])
+        r.stderr,
+        "Unknown command \"migrate\". Run pdd --help to see the commands.\n"
     );
-    assert_eq!(s.run(&["migrate"]).code, 0);
     assert_eq!(
         fs::read_to_string(s.repo.join("tests/calc.json")).unwrap(),
-        converted
+        before
     );
 }
 
@@ -921,7 +923,7 @@ fn lint_summary_counts_drawings_and_ignores_ordinary_json() {
     assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{r:?}");
     assert_eq!(
         r.stdout,
-        "Warning: Run pdd migrate to switch to named criteria\nLint OK: 1 prompt, 1 Story, 1 test, 1 drawing (0 errors, 1 warning)\n"
+        "Warning: Switch Story criteria and tests to named criteria\nLint OK: 1 prompt, 1 Story, 1 test, 1 drawing (0 errors, 1 warning)\n"
     );
 
     let strict = s.run(&["lint", "--fail-on-warning", "--json"]);
@@ -1002,7 +1004,7 @@ fn story_lint_domain_story_clean_and_criteria_warn_vs_error() {
     assert_eq!(r.json()["problems"], json!([]));
     assert_eq!(
         r.json()["warnings"],
-        json!(["Warning: Run pdd migrate to switch to named criteria"])
+        json!(["Warning: Switch Story criteria and tests to named criteria"])
     );
 }
 

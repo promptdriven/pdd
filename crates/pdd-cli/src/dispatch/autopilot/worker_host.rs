@@ -155,12 +155,12 @@ fn reclaim_retired(root: &Path, cwd: &Path, supplied: &[Retirement]) -> Vec<Stri
 fn available_bytes(directory: &Path) -> Option<u64> {
     static DF_COLUMNS: OnceLock<regex::Regex> = OnceLock::new();
 
-    let output = Command::new("df")
-        .args(["-Pk"])
-        .arg(directory)
-        .env("LC_ALL", "C")
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("df");
+    cmd.args(["-Pk"]).arg(directory).env("LC_ALL", "C");
+    for key in pdd_accounts::core::types::HERDR_PANE_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -181,16 +181,18 @@ fn available_bytes(directory: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 fn available_bytes(directory: &Path) -> Option<u64> {
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:PDD_AUTOPILOT_DISK_PATH)).AvailableFreeSpace",
-        ])
-        .env("PDD_AUTOPILOT_DISK_PATH", directory)
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:PDD_AUTOPILOT_DISK_PATH)).AvailableFreeSpace",
+    ])
+    .env("PDD_AUTOPILOT_DISK_PATH", directory);
+    for key in pdd_accounts::core::types::HERDR_PANE_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    let output = cmd.output().ok()?;
     output
         .status
         .success()
@@ -219,10 +221,12 @@ fn load_average() -> Option<f64> {
         target_os = "openbsd"
     ))]
     {
-        let output = Command::new("sysctl")
-            .args(["-n", "vm.loadavg"])
-            .output()
-            .ok()?;
+        let mut cmd = Command::new("sysctl");
+        cmd.args(["-n", "vm.loadavg"]);
+        for key in pdd_accounts::core::types::HERDR_PANE_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+        let output = cmd.output().ok()?;
         if !output.status.success() {
             return None;
         }
@@ -447,8 +451,12 @@ pub(super) fn run_preflight(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             None => None,
         };
 
+        let worker_env = overlay_worker_env_for_platform(opts.env, &env, cfg!(windows));
         let mut cmd = Command::new(command);
-        cmd.args(args).envs(env).current_dir(opts.cwd);
+        cmd.args(args)
+            .env_clear()
+            .envs(&worker_env)
+            .current_dir(opts.cwd);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -546,6 +554,25 @@ fn terminate_process_group(child: &mut std::process::Child) {
     }
 }
 
+fn overlay_worker_env_for_platform(
+    base_env: &BTreeMap<String, String>,
+    workflow_env: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> BTreeMap<String, String> {
+    let mut worker_env = base_env.clone();
+    for (k, v) in workflow_env {
+        if is_windows {
+            worker_env.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+        }
+        worker_env.insert(k.clone(), v.clone());
+    }
+    pdd_accounts::wrappers::session::remove_herdr_pane_env_for_platform(
+        &mut worker_env,
+        is_windows,
+    );
+    worker_env
+}
+
 fn write_exit_record_atomic(path: &Path, exit_code: i32, timed_out: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -562,4 +589,123 @@ fn write_exit_record_atomic(path: &Path, exit_code: i32, timed_out: bool) -> std
     f.sync_all()?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod worker_herdr_isolation_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn worker_host_strips_inherited_herdr_pdd_wrapper_before_spawning_child() {
+        let tmp = tempdir().unwrap();
+        let out_file = tmp.path().join("seen_wrapper.txt");
+        let exit_record = tmp.path().join("exit.json");
+        let worktree = tmp.path().join("wt");
+        fs::create_dir_all(&worktree).unwrap();
+        for git_args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "test@example.test"][..],
+            &["config", "user.name", "Test"][..],
+            &["commit", "--allow-empty", "-q", "-m", "init"][..],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"][..],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ][..],
+        ] {
+            let st = Command::new("git")
+                .args(git_args)
+                .current_dir(tmp.path())
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {git_args:?} failed");
+        }
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        );
+        env.insert("HERDR_PDD_WRAPPER".to_string(), "codex".to_string());
+        env.insert("HERDR_PDD_WRAPPER_PID".to_string(), "9999".to_string());
+        env.insert("HERDR_ENV".to_string(), "1".to_string());
+        env.insert("HERDR_PANE_ID".to_string(), "pane-parent".to_string());
+        env.insert(
+            "HERDR_SOCKET_PATH".to_string(),
+            "/tmp/herdr.sock".to_string(),
+        );
+        env.insert("PDD_WATCH_ACTION".to_string(), "build".to_string());
+        env.insert("PDD_WATCH_ISSUE".to_string(), "42".to_string());
+        env.insert("UNRELATED_PARENT_VAR".to_string(), "keep-me".to_string());
+
+        let mut options = BTreeMap::new();
+        options.insert(
+            "--worktree-dir".to_string(),
+            OptionValue::Text(worktree.to_string_lossy().into_owned()),
+        );
+        options.insert(
+            "--exit-record".to_string(),
+            OptionValue::Text(exit_record.to_string_lossy().into_owned()),
+        );
+        let plan = ParsedPlan {
+            command_id: "autopilot-preflight".to_string(),
+            local: String::new(),
+            operands: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "printf '%s|%s|%s|%s|%s|%s|%s|%s' \"${{HERDR_PDD_WRAPPER:-}}\" \"${{HERDR_PDD_WRAPPER_PID:-}}\" \"${{HERDR_ENV:-}}\" \"${{HERDR_PANE_ID:-}}\" \"${{HERDR_SOCKET_PATH:-}}\" \"${{PDD_WATCH_ACTION:-}}\" \"${{PDD_WATCH_ISSUE:-}}\" \"${{UNRELATED_PARENT_VAR:-}}\" > '{}'",
+                    out_file.display()
+                ),
+            ],
+            options,
+            help_prefix: Vec::new(),
+            topic: None,
+            show_all: false,
+        };
+        let opts = RunCliOptions {
+            cwd: tmp.path(),
+            package_root: Some(tmp.path()),
+            current_bin: Some(Path::new("pdd")),
+            env: &env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+        };
+        let code = run_preflight(&plan, &opts);
+        assert_eq!(code, 0);
+        assert_eq!(
+            fs::read_to_string(&out_file).unwrap(),
+            "|||||build|42|keep-me",
+            "detached autopilot worker must strip all five Herdr pane env vars while preserving watcher and parent env vars"
+        );
+    }
+
+    #[test]
+    fn windows_workflow_env_override_replaces_case_colliding_parent_key_and_strips_herdr_ci() {
+        let base = BTreeMap::from([
+            ("Path".to_string(), "C:\\Windows".to_string()),
+            ("Herdr_Env".to_string(), "1".to_string()),
+            ("herdr_pane_id".to_string(), "pane-1".to_string()),
+            ("HERDR_SOCKET_PATH".to_string(), "/tmp/sock".to_string()),
+            ("Herdr_Pdd_Wrapper".to_string(), "claude".to_string()),
+            ("Herdr_Pdd_Wrapper_Pid".to_string(), "4242".to_string()),
+            ("KEEP".to_string(), "yes".to_string()),
+        ]);
+        let workflow = BTreeMap::from([
+            ("PATH".to_string(), "C:\\WorkflowBin".to_string()),
+            ("HERDR_PANE_ID".to_string(), "pane-override".to_string()),
+            ("HERDR_PDD_WRAPPER_PID".to_string(), "7777".to_string()),
+        ]);
+        let merged = overlay_worker_env_for_platform(&base, &workflow, true);
+        assert_eq!(
+            merged,
+            BTreeMap::from([
+                ("KEEP".to_string(), "yes".to_string()),
+                ("PATH".to_string(), "C:\\WorkflowBin".to_string()),
+            ])
+        );
+    }
 }

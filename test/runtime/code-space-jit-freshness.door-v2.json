@@ -1,0 +1,206 @@
+{
+  "entry_path": "prompts/cli/code-space-jit.prompt.md",
+  "steps": [
+    {
+      "id": "setup-and-fixed-clock",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready"], "kind": "door", "language": "JS", "start": "node cart.js", "warm": true,
+        "door_check": {
+          "id": 1, "reply_id": 1,
+          "setup": {
+            "file": "src/cart.mjs", "export": "checkout", "params": ["cart", "coupon"],
+            "imports": {"./tax": "src/tax.mjs"},
+            "substitutions": {"./tax": {"kind": "prompt", "prompt": "prompts/tax.prompt.md"}},
+            "file_hashes": {"src/cart.mjs": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            "fixed_time": "2026-01-15T12:00:00Z", "record": false
+          },
+          "setup_ack": true,
+          "actions": ["clock.now"],
+          "steps": 3
+        }
+      },
+      "checks": {
+        "share-door": [
+          ["result", "/execute", "=", true],
+          ["result", "/protocol", "=", "pdd.door.v2"],
+          ["result", "/setup_sent", "=", true],
+          ["result", "/clock", "=", "2026-01-15T12:00:00Z"],
+          ["result", "/recorded", "=", false],
+          ["result", "/persistent_process", "=", true],
+          ["result", "/transaction", "=", "retain"]
+        ]
+      }
+    },
+    {
+      "id": "setup-hash-mismatch",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready"], "kind": "door", "start": "node cart.js", "warm": true,
+        "door_check": {
+          "id": 1, "reply_id": 1,
+          "setup": {"file": "src/cart.mjs", "file_hashes": {"src/cart.mjs": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+          "setup_ack": "door-hash-mismatch"
+        }
+      },
+      "checks": {
+        "share-door": [
+          ["result", "/execute", "=", false],
+          ["result", "/reason", "=", "door-hash-mismatch"]
+        ]
+      }
+    },
+    {
+      "id": "local-sql-read-allowed",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready"], "kind": "door", "start": "node cart.js", "warm": true,
+        "door_check": {
+          "id": 2, "reply_id": 2,
+          "actions": ["sql.local_query"],
+          "local_test_mode": true,
+          "resource": "inventory",
+          "allowed_resources": {"orders": {"read": true, "write": true}, "inventory": {"read": true, "write": false}},
+          "sql": "select qty from stock where sku = ?",
+          "sql_kind": "read",
+          "params": ["sku-1"]
+        }
+      },
+      "checks": {
+        "share-door": [
+          ["result", "/execute", "=", true],
+          ["result", "/resource", "=", "inventory"],
+          ["result", "/actions", "=", ["sql.local_query"]],
+          ["result", "/transaction", "=", "retain"]
+        ]
+      }
+    },
+    {
+      "id": "local-sql-write-denied-on-readonly",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready"], "kind": "door", "start": "node cart.js", "warm": true,
+        "door_check": {
+          "id": 3, "reply_id": 3,
+          "actions": ["sql.local_query"],
+          "local_test_mode": true,
+          "resource": "inventory",
+          "allowed_resources": {"orders": {"read": true, "write": true}, "inventory": {"read": true, "write": false}},
+          "sql": "update stock set qty = ? where sku = ?",
+          "sql_kind": "write",
+          "params": [0, "sku-1"]
+        }
+      },
+      "checks": {
+        "share-door": [
+          ["result", "/execute", "=", false],
+          ["result", "/reason", "=", "door-sql-grant-denied"]
+        ]
+      }
+    },
+    {
+      "id": "local-sql-refused-outside-test-mode",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready"], "kind": "door", "start": "node cart.js", "warm": true,
+        "door_check": {
+          "id": 4, "reply_id": 4,
+          "actions": ["sql.local_query"],
+          "local_test_mode": false,
+          "resource": "orders",
+          "allowed_resources": {"orders": {"read": true, "write": true}},
+          "sql": "select id from orders",
+          "sql_kind": "read",
+          "params": []
+        }
+      },
+      "checks": {
+        "share-door": [
+          ["result", "/execute", "=", false],
+          ["result", "/reason", "=", "door-local-test-only"]
+        ]
+      }
+    },
+    {
+      "id": "unknown-db-resource-denied",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready"], "kind": "door", "start": "node cart.js", "warm": true,
+        "door_check": {
+          "id": 5, "reply_id": 5,
+          "actions": ["sql.execute"],
+          "resource": "secrets",
+          "allowed_resources": {"orders": {"read": true, "write": true}},
+          "statement": "list_orders",
+          "params": []
+        }
+      },
+      "checks": {
+        "share-door": [
+          ["result", "/execute", "=", false],
+          ["result", "/reason", "=", "door-resource-denied"]
+        ]
+      }
+    },
+    {
+      "id": "declared-error-caught-continues",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready"], "kind": "door", "start": "node cart.js", "warm": true,
+        "door_check": {
+          "id": 6, "reply_id": 6,
+          "invoke": "inventory",
+          "invoke_error": {"code": "OUT_OF_STOCK", "declared": true},
+          "caller_caught": true,
+          "record": true
+        }
+      },
+      "checks": {
+        "share-door": [
+          ["result", "/execute", "=", true],
+          ["result", "/invoked", "=", "inventory"],
+          ["result", "/declared_error", "=", "OUT_OF_STOCK"],
+          ["result", "/recorded", "=", true],
+          ["result", "/transaction", "=", "retain"]
+        ]
+      }
+    },
+    {
+      "id": "undeclared-error-fails-run",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready"], "kind": "door", "start": "node cart.js", "warm": true,
+        "door_check": {
+          "id": 7, "reply_id": 7,
+          "invoke": "inventory",
+          "invoke_error": {"code": "INTERNAL_CRASH", "declared": false},
+          "caller_caught": true
+        }
+      },
+      "checks": {
+        "share-door": [
+          ["result", "/execute", "=", false],
+          ["result", "/reason", "=", "door-application-error"],
+          ["result", "/transaction", "=", "rollback"]
+        ]
+      }
+    },
+    {
+      "id": "door-timeout-distinct-code",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": ["ready"], "kind": "door", "start": "node cart.js", "warm": true,
+        "door_check": {
+          "id": 8, "reply_id": 8,
+          "timed_out": true
+        }
+      },
+      "checks": {
+        "share-door": [
+          ["result", "/execute", "=", false],
+          ["result", "/reason", "=", "door-timeout"]
+        ]
+      }
+    }
+  ]
+}

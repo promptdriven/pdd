@@ -827,7 +827,8 @@ fn update_card(
         let legacy = project.legacy_path(prompt);
         validate_svg_output_path(&legacy, None, rel_base, root)?;
         let current = read(prompt)?;
-        let updated = with_card_link(&current, prompt, card, root, id).map_err(|e| e.message)?;
+        let updated =
+            with_card_link(&current, prompt, card, root, id, project).map_err(|e| e.message)?;
         let changed = current != updated;
         Some((project, legacy, current, updated, changed))
     } else {

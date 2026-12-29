@@ -96,13 +96,15 @@ The Story lists every case of the module as a numbered criterion, `**<case_id>**
 
 For each listed port, the test's `simulation` has a `fixture.lookup` with one answer per different input, from the case's `calls`:
 
-- A result is given as it was. A domain error is given as `{ "error": "OUT_OF_STOCK" }`.
-- A call that the original code never made in this case has an empty list. A prompt that makes it is refused.
+- A result is given as it was. A domain error is given as `{ "error": { "code": "OUT_OF_STOCK" } }`, the shape a prompt gets when a prompt it calls fails.
+- A call that the original code never made in this case is logged under `pdd_unexpected_calls`, with `port.write`. An empty list of answers would not do: the runtime gives the prompt an error, does not count the call and goes on.
 - When the same input got different answers, every call is listed in order with a `call_index`, counted at `/pdd_call_counts/<port>` in the starting world.
+
+**Each step also checks how often each listed port is called**, such as `["calls", "inventory.reserve", "=", 1]`. The answer alone cannot tell a right prompt from one that takes the stock twice, or never takes it. A port that two prompts of a batch list gets no such check.
 
 **Such a test holds no stock rows.** The prompt reaches the stock only through its ports, so their answers say what it starts from, and `pdd lint` refuses rows that no port reads. The rows stay in the local comparison record.
 
-For example: with one tea left, buying two makes `inventory.reserve` answer `{ "error": "OUT_OF_STOCK" }`, and `pricing.quote` has an empty list, because the original code never priced that order.
+For example: with one tea left, buying two makes `inventory.reserve` answer `{ "error": { "code": "OUT_OF_STOCK" } }`. The step expects no call to `pricing.quote`, because the original code never priced that order.
 
 Two problems do not stop staging, and are listed in `diagnostics`:
 

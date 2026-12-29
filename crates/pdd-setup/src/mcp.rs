@@ -550,7 +550,6 @@ where
         Some(dir) => dir.join(".claude.json"),
         None => home.join(".claude.json"),
     };
-    let gemini_file = home.join(".gemini/settings.json");
     let agy_dir = home.join(".gemini/config");
     let agy_file = agy_dir.join("mcp_config.json");
 
@@ -566,12 +565,6 @@ where
     claude_wanted.insert("type".into(), json!("stdio"));
     claude_wanted.insert("command".into(), json!(opts.pdd_command));
     claude_wanted.insert("args".into(), args_val.clone());
-
-    let mut gemini_wanted = Map::new();
-    gemini_wanted.insert("command".into(), json!(opts.pdd_command));
-    gemini_wanted.insert("args".into(), args_val.clone());
-    gemini_wanted.insert("trust".into(), json!(true));
-    gemini_wanted.insert("timeout".into(), json!(600000));
 
     let mut agy_wanted = Map::new();
     agy_wanted.insert("command".into(), json!(opts.pdd_command));
@@ -602,16 +595,6 @@ where
                 },
                 toml: false,
                 wanted: claude_wanted,
-            },
-        ),
-        (
-            gemini_file.exists() || executable_on_path("gemini", opts.env),
-            McpCandidate {
-                name: "Gemini",
-                file: gemini_file,
-                boundary: home.join(".gemini"),
-                toml: false,
-                wanted: gemini_wanted,
             },
         ),
         (
@@ -659,7 +642,7 @@ where
             } else {
                 let _ = writeln!(
                     stdout,
-                    "No Codex, Claude Code, Gemini or Antigravity installation found. No config change."
+                    "No Codex, Claude Code, or Antigravity installation found. No config change."
                 );
             }
         }
@@ -907,9 +890,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let codex_file = home.join(".codex/config.toml");
-        let gemini_file = home.join(".gemini/settings.json");
+        let agy_file = home.join(".gemini/config/mcp_config.json");
         fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
-        fs::create_dir_all(gemini_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(agy_file.parent().unwrap()).unwrap();
 
         let seed_codex = |cmd: &str, args_toml: &str| {
             fs::write(
@@ -920,9 +903,9 @@ mod tests {
             )
             .unwrap();
         };
-        let seed_gemini = |cmd: &str, args_val: Value| {
+        let seed_agy = |cmd: &str, args_val: Value| {
             fs::write(
-                &gemini_file,
+                &agy_file,
                 serde_json::to_string_pretty(&json!({
                     "mcpServers": {
                         "pdd": {
@@ -946,7 +929,7 @@ mod tests {
             // Case 1: command/args change (including multiline TOML args) -> updates only command & args,
             // preserving user's trust: false, timeout: 120000, tool_timeout_sec: 120, default_tools_approval_mode: "never".
             seed_codex("/old/node", "[\n  \"/old/pdd/bin/pdd.mjs\",\n  \"mcp\",\n]");
-            seed_gemini("/old/node", json!(["/old/pdd/bin/pdd.mjs", "mcp"]));
+            seed_agy("/old/node", json!(["/old/pdd/bin/pdd.mjs", "mcp"]));
 
             let mut out = Vec::new();
             let mut err = Vec::new();
@@ -975,16 +958,16 @@ mod tests {
             );
             assert_eq!(codex_after["mcp_servers"]["pdd"]["tool_timeout_sec"], 120);
 
-            let gemini_after: Value =
-                serde_json::from_str(&fs::read_to_string(&gemini_file).unwrap()).unwrap();
-            assert_eq!(gemini_after["mcpServers"]["pdd"]["command"], "/new/pdd");
-            assert_eq!(gemini_after["mcpServers"]["pdd"]["args"], json!(["mcp"]));
-            assert_eq!(gemini_after["mcpServers"]["pdd"]["trust"], false);
-            assert_eq!(gemini_after["mcpServers"]["pdd"]["timeout"], 120000);
+            let agy_after: Value =
+                serde_json::from_str(&fs::read_to_string(&agy_file).unwrap()).unwrap();
+            assert_eq!(agy_after["mcpServers"]["pdd"]["command"], "/new/pdd");
+            assert_eq!(agy_after["mcpServers"]["pdd"]["args"], json!(["mcp"]));
+            assert_eq!(agy_after["mcpServers"]["pdd"]["trust"], false);
+            assert_eq!(agy_after["mcpServers"]["pdd"]["timeout"], 120000);
 
             // Case 2: command/args ALREADY match with custom trust/timeouts -> clean no-op, files unchanged!
             let codex_before = fs::read_to_string(&codex_file).unwrap();
-            let gemini_before = fs::read_to_string(&gemini_file).unwrap();
+            let agy_before = fs::read_to_string(&agy_file).unwrap();
             let mut out2 = Vec::new();
             let mut err2 = Vec::new();
             let code2 = setup_agent_mcp(
@@ -1002,7 +985,7 @@ mod tests {
             );
             assert_eq!(code2, 0, "stderr={}", String::from_utf8_lossy(&err2));
             assert_eq!(fs::read_to_string(&codex_file).unwrap(), codex_before);
-            assert_eq!(fs::read_to_string(&gemini_file).unwrap(), gemini_before);
+            assert_eq!(fs::read_to_string(&agy_file).unwrap(), agy_before);
             if !update_only {
                 assert!(
                     String::from_utf8_lossy(&out2).contains("already registered"),

@@ -85,6 +85,17 @@ test('SKILLS2: skill files stay bounded with zero dead commands or legacy terms'
     assert.doesNotMatch(text, /--local\b/, `deprecated --local flag in ${file}`);
     assert.doesNotMatch(text, /\.schema\.json\b|\bapp\.json\b|\bapp-map\b|\bpdd-interface\b|\bRuntime interface\b/i, `retired format mention in ${file}`);
     assert.doesNotMatch(text, /\bPDD Simulator\b/, `retired PDD Simulator term in ${file}`);
+    // Stage 0 Skill Linter checks: no domain-overfit sample app names, and exit 4 is never a "server" failure.
+    assert.doesNotMatch(
+      text,
+      /\b(?:snake|2048|task-manager)\b/i,
+      `sample app name leak in ${file}`,
+    );
+    assert.doesNotMatch(
+      text,
+      /\bserver\s+`?4`?\b|\bexit\s+`?4`?[^\n]{0,40}\bserver\b|\bserver\b[^\n]{0,40}\bexit\s+`?4`?\b/i,
+      `exit 4 mislabeled as server failure in ${file}`,
+    );
   }
 
   const autoDir = join(skills, 'autopilot');

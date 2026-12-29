@@ -220,10 +220,15 @@ fn empty_results_and_focused_help_are_supported_only_for_list_forms() {
             .unwrap(),
         json!({"accounts": []})
     );
-    for args in [&["accounts", "--help"][..], &["accounts", "list", "--help"]] {
-        let help = fx.invoke(args, &[]);
-        assert!(help.contains("--verify") && help.contains("live quota and sign-in"));
-    }
+    let top_help = fx.invoke(&["accounts", "--help"], &[]);
+    assert!(top_help.contains("--fresh"), "{top_help}");
+    let list_help = fx.invoke(&["accounts", "list", "--help"], &[]);
+    assert!(
+        list_help.contains("--fresh")
+            && list_help.contains("--verify")
+            && list_help.contains("live quota and sign-in"),
+        "{list_help}"
+    );
     let out = run(&["accounts", "status", "--verify"], &fx.cwd, &fx.env);
     assert_eq!(out.code, 2);
     assert_verify_posts(&fx, 2);

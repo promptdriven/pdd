@@ -14,7 +14,7 @@ erDiagram
     }
     McpRegistration {
         string config_path PK "agent TOML or JSON config"
-        string agent "codex claude gemini agy"
+        string agent "codex claude agy"
         string status "current stale missing custom_preserved"
     }
     RepoInstructionBlock {
@@ -76,16 +76,16 @@ Writer: prompts/cli/agent-mcp-setup.prompt.md. Per-agent stdio MCP server entry 
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
-| agent | text | yes | `codex`, `claude`, `gemini`, or `agy`. |
+| agent | text | yes | `codex`, `claude`, or `agy`. |
 | config_path | text | yes | Target agent config file path. |
-| format | text | yes | `toml` for Codex (`[mcp_servers.pdd]`, preserving extra keys) or `json` for Claude, Gemini, and Antigravity. |
+| format | text | yes | `toml` for Codex (`[mcp_servers.pdd]`, preserving extra keys) or `json` for Claude and Antigravity. |
 | command | text | yes | Executable path or `pdd` command invoking `pdd mcp`. |
 | args | array | yes | `["mcp"]`. |
 | status | text | yes | `current`, `stale`, `missing`, or `custom_preserved`. |
 | tools | array | yes | `try_open`, `try_state`, `try_run`, `try_observe`, `try_check`, `try_save_case`. |
 
 ### RepoInstructionBlock
-Writer: prompts/cli/project-setup.prompt.md. Four instruction lines shared with machine-wide setup between `<!-- pdd:start -->` and `<!-- pdd:end -->`. The shared block directs agents to stop and report failed or unavailable Prompt Interpreter checks, proceed past that blocker only with the person’s explicit opt-out, and help the person finish access when the Interpreter is unavailable. Repository setup leaves the root `.gitignore` alone.
+Writer: prompts/cli/project-setup.prompt.md. Four instruction lines shared with machine-wide setup between `<!-- pdd:start -->` and `<!-- pdd:end -->`. The shared block directs agents to run `pdd lint --fix` and `pdd test --no-open` (passing Stories finish Prompt Space when headless; offer `pdd <PROMPT.md|STORY>` when a person is present), fix failing checks and re-run, stop and report if checks still fail or cannot run unless the person explicitly opts out, and help finish access with `pdd request-access --status`, `gh auth login`, and `pdd request-access`. Repository setup leaves the root `.gitignore` alone.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
@@ -130,7 +130,7 @@ Produced read-only by `pdd setup` and `pdd doctor` to probe local prerequisites 
 | node_supported | bool | yes | True when `Node.js >= 22.16.0`. |
 | gh_installed | bool | yes | True when `gh` is on `PATH`. |
 | gh_authenticated | bool | yes | True when `GH_TOKEN`/`GITHUB_TOKEN` or `gh auth token` succeeds. |
-| detected_agents | array | yes | Subset of `codex`, `claude`, `gemini`, `agy` detected on host. |
+| detected_agents | array | yes | Subset of `codex`, `claude`, `agy` detected on host. |
 
 ### SetupPlan
 Previewed by `pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]` before writing skills, MCP configs, or repo instructions; never saved.
@@ -149,15 +149,15 @@ Returned by read-only `pdd doctor [--json]`; never saved.
 | Field | Type | Req | Rules |
 |---|---|---|---|
 | schema_version | text | yes | `pdd.doctor.v1`. |
+| runtime_engine | text | no | `"rust"` in compiled CLI output. |
 | ok | bool | yes | True when `summary.issues` is `0`. |
 | exit_code | integer | yes | `0` healthy, `1` actionable issues, `2` invalid arguments. |
-| prerequisites | object | yes | Embedded [PrerequisiteProbe](#prerequisiteprobe) checks. |
-| path_diagnostic | object | yes | Competing installs and login-shell PATH split matching [PathDiagnostic](cli.md#pathdiagnostic). |
-| skill_roots | array | yes | Inspected [SkillRoot](#skillroot) health entries. |
-| mcp_registrations | array | yes | Inspected [McpRegistration](#mcpregistration) entries. |
-| instructions | object | yes | Under `checks.instructions`: overall `status` (`ok` or `warn`) and inspected `files` (`scope`: `repo` or `global`, `path`, `status`: `ok`, `stale`, or `malformed`, `deprecated_refs`, `remediation`), flagging stale blocks with exact refresh commands (`pdd init` for repo, `pdd setup` for global). |
-| findings | array | yes | Ordered `{ severity, code, message, remediation }` items; advisories keep `exit_code` `0`. |
+| summary | object | yes | `{ issues, advisories }` counts across `findings` (plus actionable local-proof checklist items when present). |
+| checks | object | yes | Structured map holding `{ runtime, git, runtime_client, version_pin, installs, skills, mcp, instructions, gh, cloud_access }` (never flattened to top-level keys on `DoctorReport`; `installs` carries [PathDiagnostic](cli.md#pathdiagnostic) data, `skills` carries [SkillRoot](#skillroot) health entries, `mcp` carries [McpRegistration](#mcpregistration) entries, and `runtime`/`git`/`gh` carry [PrerequisiteProbe](#prerequisiteprobe) checks). `checks.instructions` holds `status` (`ok` or `warn`) and inspected `files` (`scope`, `path`, `status`, `deprecated_refs`, `remediation`). `checks.cloud_access` holds `status` (`ok`, `advisory`, or `warn`), `ready`, `gh_authenticated`, `runtime_url`, `accounts_url`, `accounts_host`, `enrolled_accounts`, `hosts_override` (`null` or `{ path, host, entries: [{ line, address }] }` when an active `/etc/hosts` or Windows `hosts` line overrides `accounts_host`), `reachability` (`{ status: "ok" | "tls_error" | "dns_error" | "timeout" | "network_error" | "skipped", kind?: "certificate" | "timeout" | "dns" | "connection_refused" | "network", message?, next_step? }` from a bounded `<= 1500` ms strict-TLS read-only probe), `advisory` (`text | null`), and `remediation` (`text | null`). Actionable `warn` findings `cloud-accounts-hosts-override`, `cloud-accounts-tls-error`, `cloud-accounts-url-invalid`, and `cloud-runtime-url-invalid` set `exit_code` `1`; non-TLS reachability failure (`cloud-accounts-unreachable`) is an `advisory` naming the failure kind and next step. |
+| findings | array | yes | Ordered `{ check?, severity, code, message, path?, remediation? }` items; advisories keep `exit_code` `0`. |
+| remediations | array | yes | Deduplicated remediation strings for actionable (`warn`/`error`) findings. |
 | next_steps | array | yes | Ordered `{ what, command, note?, ask_first? }` steps a person still needs, in the same order and words as the `pdd setup` `Next` block; `note` is present only when the person must act (open a link, enter a code, agree to the Terms of Service); `ask_first` is `true` only when the person must agree to the `note` before anyone runs `command`, and is absent otherwise; empty when setup is complete. Setup can publish an access status check here even after the global instruction files have been written. |
+| checklist | object | no | Present when the repository declares local proof (`needs`, `runtime_parts`, or `proof_clauses`). |
 
 ### UninstallPlan
 Previewed by `pdd uninstall [--yes] [--dry-run] [--skills-dir PATH]` before removing PDD-managed files; never saved.

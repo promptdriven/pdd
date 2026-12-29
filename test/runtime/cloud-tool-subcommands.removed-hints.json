@@ -1,0 +1,39 @@
+{
+  "entry_path": "prompts/cli/command-catalog.prompt.md",
+  "steps": [
+    {
+      "id": "hint-accounts-codex",
+      "op": "removed_command_message",
+      "input": {"words": ["accounts", "codex"]},
+      "checks": {
+        "4": [
+          ["result", "/removed", "=", true],
+          ["result", "/message", "contains", "pdd codex"]
+        ]
+      }
+    },
+    {
+      "id": "hint-accounts-sync",
+      "op": "removed_command_message",
+      "input": {"words": ["accounts", "sync"]},
+      "checks": {
+        "4": [
+          ["result", "/removed", "=", true],
+          ["result", "/message", "contains", "pdd codex"],
+          ["result", "/message", "contains", "pdd accounts"]
+        ]
+      }
+    },
+    {
+      "id": "hint-accounts-auto",
+      "op": "removed_command_message",
+      "input": {"words": ["accounts", "auto"]},
+      "checks": {
+        "4": [
+          ["result", "/removed", "=", true],
+          ["result", "/message", "contains", "pdd uninstall"]
+        ]
+      }
+    }
+  ]
+}

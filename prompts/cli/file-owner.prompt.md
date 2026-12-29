@@ -41,7 +41,7 @@ Omar runs `pdd owner orders/billing.rs` inside his Git checkout. The lookup read
 
 ## Explicit ownership rules
 
-**Only an owner line in the file’s top-of-file comment window confers ownership.** Prose mentions and filename stem matches can suggest an owner. They leave `owner` and `owners` empty. JSON, plain text, CSV, and binary files are unowned.
+**Only an owner line in the file’s top-of-file comment window confers ownership.** Prose mentions and filename stem matches can suggest an owner. They leave `owner` as `null` and `owners` empty. JSON, plain text, CSV, and binary files are unowned. Any leftover `pdd-bindings.json` file at the repository root is ignored — it never confers ownership, never produces `test-file-claim` errors, and never blocks `pdd owner` or `pdd lint`.
 
 When only a hint exists, output can suggest adding a `// Prompt:` header and leaves `owner` as `null`.
 
@@ -60,7 +60,7 @@ For example: line 2 of a Rust file reads `// Prompt: prompts/orders.prompt.md`, 
 
 ### `resolve_owners`
 
-Returns the `pdd.owner.v1` ownership map from file headers. **Each distinct `header` prompt appears in line order, with `owner` set to the first entry or `null`.**
+Returns the `pdd.owner.v1` ownership map from file headers, where each entry in `files` has `{ path, owner, owners, source, certain }`. **Each distinct `header` prompt appears in line order, with `owner` set to the first entry (and `source: "header"`) or `null` (with `source: null` and `owners: []`).**
 
 A missing owning prompt or an unreadable file head sets `certain` to `false`. For example, if the owner line in `src/main.rs` names a missing `prompts/main.prompt.md`, the map lists that prompt from `header` with `certain: false`.
 

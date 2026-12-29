@@ -8,7 +8,11 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultStateDir, openArtifactCache } from './cache.mjs';
-import { createPddModuleHost, findExecutable, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
+import {
+  COMPILER_UNKNOWN, createPddModuleHost, evaluateCompilerReceipt, findExecutable,
+  isSafeRequestedSetting, normalizeRequestedSetting, parseJson, PROVIDERS, sanitizeProvenance,
+  stringifyJson, validateCompilerSettings,
+} from './module-host.mjs';
 import { captureRepository, createOperationsPort, expandScenario } from './operations.mjs';
 import {
   buildHostPorts, compareSemver, createAuthoredLineCountPort, findManagedRuntimeClient,
@@ -209,6 +213,7 @@ export function operationTarget(protocol, row, sources) {
 export async function createClientJitHost(options = {}) {
   const {
     root = process.cwd(), stateDir = defaultStateDir(options.env ?? process.env), provider = 'auto', generate,
+    model = null, effort = null, strictCompiler = false, trackCompiler = false,
     env = process.env, now = Date.now, newId = randomUUID, hostLimits, inventoryLimits,
   } = options;
   const runtime = options.runtime ?? await loadRuntimeClient({ env });
@@ -218,12 +223,31 @@ export async function createClientJitHost(options = {}) {
   if (!validId(workspace) || !validId(project_id)) throw new TypeError('Invalid Client JIT workspace or project ID');
   const cache = options.cache ?? openArtifactCache({ stateDir });
   const ai = (provider === 'auto' || PROVIDERS.includes(provider)) && typeof generate !== 'function';
+  // Pending sanitized provenance keyed by BOTH exact target identity AND artifact_digest so identical
+  // artifact bytes across distinct targets can never cross-attach provenance, and attachment happens
+  // atomically inside the same SQLite transaction that commits the accepted record.
+  const provenanceKey = (target, digest) => `${targetKey(target)}@${digest}`;
+  const pendingProvenance = new Map();
+  let activePolicyBackoffKey = null;
+  let suppressPolicyBackoffForKey = null;
   const base = createPddModuleHost({
-    provider: typeof generate === 'function' ? undefined : provider, generate, env: agentEnv(env), limits: hostLimits,
+    provider: typeof generate === 'function' ? undefined : provider, generate,
+    model, effort, strictCompiler, trackCompiler,
+    env: agentEnv(env), limits: hostLimits,
     onEvent(event) {
       if (event.event === 'generate') {
         cache.count(workspace, 'generations');
         if (event.ai) cache.count(workspace, 'ai_generations');
+        if (event.ok && event.artifact_digest && event.target && event.compiler?.provenance) {
+          const clean = sanitizeProvenance(event.compiler.provenance);
+          if (clean) pendingProvenance.set(provenanceKey(event.target, event.artifact_digest), clean);
+        } else if (!event.ok && (
+          event.code === 'unsupported_compiler_setting'
+          || event.code === 'compiler_mismatch'
+          || event.code === 'compiler_unverified'
+        )) {
+          suppressPolicyBackoffForKey = activePolicyBackoffKey;
+        }
       } else if (event.event === 'execute' && ['returned', 'domain-error'].includes(event.status)) {
         cache.count(workspace, 'local_executions');
       }
@@ -245,10 +269,46 @@ export async function createClientJitHost(options = {}) {
     },
   };
   for (const name of ['generator', 'python']) Object.defineProperty(moduleHost, name, { value: base[name], enumerable: false });
+  const atomicCache = {
+    ...cache,
+    transact(ws, update) {
+      return cache.transact(ws, state => {
+        const beforeRetry = new Map(
+          Object.entries(state.records ?? {})
+            .filter(([, entry]) => entry && !entry.record && entry.retryAt !== undefined)
+            .map(([k, entry]) => [k, { ...entry }]),
+        );
+        const result = update(state);
+        if (state.records && pendingProvenance.size > 0) {
+          for (const entry of Object.values(state.records)) {
+            const target = entry?.record?.target;
+            const digest = entry?.record?.artifact_digest;
+            if (!target || !digest || entry.compiler_provenance) continue;
+            const pkey = provenanceKey(target, digest);
+            if (pendingProvenance.has(pkey)) {
+              entry.compiler_provenance = pendingProvenance.get(pkey);
+              pendingProvenance.delete(pkey);
+            }
+          }
+        }
+        if (suppressPolicyBackoffForKey && suppressPolicyBackoffForKey === activePolicyBackoffKey && result?.status === 'rejected' && state.records) {
+          suppressPolicyBackoffForKey = null;
+          for (const [k, entry] of Object.entries(state.records)) {
+            if (entry && !entry.record && entry.retryAt !== undefined) {
+              const prev = beforeRetry.get(k);
+              if (!prev) delete state.records[k];
+              else if (prev.retryAt !== entry.retryAt) state.records[k] = prev;
+            }
+          }
+        }
+        return result;
+      });
+    },
+  };
   const inventory = runtime.inventory.createArtifactInventory({
     enabled: true, workspace,
     limits: { retentionMs: 7 * DAY_MS, compileMs: ai ? 600_000 : 30_000, ...inventoryLimits },
-  }, { cache, now, newId, moduleHost });
+  }, { cache: atomicCache, now, newId, moduleHost });
   const discover = createOperationsPort({ hybrid: options.hybrid });
   const scratch = cache.scratch(workspace);
   const identity = {
@@ -280,11 +340,21 @@ export async function createClientJitHost(options = {}) {
   // artifact for the same exact target is validated again on this machine and, if it passes, stored again.
   async function ready(spec) {
     if (await pinned(spec)) return true;
+    const prevRec = cache.readyRecord(workspace, spec.target);
     const bytes = base.python ? cache.artifactFor(workspace, spec.target) : null;
     if (!bytes || !(await base.validate(bytes, spec.vectors, { target: spec.target, profile: spec.profile })).approved) return false;
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const pkey = provenanceKey(spec.target, digest);
+    if (prevRec?.provenance && prevRec.artifact_digest === digest) {
+      const clean = sanitizeProvenance(prevRec.provenance);
+      if (clean) pendingProvenance.set(pkey, clean);
+    }
     const key = targetKey(spec.target);
     reuse.set(key, bytes);
-    try { await inventory.compile(spec); } finally { reuse.delete(key); }
+    try { await inventory.compile(spec); } finally {
+      reuse.delete(key);
+      pendingProvenance.delete(pkey);
+    }
     return pinned(spec);
   }
 
@@ -314,8 +384,20 @@ export async function createClientJitHost(options = {}) {
     journal: { transact: (key, update) => scratch.transact('journal:' + key, update) },
     openWorld: ({ run_id, initial_world }) => localWorld(scratch, 'world:' + run_id, initial_world),
   };
+  async function compileTarget(spec) {
+    const tkey = targetKey(spec.target);
+    activePolicyBackoffKey = tkey;
+    suppressPolicyBackoffForKey = null;
+    try {
+      return await inventory.compile(spec);
+    } finally {
+      if (activePolicyBackoffKey === tkey) activePolicyBackoffKey = null;
+      if (suppressPolicyBackoffForKey === tkey) suppressPolicyBackoffForKey = null;
+    }
+  }
+
   return {
-    config, cache, moduleHost, inventory, runtime, workspace, identity, targetFor, specFor, refresh,
+    config, cache, moduleHost, inventory, runtime, workspace, identity, targetFor, specFor, refresh, ready, compileTarget,
     close: () => { if (!options.cache) cache.close(); },
   };
 }
@@ -524,7 +606,10 @@ export function thermometer({ percent, compiled, eligible, artifacts, invalidate
 
 function parseArgs(argv) {
   const options = { _: [] };
-  const valued = new Set(['--root', '--state-dir', '--workspace', '--project-id', '--provider', '--operation', '--story']);
+  const valued = new Set([
+    '--root', '--state-dir', '--workspace', '--project-id', '--provider', '--operation', '--story',
+    '--model', '--effort',
+  ]);
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index];
     if (valued.has(arg)) {
@@ -532,7 +617,7 @@ function parseArgs(argv) {
       options[arg.slice(2)] = argv[++index];
     } else if (arg.includes('=') && valued.has(arg.split('=')[0])) {
       options[arg.split('=')[0].slice(2)] = arg.slice(arg.indexOf('=') + 1);
-    } else if (['--json', '--all', '--force', '--offline', '--help', '-h'].includes(arg)) {
+    } else if (['--json', '--all', '--force', '--offline', '--strict-compiler', '--help', '-h'].includes(arg)) {
       options[arg.replace(/^-+/, '')] = true;
     } else if (arg.startsWith('-')) {
       throw new Error('Unknown option ' + arg);
@@ -648,6 +733,21 @@ async function runBridgeInner(argv, { env = process.env, stdout = process.stdout
     stderr.write('Unknown provider ' + provider + '\n');
     return EXIT.usage;
   }
+  const validateOpt = (flag, val, { isEffort = false } = {}) => {
+    if (val === undefined) return null;
+    if (!isSafeRequestedSetting(val, { isEffort })) {
+      stderr.write(isEffort
+        ? `${flag} must be a safe compiler effort identifier (no leading "-", whitespace, or control characters).\n`
+        : `${flag} must be a safe compiler model identifier (no leading "-", whitespace, control characters, paths, or secrets).\n`);
+      return false;
+    }
+    return normalizeRequestedSetting(val, { isEffort });
+  };
+  const requestedModel = validateOpt('--model', options.model);
+  if (requestedModel === false) return EXIT.usage;
+  const requestedEffort = validateOpt('--effort', options.effort, { isEffort: true });
+  if (requestedEffort === false) return EXIT.usage;
+  const strictCompiler = Boolean(options['strict-compiler']);
   const emit = (code, payload, text) => {
     if (options.json) stdout.write(stringifyJson({ schema: BRIDGE_SCHEMA, command, ...payload }) + '\n');
     else stdout.write(text + '\n');
@@ -710,9 +810,21 @@ async function runBridgeInner(argv, { env = process.env, stdout = process.stdout
     'Hosted Client JIT needs a sign-in: run gh auth login (pdd passes it as PDD_RUNTIME_TOKEN), or pass --offline.');
   }
   let notice = null;
+  let lastCompiler = null;
+  let lastArtifactDigest = null;
   const host = await createClientJitHost({
     root, stateDir, workspace, projectId, provider, runtime, env,
-    onEvent: event => { notice = rejection(event) ?? notice; },
+    model: requestedModel,
+    effort: requestedEffort,
+    strictCompiler,
+    trackCompiler: command === 'compile',
+    onEvent: event => {
+      if (event.event === 'generate' && event.compiler) {
+        lastCompiler = event.compiler;
+        lastArtifactDigest = event.artifact_digest ?? null;
+      }
+      notice = rejection(event) ?? notice;
+    },
   });
   try {
     if (command === 'status') {
@@ -758,17 +870,101 @@ async function runBridgeInner(argv, { env = process.env, stdout = process.stdout
           continue;
         }
         notice = null;
-        const outcome = await host.inventory.compile(spec);
+        lastCompiler = null;
+        lastArtifactDigest = null;
+        const preflightSetting = validateCompilerSettings(provider, { model: requestedModel, effort: requestedEffort });
+        if (!preflightSetting.ok) {
+          const compiler = evaluateCompilerReceipt({
+            provider,
+            requested_model: requestedModel,
+            requested_effort: requestedEffort,
+            strict: strictCompiler,
+            run_kind: 'unsupported',
+          });
+          results.push({
+            path: row.path, operation: row.operation, status: 'unsupported', compiler,
+            reason: preflightSetting.reason,
+            error: { code: compiler.error_code, message: preflightSetting.reason },
+          });
+          continue;
+        }
+        const emitReuse = () => {
+          const readyRec = host.cache.readyRecord(workspace, spec.target);
+          const compiler = evaluateCompilerReceipt({
+            provider,
+            requested_model: requestedModel,
+            requested_effort: requestedEffort,
+            strict: strictCompiler,
+            run_kind: 'reused',
+            provenance: readyRec?.provenance ?? null,
+          });
+          if (!compiler.accepted) {
+            const msg = compiler.error_code === 'compiler_mismatch'
+              ? `Cached artifact compiler mismatch: requested model=${compiler.requested_model ?? 'default'} effort=${compiler.requested_effort ?? 'default'}, cached artifact observed model=${compiler.observed_model} effort=${compiler.observed_effort}.`
+              : `Cached artifact compiler provenance is unverified (observed model=${compiler.observed_model} effort=${compiler.observed_effort}).`;
+            results.push({
+              path: row.path, operation: row.operation, status: 'rejected', compiler,
+              reason: msg, error: { code: compiler.error_code, message: msg },
+            });
+          } else {
+            results.push({ path: row.path, operation: row.operation, status: 'ready', compiler });
+          }
+        };
+        const cachedBefore = !options.force && await host.ready(spec);
+        if (cachedBefore) {
+          emitReuse();
+          continue;
+        }
+        const outcome = await host.compileTarget(spec);
+        const readyAfter = outcome.status === 'ready' ? host.cache.readyRecord(workspace, spec.target) : null;
+        // If inventory returned ready without invoking our generator (e.g. concurrent claim winner)
+        // or a different artifact digest won, report reused with that artifact's stored provenance
+        // and never overwrite it with "unknown".
+        if (outcome.status === 'ready' && (!lastCompiler || !lastArtifactDigest || readyAfter?.artifact_digest !== lastArtifactDigest)) {
+          emitReuse();
+          continue;
+        }
+        let compiler = lastCompiler;
+        if (!compiler) {
+          compiler = evaluateCompilerReceipt({
+            provider,
+            requested_model: requestedModel,
+            requested_effort: requestedEffort,
+            strict: strictCompiler,
+            run_kind: 'failed',
+            observed_model: COMPILER_UNKNOWN,
+            observed_effort: COMPILER_UNKNOWN,
+          });
+        } else if (outcome.status !== 'ready' && compiler.outcome === 'generated' && compiler.accepted) {
+          compiler = evaluateCompilerReceipt({
+            provider: compiler.provider,
+            requested_model: requestedModel,
+            requested_effort: requestedEffort,
+            strict: strictCompiler,
+            run_kind: 'failed',
+            observed_model: compiler.observed_model,
+            observed_effort: compiler.observed_effort,
+          });
+        }
+        const itemStatus = compiler.outcome === 'unsupported' ? 'unsupported' : outcome.status;
         results.push({
-          path: row.path, operation: row.operation, status: outcome.status,
-          ...(notice && outcome.status !== 'ready' ? { reason: notice.message, error: notice } : {}),
+          path: row.path, operation: row.operation, status: itemStatus, compiler,
+          ...(notice && itemStatus !== 'ready' ? { reason: notice.message, error: notice } : {}),
         });
       }
       const counters = host.cache.counters(workspace);
       const compiledAll = results.every(item => item.status === 'ready' || item.status === 'no-vectors');
+      const compiler_request = {
+        provider,
+        requested_model: requestedModel,
+        requested_effort: requestedEffort,
+        strict: strictCompiler,
+      };
       return emit(compiledAll ? EXIT.ok : EXIT.failed, {
-        ok: compiledAll, workspace, provider, results, ai_generations: counters.ai_generations ?? 0,
+        ok: compiledAll, workspace, provider, strict_compiler: strictCompiler, compiler_request,
+        results, ai_generations: counters.ai_generations ?? 0,
       }, results.map(item => item.path + '#' + item.operation + ': ' + item.status +
+        (item.compiler ? ` [${item.compiler.outcome}; model=${item.compiler.observed_model}, effort=${item.compiler.observed_effort}]` : '') +
         (item.error ? ' (' + item.error.message + ')' : '')).join('\n') || 'No prompt operations found.');
     }
 

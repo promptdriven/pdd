@@ -12,7 +12,7 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const KINDS: &[&str] = &["codex", "claude", "gemini", "agy"];
+pub const KINDS: &[&str] = &["codex", "claude", "agy"];
 pub const CLOUD_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 pub const ALL_CONFIG_VARS: &[&str] = &[
     "CODEX_HOME",
@@ -20,20 +20,13 @@ pub const ALL_CONFIG_VARS: &[&str] = &[
     "GEMINI_CLI_HOME",
     "ANTIGRAVITY_APP_DATA_DIR",
 ];
-pub const ALL_FOLDER_KEYS: &[&str] = &[
-    "codexHome",
-    "claudeConfigDir",
-    "geminiCliHome",
-    "appDataDir",
-    "configHome",
-];
+pub const ALL_FOLDER_KEYS: &[&str] = &["codexHome", "claudeConfigDir", "appDataDir", "configHome"];
 pub const POOL_FALLBACK_COOLDOWN_MS: i64 = 30 * 60 * 1000;
 
 pub fn config_var_for_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "codex" => Some("CODEX_HOME"),
         "claude" => Some("CLAUDE_CONFIG_DIR"),
-        "gemini" => Some("GEMINI_CLI_HOME"),
         "agy" => Some("ANTIGRAVITY_APP_DATA_DIR"),
         _ => None,
     }
@@ -43,7 +36,6 @@ pub fn folder_key_for_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "codex" => Some("codexHome"),
         "claude" => Some("claudeConfigDir"),
-        "gemini" => Some("geminiCliHome"),
         "agy" => Some("appDataDir"),
         _ => None,
     }
@@ -65,6 +57,9 @@ pub struct CloudAccountsError {
     // Boxed: keeps the error small (clippy::result_large_err).
     payload: Option<Box<Value>>,
     exit_code: i32,
+    pre_redacted: bool,
+    // Locally generated recovery hint (e.g. 401 token source advice), never server-supplied text.
+    local_hint: Option<String>,
 }
 
 impl CloudAccountsError {
@@ -75,12 +70,52 @@ impl CloudAccountsError {
             code: code.into(),
             payload: None,
             exit_code: 1,
+            pre_redacted: false,
+            local_hint: None,
         }
+    }
+
+    /// Construct from an already-redacted `CloudTransportDiagnosis` whose variable host and
+    /// detail fields were redacted individually so fixed remediation prose (such as
+    /// `Check /etc/hosts`) is never mangled by short ambient environment secrets.
+    pub fn from_transport_diagnosis(diag: pdd_infra::http::CloudTransportDiagnosis) -> Self {
+        Self {
+            message: diag.message,
+            status: 0,
+            code: diag.code.to_string(),
+            payload: None,
+            exit_code: 1,
+            pre_redacted: true,
+            local_hint: None,
+        }
+    }
+
+    pub fn redacted_message(&self) -> String {
+        if self.pre_redacted {
+            self.message.clone()
+        } else {
+            redact_secrets(&self.message, &[])
+        }
+    }
+
+    /// True when this error came from a locally diagnosed transport failure
+    /// (DNS, TLS certificate, proxy, connection, or timeout — never untrusted HTTP text).
+    pub fn is_transport_diagnosis(&self) -> bool {
+        self.status == 0 && self.pre_redacted
     }
 
     pub fn with_status(mut self, status: u16) -> Self {
         self.status = status;
         self
+    }
+
+    pub fn with_local_hint(mut self, hint: impl Into<String>) -> Self {
+        self.local_hint = Some(hint.into());
+        self
+    }
+
+    pub fn local_hint(&self) -> Option<&str> {
+        self.local_hint.as_deref()
     }
 
     pub fn with_payload(mut self, payload: Option<Value>) -> Self {
@@ -256,6 +291,7 @@ pub fn login_environment(
     ] {
         out.remove(key);
     }
+    remove_herdr_pane_env(&mut out);
     if out
         .get("ANTHROPIC_BASE_URL")
         .is_some_and(|v| is_managed_claude_gateway_url(v))
@@ -564,4 +600,88 @@ pub fn sanitize_inline_text(value: Option<&str>) -> String {
 
 pub fn sanitize_status_text(value: Option<&str>) -> String {
     sanitize_inline_text(value)
+}
+
+pub fn remove_env_key_for_platform(
+    env: &mut std::collections::BTreeMap<String, String>,
+    key: &str,
+    is_windows: bool,
+) {
+    if is_windows {
+        env.retain(|name, _| !name.eq_ignore_ascii_case(key));
+    } else {
+        env.remove(key);
+    }
+}
+
+pub fn get_env_key_for_platform<'a>(
+    env: &'a std::collections::BTreeMap<String, String>,
+    key: &str,
+    is_windows: bool,
+) -> Option<&'a str> {
+    if let Some(v) = env.get(key) {
+        return Some(v.as_str());
+    }
+    if is_windows {
+        env.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    } else {
+        None
+    }
+}
+
+pub fn get_env_key<'a>(
+    env: &'a std::collections::BTreeMap<String, String>,
+    key: &str,
+) -> Option<&'a str> {
+    get_env_key_for_platform(env, key, cfg!(windows))
+}
+
+pub const HERDR_PANE_ENV_KEYS: [&str; 5] = [
+    "HERDR_PDD_WRAPPER",
+    "HERDR_PDD_WRAPPER_PID",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_SOCKET_PATH",
+];
+
+/// Herdr reporting keys stripped from ephemeral/non-interactive wrapper children while
+/// preserving `HERDR_PANE_ID` passively so `pdd accounts whoami` still sees the parent pane.
+pub const HERDR_REPORTING_ENV_KEYS: [&str; 4] = [
+    "HERDR_PDD_WRAPPER",
+    "HERDR_PDD_WRAPPER_PID",
+    "HERDR_ENV",
+    "HERDR_SOCKET_PATH",
+];
+
+pub fn remove_herdr_pdd_wrapper(env: &mut std::collections::BTreeMap<String, String>) {
+    remove_env_key_for_platform(env, "HERDR_PDD_WRAPPER", cfg!(windows));
+    remove_env_key_for_platform(env, "HERDR_PDD_WRAPPER_PID", cfg!(windows));
+}
+
+pub fn remove_herdr_reporting_env_for_platform(
+    env: &mut std::collections::BTreeMap<String, String>,
+    is_windows: bool,
+) {
+    for key in HERDR_REPORTING_ENV_KEYS {
+        remove_env_key_for_platform(env, key, is_windows);
+    }
+}
+
+pub fn remove_herdr_reporting_env(env: &mut std::collections::BTreeMap<String, String>) {
+    remove_herdr_reporting_env_for_platform(env, cfg!(windows));
+}
+
+pub fn remove_herdr_pane_env_for_platform(
+    env: &mut std::collections::BTreeMap<String, String>,
+    is_windows: bool,
+) {
+    for key in HERDR_PANE_ENV_KEYS {
+        remove_env_key_for_platform(env, key, is_windows);
+    }
+}
+
+pub fn remove_herdr_pane_env(env: &mut std::collections::BTreeMap<String, String>) {
+    remove_herdr_pane_env_for_platform(env, cfg!(windows));
 }

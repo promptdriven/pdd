@@ -7,9 +7,14 @@
 //! Part 2 of the tests ported from JS; shared helpers are repeated in each part.
 #![allow(dead_code, unused_imports)]
 
+mod code_jit_java_door_cli;
+mod code_jit_promote;
+mod code_jit_router;
 #[path = "../parity/mock_lint.rs"]
 mod mock_lint;
 
+#[path = "../../../test-support/cloud_stub.rs"]
+mod cloud_stub;
 #[path = "../../../test-support/executable.rs"]
 mod test_executable;
 
@@ -163,7 +168,9 @@ where
                         (
                             "200 OK",
                             json!({"id": rid, "requestId": rid, "command": "check", "state": state,
-                                "result": {"passed": state == "passed", "checks": checks, "failed_checks": failed},
+                                "engine_sha": mock_lint::MOCK_ENGINE_SHA,
+                                "result": {"passed": state == "passed", "checks": checks, "failed_checks": failed,
+                                    "report": checks.is_object().then_some(checks)},
                                 "usage": {"calls": 1, "accounting_complete": true}}),
                         )
                     }
@@ -1083,7 +1090,7 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
             &[],
         ),
         (
-            &["prompts/calc.prompt.md", "--help"],
+            &["prompts/calc.prompt.md", "--", "--help"],
             &["prompts/calc.prompt.md", "--help"],
             &[],
         ),
@@ -1109,7 +1116,7 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
             &["--data", "-q"],
         ),
         (
-            &["--fresh", "prompts/calc.prompt.md", "--help"],
+            &["--fresh", "prompts/calc.prompt.md", "--", "--help"],
             &["prompts/calc.prompt.md", "--help"],
             &["--fresh"],
         ),
@@ -1901,6 +1908,7 @@ fn pd_detailed_version_token_deadline_redirects_and_quiet_help() {
 
 mod direct_entry;
 mod live_local;
+mod managed_preview_serve_4278;
 mod scenario_only;
 mod telemetry;
 mod try_budget_above_1000_4265;

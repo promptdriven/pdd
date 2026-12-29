@@ -1,6 +1,7 @@
 // Prompt: prompts/cli/client-jit-host.prompt.md
 
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { accessSync, constants, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -13,6 +14,300 @@ export const VM_PATH = fileURLToPath(new URL('./sim-ast-vm.py', import.meta.url)
 export const PROVIDERS = Object.freeze(['codex', 'pdd-codex', 'claude', 'pdd-claude']);
 export const AUTO_ORDER = Object.freeze(['pdd-codex', 'codex', 'pdd-claude', 'claude']);
 export const NO_AGENT_MESSAGE = 'No local coding agent found. Install or log in to codex or claude, or pass --provider.';
+export const COMPILER_UNKNOWN = 'unknown';
+
+const CODEX_EFFORTS = Object.freeze(new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']));
+const CLAUDE_EFFORTS = Object.freeze(new Set(['low', 'medium', 'high', 'max']));
+const MODEL_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+const EFFORT_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SECRET_LIKE_RE = /^(?:sk-|ghp_|gho_|ghu_|github_pat_|AIza|AKIA|xox[baprs]-|Bearer\b)/i;
+const PATH_LIKE_RE = /(?:^\/|\/$|\.\.|\/\/|:\/\/|^[A-Za-z]:[\\/]|\\|\/home\/|\/Users\/|\/tmp\/|\/var\/|\/etc\/)/;
+const UNSUPPORTED_SETTING_RE = /(?:unsupported|unknown|invalid|unrecognized|not found|not supported)[^\n]{0,80}(?:model|effort|reasoning)|(?:model|effort|reasoning)[^\n]{0,80}(?:unsupported|unknown|invalid|unrecognized|not found|not supported)/i;
+const SAFE_DIAGNOSTIC_RE = /^(?:not logged in(?:\. run [a-z0-9_-]+ login\.?)?|(?:authentication|auth|login)\s+(?:required|failed|expired)\.?|unauthorized\.?|rate limit(?:ed| exceeded)?\.?|quota exceeded\.?|service unavailable\.?|connection (?:refused|reset|timed out)\.?|network error\.?|timed out\.?)$/i;
+const CODEX_HEADER_STOP_RE = /^(?:user|assistant|thinking|exec|codex|mcp startup:|tokens used)\b/i;
+const CODEX_HEADER_BANNER_RE = /^openai codex\b/i;
+const CODEX_HEADER_KV_RE = /^[A-Za-z][A-Za-z0-9 _-]{0,31}\s*:/;
+
+export function sanitizeCompilerToken(raw, { isEffort = false } = {}) {
+  if (typeof raw !== 'string') return COMPILER_UNKNOWN;
+  const trimmed = raw.trim().replace(/^["']|["']$/g, '');
+  if (!trimmed || trimmed.toLowerCase() === COMPILER_UNKNOWN || SECRET_LIKE_RE.test(trimmed) || PATH_LIKE_RE.test(trimmed)) return COMPILER_UNKNOWN;
+  if (isEffort) {
+    const lower = trimmed.toLowerCase();
+    return EFFORT_TOKEN_RE.test(lower) ? lower : COMPILER_UNKNOWN;
+  }
+  return MODEL_TOKEN_RE.test(trimmed) ? trimmed : COMPILER_UNKNOWN;
+}
+
+export function isSafeRequestedSetting(raw, { isEffort = false } = {}) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed !== raw) return false;
+  if (trimmed.toLowerCase() === COMPILER_UNKNOWN) return false;
+  if (SECRET_LIKE_RE.test(trimmed) || PATH_LIKE_RE.test(trimmed)) return false;
+  if (isEffort) return EFFORT_TOKEN_RE.test(trimmed.toLowerCase());
+  return MODEL_TOKEN_RE.test(trimmed);
+}
+
+export function normalizeRequestedSetting(raw, { isEffort = false } = {}) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') return null;
+  const cleaned = sanitizeCompilerToken(raw, { isEffort });
+  return cleaned === COMPILER_UNKNOWN ? null : cleaned;
+}
+
+export function validateCompilerSettings(providerKind, { model = null, effort = null } = {}) {
+  if (model !== null && model !== undefined && model !== '' && !isSafeRequestedSetting(model)) {
+    return {
+      ok: false,
+      code: 'invalid_compiler_setting',
+      reason: '--model must be a safe compiler model identifier (no leading "-", whitespace, control characters, paths, or secrets).',
+    };
+  }
+  if (effort !== null && effort !== undefined && effort !== '' && !isSafeRequestedSetting(effort, { isEffort: true })) {
+    return {
+      ok: false,
+      code: 'invalid_compiler_setting',
+      reason: '--effort must be a safe compiler effort identifier (no leading "-", whitespace, or control characters).',
+    };
+  }
+  const reqModel = normalizeRequestedSetting(model);
+  const reqEffort = normalizeRequestedSetting(effort, { isEffort: true });
+  if (providerKind === 'builtin' && (reqModel !== null || reqEffort !== null)) {
+    return {
+      ok: false,
+      code: 'unsupported_compiler_setting',
+      reason: 'The builtin generator does not support explicit --model or --effort.',
+    };
+  }
+  if (reqEffort !== null) {
+    if (providerKind === 'codex' || providerKind === 'pdd-codex') {
+      if (!CODEX_EFFORTS.has(reqEffort)) {
+        return {
+          ok: false,
+          code: 'unsupported_compiler_setting',
+          reason: `Unsupported reasoning effort "${reqEffort}" for ${providerKind}. Supported: ${[...CODEX_EFFORTS].join(', ')}.`,
+        };
+      }
+    } else if (providerKind === 'claude' || providerKind === 'pdd-claude') {
+      if (!CLAUDE_EFFORTS.has(reqEffort)) {
+        return {
+          ok: false,
+          code: 'unsupported_compiler_setting',
+          reason: `Unsupported reasoning effort "${reqEffort}" for ${providerKind}. Supported: ${[...CLAUDE_EFFORTS].join(', ')}.`,
+        };
+      }
+    }
+  }
+  return { ok: true, model: reqModel, effort: reqEffort };
+}
+
+export function sanitizeProvenance(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const provider = sanitizeCompilerToken(raw.provider);
+  return {
+    provider,
+    requested_model: normalizeRequestedSetting(raw.requested_model),
+    requested_effort: normalizeRequestedSetting(raw.requested_effort, { isEffort: true }),
+    observed_model: sanitizeCompilerToken(raw.observed_model),
+    observed_effort: sanitizeCompilerToken(raw.observed_effort, { isEffort: true }),
+  };
+}
+
+export function evaluateCompilerReceipt({
+  provider = COMPILER_UNKNOWN,
+  requested_model = null,
+  requested_effort = null,
+  strict = false,
+  run_kind = 'generated',
+  observed_model = COMPILER_UNKNOWN,
+  observed_effort = COMPILER_UNKNOWN,
+  provenance = null,
+} = {}) {
+  const reqModel = normalizeRequestedSetting(requested_model);
+  const reqEffort = normalizeRequestedSetting(requested_effort, { isEffort: true });
+  const isStrict = Boolean(strict);
+  const cleanProvider = sanitizeCompilerToken(provider);
+
+  if (run_kind === 'unsupported') {
+    return {
+      accepted: false,
+      outcome: 'unsupported',
+      provider: cleanProvider,
+      requested_model: reqModel,
+      requested_effort: reqEffort,
+      observed_model: sanitizeCompilerToken(observed_model),
+      observed_effort: sanitizeCompilerToken(observed_effort, { isEffort: true }),
+      verified: false,
+      mismatch: false,
+      strict: isStrict,
+      error_code: 'unsupported_compiler_setting',
+    };
+  }
+
+  if (run_kind === 'failed') {
+    return {
+      accepted: false,
+      outcome: 'failed',
+      provider: cleanProvider,
+      requested_model: reqModel,
+      requested_effort: reqEffort,
+      observed_model: sanitizeCompilerToken(observed_model),
+      observed_effort: sanitizeCompilerToken(observed_effort, { isEffort: true }),
+      verified: false,
+      mismatch: false,
+      strict: isStrict,
+      error_code: 'compiler_failed',
+    };
+  }
+
+  const isReused = run_kind === 'reused';
+  const artifactProvenance = isReused
+    ? (sanitizeProvenance(provenance) ?? {
+      provider: COMPILER_UNKNOWN,
+      requested_model: null,
+      requested_effort: null,
+      observed_model: sanitizeCompilerToken(observed_model),
+      observed_effort: sanitizeCompilerToken(observed_effort, { isEffort: true }),
+    })
+    : {
+      provider: cleanProvider,
+      requested_model: reqModel,
+      requested_effort: reqEffort,
+      observed_model: sanitizeCompilerToken(observed_model),
+      observed_effort: sanitizeCompilerToken(observed_effort, { isEffort: true }),
+    };
+
+  const effModel = artifactProvenance.observed_model;
+  const effEffort = artifactProvenance.observed_effort;
+  const effProvider = artifactProvenance.provider;
+
+  let mismatch = false;
+  let unverified = false;
+
+  if (isReused && cleanProvider !== 'auto' && cleanProvider !== COMPILER_UNKNOWN) {
+    if (effProvider === COMPILER_UNKNOWN) unverified = true;
+    else if (effProvider !== cleanProvider) mismatch = true;
+  }
+  if (reqModel !== null) {
+    if (effModel === COMPILER_UNKNOWN) unverified = true;
+    else if (effModel !== reqModel) mismatch = true;
+  }
+  if (reqEffort !== null) {
+    if (effEffort === COMPILER_UNKNOWN) unverified = true;
+    else if (effEffort !== reqEffort) mismatch = true;
+  }
+  if (reqModel === null && reqEffort === null && effModel === COMPILER_UNKNOWN) {
+    unverified = true;
+  }
+
+  const verified = !mismatch && !unverified;
+  const accepted = isStrict ? verified : true;
+  const receipt = {
+    accepted,
+    outcome: isReused ? 'reused' : 'generated',
+    provider: effProvider,
+    requested_model: reqModel,
+    requested_effort: reqEffort,
+    observed_model: effModel,
+    observed_effort: effEffort,
+    verified,
+    mismatch,
+    strict: isStrict,
+    provenance: artifactProvenance,
+  };
+  if (!accepted) {
+    receipt.error_code = mismatch ? 'compiler_mismatch' : 'compiler_unverified';
+  }
+  return receipt;
+}
+
+export function parseProviderMetadata(name, stdout, stderr) {
+  let observedModel = COMPILER_UNKNOWN;
+  let observedEffort = COMPILER_UNKNOWN;
+  let textOutput = typeof stdout === 'string' ? stdout : '';
+  let isError = false;
+  let errorText = '';
+
+  const isClaude = name === 'claude' || name === 'pdd-claude';
+  const isCodex = name === 'codex' || name === 'pdd-codex';
+
+  // 1. Claude CLI `--output-format json` envelope ONLY for claude/pdd-claude.
+  // Never retain session/account/path fields, and never guess when multiple models appear in modelUsage.
+  if (isClaude && typeof stdout === 'string') {
+    const trimmed = stdout.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const doc = JSON.parse(trimmed);
+        if (plainObject(doc) && doc.type === 'result') {
+          if (typeof doc.result === 'string') textOutput = doc.result;
+          if (doc.is_error === true) {
+            isError = true;
+            errorText = typeof doc.result === 'string' ? doc.result : '';
+          }
+          if (typeof doc.model === 'string') {
+            observedModel = sanitizeCompilerToken(doc.model);
+          } else if (plainObject(doc.modelUsage)) {
+            const keys = Object.keys(doc.modelUsage);
+            if (keys.length === 1) observedModel = sanitizeCompilerToken(keys[0]);
+            // Multiple models without an explicit top-level `model` are ambiguous -> stay COMPILER_UNKNOWN.
+          }
+          const rawEffort = doc.effort ?? doc.reasoning_effort ?? doc.reasoningEffort;
+          if (typeof rawEffort === 'string') {
+            observedEffort = sanitizeCompilerToken(rawEffort, { isEffort: true });
+          }
+        }
+      } catch { /* non-JSON output */ }
+    }
+  }
+
+  // 2. Codex leading header block on stderr ONLY for codex/pdd-codex.
+  // Require a recognized leading metadata block (banner, separator, or leading key:value pairs) and stop
+  // immediately on any unstructured line, section marker, or closing separator so later output cannot spoof values.
+  if (isCodex && typeof stderr === 'string' && stderr) {
+    const lines = stderr.split(/\r?\n/).slice(0, 25);
+    let separatorsSeen = 0;
+    let inHeader = false;
+    const seenModels = new Set();
+    const seenEfforts = new Set();
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        if (inHeader) break;
+        continue;
+      }
+      if (/^-{4,}$/.test(trimmed)) {
+        separatorsSeen += 1;
+        if (separatorsSeen >= 2 || seenModels.size > 0 || seenEfforts.size > 0) {
+          break;
+        }
+        inHeader = true;
+        continue;
+      }
+      if (CODEX_HEADER_STOP_RE.test(trimmed)) break;
+      if (!inHeader && CODEX_HEADER_BANNER_RE.test(trimmed)) {
+        inHeader = true;
+        continue;
+      }
+      if (!CODEX_HEADER_KV_RE.test(trimmed)) {
+        break;
+      }
+      inHeader = true;
+      const mModel = /^\s*model\s*:\s*(.+?)\s*$/i.exec(line);
+      if (mModel) {
+        seenModels.add(sanitizeCompilerToken(mModel[1]));
+      }
+      const mEffort = /^\s*(?:reasoning[ _-]?effort|effort)\s*:\s*(.+?)\s*$/i.exec(line);
+      if (mEffort) {
+        seenEfforts.add(sanitizeCompilerToken(mEffort[1], { isEffort: true }));
+      }
+    }
+    if (seenModels.size === 1) observedModel = [...seenModels][0];
+    if (seenEfforts.size === 1) observedEffort = [...seenEfforts][0];
+  }
+
+  return { textOutput, observed_model: observedModel, observed_effort: observedEffort, isError, errorText };
+}
 
 const GENERATOR_FIELDS = Object.freeze([
   'project_id', 'target', 'compiler_id', 'toolchain_id', 'execution_abi', 'platform',
@@ -241,7 +536,28 @@ export function createPddModuleHost(options = {}) {
   const env = options.env ?? process.env;
   const generator = typeof options.generate === 'function'
     ? { kind: 'function', generate: options.generate }
-    : { kind: options.provider ?? 'builtin', command: options.providerCommand, args: options.providerArgs };
+    : {
+      kind: options.provider ?? 'builtin',
+      command: options.providerCommand,
+      args: options.providerArgs,
+      model: options.model === undefined || options.model === null || options.model === ''
+        ? null
+        : (() => {
+          if (!isSafeRequestedSetting(options.model)) {
+            throw new TypeError('Invalid Client JIT compiler model identifier');
+          }
+          return normalizeRequestedSetting(options.model);
+        })(),
+      effort: options.effort === undefined || options.effort === null || options.effort === ''
+        ? null
+        : (() => {
+          if (!isSafeRequestedSetting(options.effort, { isEffort: true })) {
+            throw new TypeError('Invalid Client JIT compiler effort identifier');
+          }
+          return normalizeRequestedSetting(options.effort, { isEffort: true });
+        })(),
+      strict: Boolean(options.strictCompiler),
+    };
   if (!['function', 'builtin', 'auto'].includes(generator.kind) && !PROVIDERS.includes(generator.kind)) {
     throw new TypeError('Unknown Client JIT generator: ' + generator.kind);
   }
@@ -376,13 +692,33 @@ export function createPddModuleHost(options = {}) {
     }, { capabilities, timeMs: bounds.timeMs, outputBytes: bounds.outputBytes, signal });
   }
 
-  // Returns {output} or {code, reason}; the reason never holds the prompt or any expected value.
+  // Returns {output, observed_model, observed_effort} or {code, reason, observed_model, observed_effort};
+  // never holds the prompt, vectors, credentials, session IDs, or local paths.
   async function runProvider(name, blind, signal) {
     const command = findExecutable(generator.command ?? name, env);
-    if (!command) return { code: 'provider-failed', reason: name + ' is not on PATH.' };
-    const args = generator.args ?? (name.endsWith('codex')
-      ? ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-']
-      : ['-p', '--output-format', 'text']);
+    if (!command) {
+      return {
+        code: 'provider-failed',
+        reason: name + ' is not on PATH.',
+        observed_model: COMPILER_UNKNOWN,
+        observed_effort: COMPILER_UNKNOWN,
+      };
+    }
+    const buildDefaultArgs = () => {
+      if (name.endsWith('codex')) {
+        const codexArgs = ['exec', '--skip-git-repo-check', '--sandbox', 'read-only'];
+        if (generator.model) codexArgs.push('--model', generator.model);
+        if (generator.effort) codexArgs.push('-c', 'model_reasoning_effort=' + JSON.stringify(generator.effort));
+        codexArgs.push('-');
+        return codexArgs;
+      }
+      const claudeArgs = ['-p'];
+      if (generator.model) claudeArgs.push('--model', generator.model);
+      if (generator.effort) claudeArgs.push('--effort', generator.effort);
+      claudeArgs.push('--output-format', 'json');
+      return claudeArgs;
+    };
+    const args = generator.args ?? buildDefaultArgs();
     // An empty folder keeps the provider blind to the repository, its Stories and its tests.
     const cwd = mkdtempSync(join(tmpdir(), 'pdd-jit-generate-'));
     try {
@@ -390,7 +726,8 @@ export function createPddModuleHost(options = {}) {
         let child;
         let size = 0;
         const chunks = [];
-        let errors = '';
+        let stderrHead = '';
+        let stderrTail = '';
         const done = value => {
           clearTimeout(timer);
           signal?.removeEventListener('abort', onAbort);
@@ -407,7 +744,11 @@ export function createPddModuleHost(options = {}) {
         signal?.addEventListener('abort', onAbort, { once: true });
         child = spawn(command, args, { cwd, env: { ...env }, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
         child.on('error', () => done({ code: 'provider-failed', reason: name + ' could not start.' }));
-        child.stderr.on('data', chunk => { errors = (errors + chunk.toString('utf8')).slice(-4096); });
+        child.stderr.on('data', chunk => {
+          const text = chunk.toString('utf8');
+          if (stderrHead.length < 4096) stderrHead = (stderrHead + text).slice(0, 4096);
+          stderrTail = (stderrTail + text).slice(-4096);
+        });
         child.stdin.on('error', () => {});
         child.stdout.on('data', chunk => {
           size += chunk.byteLength;
@@ -416,10 +757,38 @@ export function createPddModuleHost(options = {}) {
           } else chunks.push(chunk);
         });
         child.on('close', code => {
-          if (code === 0) return done({ output: Buffer.concat(chunks).toString('utf8') });
-          const last = errors.split('\n').map(line => line.trim()).filter(Boolean).at(-1);
-          done({ code: 'provider-failed',
-            reason: name + ' exited with code ' + code + (last ? ': ' + last.slice(0, 200) : '.') });
+          const rawStdout = Buffer.concat(chunks).toString('utf8');
+          const meta = parseProviderMetadata(name, rawStdout, stderrHead);
+          if (code === 0 && !meta.isError) {
+            return done({
+              output: meta.textOutput,
+              observed_model: meta.observed_model,
+              observed_effort: meta.observed_effort,
+            });
+          }
+          const requestedAny = Boolean(generator.model || generator.effort);
+          const tailLines = stderrTail.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+          const lastRaw = tailLines.at(-1) ?? '';
+          // Restrict unsupported-setting classification strictly to runs where --model or --effort was
+          // actually requested, inspecting only structured provider error text or explicit CLI error lines
+          // (never arbitrary reasoning/transcript lines in stderrHead).
+          const errorDiagnosticCandidates = [
+            meta.isError ? meta.errorText : '',
+            ...tailLines.slice(-4).filter(line => /^(?:error|fatal|invalid|unsupported|unknown|model|effort|reasoning)\b/i.test(line)),
+            lastRaw,
+          ].filter(Boolean).join('\n');
+          const isUnsupported = requestedAny && UNSUPPORTED_SETTING_RE.test(errorDiagnosticCandidates);
+          // Positive allowlist only for non-unsupported diagnostics so arbitrary stderr/prompt prose never leaks.
+          const safeLast = SAFE_DIAGNOSTIC_RE.test(lastRaw) ? lastRaw : '';
+          const sanitizedReason = isUnsupported
+            ? `${name} rejected the requested compiler model or reasoning effort as unsupported.`
+            : `${name} exited with code ${code}${safeLast ? ': ' + safeLast : '.'}`;
+          done({
+            code: isUnsupported ? 'unsupported_compiler_setting' : 'provider-failed',
+            reason: sanitizedReason,
+            observed_model: meta.observed_model,
+            observed_effort: meta.observed_effort,
+          });
         });
         child.stdin.end(providerPrompt(blind));
       });
@@ -468,34 +837,76 @@ export function createPddModuleHost(options = {}) {
       const blind = blindInputs(inputs);
       signal?.throwIfAborted();
       let used = generator.kind;
-      // auto: an authored block needs no AI; otherwise the first local agent on PATH.
-      if (used === 'auto') used = lowerFenced(blind) ? 'builtin' : detectProvider(env);
+      const explicitSettings = Boolean(generator.model || generator.effort);
+      // auto: an authored block needs no AI unless explicit --model/--effort requests an AI compiler.
+      if (used === 'auto') used = (!explicitSettings && lowerFenced(blind)) ? 'builtin' : detectProvider(env);
       const ai = PROVIDERS.includes(used);
-      const fail = (code, reason) => {
-        onEvent({ event: 'generate', generator: used ?? 'auto', ai, ok: false, code, reason });
+      const hasCompilerTracking = Boolean(generator.model || generator.effort || generator.strict || options.trackCompiler);
+      const emitCompilerEvent = (baseEvent, compiler, extra = null) => {
+        onEvent(hasCompilerTracking && compiler ? { ...baseEvent, ...(extra ?? {}), compiler } : baseEvent);
+      };
+      const fail = (code, reason, { observedModel = COMPILER_UNKNOWN, observedEffort = COMPILER_UNKNOWN, runKind = 'failed' } = {}) => {
+        const compiler = evaluateCompilerReceipt({
+          provider: used ?? 'auto',
+          requested_model: generator.model ?? null,
+          requested_effort: generator.effort ?? null,
+          strict: generator.strict ?? false,
+          run_kind: (code === 'unsupported_compiler_setting' || code === 'unsupported-compiler-setting') ? 'unsupported' : runKind,
+          observed_model: observedModel,
+          observed_effort: observedEffort,
+        });
+        emitCompilerEvent({ event: 'generate', generator: used ?? 'auto', ai, ok: false, code, reason }, compiler);
         return new Uint8Array(0);
       };
       if (!used) return fail('no-local-agent', NO_AGENT_MESSAGE);
+      const check = validateCompilerSettings(used, { model: generator.model, effort: generator.effort });
+      if (!check.ok) return fail(check.code, check.reason, { runKind: 'unsupported' });
       let output;
+      let observedModel = used === 'builtin' ? 'builtin' : COMPILER_UNKNOWN;
+      let observedEffort = COMPILER_UNKNOWN;
       if (used === 'function') output = await generator.generate(blind, { signal });
       else if (used === 'builtin') output = lowerFenced(blind);
       else {
         const run = await runProvider(used, blind, signal);
         signal?.throwIfAborted();
-        if (run.code) return fail(run.code, run.reason);
+        observedModel = run.observed_model ?? COMPILER_UNKNOWN;
+        observedEffort = run.observed_effort ?? COMPILER_UNKNOWN;
+        if (run.code) {
+          return fail(run.code, run.reason, { observedModel, observedEffort });
+        }
         output = run.output;
       }
       signal?.throwIfAborted();
       if (output instanceof Uint8Array) output = decodeArtifact(output, local.artifactBytes);
       else if (typeof output === 'string') output = extractJson(output);
       const operation = blind.target.operation;
-      if (used === 'builtin' && !output) return fail('no-sim-ast-block', 'The prompt has no sim-ast block for ' + operation + '.');
+      if (used === 'builtin' && !output) return fail('no-sim-ast-block', 'The prompt has no sim-ast block for ' + operation + '.', { observedModel, observedEffort });
       if (plainObject(output) && output.classification === 'interpreted-only') {
-        return fail('interpreted-only', 'The agent says ' + operation + ' cannot run as a local program (interpreted-only).');
+        return fail('interpreted-only', 'The agent says ' + operation + ' cannot run as a local program (interpreted-only).', { observedModel, observedEffort });
       }
       const bytes = encodeArtifact(output, operation, local.artifactBytes);
-      if (!bytes.byteLength) return fail('artifact-invalid', 'The generated reply is not a valid sim-ast artifact for ' + operation + '.');
-      onEvent({ event: 'generate', generator: used, ai, ok: true });
+      if (!bytes.byteLength) return fail('artifact-invalid', 'The generated reply is not a valid sim-ast artifact for ' + operation + '.', { observedModel, observedEffort });
+      const compiler = evaluateCompilerReceipt({
+        provider: used,
+        requested_model: generator.model ?? null,
+        requested_effort: generator.effort ?? null,
+        strict: generator.strict ?? false,
+        run_kind: 'generated',
+        observed_model: observedModel,
+        observed_effort: observedEffort,
+      });
+      if (!compiler.accepted) {
+        const reason = compiler.error_code === 'compiler_mismatch'
+          ? `Compiler mismatch: requested model=${compiler.requested_model ?? 'default'} effort=${compiler.requested_effort ?? 'default'}, observed model=${compiler.observed_model} effort=${compiler.observed_effort}.`
+          : `Compiler settings could not be verified: observed model=${compiler.observed_model} effort=${compiler.observed_effort}.`;
+        emitCompilerEvent(
+          { event: 'generate', generator: used, ai, ok: false, code: compiler.error_code, reason },
+          compiler,
+        );
+        return new Uint8Array(0);
+      }
+      const artifact_digest = createHash('sha256').update(bytes).digest('hex');
+      emitCompilerEvent({ event: 'generate', generator: used, ai, ok: true }, compiler, { artifact_digest, target: blind.target });
       return bytes;
     },
 

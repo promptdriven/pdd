@@ -1,4 +1,6 @@
-use super::autopilot_watch_chaos::{git, run_watch_once, setup_bare_and_clone, write_fake_gh};
+use super::autopilot_watch_chaos::{
+    git, run_watch_once, setup_bare_and_clone, write_fake_gh, PYTHON_LOCKED_STORE_HELPER,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::process::Command;
@@ -764,15 +766,16 @@ fn chaos_r8_repair_cap_parks_across_pushed_commits_and_proof_only_repair_trigger
     // Mock agent that pushes a brand-new commit on EVERY repair of PR #810 (still failing CI)
     // and handles PR #820 REQUEST_CHANGES -> proof-only repair (same SHA) -> SHIP!
     let agent = bin_dir.join("r8-agent.py");
+    let store_json = serde_json::to_string(&store_path.to_string_lossy().as_ref()).unwrap();
     crate::test_executable::write_executable(
         &agent,
         format!(
             r##"#!/usr/bin/env python3
 import json, os, subprocess, sys
 from pathlib import Path
+{locked_store_helper}
 
-store = Path("{store}")
-data = json.loads(store.read_text())
+store = Path({store})
 action = os.environ.get("PDD_WATCH_ACTION", "")
 pr = int(os.environ.get("PDD_WATCH_PR", "0") or "0")
 head_sha = os.environ.get("PDD_WATCH_HEAD_SHA", "")
@@ -780,7 +783,7 @@ state_dir = Path(os.environ.get("PDD_WATCH_STATE_DIR", "."))
 wt = Path(os.environ.get("PDD_WATCH_WORKTREE", "/tmp/wt-r8"))
 branch = os.environ.get("PDD_WATCH_BRANCH", "")
 
-data.setdefault("events", []).append({{"action": action, "pr": pr, "head": head_sha}})
+event_record = {{"action": action, "pr": pr, "head": head_sha}}
 
 if pr == 810 and action == "repair":
     git_env = dict(os.environ)
@@ -790,8 +793,12 @@ if pr == 810 and action == "repair":
     subprocess.run(["git", "-C", str(wt), "commit", "--allow-empty", "-m", "repair push"], check=True, env=git_env, stdout=subprocess.DEVNULL)
     subprocess.run(["git", "-C", str(wt), "push", "-f", "origin", branch], check=True, env=git_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     new_sha = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
-    data["pulls"][0]["head"]["sha"] = new_sha
-    store.write_text(json.dumps(data, indent=2))
+    with locked_store(store) as data:
+        target_pull = next((p for p in data.get("pulls", []) if p.get("number") == 810), None)
+        if target_pull is None:
+            raise RuntimeError("PR #810 missing from store.json during repair")
+        target_pull["head"]["sha"] = new_sha
+        data.setdefault("events", []).append(event_record)
     sys.exit(0)
 
 if pr == 820 and action == "review":
@@ -810,7 +817,8 @@ if pr == 820 and action == "review":
     }}
     rev_out.parent.mkdir(parents=True, exist_ok=True)
     rev_out.write_text(json.dumps(verdict))
-    store.write_text(json.dumps(data, indent=2))
+    with locked_store(store) as data:
+        data.setdefault("events", []).append(event_record)
     sys.exit(0)
 
 if pr == 820 and action == "repair":
@@ -831,13 +839,16 @@ if pr == 820 and action == "repair":
             "full_flow_live": True,
         }},
     }}, indent=2))
-    store.write_text(json.dumps(data, indent=2))
+    with locked_store(store) as data:
+        data.setdefault("events", []).append(event_record)
     sys.exit(0)
 
-store.write_text(json.dumps(data, indent=2))
+with locked_store(store) as data:
+    data.setdefault("events", []).append(event_record)
 sys.exit(0)
 "##,
-            store = store_path.display()
+            locked_store_helper = PYTHON_LOCKED_STORE_HELPER,
+            store = store_json
         ),
         0o755,
     );

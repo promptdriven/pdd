@@ -26,6 +26,7 @@
         "root-and-update-help": [
           ["result", "/stdout", "contains", "pdd <PROMPT.md|STORY|.>"],
           ["result", "/stdout", "not_contains", "pdd run"],
+          ["result", "/stdout", "not_contains", "pdd migrate"],
           ["result", "/stdout", "contains", "pdd test"],
           ["result", "/stdout", "contains", "pdd lint"],
           ["result", "/stdout", "contains", "pdd draw"],
@@ -88,7 +89,19 @@
         "lint-help-modes": [
           ["result", "/stdout", "contains", "pdd lint [TARGET...]"],
           ["result", "/stdout", "contains", "pdd lint --ai"],
-          ["result", "/stdout", "contains", "pdd lint --graph"],
+          ["result", "/stdout", "not_contains", "pdd lint --graph"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "status-help-shows-graph",
+      "op": "runPdd",
+      "input": { "argv": ["status", "--help"] },
+      "checks": {
+        "lint-help-modes": [
+          ["result", "/stdout", "contains", "pdd status --graph"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
         ]
@@ -167,6 +180,32 @@
         "direct-help-and-refusals": [
           ["result", "/stdout", "=", ""],
           ["result", "/stderr", "=", "Unknown command \"statis\". Run pdd --help to see the commands.\n"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "unknown-migrate-refused",
+      "op": "runPdd",
+      "input": { "argv": ["migrate"] },
+      "checks": {
+        "direct-help-and-refusals": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "Unknown command \"migrate\". Run pdd --help to see the commands.\n"],
+          ["result", "/stderr", "not_contains", "was removed"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "unknown-help-migrate-refused",
+      "op": "runPdd",
+      "input": { "argv": ["help", "migrate"] },
+      "checks": {
+        "direct-help-and-refusals": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "Unknown help command \"migrate\". Run pdd --help to see the commands.\n"],
+          ["result", "/stderr", "not_contains", "was removed"],
           ["result", "/exit_code", "=", 2]
         ]
       }

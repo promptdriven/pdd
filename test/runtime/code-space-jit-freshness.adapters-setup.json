@@ -1,0 +1,106 @@
+{
+  "entry_path": "prompts/cli/code-space-jit.prompt.md",
+  "steps": [
+    {
+      "id": "python-bundled-auto-setup-without-explicit-setup",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": [
+          "ready"
+        ],
+        "kind": "door",
+        "language": "Python",
+        "start": "python3 door-v2-py.py .",
+        "warm": true,
+        "door_check": {
+          "id": 1,
+          "reply_id": 1,
+          "setup_ack": "setup_ok"
+        }
+      },
+      "checks": {
+        "share-door": [
+          [
+            "result",
+            "/execute",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/setup_sent",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "rust-bundled-auto-setup-without-explicit-setup",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": [
+          "ready"
+        ],
+        "kind": "door",
+        "language": "Rust",
+        "start": "target/pdd-door/target/debug/pdd_door",
+        "warm": true,
+        "door_check": {
+          "id": 1,
+          "reply_id": 1,
+          "setup_ack": "setup_ok"
+        }
+      },
+      "checks": {
+        "share-door": [
+          [
+            "result",
+            "/execute",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/setup_sent",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "legacy-plain-door-call-only-without-setup",
+      "op": "plan_execute_real_dispatch",
+      "input": {
+        "states": [
+          "ready"
+        ],
+        "kind": "door",
+        "language": "Python",
+        "start": "python3 legacy_door.py",
+        "warm": true,
+        "door_check": {
+          "id": 1,
+          "reply_id": 1
+        }
+      },
+      "checks": {
+        "share-door": [
+          [
+            "result",
+            "/execute",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/setup_sent",
+            "=",
+            false
+          ]
+        ]
+      }
+    }
+  ]
+}

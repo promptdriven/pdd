@@ -1,0 +1,65 @@
+{
+  "entry_path": "prompts/cli/code-space-jit.prompt.md",
+  "steps": [
+    {
+      "id": "fresh-artifact",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready", "ready"], "kind": "cli", "build": "cargo build", "start": "./target/debug/cart", "warm": false},
+      "checks": {"start-artifact": [["result", "/execute", "=", true], ["result", "/commands", "=", ["cargo build", "./target/debug/cart"]], ["result", "/lifetime", "=", "turn"], ["result", "/transport", "=", "pipe"]]}
+    },
+    {
+      "id": "shell",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready", "ready"], "kind": "cli", "build": "cargo build", "start": "./target/debug/cart", "warm": true, "shell": true},
+      "checks": {"start-artifact": [["result", "/commands", "=", ["./target/debug/cart"]], ["result", "/transport", "=", "tty"], ["result", "/fast_path", "=", true], ["result", "/ai_calls", "=", 0], ["result", "/network", "=", false], ["result", "/server_flag", "=", false]]}
+    },
+    {
+      "id": "web",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready"], "kind": "http", "build": "go build", "start": "./server", "warm": true},
+      "checks": {"start-artifact": [["result", "/commands", "=", ["./server"]], ["result", "/lifetime", "=", "session"], ["result", "/probe", "=", "ready"], ["result", "/hooks", "=", ["state.load", "state.dump"]], ["result", "/restart_on", "=", ["story", "code"]]]}
+    },
+    {
+      "id": "tools",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready"], "kind": "mcp", "build": "tsc", "start": "node tools.js", "warm": true},
+      "checks": {"start-artifact": [["result", "/commands", "=", ["node tools.js"]], ["result", "/lifetime", "=", "session"], ["result", "/transport", "=", "JSON-RPC"]]}
+    },
+    {
+      "id": "mixed",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready", "stale"], "kind": "cli", "start": "./cart", "warm": true},
+      "checks": {"start-artifact": [["result", "/fast_path", "=", false]]}
+    },
+    {
+      "id": "browser",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready"], "kind": "page", "start": "./browser", "warm": true},
+      "checks": {"start-artifact": [["result", "/execute", "=", false], ["result", "/commands", "=", []], ["result", "/reason", "=", "reserved-page"]]}
+    },
+    {
+      "id": "cargo",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready"], "kind": "cli", "start": "cargo run", "warm": true},
+      "checks": {"start-artifact": [["result", "/execute", "=", false], ["result", "/commands", "=", []], ["result", "/reason", "=", "indirect-start"]]}
+    },
+    {
+      "id": "go",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready"], "kind": "http", "start": "go run .", "warm": true},
+      "checks": {"start-artifact": [["result", "/execute", "=", false], ["result", "/commands", "=", []], ["result", "/reason", "=", "indirect-start"]]}
+    },
+    {
+      "id": "npm",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready"], "kind": "mcp", "start": "npm run start", "warm": true},
+      "checks": {"start-artifact": [["result", "/execute", "=", false], ["result", "/commands", "=", []], ["result", "/reason", "=", "indirect-start"]]}
+    },
+    {
+      "id": "gradle",
+      "op": "plan_execute_real_dispatch",
+      "input": {"states": ["ready"], "kind": "door", "start": "gradle run", "warm": true},
+      "checks": {"start-artifact": [["result", "/execute", "=", false], ["result", "/commands", "=", []], ["result", "/reason", "=", "indirect-start"]]}
+    }
+  ]
+}

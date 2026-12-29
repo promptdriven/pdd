@@ -2,7 +2,6 @@
 
 pub mod changed_map;
 pub mod git_diff;
-pub mod migrate;
 
 use crate::prompt_meta::interface_blocks;
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
@@ -204,7 +203,6 @@ pub struct TestPromptClaim {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TestPromptClaimSource {
     Header(usize),
-    LintBinding,
     Prose,
 }
 
@@ -216,7 +214,6 @@ impl TestPromptClaim {
     pub fn declaration(&self) -> Option<(&str, usize)> {
         match self.source {
             TestPromptClaimSource::Header(line) => Some((&self.test_path, line)),
-            TestPromptClaimSource::LintBinding => Some(("pdd-bindings.json", 1)),
             TestPromptClaimSource::Prose => None,
         }
     }
@@ -353,7 +350,7 @@ pub fn header_entries_bytes(bytes: &[u8]) -> Vec<HeaderEntry> {
     rows
 }
 
-pub(crate) fn header_entries_for_path(path: &str, bytes: &[u8]) -> Vec<HeaderEntry> {
+pub fn header_entries_for_path(path: &str, bytes: &[u8]) -> Vec<HeaderEntry> {
     let extension = file_ext(path).to_ascii_lowercase();
     let head = &bytes[..bytes.len().min(HEAD_LIMIT)];
     if matches!(
@@ -1305,7 +1302,6 @@ impl OwnerContext {
         queried_prompts: &[String],
         skip_targets: &HashSet<String>,
         include_prose: bool,
-        lint_bindings: &HashMap<String, HashSet<String>>,
     ) -> BTreeMap<String, Vec<TestPromptClaim>> {
         let mut claims_by_prompt = BTreeMap::new();
         if queried_prompts.is_empty() {
@@ -1327,12 +1323,6 @@ impl OwnerContext {
                 prose_by_prompt.insert(prompt_path.clone(), prose_set);
             }
         }
-        for modules in queried_prompts
-            .iter()
-            .filter_map(|prompt| lint_bindings.get(prompt))
-        {
-            extra.extend(modules.iter().cloned());
-        }
         let mut test_candidates: BTreeSet<String> = self
             .visible
             .iter()
@@ -1350,7 +1340,6 @@ impl OwnerContext {
         let checked = self.resolve_explicit_owners_only(&candidates, true);
         for prompt_path in queried_prompts {
             let prose_set = prose_by_prompt.get(prompt_path);
-            let legacy_paths = lint_bindings.get(prompt_path);
             let claimed: Vec<TestPromptClaim> = checked
                 .iter()
                 .filter_map(|row| {
@@ -1360,8 +1349,6 @@ impl OwnerContext {
                         .find(|header| &header.prompt == prompt_path)
                     {
                         TestPromptClaimSource::Header(header.line)
-                    } else if legacy_paths.is_some_and(|paths| paths.contains(&row.path)) {
-                        TestPromptClaimSource::LintBinding
                     } else if prose_set.is_some_and(|paths| paths.contains(&row.path)) {
                         TestPromptClaimSource::Prose
                     } else {
@@ -1411,37 +1398,6 @@ pub fn find_test_prompt_violations(
     include_prose: bool,
 ) -> TestPromptCheckResult {
     find_test_prompt_violations_with_files(root, prompt_paths, check_paths, include_prose, None)
-}
-
-// Scoped lint keeps its owner-list diagnostics until its own migration. Other callers never
-// supply a lint file inventory, so they read owner lines only.
-fn legacy_lint_test_claims(
-    root: &Path,
-    lint_files: Option<&[String]>,
-) -> Option<HashMap<String, HashSet<String>>> {
-    let list_path = "pdd-bindings.json";
-    if !lint_files?.iter().any(|path| path == list_path) {
-        return None;
-    }
-    let ReadStatus::Ok(bytes) = read_regular_bytes(root, list_path, 1024 * 1024, false) else {
-        return None;
-    };
-    let list: Value = serde_json::from_slice(&bytes).ok()?;
-    if list["schema_version"].as_str() != Some("pdd.bindings.v1") {
-        return None;
-    }
-    let mut claims = HashMap::<String, HashSet<String>>::new();
-    for entry in list["modules"].as_array()? {
-        if let (Some(path), Some(prompt)) = (entry["module"].as_str(), entry["prompt"].as_str()) {
-            if is_test_owned_path(path) {
-                claims
-                    .entry(prompt.to_owned())
-                    .or_default()
-                    .insert(path.to_owned());
-            }
-        }
-    }
-    Some(claims)
 }
 
 pub fn find_test_prompt_violations_with_files(
@@ -1500,8 +1456,6 @@ pub fn find_test_prompt_violations_with_files(
     } else {
         HashSet::new()
     };
-    let lint_bindings =
-        legacy_lint_test_claims(root, explicit_files.as_deref()).unwrap_or_default();
     let ctx = OwnerContext::load_with_prompt_filter(root, explicit_files, Some(&prompt_filter_set));
     if !checked_tests.is_empty() {
         let source = "header";
@@ -1554,12 +1508,8 @@ pub fn find_test_prompt_violations_with_files(
         }
     }
 
-    let mut claims = ctx.collect_prompt_test_claims(
-        &checked_prompts,
-        &reported_targets,
-        include_prose,
-        &lint_bindings,
-    );
+    let mut claims =
+        ctx.collect_prompt_test_claims(&checked_prompts, &reported_targets, include_prose);
     for violation in &mut violations {
         if violation.kind == "test-prompt-path" {
             violation.claims = claims.remove(&violation.prompt).unwrap_or_default();
@@ -1734,7 +1684,7 @@ pub fn run_owner(cwd: &Path, paths: &[String], json: bool) -> i32 {
         .cloned()
         .collect();
     for (prompt_path, claimed) in
-        ctx.collect_prompt_test_claims(&queried_prompts, &warned_targets, true, &HashMap::new())
+        ctx.collect_prompt_test_claims(&queried_prompts, &warned_targets, true)
     {
         warnings.push(format!(
             "Warning: misplaced prompt owner: {} claims {}. Prompts own production modules, not test files.",

@@ -1,0 +1,286 @@
+{
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": {
+    "unused": []
+  },
+  "simulation": {
+    "package.readVersion": "port.write(/unused)",
+    "skills.findSkills": "port.write(/unused)",
+    "diagnostics.pathDiagnostic": "port.write(/unused)",
+    "setup.setupSkills": "port.write(/unused)",
+    "setup.setupProject": "port.write(/unused)",
+    "setup.setupAgentMcp": "port.write(/unused)",
+    "access.get": "port.write(/unused)",
+    "dispatch.prove": "port.write(/unused)",
+    "dispatch.startRun": "port.write(/unused)",
+    "dispatch.requestUptake": "port.write(/unused)",
+    "agents.checkWorkflowAgents": "port.write(/unused)",
+    "origin.resolve": "port.write(/unused)",
+    "credentials.readToken": "port.write(/unused)",
+    "metadata.get": "port.write(/unused)"
+  },
+  "steps": [
+    {
+      "id": "unknown-check-refused",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "check"
+        ]
+      },
+      "checks": {
+        "direct-help-and-refusals": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Unknown command \"check\". Run pdd --help to see the commands.\n"
+          ],
+          [
+            "result",
+            "/stderr",
+            "not_contains",
+            "was removed"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unknown-check-lint-refused",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "check",
+          "--lint"
+        ]
+      },
+      "checks": {
+        "direct-help-and-refusals": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Unknown command \"check\". Run pdd --help to see the commands.\n"
+          ],
+          [
+            "result",
+            "/stderr",
+            "not_contains",
+            "was removed"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unknown-try-refused",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "try"
+        ]
+      },
+      "checks": {
+        "direct-help-and-refusals": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Unknown command \"try\". Run pdd --help to see the commands.\n"
+          ],
+          [
+            "result",
+            "/stderr",
+            "not_contains",
+            "was removed"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unknown-sim-refused",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "sim"
+        ]
+      },
+      "checks": {
+        "direct-help-and-refusals": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Unknown command \"sim\". Run pdd --help to see the commands.\n"
+          ],
+          [
+            "result",
+            "/stderr",
+            "not_contains",
+            "was removed"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unknown-simulate-refused",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "simulate"
+        ]
+      },
+      "checks": {
+        "direct-help-and-refusals": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Unknown command \"simulate\". Run pdd --help to see the commands.\n"
+          ],
+          [
+            "result",
+            "/stderr",
+            "not_contains",
+            "was removed"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unknown-help-check-refused",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "help",
+          "check"
+        ]
+      },
+      "checks": {
+        "direct-help-and-refusals": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Unknown help command \"check\". Run pdd --help to see the commands.\n"
+          ],
+          [
+            "result",
+            "/stderr",
+            "not_contains",
+            "was removed"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unknown-help-try-refused",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "help",
+          "try"
+        ]
+      },
+      "checks": {
+        "direct-help-and-refusals": [
+          [
+            "result",
+            "/stdout",
+            "=",
+            ""
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Unknown help command \"try\". Run pdd --help to see the commands.\n"
+          ],
+          [
+            "result",
+            "/stderr",
+            "not_contains",
+            "was removed"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    }
+  ]
+}
