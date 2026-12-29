@@ -1211,3 +1211,82 @@ fn indexed_fixture_lint_locates_single_and_partial_omissions() {
         );
     }
 }
+
+#[test]
+fn mixed_simulation_binding_lint_accepts_indexed_and_guides_unindexed_conflicts() {
+    let story: Value = serde_json::from_str(include_str!(
+        "../../../test/runtime/mixed-simulation-binding.json"
+    ))
+    .unwrap();
+
+    for step in story["steps"].as_array().unwrap() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let id = step["id"].as_str().unwrap();
+        let doc = &step["input"]["doc"];
+        let story_source = step["input"]["storySource"].as_str().unwrap_or(
+            "# Shared store\n\n## Acceptance criteria\n\n1. Reads plan doc-1 and revokes tokens.\n",
+        );
+        let router_port = if id == "allow-separate-prefixes-unindexed" {
+            "remote_docs.read_doc"
+        } else {
+            "remote_store.read_doc"
+        };
+        write(
+            root,
+            "prompts/router.prompt.md",
+            &format!(
+                "# Router\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `invoke_read` | `{{ doc_id: text }}` | `{{ status: text, body: text }}` | `{router_port}` |\n\n## External ports\n\n- `{router_port}`\n"
+            ),
+        );
+        write(
+            root,
+            "prompts/gate.prompt.md",
+            "# Gate\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `activate_brake` | `{ reason: text }` | `{ status: text, count: int }` | `remote_store.revoke_tokens` |\n\n## External ports\n\n- `remote_store.revoke_tokens`\n",
+        );
+        write(root, "user_stories/mixed-store.md", story_source);
+        write(root, "tests/mixed-store.json", &doc.to_string());
+
+        let (code, report) = lint_json(root);
+        let findings = report["findings"].as_array().unwrap();
+        match id {
+            "mixed-indexed-and-port-write" | "allow-separate-prefixes-unindexed" => {
+                assert_eq!(code, 0, "{id} should pass offline lint: {report}");
+                assert!(findings.is_empty(), "{id} should have 0 findings: {report}");
+            }
+            "refuse-unindexed-fixture-with-port-write" | "canonical-v1-mixed-conflict" => {
+                assert_ne!(code, 0, "{id} should fail offline lint: {report}");
+                assert!(
+                    findings.iter().any(|f| {
+                        let msg = f["message"].as_str().unwrap_or_default();
+                        f["code"] == "invalid-simulation-binding"
+                            && msg.contains("simulation.remote_store.read_doc")
+                            && msg.contains("remote_store.revoke_tokens")
+                            && msg.contains("remote_store")
+                            && msg.contains("world_pointer")
+                            && msg.contains("call_index")
+                    }),
+                    "{id}: expected actionable indexed fixture.lookup guidance, got {report}"
+                );
+            }
+            "refuse-disjoint-non-fixture-kinds" => {
+                assert_ne!(code, 0, "{id} should fail offline lint: {report}");
+                assert!(
+                    findings.iter().any(|f| {
+                        let msg = f["message"].as_str().unwrap_or_default();
+                        f["code"] == "invalid-simulation-binding"
+                            && msg.contains("simulation.remote_store.read_doc")
+                            && msg.contains("remote_store.revoke_tokens")
+                            && msg.contains("blob.read")
+                            && msg.contains("port.write")
+                            && msg.contains("remote_store")
+                            && msg.contains("separate resource prefixes")
+                            && !msg.contains("call_index")
+                    }),
+                    "{id}: expected non-fixture conflict without call_index advice, got {report}"
+                );
+            }
+            other => panic!("unhandled story step {other}"),
+        }
+    }
+}

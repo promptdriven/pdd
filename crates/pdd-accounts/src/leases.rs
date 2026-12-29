@@ -1,7 +1,6 @@
 // Prompt: prompts/cli/login-pool.prompt.md
 
-//! Layer 4: Cloud account leasing, pool login selection, and exhaustion/rotation reporting
-//! matching `src/accounts/cloud-leases.mjs`.
+//! Layer 4: Cloud account leasing, pool login selection, and exhaustion/rotation reporting.
 
 use crate::cloud::classify::{
     classify_lease_failure_text, extract_error_account_id, extract_rate_limit_report,

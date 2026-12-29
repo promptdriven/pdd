@@ -14,7 +14,7 @@ Autopilot loads this file from `origin/main` and applies it on top of the genera
 
 - How the hosted PDD interpreter runs a prompt, scores a test, or answers a request, when the local client already sends a correct request. Say "hosted runtime" and do not name a private repository.
 - An issue that spans the local client and the hosted runtime is `ready` when a PR here fixes the main failure or unblocks users. It is `cross-repo` only when the hosted runtime must change first.
-- Bugs in a third-party agent CLI (Codex, Claude Code, Antigravity, Gemini) or in GitHub itself, when `pdd` passes correct arguments.
+- Bugs in a third-party agent CLI (Codex, Claude Code, Antigravity) or in GitHub itself, when `pdd` passes correct arguments.
 
 ## No pull request can do it (`out-of-scope`)
 

@@ -109,6 +109,8 @@ Sam calls `broker_exec` on `client.sock` with token `{secret}`.
 
     let home = tempdir().expect("home");
     let out = Command::new(pdd_bin())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .args(["lint", "--ai", "--diff", "HEAD~1", "--ai-emit-pack"])
         .current_dir(root)
         .env("HOME", home.path())
@@ -140,6 +142,8 @@ Sam calls `broker_exec` on `client.sock` with token `{secret}`.
 
     // Without a diff against HEAD, the delta section must be omitted and cache key must differ.
     let no_diff = Command::new(pdd_bin())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .args([
             "lint",
             "--ai",
@@ -160,6 +164,8 @@ Sam calls `broker_exec` on `client.sock` with token `{secret}`.
 
     // `--base HEAD~1` with an explicit operand path must resolve the same base and cache key.
     let explicit_base = Command::new(pdd_bin())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .args([
             "lint",
             "--ai",

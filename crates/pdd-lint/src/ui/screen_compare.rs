@@ -2,8 +2,7 @@
 
 //! Pure-Rust SVG reference validation, part/order comparison, look comparison,
 //! report formatting, and headless Chrome CDP `--remote-debugging-pipe` runner
-//! implementing the complete `0.1.54` Screen Door Readiness Protocol
-//! (`src/core/ui/screen-compare.mjs` & `src/core/ui/screen-snapshot.mjs`).
+//! implementing the Screen Door Readiness Protocol.
 
 use crate::ui::screen_snapshot_js::{
     build_capture_page_expr, build_prepare_reference_expr, build_reference_snapshot_expr,

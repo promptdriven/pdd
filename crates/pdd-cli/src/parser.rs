@@ -420,22 +420,6 @@ fn refuse_removed(input: &[String]) -> Result<(), CommandInputError> {
         return Ok(());
     };
     let rest = &input[at + 1..];
-    let mut removed_routes: Vec<&'static RouteSpec> = public_command_routes()
-        .iter()
-        .filter(|r| !r.removed.is_empty())
-        .collect();
-    removed_routes.sort_by_key(|a| std::cmp::Reverse(a.removed.len()));
-    for route in removed_routes {
-        let word = route.removed[0];
-        let flags = &route.removed[1..];
-        if head == word && flags.iter().all(|f| rest.iter().any(|w| w == f)) {
-            return Err(CommandInputError::new(format!(
-                "pdd {} was removed. Use pdd {}.",
-                route.removed.join(" "),
-                route.prefix.join(" ")
-            )));
-        }
-    }
     let rest_before_dd = match rest.iter().position(|w| w == "--") {
         Some(pos) => &rest[..pos],
         None => rest,
