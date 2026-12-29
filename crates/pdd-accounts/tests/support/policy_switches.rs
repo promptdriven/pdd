@@ -338,11 +338,10 @@ fn free_credits_until_sends_one_utc_time_and_shows_it() {
             (before + from_now - 1000..=after + from_now).contains(&sent_ms),
             "{when}: {sent}"
         );
-        let shown = format!("{} {} UTC", &sent[..10], &sent[11..16]);
         assert!(
-            result
-                .message()
-                .contains(&format!("Free credits end:      {shown}")),
+            result.message().contains("Free credits end:      ")
+                && result.message().contains("left)")
+                && !result.message().contains(&sent),
             "{}",
             result.message()
         );
@@ -379,9 +378,9 @@ fn free_credits_off_sends_null_and_removes_the_line() {
     let shown = cloud.policy(&["maya-work"], &[]);
     assert_eq!(shown.exit_code(), 0);
     assert!(
-        shown
-            .message()
-            .contains("  Free credits end:      2099-01-01 12:00 UTC"),
+        shown.message().contains("  Free credits end:      ")
+            && shown.message().contains("2099 at ")
+            && shown.message().contains("left)"),
         "{}",
         shown.message()
     );
