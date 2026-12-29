@@ -1265,7 +1265,7 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
     assert!(
         show_owned
             .message()
-            .contains("Re-auth:       refresh token reused (since 2026-12-14 10:30 UTC)"),
+            .contains("Re-auth:       refresh token reused (since "),
         "{}",
         show_owned.message()
     );
@@ -1307,7 +1307,7 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
     assert!(
         status_text
             .message()
-            .contains("Reason: refresh token reused (since 2026-12-14 10:30 UTC)"),
+            .contains("Reason: refresh token reused (since "),
         "{}",
         status_text.message()
     );

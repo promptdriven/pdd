@@ -630,7 +630,7 @@ fn status_human_json_and_offline_show_phase1_fields_with_zero_reset_calls() {
     assert_eq!(human_code, 0);
     assert!(human_out.contains("Active Seats"), "{human_out}");
     assert!(
-        Regex::new(r"Resets:\s+2 left \(earliest expires in 2h 15m, 2026-12-02 22:15 UTC\)")
+        Regex::new(r"Resets:\s+2 left \(earliest expires in 2h 15m, [A-Z][a-z]{2}, [A-Z][a-z]{2} \d{1,2} at \d{1,2}:\d{2} [AP]M [A-Za-z0-9:+-]+\)")
             .unwrap()
             .is_match(&human_out),
         "{human_out}"

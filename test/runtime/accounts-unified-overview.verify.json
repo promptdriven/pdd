@@ -1,0 +1,341 @@
+{
+  "entry_path": "prompts/cli/accounts-overview.prompt.md",
+  "initial_world": {},
+  "steps": [
+    {
+      "id": "single-seat-merge-recovery",
+      "op": "merge_single_seat_verification",
+      "input": {
+        "resolved_account": {
+          "account_id": "acc_1",
+          "provider": "codex",
+          "label": "cx-one"
+        },
+        "detail_account": {
+          "account_id": "acc_1",
+          "provider": "codex",
+          "label": "cx-one",
+          "state": "reauth_required",
+          "reauth_reason": "refresh_token_reused",
+          "reauth_at": "2026-12-01T00:00:00Z",
+          "quota_as_of": "2026-12-01T00:00:00Z",
+          "quota_error_code": "old_err",
+          "last_refresh_error": "invalid_grant",
+          "shared_with": [
+            "teammate"
+          ],
+          "free_until": "2027-01-11T00:00:00Z"
+        },
+        "verify_accounts": [
+          {
+            "account_id": "acc_1",
+            "provider": "codex",
+            "label": "cx-one",
+            "state": "ready",
+            "is_owner": true,
+            "verify_status": "verified",
+            "verify_error_code": null,
+            "stale": false,
+            "quota_checked_at": "2026-12-28T10:00:00Z",
+            "signin_verified_at": "2026-12-28T10:00:00Z"
+          }
+        ]
+      },
+      "checks": {
+        "single-seat-verification-safety": [
+          [
+            "result",
+            "/account/state",
+            "=",
+            "ready"
+          ],
+          [
+            "result",
+            "/account/verify_status",
+            "=",
+            "verified"
+          ],
+          [
+            "result",
+            "/account/quota_checked_at",
+            "=",
+            "2026-12-28T10:00:00.000Z"
+          ],
+          [
+            "result",
+            "/account/reauth_reason",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/account/quota_as_of",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/account/quota_error_code",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/account/last_refresh_error",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/account/shared_with/0",
+            "=",
+            "teammate"
+          ],
+          [
+            "result",
+            "/account/free_until",
+            "=",
+            "2027-01-11T00:00:00Z"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "single-seat-merge-provider-mismatch",
+      "op": "merge_single_seat_verification",
+      "input": {
+        "resolved_account": {
+          "account_id": "acc_1",
+          "provider": "codex"
+        },
+        "detail_account": {
+          "account_id": "acc_1",
+          "provider": "claude"
+        },
+        "verify_accounts": [
+          {
+            "account_id": "acc_1",
+            "provider": "codex",
+            "label": "cx-one",
+            "state": "ready",
+            "is_owner": true,
+            "verify_status": "verified",
+            "verify_error_code": null,
+            "stale": false,
+            "quota_checked_at": "2026-12-28T10:00:00Z",
+            "signin_verified_at": "2026-12-28T10:00:00Z"
+          }
+        ]
+      },
+      "checks": {
+        "single-seat-verification-safety": [
+          [
+            "error",
+            "/code",
+            "=",
+            "invalid_account"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "single-seat-merge-duplicate-verify",
+      "op": "merge_single_seat_verification",
+      "input": {
+        "resolved_account": {
+          "account_id": "acc_1",
+          "provider": "codex"
+        },
+        "detail_account": {
+          "account_id": "acc_1",
+          "provider": "codex"
+        },
+        "verify_accounts": [
+          {
+            "account_id": "acc_1",
+            "provider": "codex",
+            "label": "cx-one",
+            "state": "ready",
+            "is_owner": true,
+            "verify_status": "verified",
+            "verify_error_code": null,
+            "stale": false,
+            "quota_checked_at": "2026-12-28T10:00:00Z",
+            "signin_verified_at": "2026-12-28T10:00:00Z"
+          },
+          {
+            "account_id": "acc_1",
+            "provider": "codex",
+            "label": "cx-one",
+            "state": "cooling",
+            "is_owner": true,
+            "verify_status": "cooldown",
+            "verify_error_code": "quota_cooldown",
+            "stale": false,
+            "quota_checked_at": "2026-12-28T10:00:00Z",
+            "signin_verified_at": "2026-12-28T10:00:00Z"
+          }
+        ]
+      },
+      "checks": {
+        "single-seat-verification-safety": [
+          [
+            "error",
+            "/code",
+            "=",
+            "verify_failed"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "single-seat-merge-refused-normalizes-state",
+      "op": "merge_single_seat_verification",
+      "input": {
+        "resolved_account": {
+          "account_id": "acc_1",
+          "provider": "codex"
+        },
+        "detail_account": {
+          "account_id": "acc_1",
+          "provider": "codex",
+          "state": "reauth_required",
+          "reauth_reason": "old_reason",
+          "reauth_at": "2026-12-01T00:00:00Z"
+        },
+        "verify_accounts": [
+          {
+            "account_id": "acc_1",
+            "provider": "codex",
+            "label": "cx-one",
+            "state": "ready",
+            "is_owner": true,
+            "verify_status": "refused",
+            "verify_error_code": "credential_refused",
+            "stale": false,
+            "quota_checked_at": null,
+            "signin_verified_at": null,
+            "reauth_at": "2026-12-28T10:05:00Z"
+          }
+        ]
+      },
+      "checks": {
+        "single-seat-verification-safety": [
+          [
+            "result",
+            "/account/state",
+            "=",
+            "reauth_required"
+          ],
+          [
+            "result",
+            "/account/reauth_at",
+            "=",
+            "2026-12-28T10:05:00Z"
+          ],
+          [
+            "result",
+            "/account/reauth_reason",
+            "exists",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "single-seat-merge-padded-provider-rejected",
+      "op": "merge_single_seat_verification",
+      "input": {
+        "resolved_account": {
+          "account_id": "acc_1",
+          "provider": " codex "
+        },
+        "detail_account": {
+          "account_id": "acc_1",
+          "provider": " codex "
+        },
+        "verify_accounts": [
+          {
+            "account_id": "acc_1",
+            "provider": " codex ",
+            "state": "ready",
+            "verify_status": "verified"
+          }
+        ]
+      },
+      "checks": {
+        "single-seat-verification-safety": [
+          [
+            "error",
+            "/code",
+            "=",
+            "invalid_account"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "single-seat-merge-absent-verify",
+      "op": "merge_single_seat_verification",
+      "input": {
+        "resolved_account": {
+          "account_id": "acc_1",
+          "provider": "codex"
+        },
+        "detail_account": {
+          "account_id": "acc_1",
+          "provider": "codex"
+        },
+        "verify_accounts": []
+      },
+      "checks": {
+        "single-seat-verification-safety": [
+          [
+            "error",
+            "/code",
+            "=",
+            "verify_failed"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "single-seat-merge-malformed-verify",
+      "op": "merge_single_seat_verification",
+      "input": {
+        "resolved_account": {
+          "account_id": "acc_1",
+          "provider": "codex"
+        },
+        "detail_account": {
+          "account_id": "acc_1",
+          "provider": "codex"
+        },
+        "verify_accounts": [
+          {
+            "account_id": "acc_1",
+            "provider": "codex",
+            "label": "cx-one",
+            "state": "ready",
+            "is_owner": null,
+            "verify_status": "verified",
+            "verify_error_code": null,
+            "stale": false,
+            "quota_checked_at": null,
+            "signin_verified_at": null
+          }
+        ]
+      },
+      "checks": {
+        "single-seat-verification-safety": [
+          [
+            "error",
+            "/code",
+            "=",
+            "verify_failed"
+          ]
+        ]
+      }
+    }
+  ]
+}

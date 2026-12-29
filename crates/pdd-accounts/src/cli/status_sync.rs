@@ -7,9 +7,10 @@ use super::format::{
     account_display_state, account_display_state_with_saved_marks, account_email_metadata,
     account_provider_email, extract_effective_reauth_reason, extract_extra_credits_display,
     extract_reauth_at, extract_reauth_reason, extract_reset_credits_mode, format_expiry_remaining,
-    format_seat_access, format_status_quota, format_utc_timestamp, humanize_reauth_reason,
-    insert_reauth_json_fields, reauth_reason_action_hint, sanitize_label, sanitize_status_text,
-    with_left_percent_active_map, with_left_percent_fields, ExtraCreditsIndicator,
+    format_local_timestamp, format_local_timestamp_with_relative, format_seat_access,
+    format_status_quota_at, humanize_reauth_reason, insert_reauth_json_fields,
+    reauth_reason_action_hint, sanitize_label, sanitize_status_text, with_left_percent_active_map,
+    with_left_percent_fields, ExtraCreditsIndicator,
 };
 use super::listing::sessions::{
     collect_live_local_sessions_with_checker, format_live_local_sessions_section, LiveLocalSession,
@@ -414,7 +415,10 @@ struct StatusRenderContext<'a> {
     now_ms: i64,
 }
 
-fn render_reset_credits_section(reset_summary: &ResetStatusSummary) -> Option<Vec<String>> {
+fn render_reset_credits_section(
+    reset_summary: &ResetStatusSummary,
+    now_ms: i64,
+) -> Option<Vec<String>> {
     if !reset_summary.has_any_reset_data() {
         return None;
     }
@@ -436,7 +440,7 @@ fn render_reset_credits_section(reset_summary: &ResetStatusSummary) -> Option<Ve
                 .unwrap_or(0);
             let count_str = format!("{count} reset{}", if count == 1 { "" } else { "s" });
             let exp_at = item.get("earliest_expires_at").and_then(Value::as_str);
-            let exp_utc = format_utc_timestamp(exp_at);
+            let exp_utc = format_local_timestamp(exp_at, now_ms);
             let exp_in = item.get("earliest_expires_in").and_then(Value::as_str);
             let exp_str = if count > 0 {
                 if let Some(in_text) = exp_in {
@@ -551,7 +555,7 @@ fn format_expiry_alert_tag(tier: &str) -> &'static str {
     }
 }
 
-fn render_expiry_alerts_section(expiry_alerts: &[Value]) -> Option<Vec<String>> {
+fn render_expiry_alerts_section(expiry_alerts: &[Value], now_ms: i64) -> Option<Vec<String>> {
     if expiry_alerts.is_empty() {
         return None;
     }
@@ -567,7 +571,7 @@ fn render_expiry_alerts_section(expiry_alerts: &[Value]) -> Option<Vec<String>> 
             .and_then(Value::as_i64)
             .unwrap_or(0);
         let count_str = format!("{count} reset{}", if count == 1 { "" } else { "s" });
-        let utc = format_utc_timestamp(alert.get("expires_at").and_then(Value::as_str));
+        let utc = format_local_timestamp(alert.get("expires_at").and_then(Value::as_str), now_ms);
         let exp_in = alert
             .get("expires_in")
             .and_then(Value::as_str)
@@ -773,7 +777,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                         format_seat_access(&Value::Object((*entry).clone()))
                     }
                 };
-                let quota = format_status_quota(
+                let quota = format_status_quota_at(
                     live_acc
                         .and_then(|a| a.get("five_hour_used_percent").and_then(Value::as_f64))
                         .or_else(|| entry.get("five_hour_used_percent").and_then(Value::as_f64)),
@@ -786,6 +790,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
                     live_acc
                         .and_then(|a| a.get("weekly_reset_at").and_then(Value::as_str))
                         .or_else(|| entry.get("weekly_reset_at").and_then(Value::as_str)),
+                    ctx.now_ms,
                 );
                 let exp_iso = live_acc
                     .and_then(|a| a.get("access_token_expires_at").and_then(Value::as_str))
@@ -912,7 +917,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
         sections.push(vec!["Active Seats".to_string(), "  None".to_string()]);
     }
 
-    if let Some(reset_section) = render_reset_credits_section(ctx.reset_summary) {
+    if let Some(reset_section) = render_reset_credits_section(ctx.reset_summary, ctx.now_ms) {
         sections.push(reset_section);
     }
 
@@ -963,7 +968,9 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
         sections.push(pol_lines);
     }
 
-    if let Some(alert_section) = render_expiry_alerts_section(ctx.reset_summary.expiry_alerts()) {
+    if let Some(alert_section) =
+        render_expiry_alerts_section(ctx.reset_summary.expiry_alerts(), ctx.now_ms)
+    {
         sections.push(alert_section);
     }
 
@@ -1011,7 +1018,7 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             });
             let since = extract_reauth_at(item)
                 .as_deref()
-                .map(|iso| format_utc_timestamp(Some(iso)))
+                .map(|iso| format_local_timestamp_with_relative(Some(iso), ctx.now_ms))
                 .filter(|s| !s.is_empty());
             if let Some(raw) = raw_reason {
                 let human = humanize_reauth_reason(&raw);

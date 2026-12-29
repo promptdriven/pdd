@@ -156,7 +156,7 @@
         "free-credits-end": [
           ["result", "/exit_code", "=", 0],
           ["result", "/message", "contains", "Free credits end:"],
-          ["result", "/message", "contains", "2027-01-01 12:00 UTC"],
+          ["result", "/message", "contains", "18d left"],
           ["calls", "http.accounts_request", "=", 2]
         ]
       }

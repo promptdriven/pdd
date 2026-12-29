@@ -892,7 +892,7 @@ fn accounts_cli_full_lifecycle_import_list_status_use_next_sync_share_accept_pau
     // 3. List & status (table + --json)
     let (code_list, msg_list) = run_cmd("accounts.list", &[], vec![], tmp.path(), &env, None);
     assert_eq!(code_list, 0);
-    assert!(msg_list.starts_with("CODEX"));
+    assert!(msg_list.contains("Pool Summary") && msg_list.contains("CODEX"));
     assert!(msg_list.contains("alice"));
     assert!(msg_list.contains("bob-pro"));
     assert!(msg_list.contains("cl-work"));
@@ -1780,8 +1780,7 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
     assert_eq!(list_code1, 0);
     assert!(list_msg1
         .lines()
-        .next()
-        .is_some_and(|h| h.contains("RC EXPIRES") && h.contains("INTERPRETER")));
+        .any(|h| h.starts_with("CODEX") && h.contains("RC EXPIRES") && h.contains("INTERPRETER")));
     assert!(list_msg1
         .lines()
         .any(|l| l.contains("demo") && before_checked(l).ends_with("  on")));

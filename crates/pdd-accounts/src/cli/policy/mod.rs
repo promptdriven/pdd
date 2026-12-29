@@ -5,7 +5,9 @@
 
 mod all;
 
-use super::format::{extract_reset_credits_mode, sanitize_status_text};
+use super::format::{
+    extract_reset_credits_mode, format_local_timestamp_ms_with_relative, sanitize_status_text,
+};
 use super::share::resolve_account;
 use super::AccountsCliResult;
 use crate::cloud::client::update_cloud_account_policy;
@@ -329,13 +331,8 @@ fn render_policy_lines(
         format!("  {:<22} {}", "Reset credits mode:", reset_mode),
     ];
     if let Some(ms) = view.free_until.as_deref().and_then(parse_iso_to_epoch_ms) {
-        let iso = iso_from_epoch_ms(ms);
-        lines.push(format!(
-            "  {:<22} {} {} UTC",
-            "Free credits end:",
-            &iso[..10],
-            &iso[11..16]
-        ));
+        let formatted = format_local_timestamp_ms_with_relative(ms, now_epoch_ms());
+        lines.push(format!("  {:<22} {}", "Free credits end:", formatted));
     }
     if let Some(ref fm) = view.funding_mode {
         lines.push(format!(

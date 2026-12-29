@@ -249,9 +249,11 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd claude [ARGS...]` | Launch claude through PDD Cloud. |
 | `pdd agy [ARGS...]` | Launch agy through PDD Cloud. |
 | `pdd agy --account LABEL [AGY_ARGS...]` | Launch agy pinned to an enrolled agy account. Put --account before Antigravity flags such as --conversation. |
-| `pdd accounts [--verify] [--json]` | List Cloud seats. Use --verify for a live quota and sign-in check. |
-| `pdd accounts list [--verify] [--json]` | List Cloud seats. Use --verify for a live quota and sign-in check. |
-| `pdd accounts show LABEL [--provider codex\|claude\|agy] [--json]` | Show account metadata, including the owner's sign-in email. |
+| `pdd accounts [--fresh] [--provider codex\|claude\|agy] [--active] [--json]` | Show unified Cloud pool summary, warnings, and sorted seats (use --fresh or --verify for a live check). |
+| `pdd accounts LABEL [--fresh] [--provider codex\|claude\|agy] [--json]` | Inspect one Cloud seat in detail (add --fresh for a live check). |
+| `pdd accounts list [--fresh] [--verify] [--provider codex\|claude\|agy] [--active] [--json]` | Alias for pdd accounts. Use --fresh (or --verify) for a live quota and sign-in check. |
+| `pdd accounts info LABEL [--fresh] [--provider codex\|claude\|agy] [--json]` | Show account metadata, quota, and owner sign-in email (use when LABEL matches a subcommand name). |
+| `pdd accounts show LABEL [--fresh] [--provider codex\|claude\|agy] [--json]` | Quiet alias for pdd accounts info LABEL. |
 | `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, active leases, and token refresh/expiry health. |
 | `pdd accounts whoami [--provider codex\|claude\|agy] [--json]` | Show currently active PDD Cloud seat(s) on this machine and current pane offline. |
 | `pdd accounts current [--provider codex\|claude\|agy] [--json]` | Alias for pdd accounts whoami. |
