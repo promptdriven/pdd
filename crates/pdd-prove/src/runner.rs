@@ -715,30 +715,38 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         workspace_policy: None,
     });
     lint_scope.set_sparse_exclusions(listing.sparse_exclusions);
-    let (lint_ok, lint_errors, lint_warnings, lint_infos, untrusted_lint_overrides) =
-        match run_offline_lint_gate(
-            &root,
-            &mut lint_scope,
-            Some(&base_sha),
-            trust_base,
-            true,
+    let (
+        lint_ok,
+        lint_errors,
+        lint_warnings,
+        lint_infos,
+        untrusted_lint_overrides,
+        lint_ignore_paths,
+    ) = match run_offline_lint_gate(
+        &root,
+        &mut lint_scope,
+        Some(&base_sha),
+        trust_base,
+        true,
+        false,
+    ) {
+        Ok(gate) => (
+            gate.ok,
+            gate.errors,
+            gate.warnings,
+            gate.infos,
+            gate.untrusted_config_overrides,
+            gate.ignore_paths,
+        ),
+        Err(ws_err) => (
             false,
-        ) {
-            Ok(gate) => (
-                gate.ok,
-                gate.errors,
-                gate.warnings,
-                gate.infos,
-                gate.untrusted_config_overrides,
-            ),
-            Err(ws_err) => (
-                false,
-                vec![format!("Local lint failed. Reason: {}", ws_err.message())],
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-        };
+            vec![format!("Local lint failed. Reason: {}", ws_err.message())],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
     completed_phases.push(json!({
         "phase": "lint",
         "status": if lint_ok { "ok" } else { "failed" }
@@ -1000,6 +1008,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             trust_base,
             &collected.touched_files,
             &deleted_set,
+            &lint_ignore_paths,
             |path, deleted| is_prompt_space_file(&root, &base_sha, path, deleted),
         ))
     } else {

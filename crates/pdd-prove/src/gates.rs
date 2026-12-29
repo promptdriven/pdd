@@ -222,6 +222,34 @@ pub(crate) fn untrusted_lint_config_reason(
 
 const GIT_PATHSPEC_BATCH_SIZE: usize = 256;
 
+/// Returns `true` when `path_bytes` lies inside a non-project directory (`.pdd/`, `.git/`,
+/// `fixtures/`, `__fixtures__/`, `testdata/`, `examples/`, `mocks/`, `__mocks__/`, `snapshots/`,
+/// `__snapshots__/`, or `node_modules/`), matching fixture/example exclusions in `pdd-core` and
+/// `pdd-lint`. Only directory segments (not the filename) are checked, and operating on raw bytes
+/// avoids failing on negative test fixtures with non-UTF-8 filenames.
+fn is_non_project_prompt_path_bytes(path_bytes: &[u8]) -> bool {
+    let mut segments = path_bytes.split(|&b| b == b'/');
+    let _filename = segments.next_back();
+    segments.any(|seg| {
+        seg.eq_ignore_ascii_case(b".pdd")
+            || seg.eq_ignore_ascii_case(b".git")
+            || seg.eq_ignore_ascii_case(b"fixtures")
+            || seg.eq_ignore_ascii_case(b"__fixtures__")
+            || seg.eq_ignore_ascii_case(b"testdata")
+            || seg.eq_ignore_ascii_case(b"examples")
+            || seg.eq_ignore_ascii_case(b"mocks")
+            || seg.eq_ignore_ascii_case(b"__mocks__")
+            || seg.eq_ignore_ascii_case(b"snapshots")
+            || seg.eq_ignore_ascii_case(b"__snapshots__")
+            || seg.eq_ignore_ascii_case(b"node_modules")
+    })
+}
+
+fn is_excluded_prompt_path(path: &str, ignore_paths: &[GlobMatcher]) -> bool {
+    is_non_project_prompt_path_bytes(path.as_bytes())
+        || ignore_paths.iter().any(|matcher| matcher.matches(path))
+}
+
 enum OwnsPattern {
     ExactOrDir(String),
     Glob(GlobMatcher),
@@ -607,6 +635,7 @@ fn list_base_prompt_and_scope_blobs(
     root: &Path,
     base_sha: &str,
     scope_paths: &HashSet<&str>,
+    ignore_paths: &[GlobMatcher],
 ) -> Result<BaseTreeBlobs, String> {
     let mut prompt_blobs = BTreeMap::new();
     let mut scope_blobs = BTreeMap::new();
@@ -615,6 +644,9 @@ fn list_base_prompt_and_scope_blobs(
         &["ls-tree", "-r", "-z", base_sha],
         |oid, path_bytes| {
             if path_bytes.ends_with(b".prompt.md") {
+                if is_non_project_prompt_path_bytes(path_bytes) {
+                    return Ok(());
+                }
                 let path = std::str::from_utf8(path_bytes).map_err(|_| {
                     "merge-base contains a non-UTF-8 .prompt.md path that cannot be reliably inspected"
                         .to_string()
@@ -623,6 +655,9 @@ fn list_base_prompt_and_scope_blobs(
                     return Err(format!(
                         "merge-base contains a non-canonical .prompt.md path: {path}"
                     ));
+                }
+                if ignore_paths.iter().any(|matcher| matcher.matches(path)) {
+                    return Ok(());
                 }
                 prompt_blobs.insert(path.to_string(), oid.to_string());
             } else if let Ok(path) = std::str::from_utf8(path_bytes) {
@@ -655,6 +690,7 @@ type WorkingTreeIndexEntries = (
 fn list_working_tree_prompt_entries(
     root: &Path,
     scope_paths: &HashSet<&str>,
+    ignore_paths: &[GlobMatcher],
 ) -> Result<WorkingTreeIndexEntries, String> {
     use std::io::{BufRead, BufReader, Read};
     use std::process::Stdio;
@@ -751,6 +787,9 @@ fn list_working_tree_prompt_entries(
             }
             continue;
         }
+        if is_non_project_prompt_path_bytes(path_bytes) {
+            continue;
+        }
         let Ok(path) = std::str::from_utf8(path_bytes) else {
             parse_err = Some(
                 "working-tree index contains a non-UTF-8 .prompt.md path that cannot be reliably inspected"
@@ -763,6 +802,9 @@ fn list_working_tree_prompt_entries(
                 "working-tree index contains a non-canonical .prompt.md path: {path}"
             ));
             break;
+        }
+        if ignore_paths.iter().any(|matcher| matcher.matches(path)) {
+            continue;
         }
         if stage != "0" {
             parse_err = Some(format!(
@@ -812,6 +854,7 @@ pub(crate) fn collect_native_only_boundaries<F>(
     trust_base: bool,
     touched_files: &[String],
     deleted_set: &HashSet<&str>,
+    ignore_paths: &[GlobMatcher],
     is_prompt_space: F,
 ) -> Result<Vec<(String, Vec<String>)>, String>
 where
@@ -843,12 +886,15 @@ where
     if !existing_touched.is_empty() {
         let existing_set: HashSet<&str> = existing_touched.iter().map(String::as_str).collect();
         let (mut wt_candidate_prompts, wt_sparse_prompt_blobs, wt_sparse_file_blobs) =
-            list_working_tree_prompt_entries(root, &existing_set)?;
+            list_working_tree_prompt_entries(root, &existing_set, ignore_paths)?;
         for prompt_path in wt_sparse_prompt_blobs.keys() {
             wt_candidate_prompts.insert(prompt_path.clone());
         }
         for path in touched_files {
-            if !deleted_set.contains(path.as_str()) && path.ends_with(".prompt.md") {
+            if !deleted_set.contains(path.as_str())
+                && path.ends_with(".prompt.md")
+                && !is_excluded_prompt_path(path, ignore_paths)
+            {
                 if !is_canonical_repo_path(path) {
                     return Err(format!(
                         "touched working-tree prompt path is non-canonical: {path}"
@@ -1037,7 +1083,7 @@ where
     if !base_scope.is_empty() {
         let base_scope_set: HashSet<&str> = base_scope.iter().map(String::as_str).collect();
         let (base_prompt_blobs, base_file_blobs) =
-            list_base_prompt_and_scope_blobs(root, base_sha, &base_scope_set)?;
+            list_base_prompt_and_scope_blobs(root, base_sha, &base_scope_set, ignore_paths)?;
         let mut prompt_oid_to_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (prompt_path, oid) in base_prompt_blobs {
             prompt_oid_to_paths
@@ -1219,11 +1265,16 @@ mod tests {
 
         let touched = vec!["src/app.sh".to_string()];
         let deleted = HashSet::new();
-        let err =
-            collect_native_only_boundaries(root, &base_sha, true, &touched, &deleted, |p, _| {
-                p.ends_with(".prompt.md")
-            })
-            .expect_err("oversized working-tree prompt must fail closed");
+        let err = collect_native_only_boundaries(
+            root,
+            &base_sha,
+            true,
+            &touched,
+            &deleted,
+            &[],
+            |p, _| p.ends_with(".prompt.md"),
+        )
+        .expect_err("oversized working-tree prompt must fail closed");
         assert!(err.contains("exceeds safe"), "unexpected error: {err}");
     }
 
@@ -1257,11 +1308,16 @@ mod tests {
 
         let touched = vec!["src/app.sh".to_string()];
         let deleted = HashSet::new();
-        let err =
-            collect_native_only_boundaries(root, &base_sha, true, &touched, &deleted, |p, _| {
-                p.ends_with(".prompt.md")
-            })
-            .expect_err("invalid UTF-8 working-tree prompt must fail closed");
+        let err = collect_native_only_boundaries(
+            root,
+            &base_sha,
+            true,
+            &touched,
+            &deleted,
+            &[],
+            |p, _| p.ends_with(".prompt.md"),
+        )
+        .expect_err("invalid UTF-8 working-tree prompt must fail closed");
         assert!(err.contains("not valid UTF-8"), "unexpected error: {err}");
     }
 
@@ -1347,6 +1403,7 @@ mod tests {
             true,
             &touched,
             &deleted,
+            &[],
             |p, _| p.ends_with(".prompt.md"),
         )
         .expect_err("missing promisor blob must fail closed offline");
@@ -1434,11 +1491,16 @@ mod tests {
         let touched = vec!["app.sh".to_string()];
         let mut deleted = HashSet::new();
         deleted.insert("app.sh");
-        let err =
-            collect_native_only_boundaries(root, &base_sha, true, &touched, &deleted, |p, _| {
-                p.ends_with(".prompt.md")
-            })
-            .expect_err("non-UTF-8 merge-base .prompt.md path must fail closed");
+        let err = collect_native_only_boundaries(
+            root,
+            &base_sha,
+            true,
+            &touched,
+            &deleted,
+            &[],
+            |p, _| p.ends_with(".prompt.md"),
+        )
+        .expect_err("non-UTF-8 merge-base .prompt.md path must fail closed");
         assert!(err.contains("non-UTF-8"), "unexpected error: {err}");
     }
 
@@ -1467,11 +1529,16 @@ mod tests {
         fs::write(root.join("native/a/b/c/mod.sh"), "echo v2\n").unwrap();
         let touched = vec!["native/a/b/c/mod.sh".to_string()];
         let deleted = HashSet::new();
-        let res =
-            collect_native_only_boundaries(root, &base_sha, true, &touched, &deleted, |p, _| {
-                p.ends_with(".prompt.md")
-            })
-            .unwrap();
+        let res = collect_native_only_boundaries(
+            root,
+            &base_sha,
+            true,
+            &touched,
+            &deleted,
+            &[],
+            |p, _| p.ends_with(".prompt.md"),
+        )
+        .unwrap();
         assert_eq!(
             res,
             vec![(
@@ -1532,11 +1599,16 @@ mod tests {
         fs::write(root.join("app.sh"), "echo v2\n").unwrap();
         let touched = vec!["app.sh".to_string()];
         let deleted = HashSet::new();
-        let err =
-            collect_native_only_boundaries(root, &base_sha, false, &touched, &deleted, |p, _| {
-                p.ends_with(".prompt.md")
-            })
-            .expect_err("non-UTF-8 working-tree .prompt.md index path must fail closed");
+        let err = collect_native_only_boundaries(
+            root,
+            &base_sha,
+            false,
+            &touched,
+            &deleted,
+            &[],
+            |p, _| p.ends_with(".prompt.md"),
+        )
+        .expect_err("non-UTF-8 working-tree .prompt.md index path must fail closed");
         assert!(err.contains("non-UTF-8"), "unexpected error: {err}");
     }
 
@@ -1601,11 +1673,16 @@ mod tests {
             "src/sparse_header.sh".to_string(),
         ];
         let deleted = HashSet::new();
-        let res =
-            collect_native_only_boundaries(root, &base_sha, true, &touched, &deleted, |p, _| {
-                p.ends_with(".prompt.md")
-            })
-            .unwrap();
+        let res = collect_native_only_boundaries(
+            root,
+            &base_sha,
+            true,
+            &touched,
+            &deleted,
+            &[],
+            |p, _| p.ends_with(".prompt.md"),
+        )
+        .unwrap();
         assert_eq!(
             res,
             vec![
@@ -1658,6 +1735,7 @@ mod tests {
             true,
             &mat_touched,
             &deleted,
+            &[],
             |p, _| p.ends_with(".prompt.md"),
         )
         .unwrap();
@@ -1677,5 +1755,161 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn collect_native_only_boundaries_skips_fixtures_examples_and_pdd_without_leakage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(git_exec(root, &["init", "-q", "-b", "main"]).ok());
+        assert!(git_exec(root, &["config", "user.name", "Test"]).ok());
+        assert!(git_exec(root, &["config", "user.email", "test@example.com"]).ok());
+
+        // Real production code files and real native-only prompt (including a prompt literally
+        // named `prompts/fixtures.prompt.md` whose filename — not directory — is `fixtures`).
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::write(root.join("src/plain.sh"), "echo plain v1\n").unwrap();
+        fs::write(root.join("src/worker.mjs"), "export const v = 1;\n").unwrap();
+        fs::write(
+            root.join("src/real_native.sh"),
+            "# Prompt: prompts/fixtures.prompt.md\necho native v1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("prompts/fixtures.prompt.md"),
+            "---\nkind: native-only\nreason: Real host adapter whose filename happens to be fixtures.\n---\n\n# Real adapter\n",
+        )
+        .unwrap();
+
+        // Negative fixture 1: non-UTF-8 prompt under fixtures/ (mirrors prompt-runtime).
+        fs::create_dir_all(root.join("tests/parity/cases/ws12/fixtures/lint-scenario-unreadable"))
+            .unwrap();
+        fs::write(
+            root.join("tests/parity/cases/ws12/fixtures/lint-scenario-unreadable/helper.prompt.md"),
+            [0xffu8, 0xfe, b'#', b' ', b'H', b'\n'],
+        )
+        .unwrap();
+
+        // Negative fixture 2: invalid owns: pattern under test/fixtures/.
+        fs::create_dir_all(root.join("test/fixtures/bad/prompts")).unwrap();
+        fs::write(
+            root.join("test/fixtures/bad/prompts/bad.prompt.md"),
+            "---\nkind: native-only\nowns:\n  - ../escape.sh\n---\n# Invalid owns fixture\n",
+        )
+        .unwrap();
+
+        // Negative fixture 3: native-only fixture prompt claiming root `src/worker.mjs` (mirrors pdd).
+        fs::create_dir_all(root.join("test/fixtures/evidence/native-ports/prompts")).unwrap();
+        fs::write(
+            root.join("test/fixtures/evidence/native-ports/prompts/worker.prompt.md"),
+            "---\nkind: native-only\nreason: Fixture adapter\nowns:\n  - src/worker.mjs\n---\n\n# Worker\n\nThin native-only adapter implemented in `src/worker.mjs`.\n",
+        )
+        .unwrap();
+
+        // Negative fixture 4: examples/, testdata/, __fixtures__/, and .pdd/ non-project prompts.
+        fs::create_dir_all(root.join("examples/demo/prompts")).unwrap();
+        fs::write(
+            root.join("examples/demo/prompts/host.prompt.md"),
+            "---\nkind: native-only\nowns:\n  - src/worker.mjs\n---\n# Example\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("testdata/bad")).unwrap();
+        fs::write(root.join("testdata/bad/bad.prompt.md"), [0xffu8, 0x00]).unwrap();
+        fs::create_dir_all(root.join(".pdd/cache")).unwrap();
+        fs::write(root.join(".pdd/cache/bad.prompt.md"), [0xffu8, 0xfe]).unwrap();
+
+        assert!(git_exec(root, &["add", "."]).ok());
+        assert!(git_exec(root, &["commit", "-qm", "init"]).ok());
+        let base_sha = git_exec(root, &["rev-parse", "HEAD"])
+            .stdout_utf8()
+            .trim()
+            .to_string();
+
+        // Also touch an untracked invalid fixture prompt on the branch.
+        fs::create_dir_all(root.join("__fixtures__/extra")).unwrap();
+        fs::write(
+            root.join("__fixtures__/extra/bad.prompt.md"),
+            [0xffu8, 0xfe],
+        )
+        .unwrap();
+        fs::write(root.join("src/plain.sh"), "echo plain v2\n").unwrap();
+        fs::write(root.join("src/worker.mjs"), "export const v = 2;\n").unwrap();
+        fs::write(
+            root.join("src/real_native.sh"),
+            "# Prompt: prompts/fixtures.prompt.md\necho native v2\n",
+        )
+        .unwrap();
+
+        let touched = vec![
+            "__fixtures__/extra/bad.prompt.md".to_string(),
+            "src/plain.sh".to_string(),
+            "src/real_native.sh".to_string(),
+            "src/worker.mjs".to_string(),
+        ];
+        let deleted = HashSet::new();
+        let res = collect_native_only_boundaries(
+            root,
+            &base_sha,
+            true,
+            &touched,
+            &deleted,
+            &[],
+            |p, _| p.ends_with(".prompt.md"),
+        )
+        .expect("fixture/example/.pdd prompts must never cause discovery errors");
+        assert_eq!(
+            res,
+            vec![(
+                "src/real_native.sh".to_string(),
+                vec!["prompts/fixtures.prompt.md".to_string()]
+            )],
+            "fixture prompts must not leak onto src/worker.mjs while real prompts/fixtures.prompt.md remains enforced"
+        );
+    }
+
+    #[test]
+    fn collect_native_only_boundaries_respects_ignore_paths_for_custom_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(git_exec(root, &["init", "-q", "-b", "main"]).ok());
+        assert!(git_exec(root, &["config", "user.name", "Test"]).ok());
+        assert!(git_exec(root, &["config", "user.email", "test@example.com"]).ok());
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("custom_samples/sub")).unwrap();
+        fs::write(root.join("src/app.sh"), "echo v1\n").unwrap();
+        fs::write(
+            root.join("custom_samples/sub/unreadable.prompt.md"),
+            [0xffu8, 0xfe],
+        )
+        .unwrap();
+        fs::write(
+            root.join("custom_samples/sub/leak.prompt.md"),
+            "---\nkind: native-only\nowns:\n  - src/app.sh\n---\n# Leak\n",
+        )
+        .unwrap();
+        assert!(git_exec(root, &["add", "."]).ok());
+        assert!(git_exec(root, &["commit", "-qm", "init"]).ok());
+        let base_sha = git_exec(root, &["rev-parse", "HEAD"])
+            .stdout_utf8()
+            .trim()
+            .to_string();
+
+        fs::write(root.join("src/app.sh"), "echo v2\n").unwrap();
+        let touched = vec!["src/app.sh".to_string()];
+        let deleted = HashSet::new();
+        let ignore_paths = vec![compile_glob_matcher("custom_samples/**").unwrap()];
+        let res = collect_native_only_boundaries(
+            root,
+            &base_sha,
+            true,
+            &touched,
+            &deleted,
+            &ignore_paths,
+            |p, _| p.ends_with(".prompt.md"),
+        )
+        .expect("lint.ignore_paths-matched prompts must be skipped in both snapshots");
+        assert!(res.is_empty(), "expected no leaked boundaries, got {res:?}");
     }
 }

@@ -2386,3 +2386,109 @@ fn native_only_partial_coverage_trust_worktree_delete_required_tiers_base_and_mi
         "[native-only-real-host-required]",
     );
 }
+
+#[test]
+fn native_only_ignores_fixture_prompts_and_honors_base_trusted_lint_ignore_paths() {
+    let real_native_prompt =
+        "---\nkind: native-only\nreason: Real host boundary.\n---\n\n# Real host\n\nReal native adapter.\n";
+    let fixture_native_prompt =
+        "---\nkind: native-only\nreason: Fixture adapter.\nowns:\n  - src/worker.mjs\n---\n\n# Fixture worker\n\nThin native-only adapter implemented in `src/worker.mjs`.\n";
+    let custom_leak_prompt =
+        "---\nkind: native-only\nreason: Ignored sample.\nowns:\n  - src/plain.sh\n---\n\n# Custom sample\n";
+    let repo = make_repo(&[
+        (
+            "pdd.json",
+            r#"{"lint":{"ignore_paths":["custom_samples/**"]},"verify":{"test":"true"}}"#,
+        ),
+        ("prompts/real.prompt.md", real_native_prompt),
+        ("src/real.sh", "# Prompt: prompts/real.prompt.md\necho v1\n"),
+        ("src/worker.mjs", "export const v = 1;\n"),
+        ("src/plain.sh", "echo plain v1\n"),
+        (
+            "test/fixtures/evidence/native-ports/prompts/worker.prompt.md",
+            fixture_native_prompt,
+        ),
+        (
+            "test/fixtures/bad/prompts/bad_owns.prompt.md",
+            "---\nkind: native-only\nowns:\n  - ../escape.sh\n---\n# Bad owns\n",
+        ),
+        ("custom_samples/leak.prompt.md", custom_leak_prompt),
+    ]);
+    // Commit a genuine non-UTF-8 fixture prompt (matching prompt-runtime's unreadable lint fixture)
+    // and an unreadable prompt under lint.ignore_paths.
+    fs::create_dir_all(
+        repo.path()
+            .join("tests/parity/cases/ws12/fixtures/lint-scenario-unreadable"),
+    )
+    .unwrap();
+    fs::write(
+        repo.path()
+            .join("tests/parity/cases/ws12/fixtures/lint-scenario-unreadable/helper.prompt.md"),
+        [0xffu8, 0xfe, b'#', b' ', b'H', b'\n'],
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("custom_samples/unreadable.prompt.md"),
+        [0xffu8, 0xfe],
+    )
+    .unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-qm", "add unreadable fixtures"]);
+
+    // 1. Editing src/worker.mjs and src/plain.sh must succeed (exit 0): fixtures and base-trusted
+    //    lint.ignore_paths must neither error discovery nor leak native-only ownership.
+    git(repo.path(), &["checkout", "-q", "-b", "ordinary-edit"]);
+    write_file(repo.path(), "src/worker.mjs", "export const v = 2;\n");
+    write_file(repo.path(), "src/plain.sh", "echo plain v2\n");
+    git(repo.path(), &["commit", "-qam", "edit ordinary files"]);
+
+    let out_ok = prove(repo.path(), ProveOptions::default());
+    assert_eq!(out_ok.exit_code, EXIT_PROVED, "{:?}", out_ok.receipt);
+    let rec_ok = out_ok.receipt.unwrap();
+    assert_eq!(rec_ok["outcome"], "Proved");
+    assert!(
+        rec_ok.get("nativeOnlyBoundaries").is_none(),
+        "fixture/ignored prompts must not populate nativeOnlyBoundaries: {rec_ok}"
+    );
+
+    // 2. Editing the real native-only boundary file still enforces exit 3.
+    write_file(
+        repo.path(),
+        "src/real.sh",
+        "# Prompt: prompts/real.prompt.md\necho v2\n",
+    );
+    git(
+        repo.path(),
+        &["commit", "-qam", "edit real native boundary"],
+    );
+
+    let out_native = prove(repo.path(), ProveOptions::default());
+    assert_eq!(
+        out_native.exit_code, EXIT_NOT_PROVED,
+        "{:?}",
+        out_native.receipt
+    );
+    let rec_native = out_native.receipt.unwrap();
+    assert_reason(&rec_native, "[native-only-real-host-required]");
+    assert_eq!(
+        rec_native["nativeOnlyBoundaries"],
+        json!([{"path": "src/real.sh", "prompts": ["prompts/real.prompt.md"], "covered": false}])
+    );
+
+    // 3. A branch adding prompts/real.prompt.md to lint.ignore_paths cannot bypass under --trust-base.
+    write_file(
+        repo.path(),
+        "pdd.json",
+        r#"{"lint":{"ignore_paths":["custom_samples/**","prompts/real.prompt.md"]},"verify":{"test":"true"}}"#,
+    );
+    git(repo.path(), &["commit", "-qam", "try ignore_paths bypass"]);
+
+    let out_bypass = prove(repo.path(), ProveOptions::default());
+    assert_eq!(
+        out_bypass.exit_code, EXIT_NOT_PROVED,
+        "{:?}",
+        out_bypass.receipt
+    );
+    let rec_bypass = out_bypass.receipt.unwrap();
+    assert_reason(&rec_bypass, "[lint-config-untrusted]");
+}

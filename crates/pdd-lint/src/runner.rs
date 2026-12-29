@@ -1430,6 +1430,7 @@ pub struct OfflineLintGateResult {
     pub infos: Vec<String>,
     pub findings: Vec<LintFinding>,
     pub untrusted_config_overrides: Vec<String>,
+    pub ignore_paths: Vec<pdd_infra::glob_regex::GlobMatcher>,
 }
 
 /// Execute the full offline lint gate (`lint_repo_project_with_svg` + `runtime_findings`
@@ -1468,6 +1469,7 @@ pub fn run_offline_lint_gate(
         .collect();
     let mut findings = project.findings().to_vec();
     let untrusted_config_overrides = project.untrusted_config_overrides().to_vec();
+    let ignore_paths = project.effective_ignore_matchers();
 
     apply_runtime_findings(
         root,
@@ -1551,6 +1553,7 @@ pub fn run_offline_lint_gate(
         infos,
         findings,
         untrusted_config_overrides,
+        ignore_paths,
     })
 }
 
