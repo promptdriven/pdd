@@ -671,6 +671,12 @@ fn run_lint(
     } else {
         scope.effective_files().to_vec()
     };
+    let all_repo_stories: Vec<String> = scope
+        .allowed_files()
+        .iter()
+        .filter(|p| is_lintable_story_path(p) && !is_fixture_dir(p))
+        .cloned()
+        .collect();
     let project = lint_repo_project_with_options(
         ProjectLintRequest {
             root: &root,
@@ -689,6 +695,7 @@ fn run_lint(
         },
         req.include_svg && !contracts_only,
         is_ci,
+        Some(&all_repo_stories),
     );
 
     let disabled = project.effective_disabled();

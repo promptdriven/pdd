@@ -12,7 +12,8 @@
 //!   mixing `port` and `fixture` or `kv` under one `<prefix>`.
 
 use crate::rules::RawFinding;
-use pdd_core::discovery::slice_plan::plan_slices;
+use crate::story::is_lintable_story_path;
+use pdd_core::discovery::slice_plan::plan_slices_with_options;
 use pdd_core::graph::product::PLAN_PATH;
 use std::collections::{BTreeMap, HashSet};
 
@@ -313,6 +314,22 @@ fn extract_contract_claims(rel_path: &str, text: &str) -> Vec<OwnershipClaim> {
 /// cross-contract shared name / port-kind ownership (`contracts/*.md`).
 pub fn collect_contract_and_slice_findings<F>(
     allowed_files: &[String],
+    read_file: F,
+) -> Vec<RawFinding>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let existing_stories: Vec<String> = allowed_files
+        .iter()
+        .filter(|p| is_lintable_story_path(p))
+        .cloned()
+        .collect();
+    collect_contract_and_slice_findings_with_stories(allowed_files, &existing_stories, read_file)
+}
+
+pub fn collect_contract_and_slice_findings_with_stories<F>(
+    allowed_files: &[String],
+    existing_stories: &[String],
     mut read_file: F,
 ) -> Vec<RawFinding>
 where
@@ -321,10 +338,15 @@ where
     let mut findings = Vec::new();
     let allowed_set: HashSet<&str> = allowed_files.iter().map(String::as_str).collect();
 
-    // 1. Validate `product/plan.md ## Runs` via pure `plan_slices`
+    // 1. Validate `product/plan.md ## Runs` via pure `plan_slices_with_options`
     if allowed_set.contains(PLAN_PATH) {
         if let Some(plan_text) = read_file(PLAN_PATH) {
-            let plan = plan_slices(Some(&plan_text), Some(PLAN_PATH));
+            let plan = plan_slices_with_options(
+                Some(&plan_text),
+                Some(PLAN_PATH),
+                None,
+                Some(existing_stories),
+            );
             for f in plan.findings {
                 if is_suppressed_in_markdown(&plan_text, &f.code) {
                     continue;
@@ -355,7 +377,10 @@ where
                         "Assign each `port:`, `record:`, or `state:` contract name to a single slice in `Owns`."
                     }
                     "slice-overloaded" => {
-                        "Split the overloaded slice into balanced disjoint slices (<= 4 Stories each) with explicit `Owns` paths."
+                        "Split overloaded slices in `product/plan.md ## Runs` into balanced disjoint slices (<= 4 pending Stories each) with explicit `Owns` paths."
+                    }
+                    "slice-stories-unparseable" => {
+                        "Use explicit Story IDs or inclusive ranges (such as `S01-S04`) in `product/plan.md ## Runs`."
                     }
                     _ => "Update `product/plan.md ## Runs` to satisfy the slice plan contract.",
                 };
