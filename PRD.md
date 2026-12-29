@@ -73,7 +73,7 @@ Five everyday commands take any project in any language from plain-English inten
 flowchart LR
     Init["pdd init\nAny Folder & Language"] --> Author["Write Prompts & Stories\nPlain English + owns:"]
     Author --> Lint["pdd lint\nOffline, 0 AI"]
-    Lint --> Run["pdd run / pdd .\nLive App Before Code"]
+    Lint --> Run["pdd . / pdd PROMPT.md|STORY\nLive App Before Code"]
     Run -->|"fix in 1 sentence"| Author
     Run --> Test["pdd test\nVerify Both Spaces"]
     Test --> Status["pdd status\nOwners, Runs, Drift"]
@@ -85,10 +85,10 @@ flowchart LR
 | `pdd init` | Starts PDD in any folder and asks for your check command (`"ask"` for human checks). | None |
 | `pdd status [TARGET]` | Home screen: prompts, Stories, file owners, active runs, and two-way prompt/code drift. | `--graph` |
 | `pdd lint [TARGET]` | Offline checks (0 AI): structure, contracts, Story coverage; blocks silent deletion of negative/security checks. | `--fix`, `--changed` |
-| `pdd run [TARGET]` | Shortcut `pdd .` — runs a prompt, Story, or connected multi-part app live in one shared session (browser screen, `127.0.0.1` HTTP, or CLI shell). | `--port`, `--call`, `--stop` |
+| `pdd .` / `pdd <PROMPT.md\|STORY>` | Runs a prompt, Story, or connected multi-part app live in one shared session (browser screen, `127.0.0.1` HTTP, or CLI shell). | `--port`, `--call`, `--stop` |
 | `pdd test [TARGET]` | Runs Stories on real code where ready and prompts elsewhere (`--mock` all simulated, `--code` real code only). | `--mock` or `--code`, `--changed`, `--failed`, `--fresh` |
 
-**Machine commands:** `pdd setup` (skills, MCP, access, opt-in telemetry), `pdd doctor` (offline health), `pdd update`, `pdd uninstall`.
+**Machine commands:** `pdd setup` (skills, MCP, access, opt-in telemetry), `pdd doctor` (read-only health, hosts-file, and Cloud Accounts TLS check), `pdd update`, `pdd uninstall`.
 
 ### Universal project model
 

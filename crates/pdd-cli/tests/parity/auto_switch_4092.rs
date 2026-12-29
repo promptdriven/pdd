@@ -7,6 +7,7 @@
 //! - `pdd accounts auto status` stays read-only and `pdd accounts auto off` cleans up
 //! - `pdd doctor` stays strictly read-only
 
+use crate::cloud_stub::EphemeralCloudOkStub;
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -83,6 +84,7 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
     );
 
     // 3. `pdd doctor` writes zero files (must not mutate profiles).
+    let cloud = EphemeralCloudOkStub::start();
     let _doctor = Command::new(pdd_bin())
         .args(["doctor", "--json"])
         .current_dir(tmp.path())
@@ -90,6 +92,7 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .env_remove("XDG_CONFIG_HOME")
         .env("PDD_STATE_DIR", &state)
         .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_ACCOUNTS_URL", &cloud.origin)
         .output()
         .unwrap();
     assert!(fs::read_to_string(home.join(".bashrc"))

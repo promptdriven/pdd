@@ -1,27 +1,26 @@
 name: Report a bug in pdd
-description: A pdd command, PDD skill, Prompt Interpreter client, or doc fails or gives a wrong result.
+description: A pdd command, PDD skill, Prompt Interpreter client call, or doc fails or gives a wrong result.
 title: "[Bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Use this form to report a bug in `pdd` (`0.2.x` or `0.1.x`). [docs/ISSUES.md](https://github.com/promptdriven/pdd/blob/main/docs/ISSUES.md) explains each field — both people and coding agents follow the same guide.
+        Use this form to report a bug in `pdd` (`0.2.x` or `0.1.x`). See [docs/ISSUES.md](https://github.com/promptdriven/pdd/blob/main/docs/ISSUES.md) for the quick guide (for both people and coding agents).
 
-        - **Security vulnerability?** Do not open a public issue. Report credential leaks, approval-gate bypasses, or other security issues privately via the [GitHub private advisory form](https://github.com/promptdriven/pdd/security/advisories/new) or `security@promptdriven.ai` ([SECURITY.md](https://github.com/promptdriven/pdd/blob/main/SECURITY.md)).
-        - **Check version first:** Run `pdd --version`. If it prints `pdd, version 0.0.x`, that is the retired Python `pdd` — install the current Rust package from the [README](https://github.com/promptdriven/pdd#install) instead of filing here.
-        - **Check scope & duplicates:** Review [Troubleshooting](https://github.com/promptdriven/pdd/blob/main/docs/TROUBLESHOOTING.md), [product/plan.md](https://github.com/promptdriven/pdd/blob/main/product/plan.md#product-decisions) (`PRD.md` when present), and [open issues](https://github.com/promptdriven/pdd/issues) first. If an open issue already covers this bug, comment there with missing facts instead of opening a duplicate.
-        - **Ground every fact:** Write what failed in plain words in the title (do not put a guessed cause in the title). Copy exact commands, verbatim output, and exit codes from real runs — never invent facts. Keep one bug per issue.
-        - **Never paste secrets or PII:** Remove tokens, API keys, Prompt Interpreter session links (`.../s/...`), private repo names/links, and personal data.
+        - **Security vulnerability?** Do not open a public issue. Report privately via the [GitHub private advisory form](https://github.com/promptdriven/pdd/security/advisories/new) or `security@promptdriven.ai` ([SECURITY.md](https://github.com/promptdriven/pdd/blob/main/SECURITY.md)).
+        - **Check version first:** Run `pdd --version`. If it prints `pdd, version 0.0.x`, that is the retired Python `pdd` — install the current Rust package from the [README](https://github.com/promptdriven/pdd#install) instead.
+        - **Avoid duplicates:** Check [Troubleshooting](https://github.com/promptdriven/pdd/blob/main/docs/TROUBLESHOOTING.md) and [open issues](https://github.com/promptdriven/pdd/issues) first.
+        - **Ground every fact:** State what failed in plain words in the title (no guessed cause). Paste exact commands, verbatim output, and exit codes from real runs. Keep one bug per issue.
+        - **Scrub secrets & PII:** Remove tokens, API keys, Prompt Interpreter session links (`.../s/...`), private repo names/links, and personal data.
   - type: textarea
     id: version
     attributes:
       label: pdd version and doctor output
-      description: Output of `pdd --version` (or `pdd -VV`) and relevant lines from `pdd doctor`.
+      description: Output of `pdd --version` (or `pdd -VV`) and relevant lines from `pdd doctor` (essential for setup, PATH, auth, or TLS issues).
       placeholder: |
-        PDD CLI: 0.2.11
-        PDD interpreter: <hash or unknown>
-        pdd doctor (0.2.11)
+        PDD CLI: 0.2.12
+        pdd doctor (0.2.12)
         Healthy: no actionable issues found.
     validations:
       required: true
@@ -29,7 +28,7 @@ body:
     id: did
     attributes:
       label: What you did
-      description: What you set out to do in one sentence, followed by the exact command.
+      description: One sentence on what you set out to do, followed by the exact command.
       placeholder: |
         I tried to lint my first Story.
         pdd lint
@@ -39,7 +38,7 @@ body:
     id: happened
     attributes:
       label: What happened
-      description: Verbatim output copied as text, plus the exit code (`echo $?` immediately after). Observed facts only — put hypotheses below.
+      description: Verbatim output copied as text, plus the exit code (`echo $?` right after). Observed facts only — put hypotheses below.
       placeholder: |
         <verbatim command output>
         Exit code: 1
@@ -49,7 +48,7 @@ body:
     id: expected
     attributes:
       label: Expected behavior & how to verify
-      description: What should happen instead, and the exact command, Story, or test an implementing agent or maintainer can run to prove the fix works.
+      description: What should happen instead, and the exact command, Story, or test that proves the fix works.
       placeholder: |
         Expected: ...
         How to verify: ...
@@ -59,14 +58,14 @@ body:
     id: link
     attributes:
       label: Runtime link or run ID
-      description: Report link printed by `pdd test` (`.../r/...`, include only when you agree — anyone with the link can view it) or request ID. For an Autopilot or metrics issue, include the issue number, `pdd autopilot --json` (scrub home paths containing a username to `~/...`), `pdd metrics --window 24h --json`, and `git --version`. Never paste a Prompt Interpreter session link (`.../s/...`).
+      description: Request ID printed by `pdd`, or `pdd test` report link (`.../r/...` — public to anyone with the link, include only with consent). For Autopilot/metrics issues, include the issue number, `pdd autopilot --json` (paths scrubbed to `~/...`), `pdd metrics --window 24h --json`, and `git --version`. Never paste a Prompt Interpreter session link (`.../s/...`).
     validations:
       required: false
   - type: textarea
     id: example
     attributes:
       label: Smallest reproducible example
-      description: Smallest repo or file shape that reproduces the bug (for example, one prompt, one Story with 2 criteria, and its test JSON). `pdd test --files` lists uploaded files.
+      description: Minimal repo or file shape that reproduces the bug (for example, one `prompts/*.prompt.md`, one `user_stories/*.md`, and one `tests/*.json`). `pdd test --files` lists uploaded files.
     validations:
       required: false
   - type: textarea
@@ -95,14 +94,15 @@ body:
     id: agent
     attributes:
       label: Agent
-      description: The coding agent and version that ran pdd, or "none" when run directly in a terminal.
+      description: Coding agent and version — Codex, Claude Code, Antigravity, or "none" (terminal only).
+      placeholder: Codex / Claude Code / Antigravity / none (terminal only)
     validations:
       required: false
   - type: input
     id: target_date
     attributes:
       label: Target date (optional — only if claiming)
-      description: Leave blank if you are only reporting. If you plan to open a PR yourself, include your target date (`YYYY-MM-DD`) and brief plan here and post a short claim comment after submitting so your claim is visible in the thread for maintainer assignment (per [CONTRIBUTING.md](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md#claiming-an-issue-target-date-required)).
+      description: Leave blank if only reporting. If you plan to open a PR yourself, include your target date (`YYYY-MM-DD`) and brief plan here and post a short claim comment after submitting for maintainer assignment (per [CONTRIBUTING.md](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md#claiming-an-issue-target-date-required)).
       placeholder: "YYYY-MM-DD — brief plan (leave blank if not claiming)"
     validations:
       required: false
@@ -111,9 +111,9 @@ body:
     attributes:
       label: Before you submit
       options:
-        - label: I searched the open issues and checked Troubleshooting / product scope to avoid duplicates.
+        - label: I searched open issues and checked Troubleshooting / product scope to avoid duplicates.
           required: true
         - label: All versions, commands, and outputs above come from real runs (no invented facts).
           required: true
-        - label: The text has no tokens, Prompt Interpreter session links (`.../s/...`), private repo links, or personal data.
+        - label: No tokens, Prompt Interpreter session links (`.../s/...`), private repo links, or personal data are included.
           required: true

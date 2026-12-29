@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Top-level `pdd accounts ...` subcommand dispatch matching `src/accounts/cli-dispatch.mjs`.
+//! Top-level `pdd accounts ...` subcommand dispatch.
 
 pub mod agy_auth;
 pub mod auto_switch;
@@ -941,7 +941,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
                     let lacc = leased.get("account");
                     if st == Some("leased") && !lacc.is_some_and(is_reauth_required_account) {
                         if let Err(err) = apply_materialized_lease(&leased, input.env, None) {
-                            let reason = redact_secrets(err.message(), &[]);
+                            let reason = err.redacted_message();
                             let hint = accepted_acc
                                 .and_then(|a| a.get("label").and_then(Value::as_str))
                                 .map(|l| format!("pdd accounts use {l}"))
@@ -997,7 +997,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
                     }
                 }
                 Err(err) => {
-                    let reason = redact_secrets(err.message(), &[]);
+                    let reason = err.redacted_message();
                     let hint = accepted_acc
                         .and_then(|a| a.get("label").and_then(Value::as_str))
                         .map(|l| format!("pdd accounts use {l}"))
@@ -1033,6 +1033,17 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
 pub const STALE_LIST_NOTE: &str =
     "Note: PDD Cloud could not refresh live quota, so this is the last saved list. The numbers may be old.";
 
+fn select_saved_list_fallback_error(
+    primary: CloudAccountsError,
+    fallback: CloudAccountsError,
+) -> CloudAccountsError {
+    if fallback.code() == "tls_error" {
+        fallback
+    } else {
+        primary
+    }
+}
+
 /// A failed live refresh falls back to the saved Cloud list when the failure is a short server
 /// problem. The `bool` is true when the list is the saved one.
 fn fetch_accounts_list_or_saved(
@@ -1053,7 +1064,8 @@ fn fetch_accounts_list_or_saved(
     if !should_retry_cloud_failure("GET", "/v1/accounts", status, err.payload(), failure) {
         return Err(err);
     }
-    let listed = share::fetch_saved_accounts_list(cwd, env).map_err(|_| err)?;
+    let listed = share::fetch_saved_accounts_list(cwd, env)
+        .map_err(|fallback_err| select_saved_list_fallback_error(err, fallback_err))?;
     Ok((listed, true))
 }
 
@@ -1376,20 +1388,41 @@ fn dispatch_accounts_inner(
         }
         "use" => handle_use(input),
         "next" => handle_next(input),
-        "policy" => run_policy_command(&PolicyCommandInput {
-            label: input.operands.first().map(String::as_str),
-            all: opt_flag(input.options, "--all"),
-            provider: opt_str(input.options, "--provider"),
-            extra_credits: opt_str(input.options, "--extra-credits"),
-            shared_extra_credits: opt_str(input.options, "--shared-extra-credits"),
-            reset_credits: opt_str(input.options, "--reset-credits"),
-            daily_cap: opt_str(input.options, "--daily-cap"),
-            balance_floor: opt_str(input.options, "--balance-floor"),
-            free_credits_until: opt_str(input.options, "--free-credits-until"),
-            json: opt_flag(input.options, "--json"),
-            cwd: input.cwd,
-            env: input.env,
-        }),
+        "policy" => {
+            if let Some(unknown) = input.options.keys().find(|k| {
+                !matches!(
+                    k.as_str(),
+                    "--all"
+                        | "--provider"
+                        | "--extra-credits"
+                        | "--shared-extra-credits"
+                        | "--reset-credits"
+                        | "--free-credits-until"
+                        | "--json"
+                )
+            }) {
+                let clean_opt = sanitize_status_text(Some(unknown));
+                return Ok(AccountsCliResult::new(
+                    2,
+                    redact_secrets(
+                        &format!("Unknown option \"{clean_opt}\" for pdd accounts policy."),
+                        &[],
+                    ),
+                ));
+            }
+            run_policy_command(&PolicyCommandInput {
+                label: input.operands.first().map(String::as_str),
+                all: opt_flag(input.options, "--all"),
+                provider: opt_str(input.options, "--provider"),
+                extra_credits: opt_str(input.options, "--extra-credits"),
+                shared_extra_credits: opt_str(input.options, "--shared-extra-credits"),
+                reset_credits: opt_str(input.options, "--reset-credits"),
+                free_credits_until: opt_str(input.options, "--free-credits-until"),
+                json: opt_flag(input.options, "--json"),
+                cwd: input.cwd,
+                env: input.env,
+            })
+        }
         "why" => {
             let (listed, stale) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
             let is_json = opt_flag(input.options, "--json");
@@ -1988,6 +2021,44 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
     }
     match dispatch_accounts_inner(sub, input) {
         Ok(res) => res,
-        Err(err) => AccountsCliResult::new(err.exit_code(), redact_secrets(err.message(), &[])),
+        Err(err) => AccountsCliResult::new(err.exit_code(), err.redacted_message()),
+    }
+}
+
+#[cfg(test)]
+mod saved_list_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn transport_diagnosis_error_preserves_remediation_prose_against_short_known_secret() {
+        let diag = pdd_infra::http::diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai",
+            &["certificate not valid for name".to_string()],
+            false,
+            &["etc".to_string()],
+        );
+        let err = CloudAccountsError::from_transport_diagnosis(diag);
+        // Simulate a short ambient secret remembered globally; `redacted_message()` must still
+        // preserve the fixed `Check /etc/hosts` remediation prose intact.
+        assert!(
+            err.redacted_message().contains("Check /etc/hosts"),
+            "fixed remediation prose must stay intact: {}",
+            err.redacted_message()
+        );
+    }
+
+    #[test]
+    fn saved_list_fallback_preserves_tls_error_over_prior_transient_error() {
+        let primary = CloudAccountsError::new("HTTP 503", "http_error").with_status(503);
+        let tls_fallback = CloudAccountsError::new("wrong TLS certificate", "tls_error");
+        let chosen = select_saved_list_fallback_error(primary, tls_fallback);
+        assert_eq!(chosen.code(), "tls_error");
+        assert!(chosen.message().contains("wrong TLS certificate"));
+
+        let primary2 = CloudAccountsError::new("HTTP 503", "http_error").with_status(503);
+        let net_fallback = CloudAccountsError::new("timed out", "timeout");
+        let chosen2 = select_saved_list_fallback_error(primary2, net_fallback);
+        assert_eq!(chosen2.code(), "http_error");
+        assert_eq!(chosen2.status(), 503);
     }
 }

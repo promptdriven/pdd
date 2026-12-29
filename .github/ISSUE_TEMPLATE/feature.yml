@@ -1,18 +1,18 @@
-name: Request a feature or enhancement
-description: Propose a new capability, CLI improvement, workflow enhancement, or doc improvement for pdd.
+name: Feature or Prompt Space proposal
+description: Propose a new capability, CLI improvement, Prompt Space contract change, or doc upgrade for pdd.
 title: "[Enhancement] "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Use this form to propose an enhancement to `pdd`. [docs/ISSUES.md](https://github.com/promptdriven/pdd/blob/main/docs/ISSUES.md) explains each field — both people and coding agents follow the same guide.
+        Use this form to propose an enhancement to `pdd`. See [docs/ISSUES.md](https://github.com/promptdriven/pdd/blob/main/docs/ISSUES.md) for the quick guide (for both people and coding agents).
 
-        - **Check alignment first:** Review [product/plan.md (`## Product Decisions`)](https://github.com/promptdriven/pdd/blob/main/product/plan.md#product-decisions) (and `PRD.md` when present). Prefer extending an existing command or flag over adding a new top-level verb, flag, or file format, and confirm the work belongs in `promptdriven/pdd`.
-        - **Search open issues first:** Check [open issues](https://github.com/promptdriven/pdd/issues) to avoid duplicates; add your use case as a comment if an open issue already covers it.
-        - **Define "done":** Include crisp acceptance criteria and how to verify the change so maintainers or `/autopilot` can act on it without extra back-and-forth.
-        - **Self-claiming?** Include a target date below and post a short claim comment after submitting so your claim is visible in the thread for maintainer assignment (see [CONTRIBUTING.md](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md#claiming-an-issue-target-date-required)).
-        - **Never paste secrets or PII:** Remove tokens, API keys, Prompt Interpreter session links (`.../s/...`), private repo names/links, and personal data. For suspected security issues, use the [GitHub private advisory form](https://github.com/promptdriven/pdd/security/advisories/new) instead.
+        - **Check alignment first:** Review [PRD.md](https://github.com/promptdriven/pdd/blob/main/PRD.md) and [product/plan.md (`## Product Decisions`)](https://github.com/promptdriven/pdd/blob/main/product/plan.md#product-decisions). Prefer extending an existing command or flag over adding a new top-level verb, flag, or file format.
+        - **Search open issues first:** Check [open issues](https://github.com/promptdriven/pdd/issues) to avoid duplicates; add your use case as a comment if one already exists.
+        - **Define "done":** Include concrete acceptance criteria and verification steps so maintainers can turn this cleanly from Prompt Space into a verified PR.
+        - **Self-claiming?** Include a target date below and post a short claim comment after submitting for maintainer assignment (see [CONTRIBUTING.md](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md#claiming-an-issue-target-date-required)).
+        - **Scrub secrets & PII:** Remove tokens, API keys, Prompt Interpreter session links (`.../s/...`), private repo names/links, and personal data. For security issues, use the [GitHub private advisory form](https://github.com/promptdriven/pdd/security/advisories/new) instead.
   - type: textarea
     id: problem
     attributes:
@@ -26,9 +26,9 @@ body:
     id: alignment
     attributes:
       label: PRD & scope alignment
-      description: How this fits `product/plan.md` (`## Product Decisions`) — and `PRD.md` when present. State clearly whether it fits an existing command/flag or proposes a new public contract, flag, default, or approval/privacy change (which needs a maintainer decision).
+      description: How this fits `PRD.md` and `product/plan.md` (`## Product Decisions`). State clearly whether it extends an existing command/flag or proposes a new public contract, flag, default, or approval/privacy change (which requires a maintainer decision).
       placeholder: |
-        Explain how this fits product/plan.md (and PRD.md when present), and whether it extends an existing command/flag or introduces a new flag, contract, or default.
+        Explain how this fits PRD.md and product/plan.md, and whether it extends an existing command/flag or introduces a new flag, contract, or default.
     validations:
       required: true
   - type: textarea
@@ -55,14 +55,14 @@ body:
     attributes:
       label: pdd version
       description: Output of `pdd --version` if relevant.
-      placeholder: "0.2.11"
+      placeholder: "0.2.12"
     validations:
       required: false
   - type: input
     id: target_date
     attributes:
       label: Target date (optional — only if claiming)
-      description: Leave blank if you are only proposing the issue. If you plan to open a PR yourself, include your target date (`YYYY-MM-DD`) and brief plan here and post a short claim comment after submitting so your claim is visible in the thread for maintainer assignment (per [CONTRIBUTING.md](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md#claiming-an-issue-target-date-required)).
+      description: Leave blank if only proposing. If you plan to open a PR yourself, include your target date (`YYYY-MM-DD`) and brief plan here and post a short claim comment after submitting for maintainer assignment (per [CONTRIBUTING.md](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md#claiming-an-issue-target-date-required)).
       placeholder: "YYYY-MM-DD — brief plan (leave blank if not claiming)"
     validations:
       required: false
@@ -71,9 +71,9 @@ body:
     attributes:
       label: Before you submit
       options:
-        - label: I searched the open issues and checked `product/plan.md` (and `PRD.md` when present) alignment.
+        - label: I searched open issues and checked `PRD.md` and `product/plan.md` alignment.
           required: true
         - label: I included clear acceptance criteria and how to verify the change.
           required: true
-        - label: The text has no tokens, Prompt Interpreter session links (`.../s/...`), private repo links, or personal data.
+        - label: No tokens, Prompt Interpreter session links (`.../s/...`), private repo links, or personal data are included.
           required: true

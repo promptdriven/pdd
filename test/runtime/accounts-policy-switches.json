@@ -53,32 +53,32 @@
         {
           "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/credits-on"}},
           "result": {"status": 200, "data": {"accounts": [
-            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25, "free_until": null}}
+            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "free_until": null}}
           ], "pending_invites": []}}
         },
         {
           "args": {"method": "PATCH", "path": "/v1/accounts/acc_work/policy", "body": {"paid_credits_policy": {"free_until": "2027-01-01T12:00:00.000Z"}}, "env": {"PDD_STATE_DIR": "/state/credits-on"}},
-          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25, "free_until": "2027-01-01T12:00:00Z"}}}}
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "free_until": "2027-01-01T12:00:00Z"}}}}
         },
         {
           "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/credits-off"}},
           "result": {"status": 200, "data": {"accounts": [
-            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25, "free_until": "2027-01-01T12:00:00Z"}}
+            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "free_until": "2027-01-01T12:00:00Z"}}
           ], "pending_invites": []}}
         },
         {
           "args": {"method": "PATCH", "path": "/v1/accounts/acc_work/policy", "body": {"paid_credits_policy": {"free_until": null}}, "env": {"PDD_STATE_DIR": "/state/credits-off"}},
-          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25, "free_until": null}}}}
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "free_until": null}}}}
         },
         {
           "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/older-cloud"}},
           "result": {"status": 200, "data": {"accounts": [
-            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25}}
+            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false}}
           ], "pending_invites": []}}
         },
         {
           "args": {"method": "PATCH", "path": "/v1/accounts/acc_work/policy", "body": {"paid_credits_policy": {"free_until": "2027-01-01T12:00:00.000Z"}}, "env": {"PDD_STATE_DIR": "/state/older-cloud"}},
-          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25}}}}
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false}}}}
         },
         {
           "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/default-mode"}},
@@ -219,6 +219,8 @@
           ["result", "/message", "contains", "Reset credits mode:"],
           ["result", "/message", "contains", "auto"],
           ["result", "/message", "not_contains", "manual"],
+          ["result", "/message", "not_contains", "Daily cap"],
+          ["result", "/message", "not_contains", "Balance floor"],
           ["calls", "http.accounts_request", "=", 1]
         ]
       }
@@ -232,6 +234,8 @@
           ["result", "/exit_code", "=", 0],
           ["result", "/message#json:/reset_credits_mode", "=", "auto"],
           ["result", "/message#json:/policy/reset_credits_mode", "=", "auto"],
+          ["result", "/message", "not_contains", "max_daily_spend_delta"],
+          ["result", "/message", "not_contains", "min_balance_floor"],
           ["calls", "http.accounts_request", "=", 1]
         ]
       }
@@ -259,6 +263,28 @@
           ["result", "/message#json:/reset_credits_mode", "=", "expiring_only"],
           ["result", "/message#json:/policy/reset_credits_mode", "=", "expiring_only"],
           ["calls", "http.accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "reject-daily-cap",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-work"], "options": {"--daily-cap": "25"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/credits-on"}},
+      "checks": {
+        "one-switch": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "http.accounts_request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-balance-floor",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-work"], "options": {"--balance-floor": "5"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/credits-on"}},
+      "checks": {
+        "one-switch": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "http.accounts_request", "=", 0]
         ]
       }
     }

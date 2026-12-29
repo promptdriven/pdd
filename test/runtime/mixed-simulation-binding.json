@@ -1,0 +1,618 @@
+{
+  "entry_path": "prompts/cli/scenario-compile.prompt.md",
+  "steps": [
+    {
+      "id": "mixed-indexed-and-port-write",
+      "op": "compileScenario",
+      "input": {
+        "doc": {
+          "entry_path": "prompts/router.prompt.md",
+          "initial_world": {
+            "revocation_log": [],
+            "read_doc_calls": 0
+          },
+          "simulation": {
+            "remote_store.read_doc": {
+              "action": "fixture.lookup",
+              "world_pointer": "/read_doc_calls",
+              "cases": [
+                {
+                  "call_index": 1,
+                  "args": {
+                    "doc_id": "doc-1",
+                    "kind": "plan"
+                  },
+                  "result": {
+                    "status": "ok",
+                    "body": "# Plan"
+                  }
+                }
+              ],
+              "result_template": null,
+              "result_value_pointer": ""
+            },
+            "remote_store.revoke_tokens": {
+              "action": "port.write",
+              "world_pointer": "/revocation_log",
+              "result_template": {
+                "status": "revoked",
+                "count": 1
+              }
+            }
+          },
+          "steps": [
+            {
+              "id": "read-plan-ok",
+              "op": "invoke_read",
+              "input": {
+                "doc_id": "doc-1"
+              },
+              "checks": {
+                "read-ok": [
+                  [
+                    "result",
+                    "/status",
+                    "=",
+                    "ok"
+                  ],
+                  [
+                    "calls",
+                    "remote_store.revoke_tokens",
+                    "=",
+                    0
+                  ]
+                ]
+              }
+            },
+            {
+              "id": "revoke-all-tokens",
+              "entry_path": "prompts/gate.prompt.md",
+              "op": "activate_brake",
+              "input": {
+                "reason": "manual_brake"
+              },
+              "checks": {
+                "revoked": [
+                  [
+                    "world",
+                    "/revocation_log/0/target",
+                    "=",
+                    "*"
+                  ],
+                  [
+                    "world",
+                    "/revocation_log/0/reason",
+                    "=",
+                    "manual_brake"
+                  ],
+                  [
+                    "calls",
+                    "remote_store.revoke_tokens",
+                    "=",
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        "storySource": "# Shared store\n\n## Acceptance criteria\n\n1. **read-ok** Reads plan doc-1 without revoking tokens.\n2. **revoked** Revokes all tokens and appends the brake reason.\n"
+      },
+      "checks": {
+        "mixed-indexed-and-port-write": [
+          [
+            "result",
+            "/refusal",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/changed",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/doc/simulation/remote_store.read_doc/world_pointer",
+            "=",
+            "/read_doc_calls"
+          ],
+          [
+            "result",
+            "/doc/simulation/remote_store.read_doc/cases",
+            "=",
+            [
+              {
+                "call_index": 1,
+                "args": {
+                  "doc_id": "doc-1",
+                  "kind": "plan"
+                },
+                "result": {
+                  "status": "ok",
+                  "body": "# Plan"
+                }
+              }
+            ]
+          ],
+          [
+            "result",
+            "/doc/simulation/remote_store.revoke_tokens/action",
+            "=",
+            "port.write"
+          ],
+          [
+            "result",
+            "/doc/simulation/remote_store.revoke_tokens/world_pointer",
+            "=",
+            "/revocation_log"
+          ],
+          [
+            "result",
+            "/doc/steps/1/entry_path",
+            "=",
+            "prompts/gate.prompt.md"
+          ],
+          [
+            "result",
+            "/doc/steps/0/entry_path",
+            "=",
+            "prompts/router.prompt.md"
+          ],
+          [
+            "result",
+            "/doc/steps/0/checks/1/target",
+            "=",
+            "calls"
+          ],
+          [
+            "result",
+            "/doc/steps/0/checks/1/op",
+            "=",
+            "equals"
+          ],
+          [
+            "result",
+            "/doc/steps/0/checks/1/value",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "refuse-unindexed-fixture-with-port-write",
+      "op": "compileScenario",
+      "input": {
+        "doc": {
+          "entry_path": "prompts/router.prompt.md",
+          "initial_world": {
+            "revocation_log": []
+          },
+          "simulation": {
+            "remote_store.read_doc": {
+              "action": "fixture.lookup",
+              "cases": [
+                {
+                  "args": {
+                    "doc_id": "doc-1",
+                    "kind": "plan"
+                  },
+                  "result": {
+                    "status": "ok",
+                    "body": "# Plan"
+                  }
+                }
+              ],
+              "result_template": null,
+              "result_value_pointer": ""
+            },
+            "remote_store.revoke_tokens": {
+              "action": "port.write",
+              "world_pointer": "/revocation_log",
+              "result_template": {
+                "status": "revoked",
+                "count": 1
+              }
+            }
+          },
+          "steps": [
+            {
+              "id": "read-plan-ok",
+              "op": "invoke_read",
+              "input": {
+                "doc_id": "doc-1"
+              },
+              "checks": {
+                "read-ok": [
+                  [
+                    "result",
+                    "/status",
+                    "=",
+                    "ok"
+                  ]
+                ]
+              }
+            },
+            {
+              "id": "revoke-all-tokens",
+              "entry_path": "prompts/gate.prompt.md",
+              "op": "activate_brake",
+              "input": {
+                "reason": "manual_brake"
+              },
+              "checks": {
+                "revoked": [
+                  [
+                    "world",
+                    "/revocation_log/0/target",
+                    "=",
+                    "*"
+                  ],
+                  [
+                    "calls",
+                    "remote_store.revoke_tokens",
+                    "=",
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        "storySource": "# Shared store\n\n## Acceptance criteria\n\n1. **read-ok** Reads plan doc-1.\n2. **revoked** Revokes all tokens.\n"
+      },
+      "checks": {
+        "refuse-unindexed-fixture-with-port-write": [
+          [
+            "result",
+            "/changed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/refusal/code",
+            "=",
+            "invalid-simulation-binding"
+          ],
+          [
+            "result",
+            "/refusal/section",
+            "=",
+            "simulation.remote_store.read_doc"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "remote_store.revoke_tokens"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "remote_store"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "world_pointer"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "call_index"
+          ],
+          [
+            "result",
+            "/doc/simulation/remote_store.read_doc/cases",
+            "=",
+            [
+              {
+                "args": {
+                  "doc_id": "doc-1",
+                  "kind": "plan"
+                },
+                "result": {
+                  "status": "ok",
+                  "body": "# Plan"
+                }
+              }
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "id": "refuse-disjoint-non-fixture-kinds",
+      "op": "compileScenario",
+      "input": {
+        "doc": {
+          "entry_path": "prompts/router.prompt.md",
+          "initial_world": {
+            "files": {
+              "plan.md": "# Plan"
+            },
+            "revocation_log": []
+          },
+          "simulation": {
+            "remote_store.read_doc": "blob.read(/files)",
+            "remote_store.revoke_tokens": {
+              "action": "port.write",
+              "world_pointer": "/revocation_log",
+              "result_template": {
+                "status": "revoked",
+                "count": 1
+              }
+            }
+          },
+          "steps": [
+            {
+              "id": "read-plan-ok",
+              "op": "invoke_read",
+              "input": {
+                "path": "plan.md"
+              },
+              "checks": {
+                "read-ok": [
+                  [
+                    "result",
+                    "/status",
+                    "=",
+                    "ok"
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        "storySource": "# Shared store\n\n## Acceptance criteria\n\n1. **read-ok** Reads plan.\n"
+      },
+      "checks": {
+        "refuse-disjoint-non-fixture-kinds": [
+          [
+            "result",
+            "/changed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/refusal/code",
+            "=",
+            "invalid-simulation-binding"
+          ],
+          [
+            "result",
+            "/refusal/section",
+            "=",
+            "simulation.remote_store.read_doc"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "remote_store"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "not_contains",
+            "call_index"
+          ],
+          [
+            "result",
+            "/doc/simulation/remote_store.read_doc",
+            "=",
+            "blob.read(/files)"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "remote_store.revoke_tokens"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "blob.read"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "port.write"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "separate resource prefixes"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "canonical-v1-mixed-conflict",
+      "op": "compileScenario",
+      "input": {
+        "doc": {
+          "schema_version": "prompt-runtime.program-scenario.v1",
+          "criteria": [
+            {
+              "id": "AC1",
+              "text": "Reads plan doc-1 and revokes tokens."
+            }
+          ],
+          "initial_world": {
+            "revocation_log": []
+          },
+          "simulation": {
+            "remote_store.read_doc": {
+              "action": "fixture.lookup",
+              "cases": [
+                {
+                  "args": {
+                    "doc_id": "doc-1",
+                    "kind": "plan"
+                  },
+                  "result": {
+                    "status": "ok",
+                    "body": "# Plan"
+                  }
+                }
+              ],
+              "result_template": null,
+              "result_value_pointer": ""
+            },
+            "remote_store.revoke_tokens": {
+              "action": "port.write",
+              "world_pointer": "/revocation_log",
+              "result_template": {
+                "status": "revoked",
+                "count": 1
+              }
+            }
+          },
+          "steps": [
+            {
+              "step_id": "read-plan-ok",
+              "entry_path": "prompts/router.prompt.md",
+              "operation": "invoke_read",
+              "input": {
+                "doc_id": "doc-1"
+              },
+              "checks": []
+            }
+          ]
+        }
+      },
+      "checks": {
+        "canonical-v1-mixed-conflict": [
+          [
+            "result",
+            "/changed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/refusal/code",
+            "=",
+            "invalid-simulation-binding"
+          ],
+          [
+            "result",
+            "/refusal/section",
+            "=",
+            "simulation.remote_store.read_doc"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "world_pointer"
+          ],
+          [
+            "result",
+            "/refusal/message",
+            "contains",
+            "call_index"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "allow-separate-prefixes-unindexed",
+      "op": "compileScenario",
+      "input": {
+        "doc": {
+          "entry_path": "prompts/router.prompt.md",
+          "initial_world": {
+            "revocation_log": []
+          },
+          "simulation": {
+            "remote_docs.read_doc": {
+              "action": "fixture.lookup",
+              "cases": [
+                {
+                  "args": {
+                    "doc_id": "doc-1",
+                    "kind": "plan"
+                  },
+                  "result": {
+                    "status": "ok",
+                    "body": "# Plan"
+                  }
+                }
+              ],
+              "result_template": null,
+              "result_value_pointer": ""
+            },
+            "remote_store.revoke_tokens": {
+              "action": "port.write",
+              "world_pointer": "/revocation_log",
+              "result_template": {
+                "status": "revoked",
+                "count": 1
+              }
+            }
+          },
+          "steps": [
+            {
+              "id": "read-plan-ok",
+              "op": "invoke_read",
+              "input": {
+                "doc_id": "doc-1"
+              },
+              "checks": {
+                "read-ok": [
+                  [
+                    "result",
+                    "/status",
+                    "=",
+                    "ok"
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        "storySource": "# Separate prefixes\n\n## Acceptance criteria\n\n1. **read-ok** Reads plan doc-1.\n"
+      },
+      "checks": {
+        "allow-separate-prefixes-unindexed": [
+          [
+            "result",
+            "/refusal",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/changed",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/doc/simulation/remote_docs.read_doc/action",
+            "=",
+            "fixture.lookup"
+          ],
+          [
+            "result",
+            "/doc/simulation/remote_store.revoke_tokens/action",
+            "=",
+            "port.write"
+          ]
+        ]
+      }
+    }
+  ]
+}

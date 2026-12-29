@@ -7,6 +7,7 @@
 //! - Native Windows AppContainer + Job Object sandbox plan & 5 required canaries
 //! - Whole-agent `--agent-sandbox` routing & live OS containment on `pdd codex --agent-sandbox`
 
+use crate::cloud_stub::EphemeralCloudOkStub;
 use pdd_cli::live_local::sandbox::{WindowsSandboxPlan, WINDOWS_REQUIRED_CANARIES};
 use pdd_cli::parser::parse_argv;
 use pdd_core::live_local::{
@@ -49,12 +50,16 @@ fn run_pdd_stdin(
     extra_env: &[(&str, &str)],
     stdin_bytes: Option<&[u8]>,
 ) -> (i32, String, String) {
+    let _cloud = (args.first().copied() == Some("doctor")).then(EphemeralCloudOkStub::start);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd"));
     cmd.args(args)
         .current_dir(cwd)
         .env("HOME", home)
-        .env("PDD_STATE_DIR", state)
-        .env("NO_COLOR", "1")
+        .env("PDD_STATE_DIR", state);
+    if let Some(ref cloud) = _cloud {
+        cmd.env("PDD_ACCOUNTS_URL", &cloud.origin);
+    }
+    cmd.env("NO_COLOR", "1")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {

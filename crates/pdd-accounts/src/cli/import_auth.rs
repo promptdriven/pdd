@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
 //! Local Codex/Claude credential reading, ANSI-wrapped token unwrapping, provider detection,
-//! symlink guards, and refresh_token scrubbing matching `src/accounts/import-auth.mjs`.
+//! symlink guards, and refresh_token scrubbing.
 
 use super::format::extract_codex_email;
 use crate::cloud::state::{local_claude_paths, local_codex_home, pdd_managed_codex_home};

@@ -105,7 +105,8 @@
       "count": 0
     },
     "access_checks": [],
-    "git_checks": []
+    "git_checks": [],
+    "cloud_probes": []
   },
   "simulation": {
     "access.get": {
@@ -188,6 +189,14 @@
       "world_pointer": "/git_checks",
       "result_template": {
         "root": "/repo"
+      }
+    },
+    "cloud_accounts.probe": {
+      "action": "port.write",
+      "world_pointer": "/cloud_probes",
+      "result_template": {
+        "reachable": true,
+        "status": 200
       }
     }
   },
@@ -354,13 +363,13 @@
             "world",
             "/files/~1home~1nora~1.codex~1AGENTS.md/content",
             "=",
-            "# Nora's Codex rules above\n\n<!-- pdd:start -->\nBuild and run new apps, features, and behavior changes in Prompt Space first \u2014 write zero implementation code until the user asks to move to Code Space.\nAuthor or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\nIf Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\nMove to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n<!-- pdd:end -->\n\n# Nora's Codex rules below\n"
+            "# Nora's Codex rules above\n\n<!-- pdd:start -->\nBuild and run new apps, features, and behavior changes in Prompt Space first \u2014 write zero implementation code until the user asks to move to Code Space.\nAuthor or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\nIf Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\nMove to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code and Antigravity).\n<!-- pdd:end -->\n\n# Nora's Codex rules below\n"
           ],
           [
             "world",
             "/files/~1home~1nora~1.agents~1AGENTS.md/content",
             "=",
-            "# Shared agent notes\n\n<!-- pdd:start -->\nBuild and run new apps, features, and behavior changes in Prompt Space first \u2014 write zero implementation code until the user asks to move to Code Space.\nAuthor or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\nIf Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\nMove to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n<!-- pdd:end -->\n"
+            "# Shared agent notes\n\n<!-- pdd:start -->\nBuild and run new apps, features, and behavior changes in Prompt Space first \u2014 write zero implementation code until the user asks to move to Code Space.\nAuthor or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\nIf Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\nMove to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code and Antigravity).\n<!-- pdd:end -->\n"
           ],
           [
             "world",
@@ -399,7 +408,7 @@
             "world",
             "/files/~1repo~1AGENTS.md/content",
             "=",
-            "# Team header \u2014 keep verbatim\n\n<!-- pdd:start -->\nBuild and run new apps, features, and behavior changes in Prompt Space first \u2014 write zero implementation code until the user asks to move to Code Space.\nAuthor or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\nIf Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\nMove to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n<!-- pdd:end -->\n\n## Team footer \u2014 keep verbatim\n"
+            "# Team header \u2014 keep verbatim\n\n<!-- pdd:start -->\nBuild and run new apps, features, and behavior changes in Prompt Space first \u2014 write zero implementation code until the user asks to move to Code Space.\nAuthor or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\nIf Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\nMove to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code and Antigravity).\n<!-- pdd:end -->\n\n## Team footer \u2014 keep verbatim\n"
           ]
         ]
       }

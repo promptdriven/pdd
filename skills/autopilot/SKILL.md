@@ -3,12 +3,12 @@ name: autopilot
 description: "Autonomous GitHub issue-to-PR workflow for any repo. Uses pdd autopilot watch, North-Star PRD.md decisions, isolated worktrees, full-flow live coverage audits, blind cross-family review, and offline safety gates."
 disable-model-invocation: true
 metadata:
-  pdd-skills: 0.2.11
+  pdd-skills: 0.2.12
 ---
 
 # Autopilot
 
-Autopilot turns open GitHub issues into verified, blind-reviewed PRs in isolated worktrees. Invoke `/autopilot` (Antigravity, Claude Code, Gemini) or `$autopilot` (Codex), or run `pdd autopilot watch` directly.
+Autopilot turns open GitHub issues into verified, blind-reviewed PRs in isolated worktrees. Invoke `/autopilot` (Antigravity, Claude Code) or `$autopilot` (Codex), or run `pdd autopilot watch` directly.
 
 ## How a developer runs Autopilot
 

@@ -1,7 +1,6 @@
 // Prompt: prompts/cli/codex-seat-visibility.prompt.md
 
-//! Pure, deterministic seat-visibility logic for `pdd-codex` and `pdd accounts status`
-//! matching `src/accounts/codex-seat-visibility.mjs` (PR #3717).
+//! Pure, deterministic seat-visibility logic for `pdd-codex` and `pdd accounts status`.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -69,6 +68,10 @@ const NON_INTERACTIVE_SUBCOMMANDS: &[&str] = &[
 ];
 
 pub use crate::core::types::sanitize_inline_text;
+
+pub(crate) fn is_non_interactive_codex_subcommand(subcommand: &str) -> bool {
+    !subcommand.is_empty() && NON_INTERACTIVE_SUBCOMMANDS.contains(&subcommand)
+}
 
 fn trimmed_or_none(value: Option<&str>) -> Option<String> {
     value

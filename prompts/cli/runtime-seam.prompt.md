@@ -55,6 +55,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - [Local proof decisions](live-local.prompt.md)
 - [Agent time upload](agent-timing-sync.prompt.md)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
+- [RealCodeHandoff](../../contracts/cli.md#realcodehandoff)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
 
 </details>
@@ -121,7 +122,7 @@ It checks three places in order:
 2. Next to `PDD_PACKAGE_ROOT` and parent folders of the running `pdd` executable.
 3. The embedded runner bundle saved atomically under `~/.pdd/runtime-client/runners/<sha256>/`, or under a private temporary folder outside the repository when `HOME` is read-only.
 
-Every file materialized with the embedded runner, including `hosted-context.mjs`, `headless-call.mjs`, `plain-ui-serve.mjs`, and `runtime-scope.mjs`, is a managed runner asset recognized by `pdd uninstall`.
+Every file materialized with the embedded runner, including `door-v2-js.mjs`, `door-v2-py.py`, `hosted-context.mjs`, `headless-call.mjs`, `plain-ui-serve.mjs`, and `runtime-scope.mjs`, is a managed runner asset recognized by `pdd uninstall`.
 
 For example: Dev sets `PDD_RUNTIME_RUNNER_PATH=/tmp/missing-runner.mjs`. The bridge stops right away with `runner_missing` instead of falling back to the embedded copy.
 
@@ -147,7 +148,7 @@ Delegates one hosted command (`test`, `run`, `lint`, `jobs`, or `mcp`) through t
 
 With `pdd test --affected --base REF`, the hosted check uses the same Git merge-base anchor as the offline preview. The runner passes that commit to the runtime client's affected planner. The planner keeps its historical baseline report and conservative full-coverage fallback. For example, a comparison with `origin/release` uses the shared ancestor even if new commits have advanced that branch.
 
-The bridge attaches PDD's shared secret redactor, the shared Story test plan (measuring and forwarding root-relative POSIX authored Story line counts in `authored_line_counts` before installing the compiled scenario overlay so `@promptdriven/runtime-client` evaluates Story size advice via `authoredLineCount(path, root)` and `authoredLineCounts` from both repository root and nested subdirectories instead of counting expanded compiled v1 text, binding `localLintSourcePort` from `runtimeMod.sourceFilePort` when exported so offline local lint runs cleanly through the runner, and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
+The bridge attaches PDD's shared secret redactor, the shared Story test plan (measuring and forwarding root-relative POSIX authored Story line counts in `authored_line_counts` before installing the compiled scenario overlay so `@promptdriven/runtime-client` evaluates Story size advice via `authoredLineCount(path, root)` and `authoredLineCounts` from both repository root and nested subdirectories instead of counting expanded compiled v1 text, binding `localLintSourcePort` from `runtimeMod.sourceFilePort` when exported so offline local lint runs cleanly through the runner, and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. When PDD's unified Code-Space JIT tracker authorizes local units for a mixed Check or Try, the bridge attaches a validated [RealCodeHandoff](../../contracts/cli.md#realcodehandoff) (`real_code`) to the local runner payload and `runtime-runner.mjs` forwards it as `input.realCode` to `runCheck` and `runTry` (failing closed by omitting `realCode` if absent, empty, malformed, or carrying `unverified` units on Check). It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
 
 For a selected scenario with a missing indexed `fixture.lookup` call number, preserve the compiler’s `invalid-simulation-binding` refusal, field path and repair advice in ordinary checks, `--step`, `--files`, `--live-local` and `--lf` when the scope contains just one Story. Exit `4` before upload. A malformed unselected fixture must not block a valid selection.
 

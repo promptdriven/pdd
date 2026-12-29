@@ -25,6 +25,7 @@ Without these launcher policies, `pdd agy` burns CPU continuously while idle by 
 | `decide_shared_lease_fast_path` | `{ invalidated: bool, account_id?: text \| null, has_live_pids: bool, remaining_ms: int, min_remaining_ms: int, heartbeat_age_ms?: int \| null, warm_window_ms: int, requested_pool?: text \| null, cached_pool?: text \| null, cached_gemini_depleted?: bool \| null, cached_claude_gpt_depleted?: bool \| null, cached_used_gemini_fallback?: bool, pinned_default_id?: text \| null }` | `{ decision: "fast_reuse" \| "probe_cloud" \| "invalid_local", reason: text }` | — | — |
 | `should_sweep_session_dir` | `{ valid_session_name: bool, is_current_session: bool, is_safe_dir: bool, recorded_pids_count: int, any_pid_alive: bool, dir_age_ms?: int \| null, grace_window_ms: int }` | `{ sweep: bool, reason: text }` | — | — |
 | `extract_agy_conversation_id` | `{ rest_args: text[] }` | `{ conversation_id: text \| null }` | — | — |
+| `classify_agy_herdr_resume` | `{ rest_args: text[] }` | `{ mode: "disabled_ephemeral" \| "explicit_id" \| "continue_workspace" \| "watch_index", conversation_id: text \| null, continue_latest: bool }` | — | — |
 
 ## Dependencies
 
@@ -150,9 +151,27 @@ Before spawning `agy`, the launcher scans forwarded arguments before the first `
 
 **Any non-empty conversation ID passed via `--conversation`, `--resume`, or `-r` (in either space-separated or `=` form before `--`) is captured for Herdr pane restoration.**
 
-Walk `rest_args` from index `0` and stop immediately upon encountering `"--"`:
-- If a token equals `"--conversation"`, `"--resume"`, or `"-r"`, inspect the next token: if it exists, is not `"--"`, and is non-empty after checking raw length (`> 0`), return `{ conversation_id: next_token }`.
-- Otherwise, if a token starts with `"--conversation="`, `"--resume="`, or `"-r="`, take the substring after `"="`: if it is non-empty, return `{ conversation_id: value }`.
+Because `agy` uses Go-style flag parsing, long flags accept either `--name` or single-dash `-name` (both space-separated and `=` forms). Walk `rest_args` from index `0` and stop immediately upon encountering `"--"`, skipping the value operand of unrelated bare value-taking `agy` flags (`--model`/`-model`, `-m`, `--effort`/`-effort`, `--agent`/`-agent`, `--mode`/`-mode`, `--project`/`-project`, `--settings`/`-settings`, `--log-file`/`-log-file`, `--add-dir`/`-add-dir`, `--input-format`/`-input-format`, `--output-format`/`-output-format`, `--json-schema`/`-json-schema`, `--hub-port`/`-hub-port`, `--print-timeout`/`-print-timeout`, `-i`, `--prompt-interactive`/`-prompt-interactive`, `-p`, `--print`/`-print`, `--prompt`/`-prompt`) so prompt or option values such as `["-i", "--resume=fake"]` are never mistaken for resume flags:
+- If a token equals `"--conversation"`, `"-conversation"`, `"--resume"`, `"-resume"`, or `"-r"`, inspect the next token: if it exists, is not `"--"`, and is non-empty after checking raw length (`> 0`), return `{ conversation_id: next_token }`.
+- Otherwise, if a token starts with `"--conversation="`, `"-conversation="`, `"--resume="`, `"-resume="`, or `"-r="`, take the substring after `"="`: if it is non-empty, return `{ conversation_id: value }`.
+- If an unrelated bare value-taking flag above appears without `"="`, consume its next token as that flag's value (stopping if the next token is `"--"`).
 - If no matching non-empty ID appears before `"--"`, return `{ conversation_id: null }`.
 
-For example: `["-r", "conv-42"]` returns `conversation_id: "conv-42"`, `["--resume=conv-99"]` returns `conversation_id: "conv-99"`, and `["--", "-r", "ignored"]` returns `conversation_id: null`.
+For example: `["-r", "conv-42"]` returns `conversation_id: "conv-42"`, `["--resume=conv-99"]` returns `conversation_id: "conv-99"`, and `["-i", "--resume=fake"]` or `["--", "-r", "ignored"]` returns `conversation_id: null`.
+
+### `classify_agy_herdr_resume`
+
+Before launching `agy` inside a Herdr pane, the launcher classifies forwarded arguments before the first `--` to decide whether Herdr `pane.report_agent_session` reporting is disabled (non-interactive or ephemeral run), uses an explicit conversation ID, continues the workspace's existing conversation (`--continue` / `-c`), or watches `last_conversations.json` for a new conversation.
+
+**Non-interactive and ephemeral `agy` invocations (non-interactive subcommands `acp`, `models`, `mic-serve`, `remote-control`, `server`, `install`, or `-p`, `--print`/`-print`, `--prompt`/`-prompt`, `--input-format`/`-input-format`, `--output-format`/`-output-format`, `--print-timeout`/`-print-timeout`, `--no-session-persistence`/`-no-session-persistence`) never report to Herdr; interactive `--continue`/`-continue` and `-c` continue the workspace's recorded conversation.**
+
+Walk `rest_args` from index `0` and stop immediately upon encountering `"--"`. Because `agy` uses Go-style flag parsing, long flags accept either `--name` or single-dash `-name` (both space-separated and `=` forms). First check whether the current flag token matches a non-interactive or ephemeral flag (before consuming values of other flags). When another bare value-taking `agy` flag (`--model`/`-model`, `-m`, `--effort`/`-effort`, `--agent`/`-agent`, `--mode`/`-mode`, `--project`/`-project`, `--settings`/`-settings`, `--log-file`/`-log-file`, `--add-dir`/`-add-dir`, `--json-schema`/`-json-schema`, `--hub-port`/`-hub-port`, `-i`, `--prompt-interactive`/`-prompt-interactive`, `--conversation`/`-conversation`, `--resume`/`-resume`, `-r`) appears without `=`, consume its next token as that flag's value (stopping if the next token is `"--"`) so prompt or option values such as `["-i", "-p"]` are not misclassified as flags. Apply these rules from top to bottom and return the first match:
+
+| # | Condition (before `"--"`) | `mode` | `conversation_id` | `continue_latest` |
+|---|---|---|---|---|
+| 1 | The first non-flag positional token before `"--"` is one of `"acp"`, `"models"`, `"mic-serve"`, `"remote-control"`, `"server"`, or `"install"`, OR any flag token is `"-p"` (single dash only, never `"--p"`) or (with `--` or single `-`) `print`, `prompt`, `input-format`, `output-format`, `print-timeout`, or `no-session-persistence`, in bare or `=` form (except literal `"--no-session-persistence=false"` / `"-no-session-persistence=false"`) | `"disabled_ephemeral"` | `null` | `false` |
+| 2 | `extract_agy_conversation_id` finds a non-empty `id` via `--conversation`/`-conversation`, `--resume`/`-resume`, or `-r` (single dash only, never `"--r"`) | `"explicit_id"` | `id` | `false` |
+| 3 | The last continue flag before `"--"` (`"--continue"`, `"-continue"`, `"-c"` — never `"--c"` — or `=true`/`=false` form) is enabled (bare or `=true`, not cancelled by a later `=false`) | `"continue_workspace"` | `null` | `true` |
+| 4 | Otherwise | `"watch_index"` | `null` | `false` |
+
+For example: `["-p", "review this"]` and `["--conversation", "c-1", "--no-session-persistence"]` return `mode: "disabled_ephemeral"`, `["--continue"]` and `["-c"]` return `mode: "continue_workspace"` with `continue_latest: true`, `["-i", "-p"]` and `["--", "-p"]` return `mode: "watch_index"`, and `["-r", "conv-7"]` returns `mode: "explicit_id"` with `conversation_id: "conv-7"`.

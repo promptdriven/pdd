@@ -1,0 +1,95 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-promote.prompt.md",
+  "steps": [
+    {
+      "id": "distinct-local-only",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"r2","quiet_seconds":60,"runs":[{"revision":"r1","id":"a"},{"revision":"r2","id":"b"},{"revision":"r2","id":"b"},{"revision":"r2","id":"c"}],"compile_hints":{"revision":"r2","count":50}},
+      "checks": {"build-on-use":[["result","/count","=",2],["result","/advisory","=",50],["result","/action","=","wait"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "first-build-without-hint",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"r2","quiet_seconds":30,"runs":[{"revision":"r2","id":"a"},{"revision":"r2","id":"b"},{"revision":"r2","id":"c"}],"agents":200},
+      "checks": {"build-on-use":[["result","/count","=",3],["result","/action","=","build"]],"share-build":[["result","/builds","=",1]]}
+    },
+    {
+      "id": "stale-restarts-count",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r3","quiet_seconds":40,"runs":[{"revision":"r2","id":"a"},{"revision":"r3","id":"b"},{"revision":"r3","id":"c"}],"compile_hints":{"revision":"r2","count":20}},
+      "checks": {"build-on-use":[["result","/count","=",2],["result","/advisory","=",0],["result","/action","=","wait"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "still-editing",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r3","quiet_seconds":29,"runs":[{"revision":"r3","id":"a"},{"revision":"r3","id":"b"},{"revision":"r3","id":"c"}]},
+      "checks": {"build-on-use":[["result","/action","=","wait"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "quiet-rebuild",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r3","quiet_seconds":30,"runs":[{"revision":"r3","id":"a"},{"revision":"r3","id":"b"},{"revision":"r3","id":"c"}]},
+      "checks": {"build-on-use":[["result","/action","=","build"],["result","/builds","=",1]]}
+    },
+    {
+      "id": "compile-now",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r4","quiet_seconds":0,"explicit":true,"model":"selected","effort":"high"},
+      "checks": {"build-on-use":[["result","/action","=","build"],["result","/builds","=",1],["result","/model","=","selected"],["result","/effort","=","high"]]}
+    },
+    {
+      "id": "code-only",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"unverified","revision":"r4","quiet_seconds":0,"auto_generate":false},
+      "checks": {"protect-work":[["result","/action","=","reverse-sync"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "both-changed",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"conflict","revision":"r4","quiet_seconds":60,"explicit":true},
+      "checks": {"protect-work":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "offline",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r","quiet_seconds":30,"mode":"offline","runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"protect-work":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "no-jit",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"r","quiet_seconds":30,"mode":"--no-jit","runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"protect-work":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "interpreter-flag",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r","quiet_seconds":30,"mode":"--interpreter-only","runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"protect-work":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "interpreter-marker",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"r","quiet_seconds":30,"mode":"interpret-only","runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"protect-work":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "parity",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r","quiet_seconds":30,"mode":"parity","runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"protect-work":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "disabled",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"r","quiet_seconds":30,"auto_generate":false,"runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"protect-work":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "budget-spent",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r","quiet_seconds":30,"cap_reached":true,"runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"protect-work":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    }
+  ]
+}

@@ -15,9 +15,10 @@ mod scope;
 pub(crate) mod verification;
 
 pub use call::{
-    classify_plain_ui_serve, plan_headless_call, run_call, validate_max_calls_budget, CallRequest,
-    HeadlessCallPlanRequest, HeadlessCallPlanResult, MaxCallsBudgetResult, PlainUiServeInput,
-    PlainUiServeMode, CHECK_MAX_CALLS, TRY_MAX_CALLS,
+    classify_plain_ui_serve, plan_headless_call, run_call, run_call_captured,
+    run_call_captured_with_world, validate_max_calls_budget, CallRequest, HeadlessCallPlanRequest,
+    HeadlessCallPlanResult, MaxCallsBudgetResult, PlainUiServeInput, PlainUiServeMode,
+    CHECK_MAX_CALLS, TRY_MAX_CALLS,
 };
 pub use metadata::{
     normalize_remote_to_repo_slug, repo_metadata_opted_out, resolve_repo_metadata,
@@ -116,6 +117,227 @@ pub struct LiveLocalOptions {
     pub allow_live_writes: bool,
 }
 
+pub const REAL_CODE_HANDOFF_SCHEMA_VERSION: &str = "pdd.real-code-handoff.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RealCodeUnit {
+    pub prompt: String,
+    pub state: String,
+    pub kind: String,
+    pub program: Vec<String>,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
+    pub operations: Vec<String>,
+    pub files: Vec<String>,
+    pub file_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<crate::code_jit::DoorSetup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RealCodeHandoff {
+    pub schema_version: String,
+    pub commit: String,
+    pub worktree: String,
+    pub units: BTreeMap<String, RealCodeUnit>,
+}
+
+fn is_lowercase_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_handoff_commit(commit: &str) -> bool {
+    if let Some(rest) = commit.strip_prefix("dirty:") {
+        return rest.len() == 32 && is_lowercase_hex(rest);
+    }
+    (commit.len() == 40 || commit.len() == 64) && is_lowercase_hex(commit)
+}
+
+fn is_safe_handoff_rel_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 1024
+        || path.contains('\0')
+        || Path::new(path).is_absolute()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+    {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    !path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+impl RealCodeHandoff {
+    /// Fail-closed validation of a host-to-client real-code handoff payload.
+    /// `allow_unverified` MUST be `false` for Check / CI / proof runs.
+    pub fn is_valid(&self, allow_unverified: bool) -> bool {
+        if self.schema_version != REAL_CODE_HANDOFF_SCHEMA_VERSION {
+            return false;
+        }
+        if !is_valid_handoff_commit(&self.commit) {
+            return false;
+        }
+        if self.worktree.is_empty()
+            || self.worktree.len() > 1024
+            || self.worktree.contains('\0')
+            || !Path::new(&self.worktree).is_absolute()
+        {
+            return false;
+        }
+        if self.units.is_empty() || self.units.len() > 256 {
+            return false;
+        }
+        let worktree_path = Path::new(&self.worktree);
+        for (key, unit) in &self.units {
+            if key != &unit.prompt || !is_safe_handoff_rel_path(key) {
+                return false;
+            }
+            let state_ok = matches!(unit.state.as_str(), "ready" | "declared-unowned")
+                || (allow_unverified && unit.state == "unverified");
+            if !state_ok {
+                return false;
+            }
+            if !matches!(unit.kind.as_str(), "door" | "cli" | "http" | "mcp") {
+                return false;
+            }
+            if unit.program.is_empty()
+                || unit.program.iter().any(|arg| arg.contains('\0'))
+                || crate::code_jit::validate_binding(&pdd_core::code_jit::Binding {
+                    kind: unit.kind.clone(),
+                    build: Vec::new(),
+                    start: unit.program.clone(),
+                    env: Vec::new(),
+                })
+                .is_err()
+            {
+                return false;
+            }
+            let cwd_path = Path::new(&unit.cwd);
+            if unit.cwd.is_empty()
+                || unit.cwd.len() > 1024
+                || unit.cwd.contains('\0')
+                || !cwd_path.is_absolute()
+                || cwd_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || !cwd_path.starts_with(worktree_path)
+            {
+                return false;
+            }
+            if unit.env.iter().any(|(k, v)| {
+                k.is_empty() || k.contains('\0') || k.contains('=') || v.contains('\0')
+            }) {
+                return false;
+            }
+            if unit
+                .operations
+                .iter()
+                .any(|op| op.is_empty() || op.len() > 256 || op.contains('\0'))
+                || !unit.operations.windows(2).all(|w| w[0] < w[1])
+            {
+                return false;
+            }
+            if unit.files.iter().any(|f| !is_safe_handoff_rel_path(f))
+                || !unit.files.windows(2).all(|w| w[0] < w[1])
+            {
+                return false;
+            }
+            let unique_files: BTreeSet<&str> = unit.files.iter().map(String::as_str).collect();
+            if unique_files.len() != unit.file_hashes.len() {
+                return false;
+            }
+            if unit.file_hashes.iter().any(|(f, h)| {
+                !unique_files.contains(f.as_str())
+                    || h.len() != 64
+                    || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }) {
+                return false;
+            }
+            let Ok(launch_files) = crate::code_jit::expected_handoff_launch_files(
+                worktree_path,
+                cwd_path,
+                &unit.kind,
+                &unit.program,
+            ) else {
+                return false;
+            };
+            if launch_files
+                .iter()
+                .any(|lf| !unique_files.contains(lf.as_str()))
+            {
+                return false;
+            }
+            let mut setup_referenced = BTreeSet::new();
+            if let Some(setup) = &unit.setup {
+                if unit.kind != "door" || crate::code_jit::validate_door_setup(setup, None).is_err()
+                {
+                    return false;
+                }
+                if let Some(sf) = setup.file.as_deref() {
+                    setup_referenced.insert(sf.replace('\\', "/"));
+                }
+                for m in setup.modules.values() {
+                    if m.swap.is_none() {
+                        setup_referenced.insert(m.file.replace('\\', "/"));
+                    }
+                    for target_type in m.errors.values() {
+                        if let Some((err_file, _)) = target_type.split_once('#') {
+                            setup_referenced.insert(err_file.replace('\\', "/"));
+                        }
+                    }
+                }
+                if setup_referenced
+                    .iter()
+                    .any(|rf| !unique_files.contains(rf.as_str()))
+                {
+                    return false;
+                }
+                if let Some(setup_hashes) = &setup.file_hashes {
+                    for (fp, expected) in setup_hashes {
+                        let norm = fp.replace('\\', "/");
+                        if !unit
+                            .file_hashes
+                            .get(&norm)
+                            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if crate::code_jit::is_bundled_python_door_without_file_target(
+                worktree_path,
+                &unit.kind,
+                &unit.program,
+            ) {
+                let Some(setup) = &unit.setup else {
+                    return false;
+                };
+                let Some(setup_hashes) = &setup.file_hashes else {
+                    return false;
+                };
+                if setup_referenced.is_empty() || setup_hashes.is_empty() {
+                    return false;
+                }
+                let setup_hash_keys: BTreeSet<String> =
+                    setup_hashes.keys().map(|k| k.replace('\\', "/")).collect();
+                if setup_referenced
+                    .iter()
+                    .any(|rf| !setup_hash_keys.contains(rf.as_str()))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CheckOptionsExt {
     pub base: CheckOptions,
@@ -123,6 +345,7 @@ pub struct CheckOptionsExt {
     pub live_local: LiveLocalOptions,
     pub skip_auto_reconcile: bool,
     pub suppress_stdout: bool,
+    pub real_code: Option<RealCodeHandoff>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -166,6 +389,8 @@ pub struct TryOptionsExt {
     pub base: TryOptions,
     pub serve_options: ServeOptions,
     pub live_local: LiveLocalOptions,
+    pub real_code: Option<RealCodeHandoff>,
+    pub allow_unverified_real_code: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -765,7 +990,13 @@ fn spawn_runner(
     suppress_stdout: bool,
     inherit_all_stdio: bool,
 ) -> i32 {
-    let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    // The Rust router has already selected hosted execution. The separate
+    // opt-in Client JIT bridge is the only caller that may install a compiler.
+    let mut payload = payload.clone();
+    if matches!(subcommand, "check" | "try" | "call" | "mcp") {
+        payload["interpreter_only"] = Value::Bool(true);
+    }
+    let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
     let mut cmd = Command::new(&bridge.node);
     cmd.arg(&bridge.runner)
         .arg(subcommand)
@@ -1037,14 +1268,75 @@ pub fn run_check_ext(
     code
 }
 
+/// Run a hosted `pdd test --json` batch while capturing its JSON stdout instead
+/// of writing it directly, so mixed local+hosted runs can emit one combined JSON envelope.
+pub fn run_check_ext_captured(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    let verification = if is_verification(ext) {
+        git_root(cwd).and_then(|root| {
+            let exclude_fixture_projects = words.is_empty();
+            let runtime_policy = load_runtime_upload_policy(&root).ok()?;
+            let found = discover_project_with_runtime_policy(
+                &root,
+                exclude_fixture_projects,
+                &runtime_policy,
+            )
+            .ok()?;
+            Some(VerificationRun::capture(
+                &found,
+                found.tests(),
+                false,
+                exclude_fixture_projects,
+            ))
+        })
+    } else {
+        None
+    };
+    let receipt = verification.as_ref().and_then(|_| {
+        let path =
+            std::env::temp_dir().join(format!("pdd-verification-{}.json", uuid::Uuid::new_v4()));
+        write_private_payload_file(&path, b"").ok()?;
+        Some(PayloadTempFile(path))
+    });
+    let mut silent = ext.clone();
+    silent.suppress_stdout = true;
+    let output = CheckOutput::default();
+    let code = run_check_command(
+        cwd,
+        words,
+        &silent,
+        env,
+        receipt.as_ref(),
+        Some((output.clone(), None)),
+    );
+    if code == 0 {
+        if let (Some(verification), Some(receipt)) = (verification, receipt) {
+            let tests: BTreeSet<String> = fs::read(&receipt.0)
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            verification.save_passed(VerificationScope::Prompt, &tests);
+        }
+    }
+    let captured = Arc::into_inner(output)
+        .and_then(|slot| slot.into_inner().ok())
+        .flatten();
+    (code, captured)
+}
+
 fn run_check_command(
     cwd: &Path,
     words: &[String],
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
     receipt: Option<&PayloadTempFile>,
-    check_output: Option<(CheckOutput, CheckOutput)>,
+    check_output: Option<(CheckOutput, Option<CheckOutput>)>,
 ) -> i32 {
+    let refusal_slot = check_output.as_ref().map(|(s, _)| s.clone());
     if ext.retry_unresolved.is_some() {
         write_err(RETRY_UNRESOLVED_UNSUPPORTED);
         return 2;
@@ -1141,7 +1433,7 @@ fn run_check_command(
     };
     if let Some((summary, measured)) = check_output {
         bridge.check_output = Some(summary);
-        bridge.measured_output = Some(measured);
+        bridge.measured_output = measured;
     }
     let (options_map, extra_word) = build_check_options_json(ext);
     let mut final_words = words.to_vec();
@@ -1293,7 +1585,16 @@ fn run_check_command(
                             report["partial_story"] = json!(!partial_tests.is_empty());
                             report["summary_line"] = json!("Check did not complete.");
                         }
-                        let _ = write_stdout_epipe_safe(&format!("{report}\n"));
+                        let rendered = format!("{report}\n");
+                        if ext.suppress_stdout {
+                            if let Some(slot) = &refusal_slot {
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(rendered);
+                                }
+                            }
+                        } else {
+                            let _ = write_stdout_epipe_safe(&rendered);
+                        }
                     } else {
                         for problem in problems {
                             write_err(&format!(
@@ -1374,6 +1675,19 @@ fn run_check_command(
     });
     if let (Some(map), Some(path)) = (payload.as_object_mut(), arch_graph_path) {
         map.insert("arch_graph_path".to_string(), Value::String(path));
+    }
+    let check_allows_real_code = !ext.live_local.enabled
+        && !ext.base.lint_only
+        && !ext.base.local_only
+        && !ext.base.files
+        && !ext.base.explain_bindings
+        && ext.base.read.is_none();
+    if check_allows_real_code {
+        if let Some(handoff) = ext.real_code.as_ref().filter(|h| h.is_valid(false)) {
+            if let (Some(map), Ok(val)) = (payload.as_object_mut(), serde_json::to_value(handoff)) {
+                map.insert("real_code".to_string(), val);
+            }
+        }
     }
     // Agent timing reads its logs while the test runs, and sends them only if the runner
     // really submitted a hosted check (it creates the marker file then).
@@ -1506,6 +1820,24 @@ pub fn run_try_ext(
     });
     if let (Some(map), Some(path)) = (payload.as_object_mut(), arch_graph_path) {
         map.insert("arch_graph_path".to_string(), Value::String(path));
+    }
+    let is_ci = env
+        .get("CI")
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    let allow_unverified = ext.allow_unverified_real_code && !is_ci;
+    if !ext.live_local.enabled {
+        if let Some(handoff) = ext
+            .real_code
+            .as_ref()
+            .filter(|h| h.is_valid(allow_unverified))
+        {
+            if let (Some(map), Ok(val)) = (payload.as_object_mut(), serde_json::to_value(handoff)) {
+                map.insert("real_code".to_string(), val);
+                if allow_unverified {
+                    map.insert("real_code_dev".to_string(), Value::Bool(true));
+                }
+            }
+        }
     }
     let interactive_door =
         (ext.base.cli || ext.base.shell) && io::IsTerminal::is_terminal(&io::stdin());
@@ -1889,6 +2221,125 @@ mod payload_file_tests {
 
         let _ = fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o755));
         let _ = fs::set_permissions(&ro_tmp, fs::Permissions::from_mode(0o755));
+    }
+
+    #[test]
+    fn real_code_handoff_validates_strictly_and_fails_closed() {
+        let worktree = if cfg!(windows) {
+            r"C:\repo\shop".to_string()
+        } else {
+            "/repo/shop".to_string()
+        };
+        let valid_hash = "a".repeat(64);
+        let valid_unit = || RealCodeUnit {
+            prompt: "prompts/basket.prompt.md".into(),
+            state: "ready".into(),
+            kind: "door".into(),
+            program: vec!["python3".into(), "shop/door.py".into()],
+            cwd: worktree.clone(),
+            env: BTreeMap::from([("SHOP_MODE".into(), "test".into())]),
+            operations: vec!["fill".into()],
+            files: vec!["shop/basket.py".into(), "shop/door.py".into()],
+            file_hashes: BTreeMap::from([
+                ("shop/basket.py".into(), valid_hash.clone()),
+                ("shop/door.py".into(), valid_hash.clone()),
+            ]),
+            setup: Some(crate::code_jit::DoorSetup {
+                file_hashes: Some(BTreeMap::from([(
+                    "shop/basket.py".into(),
+                    valid_hash.clone(),
+                )])),
+                declared_errors: vec!["OUT_OF_STOCK".into()],
+                ..Default::default()
+            }),
+        };
+        let make = |u: RealCodeUnit| RealCodeHandoff {
+            schema_version: REAL_CODE_HANDOFF_SCHEMA_VERSION.into(),
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            worktree: worktree.clone(),
+            units: BTreeMap::from([(u.prompt.clone(), u)]),
+        };
+
+        let good = make(valid_unit());
+        assert!(good.is_valid(false));
+        assert!(good.is_valid(true));
+
+        let mut unv = valid_unit();
+        unv.state = "unverified".into();
+        assert!(!make(unv.clone()).is_valid(false));
+        assert!(make(unv).is_valid(true));
+
+        let mut bad_schema = good.clone();
+        bad_schema.schema_version = "pdd.real-code-handoff.v2".into();
+        assert!(!bad_schema.is_valid(true));
+
+        for bad_commit in [
+            "main",
+            "x".repeat(161).as_str(),
+            "dirty:short",
+            "dirty:0123456789ABCDEF0123456789ABCDEF",
+            "0123456789ABCDEF0123456789ABCDEF01234567",
+        ] {
+            let mut c = good.clone();
+            c.commit = bad_commit.to_owned();
+            assert!(!c.is_valid(true), "must reject invalid commit {bad_commit}");
+        }
+        let mut dirty_ok = good.clone();
+        dirty_ok.commit = format!("dirty:{}", "b".repeat(32));
+        assert!(dirty_ok.is_valid(true));
+
+        let mut empty_units = good.clone();
+        empty_units.units.clear();
+        assert!(!empty_units.is_valid(true));
+
+        let mut indirect = valid_unit();
+        indirect.program = vec!["cargo".into(), "run".into()];
+        assert!(!make(indirect).is_valid(true));
+
+        let mut outside_cwd = valid_unit();
+        outside_cwd.cwd = if cfg!(windows) {
+            r"C:\other".into()
+        } else {
+            "/other".into()
+        };
+        assert!(!make(outside_cwd).is_valid(true));
+
+        let mut cli_with_setup = valid_unit();
+        cli_with_setup.kind = "cli".into();
+        assert!(!make(cli_with_setup).is_valid(true));
+
+        let mut bad_hash = valid_unit();
+        bad_hash
+            .file_hashes
+            .insert("shop/basket.py".into(), "not-a-sha".into());
+        assert!(!make(bad_hash).is_valid(true));
+
+        let mut env_indirect = valid_unit();
+        env_indirect.program = vec!["env".into(), "cargo".into(), "run".into()];
+        assert!(!make(env_indirect).is_valid(true));
+
+        let mut mismatched_files = valid_unit();
+        mismatched_files.files.push("shop/extra.py".into());
+        assert!(!make(mismatched_files).is_valid(true));
+
+        let mut extra_hash = valid_unit();
+        extra_hash
+            .file_hashes
+            .insert("shop/extra.py".into(), valid_hash.clone());
+        assert!(!make(extra_hash).is_valid(true));
+
+        let mut unsorted_ops = valid_unit();
+        unsorted_ops.operations = vec!["z".into(), "a".into()];
+        assert!(!make(unsorted_ops).is_valid(true));
+
+        let mut unsorted_files = valid_unit();
+        unsorted_files.files = vec!["shop/door.py".into(), "shop/basket.py".into()];
+        assert!(!make(unsorted_files).is_valid(true));
+
+        let mut unpinned_launch = valid_unit();
+        unpinned_launch.files = vec!["shop/basket.py".into()];
+        unpinned_launch.file_hashes = BTreeMap::from([("shop/basket.py".into(), valid_hash)]);
+        assert!(!make(unpinned_launch).is_valid(true));
     }
 }
 

@@ -50,7 +50,7 @@ Check these four cases from top to bottom. The first case that is true gives the
 Argument scanning reads `codexArgs` (default `[]`) strictly before `--`:
 
 - Skip the next token after a global Codex value flag: `-c`, `--config`, `--enable`, `--disable`, `--remote`, `--remote-auth-token-env`, `-i`, `--image`, `-m`, `--model`, `--local-provider`, `-p`, `--profile`, `-s`, `--sandbox`, `-C`, `--cd`, `--add-dir`, `-a`, `--ask-for-approval`, `--color`. A combined `--flag=value` form consumes only one token.
-- Non-interactive subcommands are `exec`, `e`, `review`, `app-server`, `mcp-server`, `exec-server`, `login`, `logout`, `mcp`, `features`, `apply`, `a`, `archive`, `unarchive`, `delete`, `migrate-rollouts`, `migrate-nfs-db`, `completion`, `help`, `cloud`, `doctor`, `update`, `sandbox`, `debug`, `queue`.
+- Non-interactive subcommands are `exec`, `e`, `review`, `app-server`, `mcp-server`, `exec-server`, `login`, `logout`, `mcp`, `features`, `apply`, `a`, `archive`, `unarchive`, `delete`, `migrate-rollouts`, `migrate-nfs-db`, `completion`, `help`, `cloud`, `doctor`, `update`, `sandbox`, `debug`, `queue`, `plugin`, `remote-control`, `app`.
 - Machine-output and quiet flags are `--json`, `--experimental-json`, `--quiet`, `-q`, `-o`, `--output-last-message`, `--output-schema`, and `--format` or `--output-format` paired with `json` (any letter case).
 
 Notice text is sanitized before display: strip ANSI CSI escapes, replace ASCII control characters (`0x00` to `0x1F` and `0x7F`) with spaces, collapse repeated whitespace, and trim `label`, `accountId`, and `ownerLogin`.
