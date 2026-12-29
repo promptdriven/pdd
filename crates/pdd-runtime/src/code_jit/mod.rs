@@ -1,6 +1,7 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
 mod door;
+mod door_cpp;
 mod door_csharp;
 mod door_go;
 mod door_java;
@@ -8,6 +9,7 @@ mod door_rust;
 mod door_sql;
 pub mod executor;
 pub use door::*;
+pub use door_cpp::*;
 pub use door_csharp::*;
 pub use door_go::*;
 pub use door_java::*;
