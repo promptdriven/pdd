@@ -278,6 +278,10 @@ function sanitizeApplicationError(error, declaredErrors, routeErrorClasses = [])
       : undefined;
     resolvedCode = (exactCodeMatch ?? candidates[0])[1];
   }
+  // Existing code often names the expected error in the message: `throw new Error('OUT_OF_STOCK')`.
+  if (resolvedCode === null && error.code === undefined && declaredErrors.has(error.message)) {
+    resolvedCode = error.message;
+  }
   if (resolvedCode === null) {
     const explicitlyDeclared = error.declared === true
       || (typeof error.code === 'string' && declaredErrors.has(error.code));
@@ -529,6 +533,30 @@ function validateSubstitutions(setup) {
     subs.set(specifier, validateOneSubstitution(sub));
   }
   return subs;
+}
+
+// TypeScript projects write `./db`, or `./db.js` for a file named db.ts. Node resolves neither. Take the one
+// pinned file it can mean. With none or two, Node reports the import as missing.
+function withExtension(url, known) {
+  if (known(url)) return url;
+  const found = [
+    ...['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.json'].flatMap(ext => [url + ext, `${url}/index${ext}`]),
+    ...(/\.[mc]?js$/.test(url) ? [url.replace(/js$/, 'ts')] : []),
+  ].filter(known);
+  return found.length === 1 ? found[0] : url;
+}
+
+function resolveImports(setup, realRoot) {
+  const urls = new Map();
+  if (setup.imports === undefined) return urls;
+  requireFrame(setup.imports && typeof setup.imports === 'object' && !Array.isArray(setup.imports));
+  const entries = Object.entries(setup.imports);
+  requireFrame(entries.length <= MAX_SUBSTITUTIONS);
+  for (const [specifier, file] of entries) {
+    requireFrame(specifier.length > 0 && specifier.length <= 512 && !specifier.includes('\0') && isSafeRelativePath(file));
+    urls.set(specifier, pathToFileURL(resolve(realRoot, file)).href);
+  }
+  return urls;
 }
 
 function resolveModulesConfig(setup, realRoot) {
@@ -906,13 +934,13 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
             `  for (let i = 0; i < names.length; i += 1) {`,
             `    if (i < args.length) input[names[i]] = args[i];`,
             `  }`,
-            `  return ${getPortsVar}().invoke(${promptVar}, ${opExpr}, input);`,
+            `  return ${getPortsVar}().replaced.watch(${getPortsVar}().invoke(${promptVar}, ${opExpr}, input));`,
             `}`,
             `export { ${fnVar} as ${opName} };`,
           );
         } else {
           opLines.push(
-            `function ${fnVar}(input = {}) { return ${getPortsVar}().invoke(${promptVar}, ${opExpr}, input); }`,
+            `function ${fnVar}(input = {}) { return ${getPortsVar}().replaced.watch(${getPortsVar}().invoke(${promptVar}, ${opExpr}, input)); }`,
             `export { ${fnVar} as ${opName} };`,
           );
         }
@@ -941,10 +969,12 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
     ].join('\n') + '\n';
   }
   const resourceExpr = JSON.stringify(sub.resource);
-  const builtinNames = new Set(['resource', 'execute', 'localQuery', 'query']);
-  if (sub.operations && typeof sub.operations === 'object') {
+  const builtinNames = new Set(['resource', 'execute', 'localQuery']);
+  // A swapped project module answers its callers as the real one does. A named substitution keeps the Host's reply.
+  const replacesCode = Boolean(sub.operations && typeof sub.operations === 'object');
+  if (replacesCode) {
     let opIdx = 0;
-    for (const opName of Object.keys(sub.operations)) {
+    for (const opName of new Set(['query', ...Object.keys(sub.operations)])) {
       if (!isValidJsIdentifier(opName) || builtinNames.has(opName) || reservedExports.has(opName)) {
         continue;
       }
@@ -952,8 +982,8 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
       const fnVar = `__pdd_${ns}_dbop_${opIdx}`;
       opIdx += 1;
       opLines.push(
-        `function ${fnVar}(sql, params = []) {`,
-        `  return ${getPortsVar}().call('sql.local_query', { resource: ${resourceVar}, sql, params });`,
+        `function ${fnVar}(...args) {`,
+        `  return ${getPortsVar}().replaced.database(${localQueryVar}, ${JSON.stringify(opName)}, args);`,
         `}`,
         `export { ${fnVar} as ${opName} };`,
       );
@@ -964,7 +994,7 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
     `resource: ${resourceVar}`,
     `execute: ${executeVar}`,
     `localQuery: ${localQueryVar}`,
-    `query: ${localQueryVar}`,
+    ...(replacesCode ? [] : [`query: ${localQueryVar}`]),
     ...defaultEntries,
   ];
   return [
@@ -977,7 +1007,7 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
     `function ${localQueryVar}(sql, params = []) {`,
     `  return ${getPortsVar}().call('sql.local_query', { resource: ${resourceVar}, sql, params });`,
     `}`,
-    `export { ${resourceVar} as resource, ${executeVar} as execute, ${localQueryVar} as localQuery, ${localQueryVar} as query };`,
+    `export { ${resourceVar} as resource, ${executeVar} as execute, ${localQueryVar} as localQuery${replacesCode ? '' : `, ${localQueryVar} as query`} };`,
     ...opLines,
     `export default { ${dbDefaultParts.join(', ')} };`,
   ].join('\n') + '\n';
@@ -988,6 +1018,7 @@ function installModuleHooks(
   pinnedLexicalUrls,
   realRoot,
   substitutions,
+  importUrls,
   moduleSwaps,
   bridgeKeyName,
   noswapToken,
@@ -995,7 +1026,7 @@ function installModuleHooks(
 ) {
   const hasPins = Boolean(pinnedSources && pinnedSources.size > 0);
   const hasModSwaps = Boolean(moduleSwaps && moduleSwaps.size > 0);
-  const needsHooks = hasPins || Boolean(realRoot) || Boolean(substitutions && substitutions.size > 0) || hasModSwaps;
+  const needsHooks = hasPins || Boolean(realRoot) || Boolean(substitutions && substitutions.size > 0) || importUrls.size > 0 || hasModSwaps;
   if (!needsHooks) return { ok: true, hook: null };
   if (typeof nodeModule.registerHooks !== 'function') {
     return { ok: false, hook: null };
@@ -1007,7 +1038,12 @@ function installModuleHooks(
   const subPrefix = 'pdd-sub:///';
   const modSwapPrefix = 'pdd-modswap:///';
   const noswapSuffix = noswapToken ? `?pdd_noswap=${noswapToken}` : null;
+  const knownUrl = url => pinnedLexicalUrls?.has(url) || moduleSwaps?.has(url);
   const resolveCandidateFileUrl = (specifier, context) => {
+    const url = lexicalFileUrl(specifier, context);
+    return url && hasPins ? withExtension(url, knownUrl) : url;
+  };
+  const lexicalFileUrl = (specifier, context) => {
     if (specifier.startsWith('file://')) {
       return specifier.split(/[?#]/)[0];
     }
@@ -1073,6 +1109,8 @@ function installModuleHooks(
           shortCircuit: true,
         };
       }
+      // The setup names the file for an import that only the project's own tools can resolve.
+      if (importUrls.has(specifier)) specifier = importUrls.get(specifier);
       if (hasModSwaps) {
         const candidateUrl = resolveCandidateFileUrl(specifier, context);
         const matchedKey = matchSwappedUrl(candidateUrl);
@@ -1348,6 +1386,88 @@ async function* frames(input) {
   }
 }
 
+// What existing JavaScript and TypeScript code gets when the door replaces a module it imports. The code was
+// written for the real module, so an answer in another shape, or one it did not wait for, gives a wrong result
+// with no error. Everything here gives the answer the code expects, or refuses the call.
+
+const DATABASE_CALLS = new Set(['query', 'all', 'get', 'run']);
+// Waiting for a promise reads only these. Anything else means that the code expects the answer itself.
+const PROMISE_KEYS = new Set(['then', 'catch', 'finally', 'constructor', Symbol.toStringTag]);
+
+const namedRows = ({ columns, rows }) => {
+  if (new Set(columns).size !== columns.length) throw new TypeError('Two columns have one name, so a named row would lose one.');
+  return rows.map(row => Object.fromEntries(columns.map((column, index) => [column, row[index]])));
+};
+
+/** Watches the replaced calls of one call: `problem()` names why its result cannot be trusted, or gives null. */
+function watchReplacedCalls() {
+  let waiting = 0;
+  let problem = null;
+
+  function watch(work) {
+    waiting += 1;
+    const settled = work.finally(() => { waiting -= 1; });
+    // The code may never look at this promise. A failure must not end the program then.
+    settled.catch(() => {});
+    const early = () => { problem ??= 'reply-not-awaited'; };
+    return new Proxy(settled, {
+      get(target, key) {
+        if (!PROMISE_KEYS.has(key)) early();
+        const value = target[key];
+        return typeof value === 'function' && key !== 'constructor' ? value.bind(target) : value;
+      },
+      has(target, key) { early(); return key in target; },
+      ownKeys(target) { early(); return Reflect.ownKeys(target); },
+    });
+  }
+
+  function refuse(reason) {
+    problem ??= reason;
+    throw new TypeError(reason);
+  }
+
+  return {
+    watch,
+    problem: () => problem ?? (waiting > 0 ? 'reply-not-awaited' : null),
+    /** One call of a replaced database module. `query` runs SQL and gives the Host's own reply. */
+    database(query, name, args) {
+      if (!DATABASE_CALLS.has(name)) return refuse('database-function-unsupported');
+      const [sql, ...rest] = args;
+      if (typeof sql !== 'string') return refuse('database-call-unsupported');
+      const one = rest.length === 1 && rest[0] !== null && typeof rest[0] === 'object';
+      return watch(query(sql, one ? rest[0] : rest).then(reply => {
+        // SQLite knows whether a statement gives rows: `insert ... returning` does.
+        if (!reply.columns.length) return { changes: reply.affectedRows ?? 0 };
+        const rows = namedRows(reply);
+        return name === 'get' ? rows[0] ?? null : rows;
+      }));
+    },
+  };
+}
+
+/** The arguments for `handler`: one per named parameter, ending at the last one the caller gave. */
+function namedArguments(handler, params, input, ports) {
+  const args = params.map(name => input[name]);
+  // A program written for the door may name one more parameter, for its ports.
+  if (handler.length > params.length) return [...args, ports];
+  while (args.length > 0 && !Object.hasOwn(input, params[args.length - 1])) args.pop();
+  return args;
+}
+
+/** Whether JSON would change this result: `NaN`, an infinite number, or a missing array item becomes `null`. */
+function losesValues(value, seen = new Set()) {
+  if (typeof value === 'number') return !Number.isFinite(value);
+  if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value) || seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (['undefined', 'function', 'symbol'].includes(typeof value[i]) || losesValues(value[i], seen)) return true;
+    }
+    return false;
+  }
+  return Object.values(value).some(item => losesValues(item, seen));
+}
+
 export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   const stream = frames(input);
   let previous = 0;
@@ -1432,7 +1552,11 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
             await send({ id, error: { code: 'door-hash-mismatch', declared: false } });
             return;
           }
-          throw err;
+          // One module that does not load, such as one that imports a constant from a swapped database, is this
+          // call's failure. The other modules of the case still answer.
+          note(`${call.prompt} did not load: ${err?.message}`);
+          await send({ id, error: { code: 'door-application-error' } });
+          return;
         }
       }
     } else {
@@ -1514,6 +1638,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
       call: (op, args) => exchange('port', { op, args }),
       invoke: (prompt, op, input) => exchange('invoke', { prompt, op, input }),
     };
+    const replaced = watchReplacedCalls();
     let reply;
     try {
       const handler = Object.hasOwn(module, call.op) ? module[call.op] : module.execute;
@@ -1524,17 +1649,19 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
         ? Object.keys(call.input)
         : [];
       const spreadNamed = Array.isArray(declaredParams)
-        && declaredParams.length > 0
-        && inputKeys.length > 0
+        && shape(call.input, ...inputKeys)
+        && (declaredParams.length === 0 || inputKeys.length > 0)
         && inputKeys.every(k => declaredParams.includes(k));
-      const result = await portsStore.run(ports, () => (
+      const result = await portsStore.run({ ...ports, replaced }, () => (
         typeof module.dispatch === 'function'
           ? module.dispatch(call.prompt, call.op, call.input, ports)
           : spreadNamed
-            ? handler(...declaredParams.map(p => call.input[p]), ports)
+            ? handler(...namedArguments(handler, declaredParams, call.input, ports))
             : handler(call.input, ports)
       ));
-      reply = { result: result === undefined ? null : result };
+      reply = losesValues(result)
+        ? { error: sanitizeApplicationError(null, declaredErrors) }
+        : { result: result === undefined ? null : result };
     } catch (error) {
       if (hashViolation || (error instanceof ProtocolError && error.code === 'door-hash-mismatch')) {
         hashViolation = true;
@@ -1560,6 +1687,12 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
         reply = { error: sanitizeApplicationError(error, routeCodes, routeClasses) };
       }
     } finally {
+      // Read before the last replies arrive. What the code returned without them is not its real answer.
+      const problem = replaced.problem();
+      if (problem && reply) {
+        note(`${call.op}: ${problem}`);
+        reply = { error: { code: 'door-application-error' } };
+      }
       active = false;
       await tail;
     }
@@ -1591,6 +1724,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
           await send({ v: version, error: { code: 'door-hash-mismatch' } });
           return;
         }
+        const importUrls = resolveImports(setup, verified.realRoot);
         const resolvedMods = resolveModulesConfig(setup, verified.realRoot);
         if (!resolvedMods.ok) {
           await send({ v: version, error: { code: 'door-hash-mismatch' } });
@@ -1610,6 +1744,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
           verified.pinnedLexicalUrls,
           verified.realRoot,
           substitutions,
+          importUrls,
           resolvedMods.moduleSwaps,
           bridgeKeyName,
           noswapToken,
@@ -1642,7 +1777,8 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
             }
             promptErrorByCode.get(spec.promptPath).set(spec.code, ErrorClass);
           }
-          await ensureModule();
+          // With modules, each one loads at its first call.
+          if (resolvedMods.moduleFileMap.size === 0) await ensureModule();
         } catch (err) {
           if (hashViolation || (err instanceof ProtocolError && err.code === 'door-hash-mismatch')) {
             await send({ v: version, error: { code: 'door-hash-mismatch' } });
@@ -1670,6 +1806,11 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
       moduleHook.deregister();
     }
   }
+}
+
+// The Host reports only that the call failed. The reason goes to stderr for the person.
+function note(message) {
+  process.stderr.write(`${message}\n`);
 }
 
 function parseCliArgs(argv) {

@@ -10,7 +10,7 @@ Lets a migrated prompt call other prompts and the code that has not moved yet, i
 A migrated prompt still calls code that stays behind, and that code may reach a database. If the host ran whatever is on disk, a changed file or a hidden network call could pass as evidence. If it quietly swapped a missing database for test data, a test could pass against the wrong thing. So every call must be declared, every code file must match the plan, and every resource must be one the person approved.
 
 **In short**
-- Starts when a host calls `resolveHybrid` with a [MigrationPlan](../../contracts/lint-and-prove.md#migrationplan), a batch ID, approved resources and result rules. There is no CLI command yet.
+- Starts when a host calls `resolveHybrid`, then `doorSetup` for the shared `pdd.door.v2` Host, with a [MigrationPlan](../../contracts/lint-and-prove.md#migrationplan), a batch ID, approved resources and result rules. There is no CLI command yet.
 - Limits: 5,000 ms and 256 KiB of messages per code call, call depth 8, 256 resource calls per code call, by default.
 - When it says no: the call gets a `refused`, `unavailable` or `unknown` outcome with a named code. Nothing falls back to another route, and an unknown end after a write is never retried.
 
@@ -24,6 +24,7 @@ A migrated prompt still calls code that stays behind, and that code may reach a 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `resolveHybrid` | `{ root, plan: MigrationPlan, batch, resources, results }` | `{ schema: "pdd.hybrid-bindings.v1", ok, plan_id, batch, root_candidates, operations, routes, links, resources, build_inputs, diagnostics }` | — | `fs.read` |
+| `doorSetup` | `{ root, hybrid, resources }` | `{ ok, setup, databases, routes, diagnostics }` | — | `fs.read` |
 | `createCodeExecutor` | `{ root, hybrid, resources, limits? }` | `{ isolation, openScenario, check }` | — | `node.exec`, `sqlite.open` |
 | `openScenario().call` | `{ path, operation, input, call_id?, depth?, signal? }` | `{ outcome, evidence }` | — | `node.exec`, `sqlite.open` |
 
@@ -38,6 +39,7 @@ A migrated prompt still calls code that stays behind, and that code may reach a 
 - [Migration plan](migration-plan.prompt.md)
 - [Migration batch](migration-batch.prompt.md)
 - [Client JIT host](client-jit-host.prompt.md)
+- [Code-Space JIT](code-space-jit.prompt.md)
 - [MigrationPlan](../../contracts/lint-and-prove.md#migrationplan)
 
 </details>
@@ -80,6 +82,26 @@ A code route also has an `evidence_key`: the sha256 of its plan pins, the build 
 Only `binding_id`, `resource`, `mode` (`simulation`, `local` or `remote`), `grants` and a `digest` of the setting and seed leave the host. Paths, addresses, credentials and seed rows never do.
 
 **A requested resource that is not usable blocks its consumers, and nothing stands in for it.** A missing local file gives `resource-unavailable`. A remote database gives `remote-binding-offline`, because a live run must be separate and is not offered here. A code route whose pins reach the network, files or processes with no adapter gives `undeclared-effect`. Each blocks only the routes that use it and the migrated operations that call them.
+
+## The setup for the shared Host
+
+**`doorSetup` turns the code routes into what the shared `pdd.door.v2` Host needs.** It gives one setup frame, one isolated database per resource, and the routes that the Host may call. It starts nothing. For Mina's plan it gives:
+
+- `setup.modules`: `src/inventory.js` as `prompts/inventory.prompt.md` with `reserve` and its parameters `sku` and `qty`, and `src/db.js` as `prompts/db.prompt.md`, which the database `inventory-db` answers.
+- `setup.file_hashes`: the hash of each pinned file and build input. The Host refuses a changed file with `door-hash-mismatch`.
+- `setup.declared_errors`: `OUT_OF_STOCK`. `setup.imports`: import aliases such as `@/db`. A relative import needs no entry.
+- `databases`: the seed as SQL, or the path of the local file, which the Host copies. `routes`: `reserve` may use `sql.local_query` on `inventory-db` with its grants.
+
+A blocked route is left out. When anything else is wrong, `ok` is false, there is no setup, and `diagnostics` says why:
+
+- the batch calls no code that can run → `no-code-route`
+- the prompt would call the database module itself → `adapter-called`
+- two files would have one prompt path → `prompt-path-taken`
+- one alias means two files → `import-ambiguous`
+- a seed row holds anything but `null`, numbers and text → `resource-invalid`
+- the setup has more than 256 modules, pinned files, aliases or error codes → `setup-too-large`
+
+The Host has no rule for `undefined`: it gives `null`. It does not block the network yet, so code that catches a failed network call can still give a wrong answer there. `createCodeExecutor` stays until captured cases run through the Host.
 
 ## Running pinned code
 

@@ -68,12 +68,13 @@
           "runtime-jit/door-v2-py.py",
           "runtime-jit/runtime-runner.mjs",
           "test/door-v2-js.test.mjs",
+          "test/door-v2-js-code.test.mjs",
           "test/door-v2-py.test.mjs",
           "prompts/cli/code-space-jit.prompt.md",
           "test/runtime/code-space-jit-*.json"
         ],
         "needs": ["cargo", "node", "python3"],
-        "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && cargo test --locked -p pdd-runtime --test code_jit_door_v2 --test code_jit_door_v2_adapters --test code_jit_door_v2_go --test code_jit_door_v2_cpp && node --test test/door-v2-js.test.mjs test/door-v2-py.test.mjs"
+        "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && cargo test --locked -p pdd-runtime --test code_jit_door_v2 --test code_jit_door_v2_adapters --test code_jit_door_v2_go --test code_jit_door_v2_cpp && node --test test/door-v2-js.test.mjs test/door-v2-js-code.test.mjs test/door-v2-py.test.mjs"
       },
       {
         "id": "code-space-jit-java",

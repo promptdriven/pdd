@@ -4384,6 +4384,125 @@ export async function reserve(lines, ports) {
     assert_eq!(refused.to_string(), "OUT_OF_STOCK");
 }
 
+// A project's own db.js is replaced. Its callers keep reading named rows, as they do from the real module.
+#[test]
+fn existing_javascript_reads_a_replaced_database_as_it_reads_its_own() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    let files = [
+        (
+            "src/db.mjs",
+            "export async function get() { throw new Error('no database'); }\nexport const run = get;\n",
+        ),
+        (
+            "src/inventory.mjs",
+            r#"
+import { get, run } from './db.mjs';
+export async function reserve(sku, qty) {
+  const row = await get('SELECT stock FROM items WHERE sku = ?', [sku]);
+  if (!row || row.stock < qty) throw new Error('OUT_OF_STOCK');
+  return (await run('UPDATE items SET stock = stock - ? WHERE sku = ?', qty, sku)).changes;
+}
+export async function hasty(sku) {
+  run('UPDATE items SET stock = 0 WHERE sku = ?', [sku]);
+  return 'done';
+}
+"#,
+        ),
+    ];
+    for (path, text) in files {
+        fs::write(tmp.path().join(path), text).unwrap();
+    }
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let setup = DoorSetup {
+        file: Some("src/inventory.mjs".into()),
+        modules: BTreeMap::from([
+            (
+                "prompts/inventory.prompt.md".into(),
+                DoorModule {
+                    file: "src/inventory.mjs".into(),
+                    operations: BTreeMap::from([
+                        ("reserve".into(), names(&["sku", "qty"])),
+                        ("hasty".into(), names(&["sku"])),
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "prompts/db.prompt.md".into(),
+                DoorModule {
+                    file: "src/db.mjs".into(),
+                    operations: BTreeMap::from([("get".into(), vec![]), ("run".into(), vec![])]),
+                    swap: Some(Substitution {
+                        kind: "database".into(),
+                        prompt: None,
+                        resource: Some("shop".into()),
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        file_hashes: Some(
+            files
+                .iter()
+                .map(|(path, _)| (path.to_string(), sha256_file(&tmp.path().join(path))))
+                .collect(),
+        ),
+        declared_errors: names(&["OUT_OF_STOCK"]),
+        ..Default::default()
+    };
+    let grants = DbGrants {
+        read: true,
+        write: true,
+    };
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        record: true,
+        ..Default::default()
+    };
+    cfg.databases.insert(
+        "shop".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE items (sku, stock); INSERT INTO items VALUES ('tea', 3);".into(),
+            grants,
+            ..Default::default()
+        },
+    );
+    for op in ["reserve", "hasty"] {
+        cfg.routes.insert(
+            ("prompts/inventory.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "shop".into(),
+                actions: BTreeSet::from(["sql.local_query".into()]),
+                errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
+                db_grants: BTreeMap::from([("shop".into(), grants)]),
+                ..Default::default()
+            },
+        );
+    }
+    let shop = js_door_tree(tmp.path(), "src/inventory.mjs");
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind_with_setup("shop".into(), shop.exec(), setup.clone())
+        .unwrap();
+    let call = |op: &str, input: Value| Call {
+        prompt: "prompts/inventory.prompt.md".into(),
+        op: op.into(),
+        input,
+    };
+    let two = || call("reserve", json!({"sku": "tea", "qty": 2}));
+    let case = pool.run_case(vec![two(), two()], false).unwrap();
+    assert_eq!(case.steps[0].result, 1, "one row changed");
+    assert_eq!(case.steps[1].error.as_ref().unwrap().code, "OUT_OF_STOCK");
+    let after = &case.steps[1].recording.as_ref().unwrap().after_tables;
+    assert_eq!(after["shop"]["items"][0]["stock"], 1);
+    // It went on before its write was done, so nobody knows its real answer.
+    pool.bind_with_setup("shop".into(), shop.exec(), setup)
+        .unwrap();
+    let refused = pool.run(call("hasty", json!({"sku": "tea"})), false);
+    assert_eq!(refused.unwrap_err().to_string(), "door-application-error");
+}
+
 // The table brings its own `default current_timestamp`, and its latest row is still in the -wal file.
 #[test]
 fn a_copied_database_keeps_the_fixed_time_and_its_latest_rows() {

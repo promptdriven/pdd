@@ -666,6 +666,109 @@ function adapterExports(root, file) {
   return [...new Set(names)].sort();
 }
 
+// ---------------------------------------------------------------------------
+// The same code routes for the shared pdd.door.v2 Host
+// ---------------------------------------------------------------------------
+
+const HOST_LIMITS = Object.freeze({ modules: 256, file_hashes: 256, imports: 256, declared_errors: 256 });
+
+function sqlLiteral(value) {
+  if (value === null) return 'null';
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'string' && !value.includes('\0')) return `'${value.replaceAll("'", "''")}'`;
+  throw new TypeError('A seed row holds null, numbers and text only.');
+}
+
+function seedSql(seed) {
+  if (typeof seed.sql === 'string') return seed.sql;
+  const quoted = name => `"${String(name).replaceAll('"', '""')}"`;
+  return Object.entries(seed.tables).sort(([a], [b]) => byString(a, b)).flatMap(([table, { columns, rows = [] }]) => [
+    `create table ${quoted(table)} (${columns.map(quoted).join(', ')});`,
+    ...rows.map(row => `insert into ${quoted(table)} values (${row.map(sqlLiteral).join(', ')});`),
+  ]).join('\n');
+}
+
+/**
+ * What the shared `pdd.door.v2` Host needs to run the code routes of `resolveHybrid`: one setup frame, one
+ * isolated database per resource, and the routes it may call. A blocked route is left out. `ok` is false when
+ * the setup cannot be built, and then there is no setup.
+ */
+export function doorSetup({ root, hybrid, resources = {} }) {
+  const diagnostics = [];
+  const modules = {};
+  const file_hashes = {};
+  const imports = {};
+  const databases = {};
+  const errors = new Set();
+  const routes = [];
+  const ready = Object.values(hybrid.routes ?? {}).filter(route => !route.blocked && route.params);
+  const swapped = new Map(ready.flatMap(route => Object.entries(route.adapters)));
+  let file;
+  for (const route of ready) {
+    if (swapped.has(route.file)) {
+      diagnostics.push(diag('adapter-called', `${route.module}#${route.operation} is the database module itself, so the Host answers for it and no code runs.`, { module: route.module, operation: route.operation }));
+      continue;
+    }
+    file ??= route.file;
+    const prompt = targetPrompt(route.module);
+    if (modules[prompt] && modules[prompt].file !== route.file) {
+      diagnostics.push(diag('prompt-path-taken', `${route.file} and ${modules[prompt].file} would both be ${prompt}.`, { module: route.module }));
+      continue;
+    }
+    (modules[prompt] ??= { file: route.file, operations: {} }).operations[route.operation] = route.params;
+    for (const pin of route.pins) file_hashes[pin.path] = pin.sha256;
+    for (const code of route.domain_errors) errors.add(code);
+    const db_grants = Object.fromEntries(route.resources.map(name => {
+      const { grants } = hybrid.resources.find(item => item.resource === name);
+      return [name, { read: grants.includes('read'), write: grants.includes('write') }];
+    }));
+    routes.push({ prompt, op: route.operation, errors: route.domain_errors, actions: route.resources.length ? ['sql.local_query'] : [], db_grants });
+    for (const [name, grants] of Object.entries(db_grants)) {
+      if (databases[name]) continue;
+      const config = resources[name];
+      try {
+        databases[name] = config.kind === 'sqlite'
+          ? { source_path: isAbsolute(config.database) ? config.database : join(resolve(root), config.database), grants }
+          : { seed: seedSql(config.seed), grants };
+      } catch {
+        diagnostics.push(diag('resource-invalid', `The seed of resource ${name} is not tables of columns and rows.`, { resource: name }));
+      }
+    }
+  }
+  for (const [path, resource] of swapped) {
+    const prompt = targetPrompt(path);
+    if (modules[prompt]) {
+      diagnostics.push(diag('prompt-path-taken', `${path} and ${modules[prompt].file} would both be ${prompt}.`, { module: path }));
+      continue;
+    }
+    modules[prompt] = {
+      file: path, operations: Object.fromEntries([...new Set([...ADAPTER_OPS, ...adapterExports(root, path)])].map(name => [name, []])),
+      swap: { kind: 'database', resource },
+    };
+  }
+  for (const input of hybrid.build_inputs ?? []) file_hashes[input.path] = input.sha256;
+  // A relative import finds its pinned file by itself. An alias, such as `@/db`, needs its name here.
+  for (const [from, links] of Object.entries(hybrid.links ?? {})) {
+    if (!Object.hasOwn(file_hashes, from)) continue;
+    for (const [specifier, to] of Object.entries(links)) {
+      if (/^\.{0,2}\//.test(specifier)) continue;
+      if (Object.hasOwn(imports, specifier) && imports[specifier] !== to) {
+        diagnostics.push(diag('import-ambiguous', `${specifier} means ${imports[specifier]} in one file and ${to} in ${from}. One program cannot load both.`, { module: from }));
+      }
+      imports[specifier] = to;
+    }
+  }
+  const declared_errors = [...errors].filter(code => /^[\w.-]{1,128}$/.test(code) && !code.startsWith('door-')).sort(byString);
+  const setup = { file, modules, file_hashes, imports, declared_errors };
+  for (const [key, most] of Object.entries(HOST_LIMITS)) {
+    const count = Object.keys(setup[key]).length;
+    if (count > most) diagnostics.push(diag('setup-too-large', `The setup has ${count} ${key}. The Host takes ${most}.`));
+  }
+  if (!file) diagnostics.push(diag('no-code-route', 'This batch calls no code that the Host can run.'));
+  const ok = diagnostics.length === 0;
+  return { ok, setup: ok ? setup : null, databases: ok ? databases : {}, routes: ok ? routes : [], diagnostics };
+}
+
 /** Read a hybrid resources file: `{ "<name>": { kind, adapter, grants?, seed? | database? | url? } }`. */
 export function loadResources(root, path) {
   const bytes = readBytes(root, path);
