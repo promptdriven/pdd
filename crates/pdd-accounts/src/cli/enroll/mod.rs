@@ -1732,6 +1732,73 @@ pub struct EnrollRunOutcome {
     pub message: String,
 }
 
+enum PreparedEnroll<'a> {
+    Ready {
+        provider: &'a str,
+        share_payloads: Vec<SharePayload>,
+    },
+    EarlyExit(EnrollRunOutcome),
+}
+
+fn prepare_enroll_command<'a>(
+    input: &EnrollCommandInput<'a>,
+) -> Result<PreparedEnroll<'a>, CloudAccountsError> {
+    if input.mode == "add" {
+        sweep_agy_login_directories(input.env);
+    }
+    let provider: &'a str = match input.provider.filter(|s| !s.trim().is_empty()) {
+        Some(p) => p,
+        None => {
+            if input.mode == "import" {
+                detect_import_provider(input.cwd, input.env, input.from_option, None)?
+            } else {
+                "codex"
+            }
+        }
+    };
+    if input.device_auth && provider != "codex" {
+        return Ok(PreparedEnroll::EarlyExit(EnrollRunOutcome {
+            exit_code: 2,
+            aborted: false,
+            message: "--device-auth is only supported for Codex accounts.".to_string(),
+        }));
+    }
+    if input.no_interpreter && provider != "codex" {
+        return Ok(PreparedEnroll::EarlyExit(EnrollRunOutcome {
+            exit_code: 2,
+            aborted: false,
+            message: "--no-interpreter is only supported for Codex accounts.".to_string(),
+        }));
+    }
+
+    let mut share_payloads = Vec::new();
+    if let Some(raw_with) = input.with_targets.filter(|s| !s.trim().is_empty()) {
+        let targets = match parse_with_targets(raw_with) {
+            Ok(t) => t,
+            Err(msg) => {
+                return Ok(PreparedEnroll::EarlyExit(EnrollRunOutcome {
+                    exit_code: 2,
+                    aborted: false,
+                    message: msg,
+                }))
+            }
+        };
+        if targets.is_empty() {
+            return Ok(PreparedEnroll::EarlyExit(EnrollRunOutcome {
+                exit_code: 2,
+                aborted: false,
+                message: "Pass at least one target to --with USER|ORG/TEAM[,...].".to_string(),
+            }));
+        }
+        share_payloads = resolve_share_payloads(&targets, input.cwd, input.env)?;
+    }
+
+    Ok(PreparedEnroll::Ready {
+        provider,
+        share_payloads,
+    })
+}
+
 pub fn enroll_or_import_account_detailed(
     input: &EnrollCommandInput<'_>,
 ) -> Result<EnrollRunOutcome, CloudAccountsError> {
@@ -1743,55 +1810,13 @@ pub fn enroll_or_import_account_detailed(
             message,
         });
     }
-    if input.mode == "add" {
-        sweep_agy_login_directories(input.env);
-    }
-    let provider: &str = match input.provider.filter(|s| !s.trim().is_empty()) {
-        Some(p) => p,
-        None => {
-            if input.mode == "import" {
-                detect_import_provider(input.cwd, input.env, input.from_option, None)?
-            } else {
-                "codex"
-            }
-        }
+    let (provider, share_payloads) = match prepare_enroll_command(input)? {
+        PreparedEnroll::Ready {
+            provider,
+            share_payloads,
+        } => (provider, share_payloads),
+        PreparedEnroll::EarlyExit(outcome) => return Ok(outcome),
     };
-    if input.device_auth && provider != "codex" {
-        return Ok(EnrollRunOutcome {
-            exit_code: 2,
-            aborted: false,
-            message: "--device-auth is only supported for Codex accounts.".to_string(),
-        });
-    }
-    if input.no_interpreter && provider != "codex" {
-        return Ok(EnrollRunOutcome {
-            exit_code: 2,
-            aborted: false,
-            message: "--no-interpreter is only supported for Codex accounts.".to_string(),
-        });
-    }
-
-    let mut share_payloads = Vec::new();
-    if let Some(raw_with) = input.with_targets.filter(|s| !s.trim().is_empty()) {
-        let targets = match parse_with_targets(raw_with) {
-            Ok(t) => t,
-            Err(msg) => {
-                return Ok(EnrollRunOutcome {
-                    exit_code: 2,
-                    aborted: false,
-                    message: msg,
-                })
-            }
-        };
-        if targets.is_empty() {
-            return Ok(EnrollRunOutcome {
-                exit_code: 2,
-                aborted: false,
-                message: "Pass at least one target to --with USER|ORG/TEAM[,...].".to_string(),
-            });
-        }
-        share_payloads = resolve_share_payloads(&targets, input.cwd, input.env)?;
-    }
 
     let single = enroll_single_iteration(
         input.mode,
@@ -1823,46 +1848,13 @@ pub fn enroll_or_import_account(
         let outcome = enroll_or_import_account_detailed(input)?;
         return Ok((outcome.exit_code, outcome.message));
     }
-    if input.mode == "add" {
-        sweep_agy_login_directories(input.env);
-    }
-    let provider: &str = match input.provider.filter(|s| !s.trim().is_empty()) {
-        Some(p) => p,
-        None => {
-            if input.mode == "import" {
-                detect_import_provider(input.cwd, input.env, input.from_option, None)?
-            } else {
-                "codex"
-            }
-        }
+    let (provider, share_payloads) = match prepare_enroll_command(input)? {
+        PreparedEnroll::Ready {
+            provider,
+            share_payloads,
+        } => (provider, share_payloads),
+        PreparedEnroll::EarlyExit(outcome) => return Ok((outcome.exit_code, outcome.message)),
     };
-    if input.device_auth && provider != "codex" {
-        return Ok((
-            2,
-            "--device-auth is only supported for Codex accounts.".to_string(),
-        ));
-    }
-    if input.no_interpreter && provider != "codex" {
-        return Ok((
-            2,
-            "--no-interpreter is only supported for Codex accounts.".to_string(),
-        ));
-    }
-
-    let mut share_payloads = Vec::new();
-    if let Some(raw_with) = input.with_targets.filter(|s| !s.trim().is_empty()) {
-        let targets = match parse_with_targets(raw_with) {
-            Ok(t) => t,
-            Err(msg) => return Ok((2, msg)),
-        };
-        if targets.is_empty() {
-            return Ok((
-                2,
-                "Pass at least one target to --with USER|ORG/TEAM[,...].".to_string(),
-            ));
-        }
-        share_payloads = resolve_share_payloads(&targets, input.cwd, input.env)?;
-    }
 
     if !(input.stdin_is_tty && input.stdout_is_tty) {
         return Ok((

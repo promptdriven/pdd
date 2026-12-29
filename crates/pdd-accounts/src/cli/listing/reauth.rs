@@ -421,12 +421,7 @@ where
         match run_seat(seat) {
             Ok(outcome) => {
                 let safe_msg = redact_secrets(outcome.message.trim_end_matches('\n'), &[]);
-                if outcome.exit_code == 0 {
-                    if !safe_msg.is_empty() {
-                        let _ = writeln!(stdout, "{safe_msg}");
-                        let _ = stdout.flush();
-                    }
-                } else if outcome.aborted {
+                if outcome.aborted {
                     if !safe_msg.is_empty() {
                         let _ = writeln!(stderr, "{safe_msg}");
                         let _ = stderr.flush();
@@ -436,6 +431,11 @@ where
                     } else {
                         130
                     };
+                } else if outcome.exit_code == 0 {
+                    if !safe_msg.is_empty() {
+                        let _ = writeln!(stdout, "{safe_msg}");
+                        let _ = stdout.flush();
+                    }
                 } else {
                     if !safe_msg.is_empty() {
                         let _ = writeln!(stderr, "{safe_msg}");
@@ -450,7 +450,11 @@ where
                     let _ = writeln!(stderr, "{safe_msg}");
                     let _ = stderr.flush();
                 }
-                first_failure.get_or_insert(err.exit_code());
+                let code = err.exit_code();
+                if err.status() == 401 || err.is_transport_diagnosis() {
+                    return first_failure.unwrap_or(code);
+                }
+                first_failure.get_or_insert(code);
             }
         }
     }
@@ -834,6 +838,25 @@ mod tests {
         assert!(String::from_utf8(out)
             .unwrap()
             .contains("Already enrolled as maya-claude."));
+
+        // 4. Fatal auth error (HTTP 401) stops loop immediately without repeating per seat
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut auth_calls = Vec::new();
+        let code = run_interactive_reauth_flow(
+            "OVERVIEW",
+            &seats,
+            &mut out,
+            &mut err,
+            |_, _| Some("y".to_string()),
+            |seat| {
+                auth_calls.push(seat.label.clone());
+                Err(CloudAccountsError::new("Unauthorized", "http_error").with_status(401))
+            },
+        );
+        assert_ne!(code, 0);
+        assert_eq!(auth_calls, vec!["maya-work".to_string()]);
+        assert!(String::from_utf8(err).unwrap().contains("Unauthorized"));
     }
 
     #[test]
