@@ -2916,12 +2916,15 @@ pub(crate) fn real_code_handoff(
             file_set.insert(start_file);
         }
         let mut setup_pin_mismatch = false;
+        let mut setup_referenced: BTreeSet<String> = BTreeSet::new();
         if let Some(s) = &setup {
             if let Some(sf) = s.file.as_deref() {
                 if !is_safe_handoff_rel_path(sf) {
                     continue;
                 }
-                file_set.insert(sf.replace('\\', "/"));
+                let norm = sf.replace('\\', "/");
+                setup_referenced.insert(norm.clone());
+                file_set.insert(norm);
             }
             for m in s.modules.values() {
                 if m.swap.is_none() {
@@ -2929,7 +2932,9 @@ pub(crate) fn real_code_handoff(
                         setup_pin_mismatch = true;
                         break;
                     }
-                    file_set.insert(m.file.replace('\\', "/"));
+                    let norm = m.file.replace('\\', "/");
+                    setup_referenced.insert(norm.clone());
+                    file_set.insert(norm);
                 }
                 for target_type in m.errors.values() {
                     if let Some((err_file, _)) = target_type.split_once('#') {
@@ -2937,7 +2942,9 @@ pub(crate) fn real_code_handoff(
                             setup_pin_mismatch = true;
                             break;
                         }
-                        file_set.insert(err_file.replace('\\', "/"));
+                        let norm = err_file.replace('\\', "/");
+                        setup_referenced.insert(norm.clone());
+                        file_set.insert(norm);
                     }
                 }
                 if setup_pin_mismatch {
@@ -2983,6 +2990,32 @@ pub(crate) fn real_code_handoff(
                     .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
             });
             if !pins_match {
+                continue;
+            }
+        }
+        // Directory-target or omitted-target Python doors require complete `setup.file_hashes`
+        // covering every referenced non-swapped/error file; skip only this invalid unit rather
+        // than rejecting the entire handoff later in `RealCodeHandoff::is_valid`.
+        if pdd_runtime::code_jit::is_bundled_python_door_without_file_target(
+            &canon_root,
+            &b.kind,
+            &program,
+        ) {
+            let Some(explicit_hashes) = setup.as_ref().and_then(|s| s.file_hashes.as_ref()) else {
+                continue;
+            };
+            if explicit_hashes.is_empty() {
+                continue;
+            }
+            let normalized_pins: BTreeSet<String> = explicit_hashes
+                .keys()
+                .map(|fp| fp.replace('\\', "/"))
+                .collect();
+            if setup_referenced.is_empty()
+                || !setup_referenced
+                    .iter()
+                    .all(|rf| normalized_pins.contains(rf))
+            {
                 continue;
             }
         }

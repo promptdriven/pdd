@@ -123,7 +123,7 @@ It checks three places in order:
 2. Next to `PDD_PACKAGE_ROOT` and parent folders of the running `pdd` executable.
 3. The embedded runner bundle saved atomically under `~/.pdd/runtime-client/runners/<sha256>/`, or under a private temporary folder outside the repository when `HOME` is read-only.
 
-Every file materialized with the embedded runner, including `hosted-context.mjs`, `headless-call.mjs`, `plain-ui-serve.mjs`, `managed-serve.mjs`, and `runtime-scope.mjs`, is a managed runner asset recognized by `pdd uninstall`.
+Every file materialized with the embedded runner, including `door-v2-js.mjs`, `door-v2-py.py`, `hosted-context.mjs`, `headless-call.mjs`, `plain-ui-serve.mjs`, `managed-serve.mjs`, and `runtime-scope.mjs`, is a managed runner asset recognized by `pdd uninstall`.
 
 For example: Dev sets `PDD_RUNTIME_RUNNER_PATH=/tmp/missing-runner.mjs`. The bridge stops right away with `runner_missing` instead of falling back to the embedded copy.
 

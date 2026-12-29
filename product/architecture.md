@@ -2,7 +2,7 @@
 
 ## System overview
 
-PDD pairs a headless 10-crate Rust CLI workspace (`crates/pdd-*`) and thin npm/PyPI launchers (`bin/`) with an opt-in local Client JIT host (`runtime-jit/` on `Node.js >= 22.16.0` + Python) and bundled skills (`skills/pdd/`, `skills/autopilot/`). Local checks (`pdd lint`, `pdd draw`, `pdd prove`, `pdd status`, `pdd autopilot`) run offline with zero AI calls; `pdd doctor` runs read-only host checks plus a bounded, unauthenticated strict-TLS Cloud Accounts probe with zero AI calls; and live previews, Checks, remote lint, and Cloud seat leases call the hosted Prompt Interpreter and PDD Cloud over HTTPS with the caller's `gh` token. Coding agents (Codex, Claude Code, Gemini, and Antigravity) read installed `/pdd` and `/autopilot` skills, call `pdd mcp` over stdio, and launch in isolated seat homes via `pdd codex`, `pdd claude`, and `pdd agy`. Autopilot defaults to native subagents and selects Herdr Mission-Control inside a live Herdr session.
+PDD pairs a headless 10-crate Rust CLI workspace (`crates/pdd-*`) and thin npm/PyPI launchers (`bin/`) with an opt-in local Client JIT host (`runtime-jit/` on `Node.js >= 22.16.0` + Python) and bundled skills (`skills/pdd/`, `skills/autopilot/`). Local checks (`pdd lint`, `pdd draw`, `pdd prove`, `pdd status`, `pdd autopilot`) run offline with zero AI calls; `pdd doctor` runs read-only host checks plus a bounded, unauthenticated strict-TLS Cloud Accounts probe with zero AI calls; and live previews, Checks, remote lint, and Cloud seat leases call the hosted Prompt Interpreter and PDD Cloud over HTTPS with the caller's `gh` token. Coding agents (Codex, Claude Code, and Antigravity) read installed `/pdd` and `/autopilot` skills, call `pdd mcp` over stdio, and launch in isolated seat homes via `pdd codex`, `pdd claude`, and `pdd agy`. Autopilot defaults to native subagents and selects Herdr Mission-Control inside a live Herdr session.
 
 ```mermaid
 flowchart LR
@@ -17,7 +17,7 @@ flowchart LR
     state[("Local PDD State (~/.local/state/pdd, SQLite, JSONL)")]
     interpreter(["Hosted Prompt Interpreter & PDD Cloud"])
     github(["GitHub API & CLI (gh)"])
-    agents(["Coding Agents (Codex, Claude, Gemini, Antigravity + optional Herdr)"])
+    agents(["Coding Agents (Codex, Claude, Antigravity + optional Herdr)"])
 
     cli -->|"offline lint, cards & proofs"| check
     cli -->|"skills, MCP, doctor & install herdr"| setup
@@ -54,7 +54,7 @@ sequenceDiagram
     actor Dev as Developer
     participant CLI as pdd setup / init / doctor / install
     participant Setup as pdd-setup
-    participant Agents as Codex / Claude / Gemini / Antigravity
+    participant Agents as Codex / Claude / Antigravity
     participant Repo as Git Repository
 
     Dev->>CLI: pdd setup (optional: pdd install herdr)

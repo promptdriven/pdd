@@ -85,7 +85,7 @@ fn seat(id: &str, label: &str, provider: &str) -> Value {
         "is_owner": true,
         "reset_credits_mode": "manual",
         "paid_credits_policy": {"enabled": false, "allow_shared_overage": false,
-            "max_daily_spend_delta": 25, "min_balance_floor": 0, "free_until": null},
+            "free_until": null},
     })
 }
 
@@ -283,8 +283,6 @@ fn wrong_use_of_all_is_refused_before_any_request() {
             vec![all, auto, ("--shared-extra-credits", "off")],
             USAGE_ALL,
         ),
-        (vec![], vec![all, auto, ("--daily-cap", "5")], USAGE_ALL),
-        (vec![], vec![all, auto, ("--balance-floor", "5")], USAGE_ALL),
         (
             vec![],
             vec![all, auto, ("--free-credits-until", "18d")],
@@ -294,6 +292,11 @@ fn wrong_use_of_all_is_refused_before_any_request() {
         let result = cloud.policy(&operands, &options);
         assert_eq!(result.exit_code(), 2, "{options:?}");
         assert_eq!(result.message(), message, "{options:?}");
+    }
+    for removed in ["--daily-cap", "--balance-floor"] {
+        let result = cloud.policy(&[], &[all, auto, (removed, "5")]);
+        assert_eq!(result.exit_code(), 2, "{removed}");
+        assert!(result.message().contains(removed), "{}", result.message());
     }
     let result = cloud.policy(&[], &[all, ("--reset-credits", "always")]);
     assert_eq!(result.exit_code(), 2);
@@ -516,7 +519,10 @@ fn an_older_cloud_never_looks_like_a_success() {
         // One refused request saves nothing.
         let result = cloud.policy(
             &["maya-work"],
-            &[("--free-credits-until", "18d"), ("--daily-cap", "5")],
+            &[
+                ("--free-credits-until", "18d"),
+                ("--shared-extra-credits", "on"),
+            ],
         );
         assert_eq!(result.exit_code(), 1);
         assert_eq!(
@@ -551,7 +557,7 @@ fn reply_with(free_until: Option<Value>, applies_others: bool) -> Cloud {
 fn the_other_settings_count_as_saved_only_when_the_reply_shows_them() {
     let others = [
         ("--free-credits-until", "2099-01-01T00:00:00Z"),
-        ("--daily-cap", "5"),
+        ("--shared-extra-credits", "on"),
         ("--extra-credits", "on"),
         ("--reset-credits", "expiring"),
     ];
@@ -578,7 +584,7 @@ fn the_other_settings_count_as_saved_only_when_the_reply_shows_them() {
 fn one_other_setting_that_the_reply_does_not_show_is_enough_for_doubt() {
     for missing in [
         "/account/reset_credits_mode",
-        "/account/paid_credits_policy/max_daily_spend_delta",
+        "/account/paid_credits_policy/allow_shared_overage",
         "/account/paid_credits_policy/enabled",
     ] {
         let work = seat("acc_work", "maya-work", "codex");
@@ -598,7 +604,7 @@ fn one_other_setting_that_the_reply_does_not_show_is_enough_for_doubt() {
             &["maya-work"],
             &[
                 ("--free-credits-until", "18d"),
-                ("--daily-cap", "5"),
+                ("--shared-extra-credits", "on"),
                 ("--extra-credits", "on"),
                 ("--reset-credits", "expiring"),
             ],

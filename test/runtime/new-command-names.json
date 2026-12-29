@@ -89,7 +89,19 @@
         "lint-help-modes": [
           ["result", "/stdout", "contains", "pdd lint [TARGET...]"],
           ["result", "/stdout", "contains", "pdd lint --ai"],
-          ["result", "/stdout", "contains", "pdd lint --graph"],
+          ["result", "/stdout", "not_contains", "pdd lint --graph"],
+          ["result", "/stderr", "=", ""],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "status-help-shows-graph",
+      "op": "runPdd",
+      "input": { "argv": ["status", "--help"] },
+      "checks": {
+        "lint-help-modes": [
+          ["result", "/stdout", "contains", "pdd status --graph"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
         ]

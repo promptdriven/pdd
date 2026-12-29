@@ -272,8 +272,63 @@ impl RealCodeHandoff {
             {
                 return false;
             }
+            let mut setup_referenced = BTreeSet::new();
             if let Some(setup) = &unit.setup {
                 if unit.kind != "door" || crate::code_jit::validate_door_setup(setup, None).is_err()
+                {
+                    return false;
+                }
+                if let Some(sf) = setup.file.as_deref() {
+                    setup_referenced.insert(sf.replace('\\', "/"));
+                }
+                for m in setup.modules.values() {
+                    if m.swap.is_none() {
+                        setup_referenced.insert(m.file.replace('\\', "/"));
+                    }
+                    for target_type in m.errors.values() {
+                        if let Some((err_file, _)) = target_type.split_once('#') {
+                            setup_referenced.insert(err_file.replace('\\', "/"));
+                        }
+                    }
+                }
+                if setup_referenced
+                    .iter()
+                    .any(|rf| !unique_files.contains(rf.as_str()))
+                {
+                    return false;
+                }
+                if let Some(setup_hashes) = &setup.file_hashes {
+                    for (fp, expected) in setup_hashes {
+                        let norm = fp.replace('\\', "/");
+                        if !unit
+                            .file_hashes
+                            .get(&norm)
+                            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if crate::code_jit::is_bundled_python_door_without_file_target(
+                worktree_path,
+                &unit.kind,
+                &unit.program,
+            ) {
+                let Some(setup) = &unit.setup else {
+                    return false;
+                };
+                let Some(setup_hashes) = &setup.file_hashes else {
+                    return false;
+                };
+                if setup_referenced.is_empty() || setup_hashes.is_empty() {
+                    return false;
+                }
+                let setup_hash_keys: BTreeSet<String> =
+                    setup_hashes.keys().map(|k| k.replace('\\', "/")).collect();
+                if setup_referenced
+                    .iter()
+                    .any(|rf| !setup_hash_keys.contains(rf.as_str()))
                 {
                     return false;
                 }

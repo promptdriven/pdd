@@ -8,7 +8,7 @@ metadata:
 
 # Autopilot
 
-Autopilot turns open GitHub issues into verified, blind-reviewed PRs in isolated worktrees. Invoke `/autopilot` (Antigravity, Claude Code, Gemini) or `$autopilot` (Codex), or run `pdd autopilot watch` directly.
+Autopilot turns open GitHub issues into verified, blind-reviewed PRs in isolated worktrees. Invoke `/autopilot` (Antigravity, Claude Code) or `$autopilot` (Codex), or run `pdd autopilot watch` directly.
 
 ## How a developer runs Autopilot
 

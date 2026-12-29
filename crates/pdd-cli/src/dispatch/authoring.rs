@@ -115,6 +115,31 @@ pub fn build_try_options(plan: &ParsedPlan) -> TryOptions {
 }
 
 pub(crate) fn dispatch_status(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if has_flag(&plan.options, "--graph") {
+        let extra = plan
+            .options
+            .keys()
+            .any(|k| !matches!(k.as_str(), "--graph" | "--json" | "--no-git"));
+        if extra || !plan.operands.is_empty() {
+            write_stderr_safe(
+                "pdd status --graph prints the graph of the whole repository, so it takes no targets. It accepts only --no-git and --json.\n",
+            );
+            return 2;
+        }
+        let (code, out, err) =
+            pdd_core::graph::run_arch_graph(opts.cwd, has_flag(&plan.options, "--no-git"));
+        if !out.is_empty() {
+            write_stdout_epipe_safe(&out);
+        }
+        if !err.is_empty() {
+            write_stderr_safe(&err);
+        }
+        return code;
+    }
+    if has_flag(&plan.options, "--no-git") {
+        write_stderr_safe("Use --no-git with pdd status --graph.\n");
+        return 2;
+    }
     run_status_with_options(StatusRequest {
         cwd: opts.cwd,
         paths: &plan.operands,
@@ -233,11 +258,11 @@ pub(crate) fn validate_scenario_only(
     let route_conflicts = if lint {
         &[
             "--ai",
-            "--graph",
             "--diff",
             "--base",
             "--no-git",
             "--fix",
+            "--no-fix",
             "--fail-on-warning",
             "--max-warnings",
         ][..]
@@ -292,28 +317,6 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         opt_u64(&plan.options, "--max-warnings")
             .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
     };
-
-    if has_flag(&plan.options, "--graph") {
-        let extra = plan
-            .options
-            .keys()
-            .any(|k| !matches!(k.as_str(), "--lint" | "--graph" | "--json" | "--no-git"));
-        if extra || !plan.operands.is_empty() {
-            write_stderr_safe(&format!(
-                "pdd {NAME_LINT} --graph prints the graph of the whole repository, so it takes no targets. It accepts only --no-git and --json.\n"
-            ));
-            return 2;
-        }
-        let (code, out, err) =
-            pdd_core::graph::run_arch_graph(opts.cwd, has_flag(&plan.options, "--no-git"));
-        if !out.is_empty() {
-            write_stdout_epipe_safe(&out);
-        }
-        if !err.is_empty() {
-            write_stderr_safe(&err);
-        }
-        return code;
-    }
 
     let plumbing_count = usize::from(has_flag(&plan.options, "--ai-emit-pack"))
         + usize::from(plan.options.contains_key("--ai-emit-verify"))
@@ -416,6 +419,15 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 2;
     }
 
+    let has_fix = has_flag(&plan.options, "--fix");
+    let has_no_fix = has_flag(&plan.options, "--no-fix");
+    if has_fix && has_no_fix {
+        write_stderr_safe(&format!(
+            "Use either --fix or --no-fix with pdd {NAME_LINT}, not both.\n"
+        ));
+        return 2;
+    }
+
     if is_remote {
         if max_warnings.is_some() {
             write_stderr_safe(&format!(
@@ -423,9 +435,15 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             ));
             return 2;
         }
-        if has_flag(&plan.options, "--fix") {
+        if has_fix {
             write_stderr_safe(&format!(
                 "pdd {NAME_LINT} --remote does not support --fix. Use offline pdd {NAME_LINT} --fix instead.\n"
+            ));
+            return 2;
+        }
+        if has_no_fix {
+            write_stderr_safe(&format!(
+                "pdd {NAME_LINT} --remote does not support --no-fix. Use offline pdd {NAME_LINT} --no-fix instead.\n"
             ));
             return 2;
         }
@@ -467,14 +485,24 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         base_ref,
         include_svg: true,
     };
+    let contracts_only = has_flag(&plan.options, "--contracts");
+    let is_ci = ["CI", "GITHUB_ACTIONS"].iter().any(|name| {
+        opts.env.get(*name).is_some_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+        })
+    });
     run_local_lint_with_opts(
         &req,
         LocalLintOptions {
             no_git,
             metrics: has_flag(&plan.options, "--metrics"),
             max_warnings,
-            fix: has_flag(&plan.options, "--fix"),
-            contracts_only: has_flag(&plan.options, "--contracts"),
+            fix: has_fix,
+            no_fix: has_no_fix,
+            auto_fix_default: !has_no_fix && !contracts_only,
+            contracts_only,
+            ci: Some(is_ci),
         },
     )
 }
