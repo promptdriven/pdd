@@ -1,12 +1,12 @@
 # Register PDD MCP tools with coding agents
 
-Detects installed coding agents without running them, previews exact config edits, and registers or refreshes the `pdd mcp` server entry across Codex, Claude Code, Gemini CLI, and Antigravity configs.
+Detects installed coding agents without running them, previews exact config edits, and registers or refreshes the `pdd mcp` server entry across Codex, Claude Code, and Antigravity configs.
 
 Editing an agent's config file without consent, following a hostile symlink, or overwriting custom user keys can break a developer's daily setup. Previewing changes, isolating failing agents, and writing atomically keep every agent config intact.
 
 **In short**
 - Starts when a person runs `pdd setup`, or when `pdd update` refreshes already-registered stale PDD entries.
-- Limits: Codex and Gemini entries set a 600-second tool timeout; newly created files use mode `0600` inside `0700` parent folders.
+- Limits: Codex entries set a 600-second tool timeout; newly created files use mode `0600` inside `0700` parent folders.
 - When it says no: it isolates the failing agent, keeps healthy agents working, and exits with `1` on conflicts or malformed files.
 
 ![Inputs, outputs and dependencies of cli/agent-mcp-setup](../../.pdd/cards/cli/agent-mcp-setup.prompt.svg)
@@ -47,10 +47,9 @@ Alex has Codex and Claude Code installed and runs `pdd setup`. PDD detects both 
 |---|---|---|---|
 | Codex | `$CODEX_HOME/config.toml` (else `~/.codex/config.toml`) | TOML `[mcp_servers.pdd]` with `command`, `args`, `default_tools_approval_mode = "approve"`, `tool_timeout_sec = 600` | Config file/dir or `codex` on `PATH` |
 | Claude Code | `$CLAUDE_CONFIG_DIR/.claude.json` (else `~/.claude.json`) | JSON `/mcpServers/pdd` with `type: "stdio"`, `command`, `args` | Existing config JSON (`~/.claude.json` or `$CLAUDE_CONFIG_DIR/.claude.json`), `<claudeBase>/settings.json`, `<claudeBase>/plugins`, or `claude` on `PATH` (never a bare `~/.claude/` or `~/.claude/skills/` folder) |
-| Gemini CLI | `~/.gemini/settings.json` | JSON `/mcpServers/pdd` with `command`, `args`, `trust: true`, `timeout: 600000` | Existing `~/.gemini/settings.json` or `gemini` on `PATH` (never bare `~/.gemini/`) |
 | Antigravity (`agy`) | `~/.gemini/config/mcp_config.json` | JSON `/mcpServers/pdd` with `command`, `args` | Existing `mcp_config.json`, `~/.gemini/antigravity-cli`, or `agy` on `PATH` (never bare `~/.gemini/config`) |
 
-For example: Alex has an empty `~/.gemini/` folder and no `gemini` binary on `PATH`; Gemini CLI is not detected, so no `~/.gemini/settings.json` is planned or created.
+For example: Alex has an empty `~/.gemini/config/` folder and no `agy` binary on `PATH`; Antigravity is not detected, so no `~/.gemini/config/mcp_config.json` is planned or created.
 
 ## Planning and applying registrations
 

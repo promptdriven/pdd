@@ -37,7 +37,7 @@ fn canonical_rule(id: &str) -> &str {
 }
 
 fn is_valid_severity(s: &str) -> bool {
-    matches!(s, "off" | "warn" | "error")
+    matches!(s, "off" | "info" | "warn" | "error")
 }
 
 fn is_removed_legacy_key(k: &str) -> bool {
@@ -726,7 +726,7 @@ impl ConfigAccumulator {
                             self.add_config_error(
                                 source_path,
                                 format!(
-                                    "Invalid \"lint.rules\" entry \"{rule_id}\" in {source_path} (severity must be \"off\", \"warn\", or \"error\")."
+                                    "Invalid \"lint.rules\" entry \"{rule_id}\" in {source_path} (severity must be \"off\", \"info\", \"warn\", or \"error\")."
                                 ),
                             );
                             continue;
@@ -741,7 +741,7 @@ impl ConfigAccumulator {
                     self.add_config_error(
                         source_path,
                         format!(
-                            "\"lint.rules\" in {source_path} must be an object mapping rule IDs to \"off\" | \"warn\" | \"error\"."
+                            "\"lint.rules\" in {source_path} must be an object mapping rule IDs to \"off\" | \"info\" | \"warn\" | \"error\"."
                         ),
                     );
                 }

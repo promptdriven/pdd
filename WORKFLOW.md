@@ -62,12 +62,6 @@ providers:
     read_only_cmd: ["agy", "--input-format", "text", "--output-format", "stream-json", "--mode", "plan", "--sandbox"]
     prompt_via: stdin
     account_pool: agy
-  gemini:
-    family: google
-    cmd: ["gemini", "-p", "", "--output-format", "stream-json", "--approval-mode", "yolo"]
-    read_only_cmd: ["gemini", "-p", "", "--output-format", "json", "--approval-mode", "plan", "--sandbox"]
-    prompt_via: stdin
-    account_pool: gemini
 ---
 
 # Autopilot workflow for promptdriven/pdd

@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/code-checks.prompt.md
 
-//! Pure-Rust port of `src/core/code-checks.mjs` (`#3650`, `#3651`, `#3777`):
+//! Scenario check evaluator:
 //! Evaluates all 16 scenario check operators with arbitrary-precision `BigInt` exactness,
 //! `$step_result` input ref substitution, strict `json_path`, and `--ports real` honest
 //! `not run` handling for unbridged `world`/`calls` checks.

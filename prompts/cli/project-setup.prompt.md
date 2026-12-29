@@ -58,7 +58,7 @@ The canonical instruction block (`PDD_BLOCK`, shared between `pdd init` and the 
 2. `Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.`
 3. `Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.`
 4. `If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.`
-5. `Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).`
+5. `Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code and Antigravity).`
 6. `<!-- pdd:end -->`
 
 Target resolution always picks the Git worktree root (falling back to `cwd` outside Git for explicit `pdd init`). It always targets `AGENTS.md`, and also targets `CLAUDE.md` when `CLAUDE.md` already exists or Claude Code is detected via `claude` on `PATH`, user config JSON, settings, or `skills-install.has_claude_plugin_install` (honoring `CLAUDE_CONFIG_DIR`; a bare skills folder alone does not count). Physical targets are deduplicated by canonical path so a symlink `CLAUDE.md -> AGENTS.md` is updated once.
@@ -113,7 +113,7 @@ It says no when:
 
 ### `global_prompt_space_targets`
 
-Lists the user-global instruction file of each detected coding agent, once each, in the order the agents are given: `Codex` -> `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md`, `Claude Code` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` or `~/.claude/CLAUDE.md`, `Gemini` or `Antigravity` -> `~/.gemini/GEMINI.md`. **It only computes paths and never reads or writes a file.** For example: `["gemini", "agy"]` gives the one path `~/.gemini/GEMINI.md`.
+Lists the user-global instruction file of each detected coding agent, once each, in the order the agents are given: `Codex` -> `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md`, `Claude Code` -> `$CLAUDE_CONFIG_DIR/CLAUDE.md` or `~/.claude/CLAUDE.md`, `Antigravity` -> `~/.gemini/GEMINI.md`. **It only computes paths and never reads or writes a file.** For example: `["codex", "agy"]` gives `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md`.
 
 ### `apply_global_prompt_space_default`
 

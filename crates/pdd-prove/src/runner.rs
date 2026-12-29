@@ -715,7 +715,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         workspace_policy: None,
     });
     lint_scope.set_sparse_exclusions(listing.sparse_exclusions);
-    let (lint_ok, lint_errors, lint_warnings, untrusted_lint_overrides) =
+    let (lint_ok, lint_errors, lint_warnings, lint_infos, untrusted_lint_overrides) =
         match run_offline_lint_gate(
             &root,
             &mut lint_scope,
@@ -728,11 +728,13 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 gate.ok,
                 gate.errors,
                 gate.warnings,
+                gate.infos,
                 gate.untrusted_config_overrides,
             ),
             Err(ws_err) => (
                 false,
                 vec![format!("Local lint failed. Reason: {}", ws_err.message())],
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
             ),
@@ -1481,10 +1483,14 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     rec.insert("touchedFiles".into(), json!(collected.touched_files));
     rec.insert("completedPhases".into(), json!(completed_phases));
     rec.insert("cliVersionCheck".into(), cli_version_check.to_prove_json());
-    rec.insert(
-        "lint".into(),
-        json!({ "ok": lint_ok, "errors": lint_errors, "warnings": lint_warnings }),
-    );
+    let mut lint_rec = serde_json::Map::new();
+    lint_rec.insert("ok".into(), json!(lint_ok));
+    lint_rec.insert("errors".into(), json!(lint_errors));
+    lint_rec.insert("warnings".into(), json!(lint_warnings));
+    if !lint_infos.is_empty() {
+        lint_rec.insert("infos".into(), json!(lint_infos));
+    }
+    rec.insert("lint".into(), Value::Object(lint_rec));
     rec.insert(
         "diff".into(),
         json!({ "ok": diff_ok, "errors": diff_errors, "advisories": diff.advisories() }),
@@ -1567,6 +1573,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             "  ✗ Lint {n} error{}",
             if n == 1 { "" } else { "s" }
         ));
+    }
+    for info in &lint_infos {
+        step_lines.push(format!("  ℹ {info}"));
     }
     if let Some(tr) = receipt.get("test").filter(|v| v.is_object()) {
         let cmd = tr.get("command").and_then(Value::as_str).unwrap_or("");

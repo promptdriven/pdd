@@ -42,7 +42,10 @@ fn init_git_with_commit(root: &Path) {
 
 fn run_pdd(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String, String) {
     let mut cmd = Command::new(pdd_bin());
-    cmd.args(args).current_dir(dir);
+    cmd.args(args)
+        .current_dir(dir)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
