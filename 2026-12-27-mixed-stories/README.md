@@ -1,6 +1,6 @@
 # Projects where only some prompts have code, 27 December
 
-Three tests that fail on `main` at `576eb60439` (PDD 0.2.12), and a change we tried for the last one. The comments on the two issues explain the problems.
+Three tests that fail on `main`, and a change we tried for the last one. They failed in PDD 0.2.12 and still fail in 0.2.13 (`84bd76fba`), with the same errors. The comments on the two issues explain the problems.
 
 | Test | Issue | On `main` |
 | --- | --- | --- |
@@ -23,12 +23,14 @@ cargo test -p pdd-cli --test js_port_runtime_cli_2 prompt_without_code
 cargo test -p pdd-cli --test js_port_runtime_cli_2 another_prompt_has_no_code
 ```
 
+`tests.patch` is for 0.2.13. For 0.2.12, use `tests-0.2.12.patch`, which has the same three tests.
+
 ## The change for #4248
 
 ```sh
 curl -sL $A/4248-trial-change.patch | git apply
 ```
 
-A build then only has to pass the Stories that call its prompt. The third test passes, and so do the 60 builder tests that were already there. One of those 60 needs Node outside `/usr/local/bin`, with or without this change.
+A build then only has to pass the Stories that call its prompt. In 0.2.12, the third test passed with this change, and so did the 60 builder tests that were already there. One of those 60 needs Node outside `/usr/local/bin`, with or without this change. The change applies to 0.2.13 too, but we haven't run those tests there.
 
 This is a trial, not a finished fix. It misses Stories that reach the prompt only through another module.

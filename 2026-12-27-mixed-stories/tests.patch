@@ -85,12 +85,12 @@ index 1013c38b7..654bd78fa 100644
 +    assert!(root.join("a.py").exists());
 +}
 diff --git a/crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_router.rs b/crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_router.rs
-index 1989b3235..a00b6cc6e 100644
+index 6ba1f7b88..c0c3667dc 100644
 --- a/crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_router.rs
 +++ b/crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_router.rs
-@@ -7177,3 +7177,109 @@ process.exit(0);
-         "unchanged ready unit remains authorized"
-     );
+@@ -8106,3 +8106,109 @@ fn compiled_pdd_binary_runs_c_and_cpp_door_v2_adapters() {
+         assert_eq!(cv["result"]["epoch"], 1781519400, "{cv}");
+     }
  }
 +
 +/// Pricing has local code. Tax is a prompt without code. PDD makes each hosted call with its
