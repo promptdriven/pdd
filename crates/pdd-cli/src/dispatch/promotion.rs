@@ -33,7 +33,7 @@ pub(super) fn handles(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
         "jit.compile" => {
             (opts.env.contains_key("PDD_JIT_RUN_ID")
                 || !opts.env.contains_key("PDD_JIT_BRIDGE_PATH"))
-                && !["--operation", "--force", "--provider"]
+                && !["--operation", "--force", "--provider", "--strict-compiler"]
                     .iter()
                     .any(|k| plan.options.contains_key(*k))
         }
