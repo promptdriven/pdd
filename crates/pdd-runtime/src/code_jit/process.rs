@@ -98,6 +98,13 @@ pub fn validate_target_entry_types(entry: &Value) -> io::Result<()> {
         "timeout_ms",
         "unowned",
         "interpret_only",
+        "invokes",
+        "seed",
+        "setup",
+        "fixed_time",
+        "statements",
+        "actions",
+        "errors",
     ];
     for key in obj.keys() {
         if !ALLOWED_KEYS.contains(&key.as_str()) {
@@ -210,6 +217,76 @@ pub fn validate_target_entry_types(entry: &Value) -> io::Result<()> {
             return Err(io::Error::other(
                 "target ports must contain valid TCP port numbers",
             ));
+        }
+    }
+    if let Some(invokes) = obj.get("invokes") {
+        let Some(arr) = invokes.as_array() else {
+            return Err(io::Error::other("target invokes must be an array"));
+        };
+        for item in arr {
+            let valid = if let Some(pair) = item.as_array() {
+                pair.len() == 2
+                    && pair[0]
+                        .as_str()
+                        .is_some_and(|p| safe(p) && p.ends_with(".prompt.md"))
+                    && pair[1].as_str().is_some_and(|o| !o.trim().is_empty())
+            } else if let Some(map) = item.as_object() {
+                map.keys().all(|k| matches!(k.as_str(), "prompt" | "op"))
+                    && map
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| safe(p) && p.ends_with(".prompt.md"))
+                    && map
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .is_some_and(|o| !o.trim().is_empty())
+            } else {
+                false
+            };
+            if !valid {
+                return Err(io::Error::other(
+                    "target invokes entries must be [prompt, op] or {prompt, op}",
+                ));
+            }
+        }
+    }
+    for str_key in ["seed", "fixed_time"] {
+        if let Some(v) = obj.get(str_key) {
+            if !v.is_string() {
+                return Err(io::Error::other(format!(
+                    "target {str_key} must be a string"
+                )));
+            }
+        }
+    }
+    for list_key in ["actions", "errors"] {
+        if let Some(v) = obj.get(list_key) {
+            let Some(arr) = v.as_array() else {
+                return Err(io::Error::other(format!(
+                    "target {list_key} must be an array of strings"
+                )));
+            };
+            if !arr
+                .iter()
+                .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+            {
+                return Err(io::Error::other(format!(
+                    "target {list_key} must contain only non-empty strings"
+                )));
+            }
+        }
+    }
+    if let Some(statements) = obj.get("statements") {
+        let Some(map) = statements.as_object() else {
+            return Err(io::Error::other("target statements must be an object"));
+        };
+        if !map.values().all(Value::is_string) {
+            return Err(io::Error::other("target statements values must be strings"));
+        }
+    }
+    if let Some(setup) = obj.get("setup") {
+        if !setup.is_object() {
+            return Err(io::Error::other("target setup must be an object"));
         }
     }
     Ok(())
@@ -1394,6 +1471,218 @@ Use cli, http, mcp or pdd.door.v2. Never install packages. Report needs_package 
     )
 }
 
+/// Normalize a prompt reference from a scenario or `pdd.json` target relative to the project.
+fn normalize_prompt_ref(
+    raw: &str,
+    base_dir: Option<&str>,
+    visible: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches("./");
+    if trimmed.is_empty() || !trimmed.ends_with(".prompt.md") {
+        return None;
+    }
+    if visible.contains(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    if let Some(dir) = base_dir {
+        let joined = pdd_infra::path::join_posix(dir, trimmed);
+        if visible.contains(&joined) {
+            return Some(joined);
+        }
+    }
+    let prefixed = format!("prompts/{trimmed}");
+    if visible.contains(&prefixed) {
+        return Some(prefixed);
+    }
+    safe(trimmed).then(|| trimmed.to_owned())
+}
+
+fn parse_simulation_adapter_prompt(
+    val: &Value,
+    visible: &std::collections::HashSet<String>,
+) -> Option<String> {
+    if let Some(raw) = val.as_str() {
+        let s = raw.trim();
+        let (head, rest) = s.split_once('(')?;
+        if !matches!(head.trim(), "fake.prompt" | "http.prompt" | "port.prompt") {
+            return None;
+        }
+        let inner = rest.trim().trim_end_matches(')').trim();
+        let first = inner.split(',').next()?.trim().trim_matches(['"', '\'']);
+        let prompt_part = first.split('#').next()?.trim();
+        return normalize_prompt_ref(prompt_part, None, visible);
+    }
+    let obj = val.as_object()?;
+    let action = obj
+        .get("action")
+        .or_else(|| obj.get("kind"))
+        .and_then(Value::as_str)?
+        .trim();
+    if !matches!(action, "fake.prompt" | "http.prompt" | "port.prompt") {
+        return None;
+    }
+    let raw_target = obj
+        .get("target")
+        .or_else(|| obj.get("target_prompt"))
+        .or_else(|| obj.get("prompt"))
+        .and_then(Value::as_str)?;
+    let prompt_part = raw_target.split('#').next()?.trim();
+    normalize_prompt_ref(prompt_part, None, visible)
+}
+
+fn extract_scenario_direct_prompts(
+    case: &pdd_core::discovery::MatchedTest,
+    visible: &std::collections::HashSet<String>,
+) -> BTreeSet<String> {
+    let mut prompts = pdd_core::verification_records::scenario_prompts(case);
+    let Some(doc) = case.doc() else {
+        return prompts;
+    };
+    if let Some(eps) = doc.get("entry_paths").and_then(Value::as_array) {
+        for ep in eps.iter().filter_map(Value::as_str) {
+            if let Some(norm) = normalize_prompt_ref(ep, None, visible) {
+                prompts.insert(norm);
+            }
+        }
+    }
+    if let Some(sim) = doc.get("simulation").and_then(Value::as_object) {
+        for val in sim.values() {
+            if let Some(p) = parse_simulation_adapter_prompt(val, visible) {
+                prompts.insert(p);
+            }
+        }
+    }
+    if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
+        for step in steps {
+            match step.get("simulation_overrides") {
+                Some(Value::Object(map)) => {
+                    for val in map.values() {
+                        if let Some(p) = parse_simulation_adapter_prompt(val, visible) {
+                            prompts.insert(p);
+                        }
+                    }
+                }
+                Some(Value::Array(arr)) => {
+                    for item in arr {
+                        let candidate = item.get("binding").unwrap_or(item);
+                        if let Some(p) = parse_simulation_adapter_prompt(candidate, visible) {
+                            prompts.insert(p);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    prompts
+}
+
+/// Build the directed prompt dependency graph (`caller -> callees`) across Markdown prompt links,
+/// parsed interface `calls`, and `pdd.json` `invokes` declarations.
+fn build_prompt_dependency_graph(
+    root: &Path,
+    found: &pdd_core::discovery::DiscoveredProject,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let visible = found.visible_set();
+    let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in found.visible() {
+        if !path.ends_with(".prompt.md") {
+            continue;
+        }
+        let dir = pdd_infra::path::posix_dirname(path);
+        match pdd_core::discovery::read_prompt(root, visible, path, found.workspace()) {
+            Ok(pr) => {
+                let entry = deps.entry(path.clone()).or_default();
+                for target in pdd_core::discovery::prompt_markdown_targets(pr.text(), path, visible)
+                {
+                    if target.ends_with(".prompt.md") {
+                        entry.insert(target);
+                    }
+                }
+                for call in pdd_core::discovery::plain_prose_section_calls(pr.text(), path, visible)
+                {
+                    if call.target.ends_with(".prompt.md") {
+                        entry.insert(call.target);
+                    }
+                }
+                if let Some(calls) = pr
+                    .interface_obj()
+                    .and_then(|o| o.get("calls"))
+                    .and_then(Value::as_array)
+                {
+                    for c in calls {
+                        if let Some(t) = c.get("target").and_then(Value::as_str) {
+                            if let Some(dep) = normalize_prompt_ref(t, Some(dir), visible) {
+                                entry.insert(dep);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                if let Ok(text) = fs::read_to_string(root.join(path)) {
+                    let entry = deps.entry(path.clone()).or_default();
+                    for target in pdd_core::discovery::prompt_markdown_targets(&text, path, visible)
+                    {
+                        if target.ends_with(".prompt.md") {
+                            entry.insert(target);
+                        }
+                    }
+                    for call in pdd_core::discovery::plain_prose_section_calls(&text, path, visible)
+                    {
+                        if call.target.ends_with(".prompt.md") {
+                            entry.insert(call.target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(target_map) = targets(root) {
+        for (caller_prompt, target_val) in target_map {
+            let entry = deps.entry(caller_prompt).or_default();
+            for (callee_prompt, _op) in super::session::target_invokes(&target_val) {
+                if let Some(norm) = normalize_prompt_ref(&callee_prompt, None, visible) {
+                    entry.insert(norm);
+                }
+            }
+        }
+    }
+    deps
+}
+
+/// Collect all scenarios and Stories that reach `owner` directly OR transitively through
+/// prompt links, interface calls, simulation bindings, or `pdd.json` `invokes`.
+pub(crate) fn collect_owner_reaching_proof_scope(
+    root: &Path,
+    found: &pdd_core::discovery::DiscoveredProject,
+    owner: &str,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let prompt_deps = build_prompt_dependency_graph(root, found);
+    let visible = found.visible_set();
+    let mut expected_scenarios = BTreeSet::new();
+    let mut expected_stories = BTreeSet::new();
+    for case in found.tests() {
+        let seeds = extract_scenario_direct_prompts(case, visible);
+        let mut reachable = seeds.clone();
+        let mut queue: std::collections::VecDeque<String> = seeds.into_iter().collect();
+        while let Some(cur) = queue.pop_front() {
+            if let Some(callees) = prompt_deps.get(&cur) {
+                for callee in callees {
+                    if reachable.insert(callee.clone()) {
+                        queue.push_back(callee.clone());
+                    }
+                }
+            }
+        }
+        if reachable.contains(owner) {
+            expected_scenarios.insert(case.path().to_owned());
+            expected_stories.extend(case.story_paths().iter().cloned());
+        }
+    }
+    (expected_scenarios, expected_stories)
+}
+
 impl Adapter for ProcessAdapter {
     fn validate_binding(&self, copy: &Path, owner: &str, expected: &Binding) -> io::Result<()> {
         if binding(copy, owner)?.as_ref() != Some(expected) || expected.start.is_empty() {
@@ -1552,32 +1841,14 @@ impl Adapter for ProcessAdapter {
             ));
         }
 
-        // Discover the complete expected suite BEFORE running the build.
+        // Discover all scenarios and Stories that reach `owner` directly OR transitively
+        // (through prompt links, interface calls, simulation bindings, or `pdd.json` `invokes`)
+        // BEFORE running the build, without blocking on unrelated prompts that have no code yet.
         let found = pdd_core::discovery::discover_project(copy, true)
             .map_err(|e| io::Error::other(e.message().to_owned()))?;
-        let expected_scenarios: BTreeSet<String> =
-            found.tests().iter().map(|c| c.path().to_owned()).collect();
-        let owner_scenarios: BTreeSet<String> = found
-            .tests()
-            .iter()
-            .filter(|case| pdd_core::verification_records::scenario_prompts(case).contains(owner))
-            .map(|c| c.path().to_owned())
-            .collect();
-        let expected_stories: BTreeSet<String> = found
-            .stories()
-            .iter()
-            .map(|s| s.path().to_owned())
-            .chain(
-                found
-                    .tests()
-                    .iter()
-                    .flat_map(|c| c.story_paths().iter().cloned()),
-            )
-            .collect();
-        if owner_scenarios.is_empty()
-            || expected_scenarios.is_empty()
-            || expected_stories.is_empty()
-        {
+        let (expected_scenarios, expected_stories) =
+            collect_owner_reaching_proof_scope(copy, &found, owner);
+        if expected_scenarios.is_empty() || expected_stories.is_empty() {
             return Err(io::Error::other(
                 "no complete Story proof for selected prompt",
             ));
@@ -1841,6 +2112,7 @@ impl Adapter for ProcessAdapter {
         }
         test_cmd
             .args(["test", "--target", target, "--json"])
+            .args(&expected_scenarios)
             .env("CARGO_TARGET_DIR", copy.join("target"))
             .env("PDD_JIT_VERIFY", "1");
         if let Some((ref cache_file, ref fp)) = parity_cache_spec {
@@ -2197,5 +2469,133 @@ mod tests {
             Ok(out) => assert!(String::from_utf8_lossy(&out.stdout).contains("child-done")),
             Err(e) => assert_eq!(e.to_string(), "process timed out"),
         }
+    }
+
+    #[test]
+    fn owner_reaching_proof_scope_includes_direct_and_transitive_and_skips_unrelated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for d in ["prompts", "user_stories", "tests"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+
+        // prompts/a.prompt.md is the target prompt being built.
+        fs::write(root.join("prompts/a.prompt.md"), "# A\n\nCompute A.\n").unwrap();
+        // prompts/b.prompt.md is completely unrelated.
+        fs::write(root.join("prompts/b.prompt.md"), "# B\n\nCompute B.\n").unwrap();
+        // prompts/c.prompt.md links to A via ## Dependencies.
+        fs::write(
+            root.join("prompts/c.prompt.md"),
+            "# C\n\nCompute C.\n\n## Dependencies\n\n- [A](a.prompt.md)\n",
+        )
+        .unwrap();
+        // prompts/d.prompt.md links to C via ## Calls (2-hop transitive to A!).
+        fs::write(
+            root.join("prompts/d.prompt.md"),
+            "# D\n\nCompute D.\n\n## Calls\n\n- [C](c.prompt.md)\n",
+        )
+        .unwrap();
+        // prompts/e.prompt.md has no Markdown link, but declares `invokes` to A in pdd.json.
+        fs::write(root.join("prompts/e.prompt.md"), "# E\n\nCalls A.\n").unwrap();
+        // prompts/f.prompt.md is called directly, with scenario simulation pointing to A.
+        fs::write(root.join("prompts/f.prompt.md"), "# F\n\nSimulates A.\n").unwrap();
+
+        fs::write(
+            root.join("pdd.json"),
+            json!({
+                "code": {
+                    "targets": {
+                        "prompts/e.prompt.md": {
+                            "kind": "door",
+                            "start": ["python3", "e.py"],
+                            "invokes": [{"prompt": "prompts/a.prompt.md", "op": "calc"}]
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            fs::write(
+                root.join(format!("user_stories/{name}.md")),
+                format!("# {name}\n\n## Acceptance criteria\n\n1. **ok** Works.\n"),
+            )
+            .unwrap();
+            let mut doc = json!({
+                "entry_path": format!("prompts/{name}.prompt.md"),
+                "steps": [{
+                    "id": "s1",
+                    "op": "main",
+                    "input": {},
+                    "checks": {"ok": [["result", "/exit_code", "=", 0]]}
+                }]
+            });
+            if name == "f" {
+                doc["simulation"] = json!({
+                    "svc.calc": "fake.prompt(prompts/a.prompt.md#calc)"
+                });
+            }
+            fs::write(root.join(format!("tests/{name}.json")), doc.to_string()).unwrap();
+        }
+
+        let found = pdd_core::discovery::discover_project(root, true).unwrap();
+        let (scenarios, stories) =
+            collect_owner_reaching_proof_scope(root, &found, "prompts/a.prompt.md");
+
+        assert!(
+            scenarios.contains("tests/a.json"),
+            "direct scenario: {scenarios:?}"
+        );
+        assert!(
+            scenarios.contains("tests/c.json"),
+            "1-hop markdown link: {scenarios:?}"
+        );
+        assert!(
+            scenarios.contains("tests/d.json"),
+            "2-hop markdown link: {scenarios:?}"
+        );
+        assert!(
+            scenarios.contains("tests/e.json"),
+            "pdd.json invokes: {scenarios:?}"
+        );
+        assert!(
+            scenarios.contains("tests/f.json"),
+            "simulation fake.prompt: {scenarios:?}"
+        );
+        assert!(
+            !scenarios.contains("tests/b.json"),
+            "unrelated prompt b must NOT be included: {scenarios:?}"
+        );
+        assert!(
+            !stories.contains("user_stories/b.md"),
+            "unrelated story b must NOT be included: {stories:?}"
+        );
+        assert_eq!(scenarios.len(), 5);
+        assert_eq!(stories.len(), 5);
+
+        // Also verify `validate_target_entry_types` accepts Door `invokes` forms and rejects bad ones.
+        assert!(validate_target_entry_types(&json!({
+            "kind": "door",
+            "start": ["python3", "e.py"],
+            "invokes": [
+                {"prompt": "prompts/a.prompt.md", "op": "calc"},
+                ["prompts/a.prompt.md", "add"]
+            ]
+        }))
+        .is_ok());
+        assert!(validate_target_entry_types(&json!({
+            "kind": "door",
+            "start": ["python3", "e.py"],
+            "invokes": [{"prompt": "../escape.prompt.md", "op": "calc"}]
+        }))
+        .is_err());
     }
 }
