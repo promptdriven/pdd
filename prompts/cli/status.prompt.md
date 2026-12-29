@@ -5,7 +5,7 @@ Shows a fast, offline view of a repository's prompts, Stories, tests, orphans, s
 Developers run `pdd status` constantly to check what is tracked and whether code changes left prompts behind. If status called the network, ran slow preflights, or accepted conflicting flags, it would feel sluggish and hide real drift.
 
 **In short**
-- Starts when a person runs `pdd status`, `pdd status --files`, `pdd status --changed`, or `pdd status --slices` (with optional `--from`, `--branch`, `--all`, `--check`, or `--json`).
+- Starts when a person runs `pdd status`, `pdd status --files`, `pdd status --changed`, `pdd status --slices`, or `pdd status --graph` (with optional `--no-git` for `--graph`, or `--from`, `--branch`, `--all`, `--check`, or `--json`).
 - Limits: 100% offline, read-only, 0 AI calls, human overview shows up to `20` discovery warnings, and `--files` groups sections above `20` entries unless `--all` is set.
 - When it says no: exits `2` outside Git or on conflicting flags or escaping paths, and exits `1` when `--check` detects drift or `--slices` finds an invalid slice plan.
 
@@ -86,6 +86,8 @@ Human output follows four clean views:
 - The overview prints each staleness warning with its prompt path and action. These warnings preserve exit code `0` on a successful status inspection.
 - Changed mode (`--changed`) prints only the changed-code ownership map, drift reminders, any matched `Touched verify paths`, and any `verify config error` lines, omitting the full repository overview, discovery warnings, and overview staleness lines (while `--json` keeps the full `pdd.status.v1` payload).
 - Slices mode (`--slices`) prints `No parallel slice plan found in product/plan.md (## Runs).` with exit `0` when `slices.present` is `false`. When `slices.valid` is `true` and `slices.present` is `true`, it prints the frozen Stage 0 paths, each `Wave <N>` with its runs (`run`, `part`, `stories`, `needs`, `owns`, and `verify_commands`), and the `Rollup:` commands, exiting `0` (noting when `Owns` is omitted). When `slices.valid` is `false`, text mode prints each slice finding (`product/plan.md:<line> [<code>] <message>`) to `stderr` with empty `stdout` and exit `1`, while `--json` prints the `pdd.status.v1` JSON payload (including `slices.valid: false`, `slices.waves: []`, and `slices.findings`) to `stdout` with empty `stderr` and exit `1`.
+
+In graph mode (`pdd status --graph [--no-git] [--json]`), the CLI routes directly to [Architecture graph](arch-graph.prompt.md) offline without requiring Git, taking no targets and accepting only `--no-git` and `--json`. Combining `--graph` with targets or other status flags exits `2` (`pdd status --graph prints the graph of the whole repository, so it takes no targets. It accepts only --no-git and --json.`), and passing `--no-git` without `--graph` exits `2` (`Use --no-git with pdd status --graph.`).
 
 Exit codes: `0` on clean success, `1` when `--check` detects drift, `--slices` finds an invalid slice plan (`slices.valid: false`), or a structural error occurs, and `2` on `git_required` (writing `pdd status needs a Git repository.\nFix: run it inside your project, or run \`git init\`.` to `stderr`), `invalid_flags`, or an escaping path.
 
