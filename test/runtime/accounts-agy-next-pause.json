@@ -1,0 +1,130 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "state": {
+      "version": 1,
+      "enrolled": true,
+      "providers": ["codex", "agy"],
+      "active": {
+        "codex": {"account_id": "acc_cx_1", "label": "cx-1", "provider": "codex", "state": "ready"},
+        "agy": {"account_id": "acc_agy_1", "label": "agy-1", "provider": "agy", "state": "ready", "materialized_local": false}
+      },
+      "reauth": {}
+    },
+    "unlinks": [],
+    "side_effects": []
+  },
+  "simulation": {
+    "clock.now": {"action": "port.write", "world_pointer": "/side_effects", "result_template": {"now_ms": 1797249600000}},
+    "credentials.read_bundle": "port.write(/side_effects)",
+    "clipboard.copy": "port.write(/side_effects)",
+    "agy.sign_in": "port.write(/side_effects)",
+    "accounts_cloud.upload": "port.write(/side_effects)",
+    "accounts_cloud.list": "port.write(/side_effects)",
+    "process.spawn": "port.write(/side_effects)",
+    "fs.read": "port.write(/side_effects)",
+    "fs.write": "port.write(/side_effects)",
+    "fs.lock": {"action": "port.write", "world_pointer": "/side_effects", "result_template": {"ok": true}},
+    "fs.clear_reauth": {"action": "port.write", "world_pointer": "/side_effects", "result_template": {"ok": true}},
+    "fs.unlink_shared_lease": {"action": "port.write", "world_pointer": "/unlinks", "result_template": {"ok": true}},
+    "accounts_state.read": "world.read(/state, result=/state)",
+    "accounts_state.write": "world.write(/state, value=/state, result=/state)",
+    "login-pool.lease_cloud_account": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"provider": "agy", "skip_account_ids": ["acc_agy_1"]},
+          "result": {
+            "state": "leased",
+            "account": {"account_id": "acc_agy_2", "label": "agy-2", "provider": "agy", "state": "ready", "is_owner": true},
+            "lease": {"lease_id": "lse_agy_2", "expires_at": "2026-12-14T14:00:00Z"}
+          }
+        }
+      ]
+    },
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"method": "GET", "path": "/v1/accounts"},
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                {"account_id": "acc_cx_1", "label": "cx-1", "provider": "codex", "state": "ready", "is_owner": true},
+                {"account_id": "acc_agy_1", "label": "agy-1", "provider": "agy", "state": "ready", "is_owner": true},
+                {"account_id": "acc_agy_2", "label": "agy-2", "provider": "agy", "state": "ready", "is_owner": true}
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_agy_2/pause", "body": {}},
+          "result": {"status": 200, "data": {}}
+        },
+        {
+          "args": {"method": "POST", "path": "/v1/accounts/acc_agy_2/unpause", "body": {}},
+          "result": {"status": 200, "data": {}}
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "next-agy",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.next", "operands": [], "options": {"--provider": "agy"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state"}},
+      "checks": {
+        "next-agy-rotates": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Switched agy account to \"agy-2\""],
+          ["world", "/state/active/agy/account_id", "=", "acc_agy_2"],
+          ["world", "/state/active/agy/materialized_local", "=", false],
+          ["world", "/state/active/codex/account_id", "=", "acc_cx_1"],
+          ["calls", "fs.unlink_shared_lease", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "pause-agy",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.pause", "operands": ["agy-2"], "options": {"--provider": "agy"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state"}},
+      "checks": {
+        "pause-agy-clears-active": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "=", "Paused account \"agy-2\"."],
+          ["world", "/state/active/codex/account_id", "=", "acc_cx_1"],
+          ["calls", "http.accounts_request", "=", 2],
+          ["calls", "fs.unlink_shared_lease", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "unpause-agy",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.unpause", "operands": ["agy-2"], "options": {"--provider": "agy"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state"}},
+      "checks": {
+        "unpause-agy-resumes": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "=", "Unpaused account \"agy-2\"."],
+          ["world", "/state/active/codex/account_id", "=", "acc_cx_1"],
+          ["calls", "http.accounts_request", "=", 2],
+          ["calls", "fs.unlink_shared_lease", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "bad-provider",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.next", "operands": [], "options": {"--provider": "gemini"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state"}},
+      "checks": {
+        "invalid-provider-refused": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "http.accounts_request", "=", 0],
+          ["calls", "fs.unlink_shared_lease", "=", 0]
+        ]
+      }
+    }
+  ]
+}

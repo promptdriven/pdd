@@ -584,7 +584,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "\n",
             "Switch, share & manage:\n",
             "  pdd accounts use LABEL [--pin]          Prefer (or --pin) a seat\n",
-            "  pdd accounts next [--provider P]        Switch to next ready Codex/Claude\n",
+            "  pdd accounts next [--provider P]        Switch to next ready seat\n",
             "  pdd accounts policy LABEL [options]     View or set credits/reset policy\n",
             "  pdd accounts share LABEL --with TARGET  Share a seat with user/team/@org\n",
             "  pdd accounts unshare LABEL --with TGT   Revoke shared access\n",
