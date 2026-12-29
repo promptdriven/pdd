@@ -1,10 +1,12 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
 mod door;
+mod door_csharp;
 mod door_rust;
 mod door_sql;
 pub mod executor;
 pub use door::*;
+pub use door_csharp::*;
 pub use door_rust::*;
 pub use door_sql::{
     classify_single_sql, scratch_db_filename, DatabaseResource, DbGrants, SqlKind, TableSnapshots,
