@@ -1,0 +1,131 @@
+{
+  "entry_path": "prompts/cli/slice-plan.prompt.md",
+  "initial_world": {
+    "peer_calls": [],
+    "files": {
+      "/info-tier/pdd.json": {
+        "kind": "file",
+        "content": "{\"lint\":{\"rules\":{\"slice-overloaded\":\"info\"}}}\n"
+      },
+      "/info-tier/product/plan.md": {
+        "kind": "file",
+        "content": "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-server | server | Core | S01-S08 | — | prompts/server/**, user_stories/server/**, tests/server/** |\n"
+      }
+    }
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "git.exec": "port.write(/peer_calls)",
+    "lint_files.walk": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": { "path": "/info-tier" },
+          "result": {
+            "paths": [
+              "/info-tier/pdd.json",
+              "/info-tier/product/plan.md"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "expand-en-dash-range",
+      "op": "plan_slices",
+      "input": {
+        "plan_path": "product/plan.md",
+        "plan_text": "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-server | server | Core | S01–S18 | — | prompts/server/**, user_stories/server/**, tests/server/** |\n",
+        "existing_stories": []
+      },
+      "checks": {
+        "expand-story-ranges-and-warn-overloaded": [
+          ["result", "/valid", "=", true],
+          ["result", "/waves/0/runs/0/stories", "count", 18],
+          ["result", "/waves/0/runs/0/stories/0", "=", "S01"],
+          ["result", "/waves/0/runs/0/stories/17", "=", "S18"],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "slice-overloaded"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/message", "contains", "18"]
+        ]
+      }
+    },
+    {
+      "id": "pending-built-and-brownfield",
+      "op": "plan_slices",
+      "input": {
+        "plan_path": "product/plan.md",
+        "plan_text": "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-server | server | Core | S01–S18 | — | prompts/server/**, user_stories/server/**, tests/server/** |\n| R2-billing | billing | Billing | S19-S26 | R1-server | prompts/billing/**, user_stories/billing/**, tests/billing/** |\n",
+        "existing_stories": [
+          "user_stories/s01-auth.md",
+          "user_stories/s02-users.md",
+          "user_stories/s03-roles.md",
+          "user_stories/s04-orgs.md",
+          "user_stories/s05-keys.md",
+          "user_stories/s06-tokens.md",
+          "user_stories/s07-audit.md",
+          "user_stories/s08-hooks.md",
+          "user_stories/s09-jobs.md",
+          "user_stories/s10-queues.md",
+          "user_stories/s11-files.md",
+          "user_stories/s12-search.md",
+          "user_stories/s13-export.md",
+          "user_stories/s14-import.md",
+          "user_stories/s15-sync.md"
+        ]
+      },
+      "checks": {
+        "count-pending-stories-for-built-and-brownfield-slices": [
+          ["result", "/valid", "=", true],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "slice-overloaded"],
+          ["result", "/findings/0/message", "contains", "R2-billing"],
+          ["result", "/findings/0/message", "contains", "8"]
+        ]
+      }
+    },
+    {
+      "id": "unparseable-stories",
+      "op": "plan_slices",
+      "input": {
+        "plan_path": "product/plan.md",
+        "plan_text": "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-rev | api | Rev | S18-S01 | — | prompts/api/rev.prompt.md |\n| R2-glob | web | Glob | S* | — | prompts/web/glob.prompt.md |\n| R3-prose | cli | Prose | 18 stories | — | prompts/cli/prose.prompt.md |\n",
+        "existing_stories": []
+      },
+      "checks": {
+        "warn-on-unparseable-stories-cells": [
+          ["result", "/valid", "=", true],
+          ["result", "/findings", "count", 3],
+          ["result", "/findings/0/code", "=", "slice-stories-unparseable"],
+          ["result", "/findings/1/code", "=", "slice-stories-unparseable"],
+          ["result", "/findings/2/code", "=", "slice-stories-unparseable"]
+        ]
+      }
+    },
+    {
+      "id": "info-tier-passes-strict-lint",
+      "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/info-tier",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "info-tier-isolated-from-warnings-and-fail-on-warning": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/ok", "=", true],
+          ["result", "/warnings", "count", 0],
+          ["result", "/findings/0/code", "=", "slice-overloaded"],
+          ["result", "/findings/0/severity", "=", "info"]
+        ]
+      }
+    }
+  ]
+}
