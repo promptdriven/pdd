@@ -1401,6 +1401,7 @@ fn lint_native_only_inversion_svg_reference_delete_and_rename_replacement() {
 }
 
 mod affected_ci;
+mod ai_lint_p0_fixes;
 mod ai_lint_security_delta;
 mod app_maps;
 mod lint_fix;

@@ -348,7 +348,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  --base REF          Compare changes against REF (implies --diff).\n",
             "  --ai                Run advisory AI review after offline checks.\n",
             "  --provider NAME     AI provider (auto, codex, claude, agy,\n",
-            "                      pdd-codex, pdd-claude, or agents.json entry).\n",
+            "                      pdd-codex, pdd-claude, pdd-agy, or agents.json).\n",
             "  --no-git            Scan filesystem (.gitignore-aware) without Git.\n",
             "  --fail-on-warning   Fail if there are any offline warnings.\n",
             "  --max-warnings <N>  Fail above N offline warnings (nonnegative integer).\n",
