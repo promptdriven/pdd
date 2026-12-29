@@ -37,6 +37,13 @@ fn main() {
         }
         return;
     }
+    if args.first().map(String::as_str) == Some(pdd_runtime::code_jit::DOOR_BUILD_GO_ARG) {
+        if let Err(err) = pdd_runtime::code_jit::run_go_door_build_cli(&cwd, &args[1..]) {
+            eprintln!("{err}");
+            process::exit(1);
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some(pdd_runtime::code_jit::DOOR_BUILD_JAVA_ARG) {
         if let Err(err) = pdd_runtime::code_jit::run_java_door_build_cli(&cwd, &args[1..]) {
             eprintln!("{err}");
