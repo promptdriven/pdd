@@ -780,6 +780,11 @@ impl Executor {
                 &self.binding().build,
                 &self.binding().start,
             )
+            || is_cpp_door_binary(
+                &self.binding().kind,
+                &self.binding().build,
+                &self.binding().start,
+            )
     }
     pub fn usage(&self) -> Use {
         self.usage
@@ -1326,6 +1331,54 @@ fn is_rust_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
         || trimmed.ends_with("/target/pdd-door/target/debug/pdd_door.exe")
         || trimmed.ends_with("/target/pdd-door/target/release/pdd_door")
         || trimmed.ends_with("/target/pdd-door/target/release/pdd_door.exe")
+}
+
+fn is_cpp_door_binary(kind: &str, build: &[String], args: &[String]) -> bool {
+    if kind != "door" {
+        return false;
+    }
+    if !build.is_empty() {
+        if let Ok(build_cmd_idx) = unwrap_command_wrappers(build) {
+            if build
+                .get(build_cmd_idx)
+                .is_some_and(|exe| is_pdd_executable_name(exe))
+                && build.get(build_cmd_idx + 1).map(String::as_str)
+                    == Some(super::door_cpp::DOOR_BUILD_CPP_ARG)
+            {
+                return true;
+            }
+        }
+    }
+    let Ok(cmd_idx) = unwrap_command_wrappers(args) else {
+        return false;
+    };
+    let Some(program) = args.get(cmd_idx) else {
+        return false;
+    };
+    let norm = program.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    let matches_cpp_tail = |path: &str| {
+        let Some(rest) = path.strip_prefix("target/pdd-door-cpp") else {
+            return false;
+        };
+        let rest = match rest.strip_prefix('/') {
+            Some(r) => r,
+            None => match rest.strip_prefix('-').and_then(|s| s.split_once('/')) {
+                Some((_, r)) => r,
+                None => return false,
+            },
+        };
+        matches!(rest, "pdd_door" | "pdd_door.exe")
+            || rest.ends_with("/pdd_door")
+            || rest.ends_with("/pdd_door.exe")
+    };
+    if matches_cpp_tail(trimmed) {
+        return true;
+    }
+    if let Some(idx) = trimmed.rfind("/target/pdd-door-cpp") {
+        return matches_cpp_tail(&trimmed[idx + 1..]);
+    }
+    false
 }
 
 /// Strictly parses launch-side arguments after a bundled JS/Python door script (before the Host
