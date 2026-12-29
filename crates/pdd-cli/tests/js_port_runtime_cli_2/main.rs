@@ -1090,7 +1090,7 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
             &[],
         ),
         (
-            &["prompts/calc.prompt.md", "--help"],
+            &["prompts/calc.prompt.md", "--", "--help"],
             &["prompts/calc.prompt.md", "--help"],
             &[],
         ),
@@ -1116,7 +1116,7 @@ fn pd_direct_run_argv_grid_keeps_program_args_and_pdd_options_apart() {
             &["--data", "-q"],
         ),
         (
-            &["--fresh", "prompts/calc.prompt.md", "--help"],
+            &["--fresh", "prompts/calc.prompt.md", "--", "--help"],
             &["prompts/calc.prompt.md", "--help"],
             &["--fresh"],
         ),
@@ -1908,6 +1908,7 @@ fn pd_detailed_version_token_deadline_redirects_and_quiet_help() {
 
 mod direct_entry;
 mod live_local;
+mod managed_preview_serve_4278;
 mod scenario_only;
 mod telemetry;
 mod try_budget_above_1000_4265;

@@ -155,6 +155,10 @@ impl LintPolicy {
             .any(|pattern| pattern.matches(path))
     }
 
+    pub(crate) fn ignore_matchers(&self) -> Vec<GlobMatcher> {
+        self.ignore_paths.values().cloned().collect()
+    }
+
     pub(crate) fn allowed_external_link_prefixes(&self) -> &[String] {
         &self.allowed_external_link_prefixes
     }
@@ -1033,5 +1037,51 @@ mod tests {
                 cfg.config_errors()
             );
         }
+    }
+
+    #[test]
+    fn base_trust_flags_untrusted_info_downgrade_and_preserves_denied_error() {
+        let head = load_project_lint_config_from_value(&json!({
+            "lint": {
+                "rules": {
+                    "slice-overloaded": "info",
+                    "broken-dependency-link": "info"
+                }
+            }
+        }));
+        assert!(
+            head.config_errors().is_empty(),
+            "{:?}",
+            head.config_errors()
+        );
+        let mut base = BaseTrustedOverrides {
+            base_available: true,
+            ..Default::default()
+        };
+        base.denied_rules
+            .insert("broken-dependency-link".to_string());
+        let policy = head.effective_policy(Some(&base));
+        assert!(
+            policy
+                .untrusted
+                .iter()
+                .any(|u| u.contains("slice-overloaded")),
+            "{:?}",
+            policy.untrusted
+        );
+        assert_eq!(
+            policy
+                .severities
+                .get("broken-dependency-link")
+                .map(String::as_str),
+            Some("error"),
+            "{:?}",
+            policy.severities
+        );
+        assert!(
+            !policy.severities.contains_key("slice-overloaded"),
+            "untrusted head info downgrade must not take effect: {:?}",
+            policy.severities
+        );
     }
 }

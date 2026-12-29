@@ -901,16 +901,18 @@ pub(crate) fn cloud_accounts_request_with_status(
                         let base_message = format!(
                             "Cloud Accounts {upper_method} {path} failed ({status}): {message}"
                         );
-                        let full_message = if status == 401 {
-                            format!(
-                                "{}\n{}",
-                                redact_secrets(&base_message, &[]),
-                                format_unauthorized_hint(resolved_token.source)
-                            )
+                        let local_401_hint = if status == 401 {
+                            Some(format_unauthorized_hint(resolved_token.source))
                         } else {
-                            base_message
+                            None
                         };
-                        let error = CloudAccountsError::new(full_message, code)
+                        let full_message = match local_401_hint.as_deref() {
+                            Some(hint) => {
+                                format!("{}\n{hint}", redact_secrets(&base_message, &[]))
+                            }
+                            None => base_message,
+                        };
+                        let mut error = CloudAccountsError::new(full_message, code)
                             .with_status(status)
                             // Flattening detail can hide conflicting top-level error fields.
                             .with_payload(if credentials_route_404 {
@@ -918,6 +920,9 @@ pub(crate) fn cloud_accounts_request_with_status(
                             } else {
                                 payload
                             });
+                        if let Some(hint) = local_401_hint {
+                            error = error.with_local_hint(hint);
+                        }
                         (Some(status), parsed, retry_after, None, error)
                     }
                 }

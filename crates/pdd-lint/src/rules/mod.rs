@@ -22,7 +22,7 @@ use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
     load_project_lint_config_from_value, LintPolicy,
 };
-use crate::rules::contract_ownership::collect_contract_and_slice_findings;
+use crate::rules::contract_ownership::collect_contract_and_slice_findings_with_stories;
 use crate::rules::native_artifact::{
     collect_native_only_stale_path_findings, NATIVE_ONLY_STALE_PATH,
 };
@@ -379,6 +379,10 @@ impl ProjectLintResult {
         self.policy.ignores(path)
     }
 
+    pub fn effective_ignore_matchers(&self) -> Vec<pdd_infra::glob_regex::GlobMatcher> {
+        self.policy.ignore_matchers()
+    }
+
     pub fn counts(&self) -> ProjectLintCounts {
         self.counts
     }
@@ -472,13 +476,14 @@ pub fn lint_repo_project_with_svg(
     req: ProjectLintRequest<'_>,
     include_svg: bool,
 ) -> ProjectLintResult {
-    lint_repo_project_with_options(req, include_svg, false)
+    lint_repo_project_with_options(req, include_svg, false, None)
 }
 
 pub(crate) fn lint_repo_project_with_options(
     mut req: ProjectLintRequest<'_>,
     include_svg: bool,
     is_ci: bool,
+    existing_stories_override: Option<&[String]>,
 ) -> ProjectLintResult {
     let Ok(real_root) = fs::canonicalize(req.root) else {
         return ProjectLintResult {
@@ -1126,9 +1131,19 @@ pub(crate) fn lint_repo_project_with_options(
                     .filter_map(|p| Some((p.clone(), caches.get_prompt(&real_root, p)?)))
                     .collect();
                 let read_input = |p: &str| texts.get(p).cloned();
-                raw_findings.extend(collect_contract_and_slice_findings(&scoped_files, |p| {
-                    caches.get_full(&real_root, p)
-                }));
+                let existing_stories: Vec<String> = match existing_stories_override {
+                    Some(stories) => stories.to_vec(),
+                    None => artifact_index_files
+                        .iter()
+                        .filter(|p| is_lintable_story_path(p))
+                        .cloned()
+                        .collect(),
+                };
+                raw_findings.extend(collect_contract_and_slice_findings_with_stories(
+                    &scoped_files,
+                    &existing_stories,
+                    |p| caches.get_full(&real_root, p),
+                ));
                 for item in collect_product_boundary_findings(&scoped_files, &read_input) {
                     let filter_this = if item.raw.file_path() == PLAN_PATH {
                         filter_plan_by_prompt

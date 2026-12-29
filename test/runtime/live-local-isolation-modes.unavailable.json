@@ -6,21 +6,6 @@
     "events": [],
     "human_auth": {
       "verified": false
-    },
-    "prepare": {
-      "state": "unavailable"
-    },
-    "run": {
-      "evidence": [
-        {
-          "clause": "check",
-          "part": "app",
-          "status": "passed"
-        }
-      ]
-    },
-    "release": {
-      "ok": true
     }
   },
   "simulation": {
@@ -40,9 +25,33 @@
       }
     },
     "human_auth.verify": "world.read(/human_auth)",
-    "sandbox.prepare": "world.read(/prepare)",
-    "sandbox.run": "world.read(/run)",
-    "sandbox.release": "world.read(/release)"
+    "sandbox.prepare": {
+      "action": "port.write",
+      "world_pointer": "/events",
+      "result_template": {
+        "state": "unavailable"
+      }
+    },
+    "sandbox.run": {
+      "action": "port.write",
+      "world_pointer": "/events",
+      "result_template": {
+        "evidence": [
+          {
+            "clause": "check",
+            "part": "app",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "sandbox.release": {
+      "action": "port.write",
+      "world_pointer": "/events",
+      "result_template": {
+        "ok": true
+      }
+    }
   },
   "steps": [
     {

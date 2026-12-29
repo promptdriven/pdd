@@ -56,8 +56,8 @@ The canonical instruction block (`PDD_BLOCK`, shared between `pdd init` and the 
 
 1. `<!-- pdd:start -->`
 2. `Build and run new apps, features, and behavior changes in Prompt Space first — write zero implementation code until the user asks to move to Code Space.`
-3. `Author or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.`
-4. `If Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.`
+3. `Author or update the owning `.prompt.md`, mockups, and Story cases, then run `pdd lint --fix` and `pdd test --no-open`. Passing Stories finish Prompt Space when headless; when a person is present, also give them `pdd <PROMPT.md|STORY>` so they can use the working app.`
+4. `If a check fails, fix the prompt or test and re-run. If checks still fail or cannot run, stop and report the blocker — do not write implementation code past that blocker unless the person explicitly opts out. For access, help the person check `pdd request-access --status` and finish with `gh auth login` and `pdd request-access` as needed.`
 5. `Move to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code and Antigravity).`
 6. `<!-- pdd:end -->`
 

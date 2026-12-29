@@ -359,28 +359,66 @@ fn collect_step_overrides(step: &Value) -> Vec<(String, Value)> {
     out
 }
 
-fn ptr_is_ancestor_or_eq(bound: &str, target: &str) -> bool {
-    if bound.is_empty() || bound == "/" {
-        return true;
-    }
-    if target == bound {
-        return true;
-    }
-    let b = bound.trim_end_matches('/');
-    target
-        .strip_prefix(b)
-        .is_some_and(|rest| rest.starts_with('/'))
+fn escape_json_pointer_token(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
 }
 
-fn ptr_covers_seed_root(bound: &str, top_key: &str) -> bool {
-    if bound.is_empty() || bound == "/" {
-        return true;
+fn parse_json_pointer_tokens(ptr: &str) -> Option<Vec<String>> {
+    if ptr.is_empty() {
+        return Some(Vec::new());
     }
-    let root_ptr = format!("/{top_key}");
-    bound == root_ptr
-        || bound
-            .strip_prefix(&root_ptr)
-            .is_some_and(|rest| rest.starts_with('/'))
+    if !ptr.starts_with('/') {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    for raw in ptr[1..].split('/') {
+        let mut decoded = String::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'~' {
+                match bytes.get(i + 1) {
+                    Some(b'0') => {
+                        decoded.push('~');
+                        i += 2;
+                    }
+                    Some(b'1') => {
+                        decoded.push('/');
+                        i += 2;
+                    }
+                    _ => return None,
+                }
+            } else {
+                let ch = raw[i..].chars().next()?;
+                decoded.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        tokens.push(decoded);
+    }
+    Some(tokens)
+}
+
+/// RFC 6901 ancestor-or-equal check. `""` is document root (matches everything),
+/// whereas `"/"` addresses the empty-string key `""` (never conflated with root),
+/// and trailing `/` segments are preserved rather than stripped.
+fn ptr_is_ancestor_or_eq(bound: &str, target: &str) -> bool {
+    let (Some(bt), Some(tt)) = (
+        parse_json_pointer_tokens(bound),
+        parse_json_pointer_tokens(target),
+    ) else {
+        return false;
+    };
+    bt.len() <= tt.len() && tt[..bt.len()] == bt[..]
+}
+
+/// RFC 6901 check whether `bound` covers top-level `initial_world` key `top_key`.
+/// Properly unescapes `~0` (`~`) and `~1` (`/`) and distinguishes `""` (root) from `"/"` (`""` key).
+fn ptr_covers_seed_root(bound: &str, top_key: &str) -> bool {
+    let Some(bt) = parse_json_pointer_tokens(bound) else {
+        return false;
+    };
+    bt.is_empty() || bt[0] == top_key
 }
 
 fn is_empty_seed_placeholder(v: &Value) -> bool {
@@ -861,6 +899,31 @@ pub fn collect_scenario_parity_findings<F>(
 ) where
     F: FnMut(&str) -> Option<String>,
 {
+    collect_scenario_parity_findings_with_lines(
+        doc,
+        rel_path,
+        visible_set,
+        declared_deps,
+        None,
+        read_file,
+        findings,
+    );
+}
+
+pub(crate) fn collect_scenario_parity_findings_with_lines<F>(
+    doc: &Value,
+    rel_path: &str,
+    visible_set: &HashSet<String>,
+    declared_deps: Option<&BTreeSet<String>>,
+    line_map: Option<&crate::rules::scenario_compile_lint::JsonLineMap>,
+    read_file: &mut F,
+    findings: &mut Vec<RawFinding>,
+) where
+    F: FnMut(&str) -> Option<String>,
+{
+    let lookup_line = |section: &str, needle: Option<&str>| -> usize {
+        line_map.map_or(1, |m| m.line_for_section(section, needle))
+    };
     let top_entry = doc
         .get("entry_path")
         .and_then(Value::as_str)
@@ -942,9 +1005,7 @@ pub fn collect_scenario_parity_findings<F>(
 
             let mut eff_sim = top_sim_map.clone();
             for (port, val) in collect_step_overrides(step) {
-                if val.is_null() {
-                    eff_sim.remove(&port);
-                } else {
+                if !val.is_null() {
                     eff_sim.insert(port, val);
                 }
             }
@@ -958,10 +1019,11 @@ pub fn collect_scenario_parity_findings<F>(
                 ) && pb.target_prompt.as_deref() == Some(entry.as_str())
                     && pb.target_op.as_deref() == Some(op.as_str())
                 {
+                    let line = lookup_line(&format!("steps[{idx}]"), Some(port));
                     findings.push(
                         RawFinding::new(
                             rel_path,
-                            1,
+                            line,
                             11,
                             CODE_SELF_BOUND_PORT_PROMPT,
                             "scenario",
@@ -1044,10 +1106,11 @@ pub fn collect_scenario_parity_findings<F>(
                     if let Some(edge) = dfs_cycle(node, &adj, &mut state) {
                         if !reported_cycle {
                             reported_cycle = true;
+                            let line = lookup_line("simulation", None);
                             findings.push(
                                 RawFinding::new(
                                     rel_path,
-                                    1,
+                                    line,
                                     11,
                                     CODE_PORT_PROMPT_CYCLE,
                                     "scenario",
@@ -1076,12 +1139,27 @@ pub fn collect_scenario_parity_findings<F>(
 
     if !suppressed(CODE_UNBACKED_WORLD_MUTATION) {
         let mut reported_mut_ptrs: HashSet<String> = HashSet::new();
-        let mut active_write_ptrs = all_write_ptrs.clone();
-        // Keep deduped write pointers from top-level + all overrides
-        active_write_ptrs.sort();
-        active_write_ptrs.dedup();
+        // Track reachable write pointers in execution order (steps 0..=idx) so a write
+        // override added in a later step never retroactively justifies an earlier mutation.
+        let mut cumulative_write_ptrs: Vec<String> = Vec::new();
 
         for (idx, step) in steps.iter().enumerate() {
+            let mut eff_sim = top_sim_map.clone();
+            for (port, val) in collect_step_overrides(step) {
+                if !val.is_null() {
+                    eff_sim.insert(port, val);
+                }
+            }
+            for val in eff_sim.values() {
+                if let Some(pb) = parse_binding(val) {
+                    for wp in pb.write_pointers {
+                        if !cumulative_write_ptrs.contains(&wp) {
+                            cumulative_write_ptrs.push(wp);
+                        }
+                    }
+                }
+            }
+
             let step_id = step
                 .get("id")
                 .and_then(Value::as_str)
@@ -1102,7 +1180,7 @@ pub fn collect_scenario_parity_findings<F>(
                 };
                 let expected = items.get(3);
 
-                if active_write_ptrs
+                if cumulative_write_ptrs
                     .iter()
                     .any(|bound| ptr_is_ancestor_or_eq(bound, ptr))
                 {
@@ -1112,10 +1190,11 @@ pub fn collect_scenario_parity_findings<F>(
                     continue;
                 }
                 if reported_mut_ptrs.insert(ptr.to_string()) {
+                    let line = lookup_line(&format!("steps[{idx}].checks"), Some(ptr));
                     findings.push(
                         RawFinding::new(
                             rel_path,
-                            1,
+                            line,
                             12,
                             CODE_UNBACKED_WORLD_MUTATION,
                             "scenario",
@@ -1157,19 +1236,21 @@ pub fn collect_scenario_parity_findings<F>(
                 {
                     continue;
                 }
+                let escaped_ptr = format!("/{}", escape_json_pointer_token(key));
+                let line = lookup_line(&format!("initial_world.{key}"), Some(key));
                 findings.push(
                     RawFinding::new(
                         rel_path,
-                        1,
+                        line,
                         12,
                         CODE_UNBACKED_WORLD_SEED,
                         "scenario",
                         "error",
                         format!(
-                            "(initial_world.{key}) Seeded `initial_world.{key}` is non-empty, but no storage or log port in `simulation` reads or writes `/{key}`."
+                            "(initial_world.{key}) Seeded `initial_world.{key}` is non-empty, but no storage or log port in `simulation` reads or writes `{escaped_ptr}`."
                         ),
                         Some(format!(
-                            "Bind a storage port covering `/{key}` (such as `world.read(/{key})` / `world.write(/{key})` or `kv.get`/`kv.put`), or pass the value in step `input` instead of `initial_world.{key}`."
+                            "Bind a storage port covering `{escaped_ptr}` (such as `world.read({escaped_ptr})` / `world.write({escaped_ptr})` or `kv.get`/`kv.put`), or pass the value in step `input` instead of `initial_world.{key}`."
                         )),
                     )
                     .with_rerun("pdd lint"),
@@ -1236,10 +1317,11 @@ pub fn collect_scenario_parity_findings<F>(
                         if !ui_ids.matches(&id)
                             && reported_selectors.insert((step_entry.clone(), id.clone()))
                         {
+                            let line = lookup_line(&format!("steps[{idx}].checks"), Some(selector));
                             findings.push(
                                 RawFinding::new(
                                     rel_path,
-                                    1,
+                                    line,
                                     13,
                                     CODE_UNDECLARED_HTML_SELECTOR,
                                     "scenario",
@@ -1299,7 +1381,7 @@ pub fn collect_scenario_parity_findings<F>(
                             findings.push(
                                 RawFinding::new(
                                     rel_path,
-                                    1,
+                                    lookup_line(&format!("steps[{idx}].input"), Some(raw_target)),
                                     13,
                                     CODE_UNDECLARED_SCREEN_ACTION,
                                     "scenario",
@@ -1398,7 +1480,7 @@ pub fn collect_scenario_parity_findings<F>(
                         findings.push(
                             RawFinding::new(
                                 rel_path,
-                                1,
+                                lookup_line(&format!("simulation.{port_name}"), Some(port_name)),
                                 14,
                                 CODE_MOCKED_PORT_OWNER_MISMATCH,
                                 "scenario",
@@ -1434,7 +1516,7 @@ pub fn collect_scenario_parity_findings<F>(
                                 findings.push(
                                     RawFinding::new(
                                         rel_path,
-                                        1,
+                                        lookup_line(&format!("simulation.{port_name}"), Some(port_name)),
                                         14,
                                         CODE_MOCKED_PORT_OWNER_MISMATCH,
                                         "scenario",

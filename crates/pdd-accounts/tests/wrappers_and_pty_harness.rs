@@ -1,10 +1,10 @@
-//! Comprehensive native Rust tests for `pdd-codex`, `pdd-claude`, `pdd accounts codex`,
+//! Comprehensive native Rust tests for `pdd-codex`, `pdd-claude`,
 //! and the 13-check interactive POSIX PTY & forced-rotation verification harness
 //! (porting `test/pdd-codex.test.mjs`, `test/pdd-claude.test.mjs`, and `scripts/verify-accounts-pty.mjs`)
 //! with 100% pure Rust PTY (`core::pty::PtyHandle`, ZERO Python/Node runtime delegation).
 
-use pdd_accounts::cli::auto_switch::run_auto_command;
-use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::cli::auto_switch::cleanup_installed_auto_switch_blocks;
+use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput};
 use pdd_accounts::core::pty::PtyHandle;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -30,6 +30,7 @@ struct LeaseCall {
     provider: String,
     preferred_label: Option<String>,
     auto_rotate: Option<bool>,
+    #[allow(dead_code)]
     skip_ids: Vec<String>,
 }
 
@@ -1172,85 +1173,6 @@ exit 0
         combined_int_out.contains("GOT_SIGINT") || int_code == 130,
         "expected SIGINT delivery; out={combined_int_out:?}, code={int_code}"
     );
-
-    // C08: `pdd accounts codex` structured JSONL rollout watcher + automatic A->B resume rotation!
-    // First materialize account alpha via `accounts.use`
-    let mut use_opts = BTreeMap::new();
-    use_opts.insert(
-        "--provider".to_string(),
-        AccountsOptionValue::Text("codex".to_string()),
-    );
-    let use_res = run_accounts_cli(&AccountsCliInput {
-        command_id: "accounts.use",
-        operands: &["alpha".to_string()],
-        options: &use_opts,
-        cwd: tmp.path(),
-        env: &env,
-        stdin_is_tty: false,
-        stdout_is_tty: false,
-        stdin_text: None,
-    });
-    assert_eq!(use_res.exit_code(), 0, "use alpha: {}", use_res.message());
-
-    let sid = "11111111-2222-3333-4444-555555555555";
-    let rotating_codex = write_script(
-        tmp.path(),
-        "rotating-codex",
-        &format!(
-            r#"#!/bin/sh
-if [ "$1" = "app-server" ] && [ "$2" = "daemon" ] && [ "$3" = "stop" ]; then
-  exit 0
-fi
-if [ -n "${{CODEX_CONNECTORS_TOKEN+x}}" ] || [ -n "${{PDD_CODEX_GATEWAY_GRANT+x}}" ]; then
-  exit 97
-fi
-SESS_DIR="$CODEX_HOME/sessions"
-mkdir -p "$SESS_DIR"
-ROLLOUT="$SESS_DIR/rollout-2026-{sid}.jsonl"
-if [ "$1" = "resume" ]; then
-  echo "RESUMED_ARGS=$*"
-  grep -o 'pddg_[^"]*' "$CODEX_HOME/auth.json" || true
-  exit 0
-fi
-printf '{{"type":"session_meta","payload":{{"id":"{sid}","cwd":"%s"}}}}\n' "$(pwd)" > "$ROLLOUT"
-printf '{{"type":"event_msg","payload":{{"type":"turn_failed","error":{{"code":"usage_limit_reached","message":"You hit your usage limit"}}}}}}\n' >> "$ROLLOUT"
-echo "TURN0_QUOTA_HIT"
-exit 1
-"#
-        ),
-    );
-    let mut rot_env = env.clone();
-    for variable in ["CODEX_CONNECTORS_TOKEN", "PDD_CODEX_GATEWAY_GRANT"] {
-        rot_env.insert(variable.into(), "synthetic-ambient".into());
-    }
-    rot_env.insert(
-        "PDD_CODEX_BIN".to_string(),
-        rotating_codex.to_string_lossy().into_owned(),
-    );
-
-    let rot_res = run_accounts_cli(&AccountsCliInput {
-        command_id: "accounts.codex",
-        operands: &["--model".to_string(), "gpt-5".to_string()],
-        options: &BTreeMap::new(),
-        cwd: tmp.path(),
-        env: &rot_env,
-        stdin_is_tty: false,
-        stdout_is_tty: false,
-        stdin_text: None,
-    });
-    assert_eq!(
-        rot_res.exit_code(),
-        0,
-        "rotation failed: {}",
-        rot_res.message()
-    );
-    // Confirm usage was reported on acc_a and a lease for beta was requested skipping acc_a!
-    let st = server.state.lock().unwrap();
-    assert!(st.usage_reports.iter().any(|p| p.contains("acc_a")));
-    assert!(st
-        .lease_calls
-        .iter()
-        .any(|c| c.skip_ids.contains(&"acc_a".to_string())));
 }
 
 #[test]
@@ -1292,21 +1214,30 @@ fn bash_profile_cleanup_restores_stock_commands_and_user_aliases() {
         state.to_string_lossy().into_owned(),
     );
 
-    // 1. `auto on` is removed and points to pdd-codex / pdd-claude without writing profiles.
-    let (code_on, msg_on) = run_auto_command(Some("on"), &env);
-    assert_eq!(code_on, 2);
-    assert!(msg_on.contains("pdd-codex") && msg_on.contains("pdd-claude"));
+    // 1. `accounts auto` is removed and points to pdd codex / pdd claude without writing profiles.
+    let res_on = run_accounts_cli(&AccountsCliInput {
+        command_id: "accounts.auto",
+        operands: &["on".to_string()],
+        options: &BTreeMap::new(),
+        cwd: tmp.path(),
+        env: &env,
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_text: None,
+    });
+    assert_eq!(res_on.exit_code(), 2);
+    assert!(res_on.message().contains("pdd codex") && res_on.message().contains("pdd claude"));
     let bashrc = home.join(".bashrc");
     assert!(!bashrc.exists());
 
-    // 2. Seed a profile with a personal user alias + legacy takeover block, then clean with `auto off`.
+    // 2. Seed a profile with a personal user alias + legacy takeover block, then clean via post-upgrade cleanup helper.
     fs::write(
         &bashrc,
         "alias claude='echo USER_ALIAS_CLAUDE'\n\n# >>> pdd accounts auto >>>\nunalias codex claude 2>/dev/null || true\ncodex() { pdd-codex \"$@\"; }\nclaude() { pdd-claude \"$@\"; }\n# <<< pdd accounts auto <<<\n",
     )
     .unwrap();
-    let (code_off, _) = run_auto_command(Some("off"), &env);
-    assert_eq!(code_off, 0);
+    let removed = cleanup_installed_auto_switch_blocks(&env);
+    assert_eq!(removed.len(), 1);
 
     let path_env = format!(
         "{}:{}",

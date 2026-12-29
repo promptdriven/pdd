@@ -4,7 +4,7 @@
 //! and advisory-only next-reset optimizer math (zero network calls, zero spend risk).
 
 use super::format::{
-    compute_left_percent, format_human_duration, format_utc_timestamp, sanitize_status_text,
+    compute_left_percent, format_human_duration, format_local_timestamp, sanitize_status_text,
 };
 use crate::core::types::{iso_from_epoch_ms, parse_iso_to_epoch_ms};
 use regex::Regex;
@@ -25,6 +25,7 @@ pub struct AccountResetCredits {
     earliest_expires_in_ms: Option<i64>,
     earliest_expires_in: Option<String>,
     credits: Vec<Value>,
+    now_ms: i64,
 }
 
 impl AccountResetCredits {
@@ -64,14 +65,14 @@ impl AccountResetCredits {
         if count <= 0 {
             return count_label;
         }
-        let utc = format_utc_timestamp(Some(exp_at));
+        let local_ts = format_local_timestamp(Some(exp_at), self.now_ms);
         let in_text = self.earliest_expires_in.as_deref().unwrap_or("");
-        if !in_text.is_empty() && !utc.is_empty() {
-            format!("{count_label} (earliest expires in {in_text}, {utc})")
+        if !in_text.is_empty() && !local_ts.is_empty() {
+            format!("{count_label} (earliest expires in {in_text}, {local_ts})")
         } else if !in_text.is_empty() {
             format!("{count_label} (earliest expires in {in_text})")
-        } else if !utc.is_empty() {
-            format!("{count_label} (earliest expires {utc})")
+        } else if !local_ts.is_empty() {
+            format!("{count_label} (earliest expires {local_ts})")
         } else {
             count_label
         }
@@ -353,6 +354,7 @@ fn unknown_reset_credits() -> AccountResetCredits {
         earliest_expires_in_ms: None,
         earliest_expires_in: None,
         credits: Vec::new(),
+        now_ms: 0,
     }
 }
 
@@ -472,6 +474,7 @@ pub fn extract_account_reset_credits(account: &Value, now_ms: i64) -> AccountRes
             earliest_expires_in_ms: earliest_in_ms,
             earliest_expires_in: earliest_in,
             credits,
+            now_ms,
         };
     }
 
@@ -500,6 +503,7 @@ pub fn extract_account_reset_credits(account: &Value, now_ms: i64) -> AccountRes
         earliest_expires_in_ms: earliest_in_ms,
         earliest_expires_in: earliest_in_ms.map(format_human_duration),
         credits: Vec::new(),
+        now_ms,
     }
 }
 
