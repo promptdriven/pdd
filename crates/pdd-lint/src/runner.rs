@@ -960,10 +960,70 @@ fn run_lint(
 
 struct RuntimeCause<'a> {
     path: String,
+    line: usize,
     severity: String,
     message: String,
     hint: Option<String>,
     tests: BTreeSet<&'a str>,
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}
+
+fn prompt_stem_lower(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base.strip_suffix(".prompt.md")
+        .or_else(|| base.strip_suffix(".md"))
+        .unwrap_or(base)
+        .to_string()
+}
+
+fn nearest_visible_prompt(missing: &str, visible: &HashSet<String>) -> Option<String> {
+    let missing_lower = missing.to_ascii_lowercase();
+    let missing_stem = prompt_stem_lower(missing);
+    if missing_stem.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, String)> = None;
+    for cand in visible {
+        if !cand.ends_with(".prompt.md") {
+            continue;
+        }
+        let cand_lower = cand.to_ascii_lowercase();
+        let cand_stem = prompt_stem_lower(cand);
+        let d_stem = edit_distance(&missing_stem, &cand_stem);
+        let d_full = edit_distance(
+            missing_lower
+                .strip_suffix(".prompt.md")
+                .or_else(|| missing_lower.strip_suffix(".md"))
+                .unwrap_or(&missing_lower),
+            cand_lower.strip_suffix(".prompt.md").unwrap_or(&cand_lower),
+        );
+        let score = d_stem.min(d_full);
+        let max_allowed = (missing_stem.len().max(cand_stem.len()) / 2).clamp(1, 4);
+        if score <= max_allowed {
+            match &best {
+                Some((best_score, best_path))
+                    if *best_score < score || (*best_score == score && best_path <= cand) => {}
+                _ => best = Some((score, cand.clone())),
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn runtime_findings(
@@ -1083,6 +1143,11 @@ fn runtime_findings(
                 }
             }
         }
+        let scenario_line_map = file
+            .authored
+            .as_deref()
+            .or(file.compiled.as_deref())
+            .map(crate::rules::scenario_compile_lint::JsonLineMap::from_source);
         for refusal in checked.refusals() {
             let code = refusal.code();
             if raw.iter().any(|finding| finding.code() == code) {
@@ -1101,12 +1166,93 @@ fn runtime_findings(
             {
                 continue;
             }
+            let missing_prompt = if code == "entry-missing" {
+                let first_tok = message
+                    .split_whitespace()
+                    .next()
+                    .map(|t| t.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';')))
+                    .filter(|t| !t.is_empty());
+                Some(first_tok.unwrap_or_else(|| refusal.path()))
+            } else {
+                None
+            };
+            let line = if path == test.path() {
+                scenario_line_map.as_ref().map_or(1, |m| {
+                    if let Some(mp) = missing_prompt {
+                        use crate::rules::scenario_compile_lint::JsonPathSeg;
+                        // For step-level entry-missing, check step[i].entry_path first; if the step
+                        // inherited the top-level entry_path, point to top-level entry_path/entry_paths.
+                        if let Some(sidx) = m.step_index_for_section(refusal.section()) {
+                            let step_ep = [
+                                JsonPathSeg::Key("steps".to_string()),
+                                JsonPathSeg::Index(sidx),
+                                JsonPathSeg::Key("entry_path".to_string()),
+                            ];
+                            if let Some(l) = m.line_for_path(&step_ep) {
+                                return l;
+                            }
+                            let top_ep = [JsonPathSeg::Key("entry_path".to_string())];
+                            if m.has_path(&top_ep) {
+                                return m.line_for_section("entry_path", Some(mp));
+                            }
+                            let top_eps = [JsonPathSeg::Key("entry_paths".to_string())];
+                            if m.has_path(&top_eps) {
+                                return m.line_for_section("entry_paths", Some(mp));
+                            }
+                        }
+                        let l = m.line_for_section(refusal.section(), Some(mp));
+                        if l > 1 {
+                            l
+                        } else {
+                            m.line_for_section("entry_path", Some(mp))
+                        }
+                    } else {
+                        m.line_for_section(refusal.section(), None)
+                    }
+                })
+            } else {
+                1
+            };
+            let mut hint = refusal.hint().map(str::to_owned);
+            if let Some(mp) = missing_prompt {
+                let nearest = nearest_visible_prompt(mp, found.visible_set());
+                if !mp.ends_with(".prompt.md") {
+                    let prompt_candidate = mp
+                        .strip_suffix(".md")
+                        .map(|stem| format!("{stem}.prompt.md"));
+                    let exact_candidate = prompt_candidate
+                        .as_deref()
+                        .filter(|cand| found.visible_set().contains(*cand));
+                    if let Some(exact) = exact_candidate {
+                        hint = Some(format!(
+                            "Update `entry_path` from \"{mp}\" to \"{exact}\" (entry paths must be Git-visible *.prompt.md files)."
+                        ));
+                    } else if let Some(ref near) = nearest {
+                        hint = Some(format!(
+                            "Update `entry_path` from \"{mp}\" to an existing Git-visible *.prompt.md file (nearest match: \"{near}\")."
+                        ));
+                    } else {
+                        hint = Some(format!(
+                            "Update `entry_path` from \"{mp}\" to an existing Git-visible *.prompt.md file."
+                        ));
+                    }
+                } else if let Some(near) = nearest {
+                    hint = Some(format!(
+                        "Create \"{mp}\" or update `entry_path` to an existing Git-visible *.prompt.md file (nearest match: \"{near}\")."
+                    ));
+                } else if hint.is_none() {
+                    hint = Some(format!(
+                        "Create \"{mp}\" or update `entry_path` to an existing Git-visible *.prompt.md file."
+                    ));
+                }
+            }
             let key = (code.to_owned(), path.to_owned(), message.to_owned());
             let finding = causes.entry(key).or_insert_with(|| RuntimeCause {
                 path: path.to_owned(),
+                line,
                 severity: severity.to_owned(),
                 message: message.to_owned(),
-                hint: refusal.hint().map(str::to_owned),
+                hint,
                 tests: BTreeSet::new(),
             });
             finding.tests.insert(test.path());
@@ -1138,6 +1284,7 @@ fn runtime_findings(
             let key = (code.to_owned(), path.clone(), message.to_owned());
             causes.entry(key).or_insert_with(|| RuntimeCause {
                 path: path.clone(),
+                line: 1,
                 severity: severity.to_owned(),
                 message: message.to_owned(),
                 hint: refusal.hint().map(str::to_owned),
@@ -1161,7 +1308,7 @@ fn runtime_findings(
             let spec = DiagnosticSpec {
                 category: "runtime preflight",
                 file_path: &cause.path,
-                line: 1,
+                line: cause.line,
                 code: &code,
                 detail: &message,
                 fix: cause.hint.as_deref(),
@@ -1169,7 +1316,7 @@ fn runtime_findings(
             };
             LintFinding::new(
                 &cause.path,
-                1,
+                cause.line,
                 &code,
                 spec.category,
                 &cause.severity,

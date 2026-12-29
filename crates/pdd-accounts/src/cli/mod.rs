@@ -10,25 +10,22 @@ pub mod format;
 pub mod import_auth;
 mod listing;
 pub mod policy;
-pub mod pty_rotate;
 pub mod reset;
 pub mod reset_advisory;
 pub mod share;
 pub mod status_sync;
 pub mod why;
 
-use auto_switch::{
-    cleanup_installed_auto_switch_blocks, format_auto_switch_cleanup_notice, run_auto_command,
-};
+use auto_switch::{cleanup_installed_auto_switch_blocks, format_auto_switch_cleanup_notice};
 use enroll::{
     apply_materialized_lease, apply_materialized_lease_with_selection, enroll_or_import_account,
     has_local_materialized_file, EnrollCommandInput,
 };
 use format::{
     account_display_state, account_display_state_with_saved_marks, account_email_metadata,
-    account_provider_email, format_account_quota_summary, format_agy_select_hint,
-    format_reauth_show_lines, insert_reauth_json_fields, quote_shell_arg_portable, sanitize_label,
-    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields, SeatCheckAges,
+    account_provider_email, format_account_quota_summary, format_reauth_show_lines,
+    insert_reauth_json_fields, quote_shell_arg_portable, sanitize_label, sanitize_status_text,
+    with_left_percent_active_map, with_left_percent_fields, SeatCheckAges,
 };
 use listing::render_accounts_table_with_usage;
 use listing::sessions::{
@@ -36,7 +33,6 @@ use listing::sessions::{
     summarize_live_seats, LiveLocalSession,
 };
 use policy::{run_policy_command, PolicyCommandInput};
-use pty_rotate::run_interactive_codex_with_auto_rotate;
 use reset::{run_reset_command, ResetCommandInput};
 use share::{
     apply_share_payloads_to_accounts, build_unshare_payloads, confirm_seat_absent_remotely,
@@ -46,8 +42,7 @@ use share::{
 };
 use status_sync::{
     accessible_accounts, find_local_stale_account_for_cleanup, has_local_reference_to_account,
-    reconcile_listed_state, run_status_command, run_sync_command,
-    sync_state_after_account_removal_with_retry, SyncCommandInput,
+    reconcile_listed_state, run_status_command, sync_state_after_account_removal_with_retry,
 };
 use why::render_accounts_why;
 
@@ -78,9 +73,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
 
-const AUTO_CLEANUP_SUBCOMMANDS: &[&str] = &[
-    "list", "status", "add", "import", "use", "next", "codex", "sync", "accept",
-];
+const AUTO_CLEANUP_SUBCOMMANDS: &[&str] =
+    &["list", "status", "add", "import", "use", "next", "accept"];
 
 #[derive(Debug, Clone)]
 pub enum AccountsOptionValue {
@@ -556,8 +550,14 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
                 "codex".to_string()
             }
         });
-    if provider == "agy" {
-        return Ok(AccountsCliResult::new(2, format_agy_select_hint(None)));
+    if !matches!(provider.as_str(), "codex" | "claude" | "agy") {
+        return Ok(AccountsCliResult::new(
+            2,
+            redact_secrets(
+                &format!("Unsupported provider \"{provider}\". Choose one of: codex, claude, agy."),
+                &[],
+            ),
+        ));
     }
     let current_id = saved
         .active_for(&provider)
@@ -682,9 +682,12 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
         .unwrap_or("");
     Ok(AccountsCliResult::new(
         0,
-        format!(
-            "Switched {provider} account to \"{label}\"{}.",
-            format_account_quota_summary(acc_val)
+        redact_secrets(
+            &format!(
+                "Switched {provider} account to \"{label}\"{}.",
+                format_account_quota_summary(acc_val)
+            ),
+            &[],
         ),
     ))
 }
@@ -945,7 +948,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
                             let hint = accepted_acc
                                 .and_then(|a| a.get("label").and_then(Value::as_str))
                                 .map(|l| format!("pdd accounts use {l}"))
-                                .unwrap_or_else(|| "pdd accounts sync".to_string());
+                                .unwrap_or_else(|| format!("pdd {prov}"));
                             sync_warning = format!(
                                 " Warning: initial local sync failed ({reason}) — run {hint}."
                             );
@@ -992,7 +995,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
                             .map(|w| format!(" until {w}"))
                             .unwrap_or_default();
                         sync_warning = format!(
-                            " Warning: all {prov} accounts are currently cooling{wake}; run pdd accounts sync once quota resets."
+                            " Warning: all {prov} accounts are currently cooling{wake}; run pdd {prov} once quota resets."
                         );
                     }
                 }
@@ -1001,7 +1004,7 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
                     let hint = accepted_acc
                         .and_then(|a| a.get("label").and_then(Value::as_str))
                         .map(|l| format!("pdd accounts use {l}"))
-                        .unwrap_or_else(|| "pdd accounts sync".to_string());
+                        .unwrap_or_else(|| format!("pdd {prov}"));
                     sync_warning = format!(
                         " Warning: initial local sync failed ({}) — run {hint}.",
                         reason.trim()
@@ -1461,40 +1464,33 @@ fn dispatch_accounts_inner(
             })?;
             Ok(AccountsCliResult::new(code, msg))
         }
-        "codex" => {
-            let (code, msg) = run_interactive_codex_with_auto_rotate(
-                input.operands,
-                input.cwd,
-                input.env,
-                input.stdin_is_tty,
-                input.stdout_is_tty,
-            );
-            Ok(AccountsCliResult::new(code, msg))
-        }
-        "sync" => {
-            let timeout_ms = opt_str(input.options, "--timeout-ms")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(1200);
-            let print_codex_home = opt_flag(input.options, "--print-codex-home")
-                || input.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1");
-            let (code, msg) = run_sync_command(&SyncCommandInput {
-                provider: opt_str(input.options, "--provider"),
-                quiet: opt_flag(input.options, "--quiet"),
-                print_codex_home,
-                timeout_ms,
-                cwd: input.cwd,
-                env: input.env,
-                now_ms: None,
-            });
-            Ok(AccountsCliResult::new(code, msg))
-        }
-        "auto" => {
-            let (code, msg) =
-                run_auto_command(input.operands.first().map(String::as_str), input.env);
-            Ok(AccountsCliResult::new(code, msg))
-        }
+        "codex" => Ok(AccountsCliResult::new(
+            2,
+            "pdd accounts codex was removed. Run pdd codex instead.",
+        )),
+        "sync" => Ok(AccountsCliResult::new(
+            2,
+            "pdd accounts sync was removed. pdd codex, pdd claude, and pdd agy lease and refresh seats automatically on launch; run pdd accounts --verify (or pdd accounts) to inspect seats.",
+        )),
+        "auto" => Ok(AccountsCliResult::new(
+            2,
+            "pdd accounts auto was removed. PDD does not override stock codex or claude commands; use pdd codex / pdd claude, or remove any `# >>> pdd accounts auto >>>` block from your shell profile (or run pdd uninstall).",
+        )),
         "pause" => {
             let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            if let Some(p) = provider_filter {
+                if !matches!(p, "codex" | "claude" | "agy") {
+                    return Ok(AccountsCliResult::new(
+                        2,
+                        redact_secrets(
+                            &format!(
+                                "Unsupported provider \"{p}\". Choose one of: codex, claude, agy."
+                            ),
+                            &[],
+                        ),
+                    ));
+                }
+            }
             let resolved = resolve_account(
                 input.operands.first().map(String::as_str),
                 input.cwd,
@@ -1569,11 +1565,24 @@ fn dispatch_accounts_inner(
             invalidate_seat_runtime(prov, input.env);
             Ok(AccountsCliResult::new(
                 0,
-                format!("Paused account \"{lbl}\"."),
+                redact_secrets(&format!("Paused account \"{lbl}\"."), &[]),
             ))
         }
         "unpause" => {
             let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            if let Some(p) = provider_filter {
+                if !matches!(p, "codex" | "claude" | "agy") {
+                    return Ok(AccountsCliResult::new(
+                        2,
+                        redact_secrets(
+                            &format!(
+                                "Unsupported provider \"{p}\". Choose one of: codex, claude, agy."
+                            ),
+                            &[],
+                        ),
+                    ));
+                }
+            }
             let resolved = resolve_account(
                 input.operands.first().map(String::as_str),
                 input.cwd,
@@ -1605,7 +1614,7 @@ fn dispatch_accounts_inner(
             invalidate_seat_runtime(account["provider"].as_str().unwrap_or(""), input.env);
             Ok(AccountsCliResult::new(
                 0,
-                format!("Unpaused account \"{lbl}\"."),
+                redact_secrets(&format!("Unpaused account \"{lbl}\"."), &[]),
             ))
         }
         "share" => handle_share(input),
@@ -2009,9 +2018,7 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
                     0o600,
                 );
             }
-            let is_quiet = opt_flag(input.options, "--quiet")
-                || opt_flag(input.options, "--print-codex-home")
-                || input.env.get("PDD_PRINT_CODEX_HOME").map(String::as_str) == Some("1");
+            let is_quiet = opt_flag(input.options, "--quiet");
             if !is_quiet {
                 if let Some(notice) = format_auto_switch_cleanup_notice(&removed) {
                     pdd_infra::subprocess::write_stderr_safe(&format!("{notice}\n"));

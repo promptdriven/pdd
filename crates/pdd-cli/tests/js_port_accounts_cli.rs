@@ -1167,7 +1167,7 @@ printf '{"result":"ok"}\n'
 }
 
 #[test]
-fn tool_routes_keep_every_token_while_accounts_codex_keeps_its_protocol() {
+fn tool_routes_keep_every_token_and_retired_accounts_subcommands_fail_closed() {
     let samples = [
         "--",
         "--help",
@@ -1189,15 +1189,36 @@ fn tool_routes_keep_every_token_while_accounts_codex_keeps_its_protocol() {
             }
         }
     }
-    let help = parse_argv(&["accounts", "codex", "--help"].map(String::from), |_| None).unwrap();
-    assert_eq!(help.local, "help");
-    let accounts = parse_argv(
-        &["accounts", "codex", "--", "--", "resume"].map(String::from),
-        |_| None,
-    )
-    .unwrap();
-    assert_eq!(accounts.command_id, "accounts.codex");
-    assert_eq!(accounts.operands, ["--", "resume"]);
+    for (argv, needle) in [
+        (
+            vec!["accounts", "codex", "--help"],
+            "pdd accounts codex was removed",
+        ),
+        (
+            vec!["accounts", "codex", "--", "--", "resume"],
+            "pdd accounts codex was removed",
+        ),
+        (
+            vec!["accounts", "sync", "--provider", "codex"],
+            "pdd accounts sync was removed",
+        ),
+        (
+            vec!["accounts", "auto", "on"],
+            "pdd accounts auto on was removed",
+        ),
+        (
+            vec!["accounts", "auto", "off"],
+            "pdd accounts auto was removed",
+        ),
+    ] {
+        let input: Vec<String> = argv.into_iter().map(String::from).collect();
+        let err = parse_argv(&input, |_| None).unwrap_err();
+        assert!(
+            err.message.contains(needle),
+            "argv={input:?} err={}",
+            err.message
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1250,36 +1271,47 @@ fn agy_is_an_enrollment_provider_choice() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn accounts_codex_forwards_child_output_without_a_tty() {
+fn accounts_removed_legacy_subcommands_fail_closed_with_hints() {
     let root = tempdir().unwrap();
     let home = root.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let fake = root.path().join("codex");
-    write_exec(
-        &fake,
-        "#!/bin/sh\necho \"codex-cli 0.99.0-e2e $*\"\necho \"to-stderr\" >&2\nexit 0\n",
-    );
-    let env = env_map(&[
-        ("PATH", std::env::var("PATH").unwrap_or_default()),
-        ("HOME", home.display().to_string()),
+    for (args, needles) in [
         (
-            "PDD_STATE_DIR",
-            root.path().join("state").display().to_string(),
+            &["accounts", "codex", "--version"][..],
+            &["pdd accounts codex was removed", "pdd codex"][..],
         ),
-        ("PDD_CODEX_BIN", fake.display().to_string()),
-        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
-    ]);
-    for (args, forwarded) in [
-        (&["accounts", "codex", "--", "--version"][..], "--version"),
-        (&["accounts", "codex", "exec", "hi"][..], "exec hi"),
+        (
+            &["accounts", "sync", "--provider", "codex"][..],
+            &["pdd accounts sync was removed", "pdd accounts --verify"][..],
+        ),
+        (
+            &["accounts", "auto", "on"][..],
+            &["pdd accounts auto on was removed", "pdd-codex"][..],
+        ),
+        (
+            &["accounts", "auto", "off"][..],
+            &["pdd accounts auto was removed", "pdd uninstall"][..],
+        ),
+        (
+            &["accounts", "auto", "status"][..],
+            &["pdd accounts auto was removed", "pdd uninstall"][..],
+        ),
     ] {
-        let out = run(args, root.path(), &env);
-        assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
-        assert_eq!(
-            out.stdout.trim(),
-            format!("codex-cli 0.99.0-e2e {forwarded}")
-        );
-        assert!(out.stderr.contains("to-stderr"));
+        let out = Command::new(pdd())
+            .args(args)
+            .current_dir(root.path())
+            .env("HOME", &home)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for needle in needles {
+            assert!(
+                stderr.contains(needle),
+                "args={args:?} missing {needle:?} in stderr={stderr}"
+            );
+        }
     }
 }
 
@@ -1983,6 +2015,161 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
         let out = run(removed);
         assert_eq!(out.code, 2, "{removed:?}: {}", out.stderr);
     }
+}
+
+#[test]
+fn accounts_next_pause_and_unpause_agy_parity_via_cli_binary() {
+    let fx = TableFixture::new(vec![
+        seat("agy-one", json!({ "provider": "agy" })),
+        seat("agy-two", json!({ "provider": "agy" })),
+    ]);
+    let paused = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let paused_for_server = std::sync::Arc::clone(&paused);
+    let cloud = FakeCloud::start(
+        move |req, _| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/accounts") => {
+                let state = if *paused_for_server.lock().unwrap() {
+                    "paused"
+                } else {
+                    "ready"
+                };
+                (
+                    200,
+                    json!({
+                        "accounts": [
+                            { "account_id": "acc_agy_1", "label": "agy-one", "provider": "agy", "state": "ready", "is_owner": true },
+                            { "account_id": "acc_agy_2", "label": "agy-two", "provider": "agy", "state": state, "is_owner": true },
+                        ],
+                        "pending_invites": []
+                    }),
+                )
+            }
+            ("POST", "/v1/accounts/lease") => {
+                let skip: Vec<&str> = req
+                    .body
+                    .get("skip_account_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let picked = if skip.contains(&"acc_agy_1") {
+                    json!({ "account_id": "acc_agy_2", "label": "agy-two", "provider": "agy", "state": "ready", "is_owner": true })
+                } else {
+                    json!({ "account_id": "acc_agy_1", "label": "agy-one", "provider": "agy", "state": "ready", "is_owner": true })
+                };
+                (
+                    200,
+                    json!({
+                        "state": "leased",
+                        "account": picked,
+                        "lease": {
+                            "lease_id": "lse_agy_next",
+                            "delivery_mode": "gateway_grant",
+                            "expires_at": "2030-01-01T23:59:59.000Z",
+                            "auto_rotate": true
+                        }
+                    }),
+                )
+            }
+            ("POST", "/v1/accounts/acc_agy_2/pause") => {
+                *paused_for_server.lock().unwrap() = true;
+                (200, json!({}))
+            }
+            ("POST", "/v1/accounts/acc_agy_2/unpause") => {
+                *paused_for_server.lock().unwrap() = false;
+                (200, json!({}))
+            }
+            _ => (404, json!({ "detail": "not_found" })),
+        },
+    );
+
+    let state_dir = std::path::PathBuf::from(fx.env.get("PDD_STATE_DIR").expect("PDD_STATE_DIR"));
+    let state_path = state_dir.join("accounts-state.json");
+    fs::write(
+        &state_path,
+        serde_json::to_string_pretty(&json!({
+            "enrolled": true,
+            "providers": ["agy"],
+            "active": {
+                "agy": {
+                    "account_id": "acc_agy_1",
+                    "label": "agy-one",
+                    "provider": "agy",
+                    "materialized_local": false
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let shared_dir = state_dir.join("agy-runtime");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let shared_file = shared_dir.join("shared.json");
+    fs::write(&shared_file, r#"{"account_id":"acc_agy_1"}"#).unwrap();
+
+    let mut env = fx.env.clone();
+    env.insert("PDD_ACCOUNTS_URL".into(), cloud.origin.clone());
+    env.insert("PDD_TOKEN".into(), "fixture-cloud-bearer".into());
+
+    // Focused help advertises codex|claude|agy across next, pause, and unpause.
+    for sub in ["next", "pause", "unpause"] {
+        let help = run(&["accounts", sub, "--help"], &fx.cwd, &env);
+        assert_eq!(help.code, 0, "accounts {sub} --help: {}", help.stderr);
+        assert!(
+            help.stdout.contains("codex|claude|agy"),
+            "accounts {sub} --help missing agy: {}",
+            help.stdout
+        );
+    }
+
+    // `pdd accounts next --provider agy` rotates from agy-one to agy-two.
+    let next_out = run(&["accounts", "next", "--provider", "agy"], &fx.cwd, &env);
+    assert_eq!(next_out.code, 0, "next stderr={}", next_out.stderr);
+    assert!(
+        next_out
+            .stdout
+            .contains("Switched agy account to \"agy-two\""),
+        "stdout={}",
+        next_out.stdout
+    );
+    assert!(!shared_file.exists());
+    let state_after_next: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state_after_next["active"]["agy"]["account_id"], "acc_agy_2");
+    assert_eq!(
+        state_after_next["active"]["agy"]["materialized_local"],
+        false
+    );
+
+    // `pdd accounts pause agy-two --provider agy` pauses and clears active.agy.
+    fs::write(&shared_file, r#"{"account_id":"acc_agy_2"}"#).unwrap();
+    let pause_out = run(
+        &["accounts", "pause", "agy-two", "--provider", "agy"],
+        &fx.cwd,
+        &env,
+    );
+    assert_eq!(pause_out.code, 0, "pause stderr={}", pause_out.stderr);
+    assert!(pause_out.stdout.contains("Paused account \"agy-two\"."));
+    assert!(!shared_file.exists());
+    let state_after_pause: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert!(state_after_pause["active"].get("agy").is_none());
+
+    // `pdd accounts unpause agy-two --provider agy` unpauses and clears shared cache.
+    fs::write(&shared_file, r#"{"account_id":"acc_agy_1"}"#).unwrap();
+    let unpause_out = run(
+        &["accounts", "unpause", "agy-two", "--provider", "agy"],
+        &fx.cwd,
+        &env,
+    );
+    assert_eq!(unpause_out.code, 0, "unpause stderr={}", unpause_out.stderr);
+    assert!(unpause_out.stdout.contains("Unpaused account \"agy-two\"."));
+    assert!(!shared_file.exists());
+
+    // Unknown provider fails at CLI parsing with exit 2 and zero HTTP requests.
+    let before_bad = cloud.requests().len();
+    let bad = run(&["accounts", "next", "--provider", "gemini"], &fx.cwd, &env);
+    assert_eq!(bad.code, 2, "bad provider should exit 2");
+    assert_eq!(cloud.requests().len(), before_bad);
 }
 
 #[path = "parity/accounts/accounts_policy_why.rs"]

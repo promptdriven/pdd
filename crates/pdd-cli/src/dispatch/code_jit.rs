@@ -646,13 +646,36 @@ pub(super) fn check_blockers_for_selection(
 
 /// Enforce freshness and safety blockers (such as `ci-stale`, `conflict`,
 /// `failed-contract`, or lost baseline) for a plan without executing local code.
+#[derive(Default, Clone, Copy)]
+pub(super) struct CodeJitExtras<'a> {
+    pub exclude_fixture_projects: Option<bool>,
+    pub stale_summary: Option<&'a Value>,
+}
+
+fn merge_extra_json(mut base: Value, extra: Option<&Value>) -> Value {
+    if let (Some(dst), Some(src)) = (base.as_object_mut(), extra.and_then(Value::as_object)) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    base
+}
+
 pub(super) fn check_blockers_for_plan(
     plan: &ParsedPlan,
     opts: &RunCliOptions<'_>,
     selected_paths: Option<&[String]>,
     affected_scoped: bool,
 ) -> Option<i32> {
-    match route(plan, opts, None, selected_paths, affected_scoped, true) {
+    match route(
+        plan,
+        opts,
+        None,
+        selected_paths,
+        affected_scoped,
+        true,
+        CodeJitExtras::default(),
+    ) {
         Ok(_) => None,
         Err(e) => {
             if plan.options.contains_key("--json") {
@@ -683,9 +706,35 @@ pub(super) fn dispatch_with_selection(
     selected_paths: Option<&[String]>,
     affected_scoped: bool,
 ) -> Option<i32> {
+    dispatch_with_selection_extras(
+        plan,
+        opts,
+        call,
+        selected_paths,
+        affected_scoped,
+        CodeJitExtras::default(),
+    )
+}
+
+pub(super) fn dispatch_with_selection_extras(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    call: Option<&CallRequest>,
+    selected_paths: Option<&[String]>,
+    affected_scoped: bool,
+    extras: CodeJitExtras<'_>,
+) -> Option<i32> {
     let json_call = call.is_some_and(|c| c.json);
     let json_out = json_call || plan.options.contains_key("--json");
-    match route(plan, opts, call, selected_paths, affected_scoped, false) {
+    match route(
+        plan,
+        opts,
+        call,
+        selected_paths,
+        affected_scoped,
+        false,
+        extras,
+    ) {
         Ok(None)
             if plan.command_id == "door.check" || plan.options.contains_key("--door-check") =>
         {
@@ -752,6 +801,7 @@ fn route(
     selected_paths: Option<&[String]>,
     affected_scoped: bool,
     check_blockers_only: bool,
+    extras: CodeJitExtras<'_>,
 ) -> io::Result<Option<i32>> {
     let has = |s: &str| plan.options.contains_key(s);
     let surface = surface(plan);
@@ -1629,6 +1679,23 @@ fn route(
         }
     }
     if !run_cases.is_empty() {
+        let skip_verification = has("--lf")
+            || has("--step")
+            || has("--scenario-only")
+            || has("--live-local")
+            || has("--dry-run");
+        let exclude_fixtures = extras
+            .exclude_fixture_projects
+            .unwrap_or(plan.operands.is_empty() && selected_paths.is_none());
+        let local_verification = (test && !skip_verification).then(|| {
+            let owned_cases: Vec<MatchedTest> = run_cases.iter().map(|t| (*t).clone()).collect();
+            pdd_core::verification_records::VerificationRun::capture(
+                &found,
+                &owned_cases,
+                true,
+                exclude_fixtures,
+            )
+        });
         let mut executed_local = BTreeSet::new();
         let mut hosted_runner_invoked = BTreeSet::new();
         let max_calls = super::check_options::opt_u64(&plan.options, "--max-calls");
@@ -1751,13 +1818,24 @@ fn route(
                 if has("--json") {
                     println!(
                         "{}",
-                        json!({
-                            "ok": false,
-                            "engine": engine,
-                            "error": err.to_string(),
-                            "prompt_proven": false,
-                            "exit_code": 1,
-                        })
+                        merge_extra_json(
+                            json!({
+                                "ok": false,
+                                "engine": engine,
+                                "error": err.to_string(),
+                                "prompt_proven": false,
+                                "exit_code": 1,
+                            }),
+                            extras.stale_summary,
+                        )
+                    );
+                }
+                if let Some(verification) = local_verification {
+                    let ran_set: BTreeSet<String> =
+                        run_cases.iter().map(|t| t.path().to_string()).collect();
+                    verification.save_failed(
+                        pdd_core::verification_records::VerificationScope::Code,
+                        &ran_set,
                     );
                 }
                 eprintln!("Story failed: {err}");
@@ -1767,20 +1845,33 @@ fn route(
         };
         let ran_paths: BTreeSet<&str> = run_cases.iter().map(|t| t.path()).collect();
         let mut minted = BTreeSet::new();
-        for owner in &cold {
+        let mut passed_local_tests = BTreeSet::<String>::new();
+        for owner in &executed_local {
             let owner_stories: Vec<&MatchedTest> = found
                 .tests()
                 .iter()
                 .filter(|t| scenario_prompts(t).contains(owner))
                 .collect();
-            let complete = executed_local.contains(owner)
-                && !owner_stories.is_empty()
+            let complete = !owner_stories.is_empty()
                 && owner_stories.iter().all(|t| {
                     ran_paths.contains(t.path()) && !story_has_prompt_only_step_for_owner(t, owner)
                 });
             if complete {
-                workspace.record_pass(owner, &local[owner].snapshot, Origin::LocalStoryRun)?;
-                minted.insert(owner.clone());
+                if cold.contains(owner) {
+                    workspace.record_pass(owner, &local[owner].snapshot, Origin::LocalStoryRun)?;
+                    minted.insert(owner.clone());
+                }
+                for t in &owner_stories {
+                    passed_local_tests.insert(t.path().to_string());
+                }
+            }
+        }
+        if let Some(verification) = local_verification {
+            if !passed_local_tests.is_empty() {
+                verification.save_passed(
+                    pdd_core::verification_records::VerificationScope::Code,
+                    &passed_local_tests,
+                );
             }
         }
         for owner in &executed_local {
@@ -2179,18 +2270,21 @@ fn route(
             };
             println!(
                 "{}",
-                json!({
-                    "engine": engine,
-                    "accounting": summarize_session_accounting(
-                        summary.local_turns,
-                        summary.hosted_turns,
-                        summary.hosted_ai_calls
-                    ),
-                    "ai_calls": summary.hosted_ai_calls,
-                    "prompt_proven": false,
-                    "hosted": hosted_json,
-                    "exit_code": code
-                })
+                merge_extra_json(
+                    json!({
+                        "engine": engine,
+                        "accounting": summarize_session_accounting(
+                            summary.local_turns,
+                            summary.hosted_turns,
+                            summary.hosted_ai_calls
+                        ),
+                        "ai_calls": summary.hosted_ai_calls,
+                        "prompt_proven": false,
+                        "hosted": hosted_json,
+                        "exit_code": code
+                    }),
+                    extras.stale_summary,
+                )
             );
             return Ok(Some(code));
         }
@@ -2217,17 +2311,20 @@ fn route(
         };
         println!(
             "{}",
-            json!({
-                "engine": engine,
-                "accounting": summarize_session_accounting(
-                    summary.local_turns,
-                    summary.hosted_turns,
-                    summary.hosted_ai_calls
-                ),
-                "ai_calls": summary.hosted_ai_calls,
-                "prompt_proven": false,
-                "exit_code": 0
-            })
+            merge_extra_json(
+                json!({
+                    "engine": engine,
+                    "accounting": summarize_session_accounting(
+                        summary.local_turns,
+                        summary.hosted_turns,
+                        summary.hosted_ai_calls
+                    ),
+                    "ai_calls": summary.hosted_ai_calls,
+                    "prompt_proven": false,
+                    "exit_code": 0
+                }),
+                extras.stale_summary,
+            )
         )
     }
     Ok(Some(0))
@@ -2686,6 +2783,18 @@ fn resolve_handoff_commit(
 /// Builds the host-to-client `RealCodeHandoff` payload for a mixed Check or Try run.
 /// Fails closed (returns `None`) whenever opt-out flags apply, workspace trust is missing,
 /// or zero units are currently authorized for local execution by the unified tracker.
+/// Return the set of prompt paths whose current `pdd test` invocation will route to local
+/// Code-Space execution, so `pdd test --stale` requires code evidence rather than hosted-only
+/// proof for those prompts.
+pub(super) fn local_code_required_prompts(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+) -> BTreeSet<String> {
+    real_code_handoff(plan, opts, true)
+        .map(|h| h.units.into_keys().collect())
+        .unwrap_or_default()
+}
+
 pub(crate) fn real_code_handoff(
     plan: &ParsedPlan,
     opts: &RunCliOptions<'_>,

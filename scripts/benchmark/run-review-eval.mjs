@@ -211,15 +211,6 @@ export function resolveIsolatedCodexHome({
     return trustAuthFlag || fs.existsSync(join(resolved, 'auth.json'));
   };
   if (pddBin) {
-    const syncRes = run(
-      process.execPath,
-      [pddBin, 'accounts', 'sync', '--provider', 'codex', '--quiet', '--timeout-ms', '2500'],
-      { env: { ...baseEnv, PDD_PRINT_CODEX_HOME: '1' }, timeoutMs: 5_000 },
-    );
-    if (syncRes.code === 0) {
-      const printed = String(syncRes.stdout || '').trim().split('\n').map(l => l.trim()).filter(Boolean).at(-1);
-      if (isValidIsolatedHome(printed)) return resolve(printed);
-    }
     const statusRes = run(process.execPath, [pddBin, 'accounts', 'status', '--json'], { env: baseEnv, timeoutMs: 5_000 });
     if (statusRes.code === 0) {
       try {

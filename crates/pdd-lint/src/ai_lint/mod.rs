@@ -355,7 +355,7 @@ pub fn architecture_summary(graph: &ArchGraph, architecture_docs: &[String]) -> 
 
 /// The linked-file manifest and graph facts for the targets, read from the repo-wide
 /// architecture graph (`pdd_core::graph`, #3895), so `pdd lint --ai` sees the same links as
-/// `pdd lint --graph`.
+/// `pdd status --graph`.
 pub fn collect_linked_manifest(
     real_root: &Path,
     allowed_files: &[String],

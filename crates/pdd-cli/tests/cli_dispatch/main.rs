@@ -214,8 +214,6 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
         &["test", "--explain-bindings", "--json"][..],
         &["jobs"][..],
         &["accounts", "--help"][..],
-        &["accounts", "auto", "status"][..],
-        &["accounts", "sync", "--quiet"][..],
         &["accounts", "status", "--json"][..],
     ] {
         let out = Command::new(pdd_bin)
@@ -232,6 +230,43 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
             "command {:?} failed: stderr={}",
             args,
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for (args, expected) in [
+        (
+            &["accounts", "auto", "status"][..],
+            "pdd accounts auto was removed",
+        ),
+        (
+            &["accounts", "sync", "--quiet"][..],
+            "pdd accounts sync was removed",
+        ),
+        (&["accounts", "codex"][..], "pdd accounts codex was removed"),
+    ] {
+        let out = Command::new(pdd_bin)
+            .args(args)
+            .current_dir(tmp.path())
+            .env("HOME", home_dir.path())
+            .env("PDD_STATE_DIR", state_dir.path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "removed command {:?} should exit 2: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected),
+            "removed command {:?} missing hint {:?}: {}",
+            args,
+            expected,
+            stderr
         );
     }
 
@@ -610,7 +645,8 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         "expected target line in stdout={aff_stdout}"
     );
 
-    // 9. Unique prompt stem (`pdd adder --help`) from subdirectory `sub/` resolves `prompts/adder.prompt.md` cleanly.
+    // 9. Unique prompt stem (`pdd adder -- --help`) from subdirectory `sub/` resolves `prompts/adder.prompt.md` cleanly,
+    // while bare `pdd adder --help` shows focused CLI help with exit 0 and zero runtime calls.
     // Use `kind: native-only` frontmatter so `@promptdriven/runtime-client` (2.2.0 through 2.4.0+)
     // rejects the non-CLI prompt offline with exit 125 without requiring hosted `gh auth` admission.
     fs::write(
@@ -630,8 +666,30 @@ Non-CLI test fixture.
     fs::write(sub_dir.join("README.md"), "subdir\n").unwrap();
     commit_all(tmp.path());
     for dir in [tmp.path(), sub_dir.as_path()] {
-        let stem_help = Command::new(pdd_bin)
+        let cli_help = Command::new(pdd_bin)
             .args(["adder", "--help"])
+            .current_dir(dir)
+            .env("HOME", home.path())
+            .env("PDD_STATE_DIR", state.path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .output()
+            .unwrap();
+        assert_eq!(
+            cli_help.status.code(),
+            Some(0),
+            "cwd={} stderr={}",
+            dir.display(),
+            String::from_utf8_lossy(&cli_help.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&cli_help.stdout).contains("<PROMPT.md|STORY|.>"),
+            "cwd={} stdout={}",
+            dir.display(),
+            String::from_utf8_lossy(&cli_help.stdout)
+        );
+
+        let stem_help = Command::new(pdd_bin)
+            .args(["adder", "--", "--help"])
             .current_dir(dir)
             .env("HOME", home.path())
             .env("PDD_STATE_DIR", state.path())
@@ -1917,6 +1975,70 @@ fn cli_post_command_skill_sync_emits_skew_warning_on_tty_and_stays_quiet_non_tty
                 && pty_out.contains("pdd update"),
             "TTY run must emit CLI-older skill skew warning with pdd update:\n{pty_out}"
         );
+    }
+}
+
+#[test]
+fn direct_prompt_trailing_wait_and_interactive_pass_to_program_while_prefix_and_story_parse_as_pdd_options(
+) {
+    use pdd_cli::parser::ResolvedDirectTarget;
+
+    let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+    // Trailing --wait and --interactive after a .prompt.md file MUST stay verbatim as program operands.
+    for trailing in [
+        &["prompts/tool.prompt.md", "--wait"][..],
+        &["prompts/tool.prompt.md", "--interactive"][..],
+        &["prompts/tool.prompt.md", "--wait", "--interactive"][..],
+        &["prompts/tool.prompt.md", "deploy", "--wait"][..],
+    ] {
+        let plan = parse_argv(&to_vec(trailing), |_| None).expect("trailing program flags parse");
+        assert!(
+            plan.options.is_empty(),
+            "trailing flags after prompt file must not be captured by pdd: {trailing:?} -> {:?}",
+            plan.options
+        );
+        assert_eq!(plan.operands, to_vec(trailing));
+    }
+
+    // Prefix --wait / --interactive before a .prompt.md file belong to pdd, while a trailing one still reaches the program.
+    for flag in ["--wait", "--interactive"] {
+        let plan = parse_argv(&to_vec(&[flag, "prompts/tool.prompt.md"]), |_| None)
+            .expect("prefix flag parses");
+        assert!(
+            plan.options.contains_key(flag),
+            "{flag} missing from options"
+        );
+        assert_eq!(plan.operands, to_vec(&["prompts/tool.prompt.md"]));
+    }
+    let mixed = parse_argv(
+        &to_vec(&["--interactive", "prompts/tool.prompt.md", "--wait"]),
+        |_| None,
+    )
+    .expect("mixed prefix and trailing flags parse");
+    assert!(mixed.options.contains_key("--interactive"));
+    assert!(!mixed.options.contains_key("--wait"));
+    assert_eq!(
+        mixed.operands,
+        to_vec(&["prompts/tool.prompt.md", "--wait"])
+    );
+
+    // On `.` and Story targets, --wait and --interactive are pdd options.
+    let resolve_story = |w: &str| {
+        (w == "my-story").then(|| ResolvedDirectTarget {
+            kind: "story".to_string(),
+            operand: "my-story".to_string(),
+        })
+    };
+    for flag in ["--wait", "--interactive"] {
+        let dot_plan = parse_argv(&to_vec(&[".", flag]), |_| None).expect("dot flag parses");
+        assert!(dot_plan.options.contains_key(flag));
+        assert!(dot_plan.operands.is_empty());
+
+        let story_plan =
+            parse_argv(&to_vec(&["my-story", flag]), resolve_story).expect("story flag parses");
+        assert!(story_plan.options.contains_key(flag));
+        assert_eq!(story_plan.operands, to_vec(&["my-story"]));
     }
 }
 
