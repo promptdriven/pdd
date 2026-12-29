@@ -329,6 +329,36 @@ where
                 if is_suppressed_in_markdown(&plan_text, &f.code) {
                     continue;
                 }
+                let fix_hint = match f.code.as_str() {
+                    "slice-duplicate-run" => {
+                        "Rename or remove the duplicate `Run` row in `product/plan.md ## Runs`."
+                    }
+                    "slice-unknown-need" => {
+                        "Replace the unknown `Needs` entry with a declared `Run` ID or a Stage 0 placeholder (`plan PR`, `—`)."
+                    }
+                    "slice-dependency-cycle" => {
+                        "Break the `Needs` dependency cycle in `product/plan.md ## Runs` so runs form an acyclic DAG."
+                    }
+                    "slice-empty-owns" => {
+                        "Populate the `Owns` cell with exclusive repo-relative path patterns for this slice."
+                    }
+                    "slice-invalid-owns-path" => {
+                        "Rewrite the `Owns` pattern as a safe repo-relative POSIX glob without `..`, leading `/`, `?`, `[]`, `{}`, `!`, whitespace, or bare `*`/`**`."
+                    }
+                    "slice-claims-frozen-stage0" => {
+                        "Remove the frozen Stage 0 path (`product/`, `contracts/`, `pdd.json`, `AGENTS.md`, `CLAUDE.md`, `.gitattributes`, `.pdd/`) from `Owns`; only the coordinator edits Stage 0 files."
+                    }
+                    "slice-owns-overlap" => {
+                        "Give concurrent slices disjoint `Owns` patterns or order one slice after the other via `Needs`."
+                    }
+                    "contract-owner-collision" => {
+                        "Assign each `port:`, `record:`, or `state:` contract name to a single slice in `Owns`."
+                    }
+                    "slice-overloaded" => {
+                        "Split the overloaded slice into balanced disjoint slices (<= 4 Stories each) with explicit `Owns` paths."
+                    }
+                    _ => "Update `product/plan.md ## Runs` to satisfy the slice plan contract.",
+                };
                 findings.push(
                     RawFinding::new(
                         f.path,
@@ -338,10 +368,7 @@ where
                         "slices",
                         f.severity,
                         f.message,
-                        Some(
-                            "Fix `product/plan.md ## Runs` so every wave has disjoint `Owns`, no Stage 0 overlap, and an acyclic `Needs` DAG."
-                                .to_string(),
-                        ),
+                        Some(fix_hint.to_string()),
                     )
                     .with_rerun("pdd lint --contracts"),
                 );

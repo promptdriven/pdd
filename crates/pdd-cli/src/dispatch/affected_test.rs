@@ -79,6 +79,18 @@ pub(super) fn explicit_affected_anchor(cwd: &Path, base_ref: &str) -> Result<Str
     })
 }
 
+/// Return true only when `root` is a valid Git repository whose `HEAD` has zero commits yet
+/// (unborn branch). Real Git failures on established or corrupt repositories return false.
+pub(super) fn is_unborn_head(root: &Path) -> bool {
+    let head = git_exec(root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+    if head.ok() {
+        return false;
+    }
+    let sym = git_exec(root, &["symbolic-ref", "--quiet", "HEAD"]);
+    let status = git_exec(root, &["status", "--porcelain"]);
+    sym.ok() && status.ok()
+}
+
 pub(super) fn collect_changed_files_from_base(
     root: &Path,
     base_ref: &str,

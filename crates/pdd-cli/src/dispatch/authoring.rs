@@ -4,7 +4,7 @@
 
 use super::affected_test::{
     collect_changed_files, collect_changed_files_from_base, explicit_affected_anchor,
-    plan_code_affected_scope, refuse_missing_index, select_tests_affected_by_paths,
+    is_unborn_head, plan_code_affected_scope, refuse_missing_index, select_tests_affected_by_paths,
 };
 use super::ai_lint::dispatch_adaptive_ai_lint;
 use super::check_options::{
@@ -20,13 +20,19 @@ use crate::live_local::cli_bridge::{
 };
 use crate::live_local::prompt_bridge::{PromptSpaceBridgeConfig, PromptSpaceLiveKind};
 use crate::parser::{OptionValue, ParsedPlan};
-use pdd_core::discovery::{discover_project, discover_project_with_runtime_policy, AffectedCiMode};
+use pdd_core::discovery::scenario_cmds::normalize_selection_words;
+use pdd_core::discovery::{
+    discover_project, discover_project_with_runtime_policy, select_tests, AffectedCiMode,
+};
 use pdd_core::ownership::run_owner;
 use pdd_core::runtime_scope::{
     ensure_no_allowlisted_symlinks, load_runtime_include, load_runtime_upload_policy,
     validate_runtime_include_paths, RuntimeScopeError,
 };
 use pdd_core::status::{run_status_with_options, StatusRequest};
+use pdd_core::verification_records::{
+    plan_stale_stories_with_options, StaleCheckScope, StaleSelectionPlan,
+};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{git_root, merge_base, resolve_default_base_ref, sparse_scope_note};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -36,11 +42,11 @@ use pdd_lint::vector_export::{run_vector_export, VectorExportRequest, DEFAULT_EX
 use pdd_prove::{run_prove_with_options, ProveOptions, ProveRequest};
 use pdd_runtime::{
     is_valid_uuid, plan_headless_call, run_blind_build, run_call, run_check, run_check_ext,
-    run_compiled_test_with_options, run_compiled_test_with_verbose, run_request_mode,
-    run_target_both, run_try_ext, BlindBuildOptions, CallRequest, CheckOptions, CheckOptionsExt,
-    CodeTestOptions, HeadlessCallPlanRequest, ServeOptions, TargetBothOptions, TryOptions,
-    TryOptionsExt, LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED, STEP_MODE_UNSUPPORTED,
-    STEP_TARGET_REQUIRED,
+    run_check_ext_captured, run_compiled_test_with_options, run_compiled_test_with_verbose,
+    run_request_mode, run_target_both, run_try_ext, BlindBuildOptions, CallRequest, CheckOptions,
+    CheckOptionsExt, CodeTestOptions, HeadlessCallPlanRequest, ServeOptions, TargetBothOptions,
+    TryOptions, TryOptionsExt, LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
+    STEP_MODE_UNSUPPORTED, STEP_TARGET_REQUIRED,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +60,7 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--allow-live-writes",
     "--unsafe-no-sandbox",
     "--affected",
+    "--stale",
     "--journeys",
     "--lf",
     "--cache-clear",
@@ -234,6 +241,7 @@ pub(crate) fn validate_scenario_only(
     }
     const COMMON_CONFLICTS: &[&str] = &[
         "--affected",
+        "--stale",
         "--full",
         "--dry-run",
         "--files",
@@ -510,6 +518,13 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
 }
 
 pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if plan.options.contains_key("--screen")
+        || plan.options.contains_key("--drawing")
+        || has_flag(&plan.options, "--look")
+        || has_flag(&plan.options, "--full-page")
+    {
+        return dispatch_test_screen(plan, opts);
+    }
     if plan.options.contains_key("--retry-unresolved") {
         write_stderr_safe(RETRY_UNRESOLVED_UNSUPPORTED);
         return 2;
@@ -527,6 +542,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             "--fresh",
             "--cache-clear",
             "--affected",
+            "--stale",
             "--base",
             "--journeys",
             "--read",
@@ -654,56 +670,8 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return dispatch_test_request(req_id, has_flag(&plan.options, "--json"), opts);
     }
 
-    if plan.options.contains_key("--screen")
-        || plan.options.contains_key("--drawing")
-        || has_flag(&plan.options, "--look")
-        || has_flag(&plan.options, "--full-page")
-    {
-        let disallowed = !plan.operands.is_empty()
-            || plan.options.keys().any(|k| {
-                !matches!(
-                    k.as_str(),
-                    "--screen"
-                        | "--drawing"
-                        | "--look"
-                        | "--full-page"
-                        | "--json"
-                        | "--no-jit"
-                        | "--interpreter-only"
-                )
-            });
-        let (Some(url), Some(drawing)) = (
-            opt_str(&plan.options, "--screen"),
-            opt_str(&plan.options, "--drawing"),
-        ) else {
-            write_stderr_safe(
-                "Use pdd test --screen URL --drawing PATH [--look] [--full-page] [--json].\n",
-            );
-            return 2;
-        };
-        if disallowed {
-            write_stderr_safe("This mix of options does not work together. Run pdd test --help.\n");
-            return 2;
-        }
-        let look = has_flag(&plan.options, "--look");
-        let full_page = has_flag(&plan.options, "--full-page");
-        let as_json = has_flag(&plan.options, "--json");
-        match run_screen_compare_with_options(url, drawing, look, full_page, opts.cwd, opts.env) {
-            Ok(report) => {
-                let text = if as_json {
-                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
-                } else {
-                    format_screen_comparison(&report)
-                };
-                let _ = write_stdout_epipe_safe(&format!("{text}\n"));
-                return report.exit_code;
-            }
-            Err(err) => {
-                write_stderr_safe(&format!("{}\n", err.message));
-                return err.exit_code;
-            }
-        }
-    }
+    // Screen comparison is handled early at the top of `dispatch_test` so all flag/validation
+    // errors for `--screen ... --json` route through one structured JSON error writer.
 
     if has_flag(&plan.options, "--blind-build") {
         let disallowed = plan.options.keys().any(|k| {
@@ -750,6 +718,10 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return run_blind_build(opts.cwd, &plan.operands, &bb_opts, opts.env);
     }
 
+    if has_flag(&plan.options, "--stale") {
+        return dispatch_test_stale(plan, opts, live_local);
+    }
+
     if opt_str(&plan.options, "--target") == Some("code") {
         let disallowed = plan.options.keys().any(|k| {
             !matches!(
@@ -780,20 +752,32 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 return 2;
             };
             let real_root = fs::canonicalize(&root).unwrap_or(root);
-            let changed = if let Some(base_ref) = explicit_base {
+            let (changed, unborn_reason) = if let Some(base_ref) = explicit_base {
                 let result = explicit_affected_anchor(&real_root, base_ref)
                     .and_then(|anchor| collect_changed_files(&real_root, &anchor));
                 match result {
-                    Ok(changed) => changed,
+                    Ok(changed) => (changed, None),
                     Err(message) => {
                         write_stderr_safe(&format!("{message}\n"));
                         return 2;
                     }
                 }
+            } else if is_unborn_head(&real_root) {
+                let reason = "No Git commit exists yet (unborn HEAD); falling back to all discovered Stories.".to_string();
+                if !has_flag(&plan.options, "--json") {
+                    write_stderr_safe(&format!("Note: {reason}\n"));
+                }
+                (Vec::new(), Some(reason))
             } else {
                 let base_ref =
                     resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
-                collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
+                match collect_changed_files_from_base(&real_root, &base_ref) {
+                    Ok(changed) => (changed, None),
+                    Err(message) => {
+                        write_stderr_safe(&format!("{message}\n"));
+                        return 2;
+                    }
+                }
             };
             let found = match discover_project(&real_root, true) {
                 Ok(f) => f,
@@ -807,7 +791,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 ports: opt_str(&plan.options, "--ports").map(String::from),
                 affected_mode: Some(ci_plan.mode),
                 selected_code_scenarios: Some(ci_plan.selected_code_scenarios.clone()),
-                affected_fallback_reason: ci_plan.fallback_reason.clone(),
+                affected_fallback_reason: unborn_reason.or_else(|| ci_plan.fallback_reason.clone()),
                 ..CodeTestOptions::default()
             };
             let words: Vec<String> = match ci_plan.mode {
@@ -970,6 +954,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             fresh: has_flag(&plan.options, "--fresh"),
             max_calls: opt_u64(&plan.options, "--max-calls"),
             timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
+            ..TargetBothOptions::default()
         };
         return run_target_both(opts.cwd, &plan.operands, &tb_opts, opts.env);
     }
@@ -1054,7 +1039,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         let ext = CheckOptionsExt {
             base: check_opts,
             retry_unresolved: None,
-            live_local,
+            live_local: live_local.clone(),
             skip_auto_reconcile: false,
             suppress_stdout: false,
             real_code: if is_diagnostic {
@@ -1079,10 +1064,10 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return 2;
         };
         let real_root = fs::canonicalize(&root).unwrap_or(root);
-        let (base_anchor, changed) = if let Some(base_ref) = explicit_base {
+        let (base_anchor, changed, fallback_reason) = if let Some(base_ref) = explicit_base {
             match explicit_affected_anchor(&real_root, base_ref) {
                 Ok(anchor) => match collect_changed_files(&real_root, &anchor) {
-                    Ok(changed) => (Some(anchor), changed),
+                    Ok(changed) => (Some(anchor), changed, None),
                     Err(message) => {
                         write_stderr_safe(&format!("{message}\n"));
                         return 2;
@@ -1093,13 +1078,28 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     return 2;
                 }
             }
+        } else if is_unborn_head(&real_root) {
+            (
+                None,
+                Vec::new(),
+                Some(
+                    "No Git commit exists yet (unborn HEAD); falling back to all discovered Stories."
+                        .to_string(),
+                ),
+            )
         } else {
             let base_ref =
                 resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
-            let anchor = merge_base(&real_root, "HEAD", &base_ref).unwrap_or(base_ref.clone());
-            let changed =
-                collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default();
-            (Some(anchor), changed)
+            match collect_changed_files_from_base(&real_root, &base_ref) {
+                Ok(changed) => {
+                    let anchor = merge_base(&real_root, "HEAD", &base_ref).unwrap_or(base_ref);
+                    (Some(anchor), changed, None)
+                }
+                Err(message) => {
+                    write_stderr_safe(&format!("{message}\n"));
+                    return 2;
+                }
+            }
         };
         let emit_scope_err = |e: &RuntimeScopeError| -> i32 {
             if has_flag(&plan.options, "--json") {
@@ -1155,14 +1155,22 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 return emit_scope_err(&e);
             }
         }
-        let selected_paths = select_tests_affected_by_paths(
-            &real_root,
-            &found,
-            found.tests(),
-            &changed,
-            include_res.include.as_deref(),
-            base_anchor.as_deref(),
-        );
+        let selected_paths = if fallback_reason.is_some() {
+            found
+                .tests()
+                .iter()
+                .map(|t| t.path().to_string())
+                .collect::<Vec<String>>()
+        } else {
+            select_tests_affected_by_paths(
+                &real_root,
+                &found,
+                found.tests(),
+                &changed,
+                include_res.include.as_deref(),
+                base_anchor.as_deref(),
+            )
+        };
         // Refused compact documents have no compiled overlay for the hosted planner.
         // Check only the affected paths, leaving unrelated invalid scenarios alone.
         if let Some(code) =
@@ -1173,6 +1181,31 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return code;
         }
         if !preview {
+            if let Some(ref reason) = fallback_reason {
+                if has_flag(&plan.options, "--json") && !live_local.enabled {
+                    let mut check_opts = build_test_check_options(plan);
+                    check_opts.affected_base_sha = explicit_base.and(base_anchor);
+                    let ext = CheckOptionsExt {
+                        base: check_opts,
+                        retry_unresolved: None,
+                        live_local,
+                        skip_auto_reconcile: false,
+                        suppress_stdout: true,
+                        real_code: super::code_jit::real_code_handoff(plan, opts, true),
+                    };
+                    let (code, captured) =
+                        run_check_ext_captured(opts.cwd, &plan.operands, &ext, opts.env);
+                    let extra = serde_json::json!({ "fallback_reason": reason });
+                    if let Some(raw) = captured {
+                        let merged = merge_json_object(&raw, &extra);
+                        let _ = write_stdout_epipe_safe(&format!("{merged}\n"));
+                    }
+                    return code;
+                }
+                if !has_flag(&plan.options, "--json") {
+                    write_stderr_safe(&format!("Note: {reason}\n"));
+                }
+            }
             return run_hosted(
                 explicit_base.and(base_anchor),
                 Some(selected_paths.as_slice()),
@@ -1197,8 +1230,12 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 }
             }
         }
+        let mut preview_warnings: Vec<String> = Vec::new();
+        if let Some(ref reason) = fallback_reason {
+            preview_warnings.push(reason.clone());
+        }
         if has_flag(&plan.options, "--json") {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "repo": real_root.to_string_lossy(),
                 "exit_code": 0,
                 "summary_line": format!("{} affected Story test(s). 0 AI calls.", selected_paths.len()),
@@ -1206,12 +1243,18 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 "affected_tests": selected_paths,
                 "rows": [],
                 "files": selected_paths,
-                "warnings": [],
+                "warnings": preview_warnings,
             });
+            if let Some(ref reason) = fallback_reason {
+                payload["fallback_reason"] = serde_json::json!(reason);
+            }
             let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
             return 0;
         }
         let mut out = String::from("Affected selection:\n");
+        if let Some(ref reason) = fallback_reason {
+            out.push_str(&format!("  Note: {reason}\n"));
+        }
         if target_lines.is_empty() {
             out.push_str("  No affected Story tests.\n");
         } else {
@@ -1225,6 +1268,694 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     }
 
     run_hosted(None, None, false)
+}
+
+fn merge_json_object(raw_json: &str, extra: &Value) -> String {
+    if let (Ok(mut base), Some(extra_map)) =
+        (serde_json::from_str::<Value>(raw_json), extra.as_object())
+    {
+        if let Some(base_map) = base.as_object_mut() {
+            for (k, v) in extra_map {
+                base_map.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            if let Ok(out) = serde_json::to_string(&base) {
+                return out;
+            }
+        }
+    }
+    raw_json.to_string()
+}
+
+/// Sanitize a URL before serializing into a JSON error payload: only echo well-formed
+/// `http`/`https` URLs that contain zero embedded credentials (`username` / `password`).
+fn sanitize_screen_url(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))?;
+    let end_auth = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end_auth];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// Scrub any `scheme://userinfo@` credential segments from diagnostic text so rejected URLs
+/// with embedded secrets can never leak into JSON stdout.
+fn scrub_url_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = &rest[scheme_pos + 3..];
+        let end_auth = after_scheme
+            .find(['/', '?', '#', ' ', '\t', '\n', '\r', '"', '\''])
+            .unwrap_or(after_scheme.len());
+        let auth = &after_scheme[..end_auth];
+        if let Some(at_pos) = auth.rfind('@') {
+            out.push_str(&rest[..scheme_pos + 3]);
+            out.push_str("[REDACTED]@");
+            rest = &after_scheme[at_pos + 1..];
+        } else {
+            out.push_str(&rest[..scheme_pos + 3]);
+            rest = after_scheme;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn maybe_emit_screen_json_parse_error(
+    argv: &[String],
+    exit_code: i32,
+    message: &str,
+) -> bool {
+    let is_test = argv.first().map(String::as_str) == Some(NAME_TEST);
+    let has_json = argv.iter().any(|a| a == "--json");
+    let has_screen = argv.iter().any(|a| {
+        a == "--screen"
+            || a.starts_with("--screen=")
+            || a == "--drawing"
+            || a.starts_with("--drawing=")
+            || a == "--look"
+            || a == "--full-page"
+    });
+    if !(is_test && has_json && has_screen) {
+        return false;
+    }
+    let look = argv.iter().any(|a| a == "--look");
+    let full_page = argv.iter().any(|a| a == "--full-page");
+    emit_screen_compare_json_error(None, None, look, full_page, exit_code, message);
+    true
+}
+
+fn dispatch_test_screen(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    let look = has_flag(&plan.options, "--look");
+    let full_page = has_flag(&plan.options, "--full-page");
+    let raw_url = opt_str(&plan.options, "--screen");
+    let raw_drawing = opt_str(&plan.options, "--drawing");
+    let json_consumed_as_url = raw_url == Some("--json");
+    let json_consumed_as_drawing = raw_drawing == Some("--json");
+    let as_json =
+        has_flag(&plan.options, "--json") || json_consumed_as_url || json_consumed_as_drawing;
+    if json_consumed_as_url {
+        let msg = "--screen requires a URL value.";
+        emit_screen_compare_json_error(None, None, look, full_page, 2, msg);
+        return 2;
+    }
+    if json_consumed_as_drawing {
+        let msg = "--drawing requires a path value.";
+        emit_screen_compare_json_error(None, None, look, full_page, 2, msg);
+        return 2;
+    }
+
+    let disallowed = !plan.operands.is_empty()
+        || plan.options.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "--screen"
+                    | "--drawing"
+                    | "--look"
+                    | "--full-page"
+                    | "--json"
+                    | "--no-jit"
+                    | "--interpreter-only"
+            )
+        });
+    if disallowed {
+        let msg = "This mix of options does not work together. Run pdd test --help.";
+        if as_json {
+            emit_screen_compare_json_error(raw_url, raw_drawing, look, full_page, 2, msg);
+        } else {
+            write_stderr_safe(&format!("{msg}\n"));
+        }
+        return 2;
+    }
+    let (Some(url), Some(drawing)) = (raw_url, raw_drawing) else {
+        let msg = "Use pdd test --screen URL --drawing PATH [--look] [--full-page] [--json].";
+        if as_json {
+            emit_screen_compare_json_error(raw_url, raw_drawing, look, full_page, 2, msg);
+        } else {
+            write_stderr_safe(&format!("{msg}\n"));
+        }
+        return 2;
+    };
+    match run_screen_compare_with_options(url, drawing, look, full_page, opts.cwd, opts.env) {
+        Ok(report) => {
+            let text = if as_json {
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+            } else {
+                format_screen_comparison(&report)
+            };
+            let _ = write_stdout_epipe_safe(&format!("{text}\n"));
+            report.exit_code
+        }
+        Err(err) => {
+            if as_json {
+                emit_screen_compare_json_error(
+                    Some(url),
+                    Some(drawing),
+                    look,
+                    full_page,
+                    err.exit_code,
+                    &err.message,
+                );
+            } else {
+                write_stderr_safe(&format!("{}\n", err.message));
+            }
+            err.exit_code
+        }
+    }
+}
+
+fn emit_screen_compare_json_error(
+    url: Option<&str>,
+    drawing: Option<&str>,
+    look: bool,
+    full_page: bool,
+    exit_code: i32,
+    message: &str,
+) {
+    let safe_url = sanitize_screen_url(url);
+    let safe_message = scrub_url_credentials(message);
+    let lower = safe_message.to_ascii_lowercase();
+    let (code, phase, browser_available): (&str, &str, Option<bool>) = match exit_code {
+        2 => ("invalid-screen-input", "validation", None),
+        6 => ("screen-not-ready", "readiness", Some(true)),
+        5 => {
+            if lower.contains("pdd_chrome_path")
+                || lower.contains("not found")
+                || lower.contains("cannot find the file")
+                || lower.contains("os error 2")
+                || lower.contains("enoent")
+                || lower.contains("install chrome")
+                || lower.contains("installed chrome")
+                || lower.contains("no chrome")
+                || lower.contains("no chromium")
+                || lower.contains("no browser")
+            {
+                ("browser-unavailable", "browser-discovery", Some(false))
+            } else if lower.contains("unsupported platform") || lower.contains("not supported on") {
+                ("unsupported-platform", "browser-discovery", Some(false))
+            } else if lower.contains("timed out") || lower.contains("timeout") {
+                ("page-load-timeout", "page-load", Some(true))
+            } else if lower.contains("pipe")
+                || lower.contains("exited")
+                || lower.contains("closed")
+                || lower.contains("spawn")
+                || lower.contains("launch")
+            {
+                ("browser-exited", "browser-startup", Some(true))
+            } else {
+                ("screen-compare-unavailable", "browser-session", None)
+            }
+        }
+        _ => ("screen-compare-failed", "screen-compare", None),
+    };
+    let mut payload = serde_json::json!({
+        "ok": false,
+        "passed": false,
+        "url": safe_url,
+        "drawing_path": drawing,
+        "look_checked": look,
+        "full_page": full_page,
+        "exit_code": exit_code,
+        "error": {
+            "code": code,
+            "phase": phase,
+            "message": safe_message,
+        }
+    });
+    if let Some(avail) = browser_available {
+        payload["browser_available"] = serde_json::json!(avail);
+    }
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    let _ = write_stdout_epipe_safe(&format!("{text}\n"));
+}
+
+fn emit_stale_error(as_json: bool, code: &str, message: &str, exit_code: i32) -> i32 {
+    if as_json {
+        let payload = serde_json::json!({
+            "ok": false,
+            "exit_code": exit_code,
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        });
+        let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+    } else {
+        write_stderr_safe(&format!("{message}\n"));
+    }
+    exit_code
+}
+
+fn stale_summary_json(stale_plan: &StaleSelectionPlan) -> Value {
+    let story_paths: Vec<&str> = stale_plan
+        .stale_stories
+        .iter()
+        .map(|s| s.story.as_str())
+        .collect();
+    serde_json::json!({
+        "total_stories": stale_plan.total_stories,
+        "proved_stories": stale_plan.proved_stories,
+        "outstanding_stories": stale_plan.outstanding_stories,
+        "stale_stories": stale_plan.stale_stories,
+        "stale_story_paths": story_paths,
+        "stale_tests": stale_plan.stale_tests,
+    })
+}
+
+fn dispatch_test_stale(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    live_local: pdd_runtime::LiveLocalOptions,
+) -> i32 {
+    let as_json = has_flag(&plan.options, "--json");
+    let preview = has_flag(&plan.options, "--files");
+    let target = opt_str(&plan.options, "--target");
+
+    if live_local.enabled {
+        return emit_stale_error(
+            as_json,
+            "incompatible-options",
+            "pdd test --stale cannot be combined with --live-local.",
+            2,
+        );
+    }
+
+    if let Some(conflict) = [
+        "--affected",
+        "--base",
+        "--lf",
+        "--read",
+        "--retry",
+        "--reconcile",
+        "--reconcile-stale",
+        "--request",
+        "--explain-bindings",
+        "--journeys",
+        "--blind-build",
+        "--screen",
+        "--drawing",
+        "--step",
+        "--scenario-only",
+        "--live-local",
+    ]
+    .iter()
+    .find(|flag| plan.options.contains_key(**flag))
+    {
+        return emit_stale_error(
+            as_json,
+            "incompatible-options",
+            &format!("pdd test --stale cannot be combined with {conflict}."),
+            2,
+        );
+    }
+
+    if target.is_some_and(|t| t != "code" && t != "both") {
+        return emit_stale_error(
+            as_json,
+            "invalid-target",
+            "pdd test --stale supports --target code or --target both.",
+            2,
+        );
+    }
+
+    if target == Some("code") {
+        let disallowed = plan.options.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "--stale"
+                    | "--files"
+                    | "--target"
+                    | "--json"
+                    | "--verbose"
+                    | "--ports"
+                    | "--no-jit"
+                    | "--interpreter-only"
+                    | "--ci"
+                    | "--approve-workspace"
+            )
+        });
+        if disallowed {
+            return emit_stale_error(
+                as_json,
+                "incompatible-options",
+                "pdd test --stale --target code accepts only --files, --json, --verbose, --ports, --ci, --approve-workspace, and Story selections.",
+                2,
+            );
+        }
+    } else if target == Some("both") {
+        let disallowed = plan.options.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "--stale"
+                    | "--files"
+                    | "--target"
+                    | "--json"
+                    | "--verbose"
+                    | "--ports"
+                    | "--fresh"
+                    | "--max-calls"
+                    | "--timeout"
+                    | "--no-jit"
+                    | "--interpreter-only"
+                    | "--ci"
+                    | "--approve-workspace"
+            )
+        });
+        if disallowed {
+            return emit_stale_error(
+                as_json,
+                "incompatible-options",
+                "pdd test --stale --target both accepts only --files, --json, --verbose, --ports, --fresh, --max-calls, --timeout, and Story selections.",
+                2,
+            );
+        }
+    } else if plan.options.contains_key("--ports") {
+        return emit_stale_error(
+            as_json,
+            "incompatible-options",
+            "--ports requires --target code or --target both.",
+            2,
+        );
+    }
+
+    // Enforce forced-interpreter refusal on `--target code` and `--target both` BEFORE early exit
+    // so `--stale --target code --interpreter-only` / `--no-jit` never bypasses regular guards.
+    if matches!(target, Some("code" | "both"))
+        && (has_flag(&plan.options, "--no-jit") || has_flag(&plan.options, "--interpreter-only"))
+    {
+        if as_json {
+            let envelope = serde_json::json!({
+                "ok": false,
+                "engine": "blocked",
+                "error": {
+                    "code": "blocked",
+                    "message": "forced",
+                },
+                "prompt_proven": false,
+                "exit_code": 1,
+            });
+            let _ = write_stdout_epipe_safe(&format!("{envelope}\n"));
+        }
+        write_stderr_safe("blocked: forced\n");
+        return 1;
+    }
+
+    let Some(root) = git_root(opts.cwd) else {
+        return emit_stale_error(
+            as_json,
+            "no-git-root",
+            "No Git project root is available.",
+            2,
+        );
+    };
+    let real_root = fs::canonicalize(&root).unwrap_or(root);
+    let runtime_policy = match load_runtime_upload_policy(&real_root) {
+        Ok(p) => p,
+        Err(e) => return emit_stale_error(as_json, e.code(), e.message(), e.exit_code()),
+    };
+    let orig_exclude_fixtures = plan.operands.is_empty();
+    let found = match discover_project_with_runtime_policy(
+        &real_root,
+        orig_exclude_fixtures,
+        &runtime_policy,
+    ) {
+        Ok(f) => f,
+        Err(e) => return emit_stale_error(as_json, "discovery-failed", e.message(), e.exit_code()),
+    };
+
+    let candidates: Vec<pdd_core::discovery::MatchedTest> = if plan.operands.is_empty() {
+        found.tests().to_vec()
+    } else {
+        let normalized_words =
+            normalize_selection_words(&plan.operands, opts.cwd, &real_root, &found);
+        let sel = select_tests(&found, &normalized_words);
+        if !sel.unknown().is_empty() || !sel.untested().is_empty() {
+            let mut errs = Vec::new();
+            for u in sel.unknown() {
+                errs.push(format!("Unknown story or test: {u}"));
+            }
+            for u in sel.untested() {
+                errs.push(format!("Story has no test: {u}"));
+            }
+            return emit_stale_error(as_json, "unknown-story-or-test", &errs.join("\n"), 2);
+        }
+        sel.selected().to_vec()
+    };
+
+    let scope = match target {
+        Some("code") => StaleCheckScope::CodeOnly,
+        Some("both") => StaleCheckScope::Both,
+        _ if has_flag(&plan.options, "--no-jit")
+            || has_flag(&plan.options, "--interpreter-only") =>
+        {
+            StaleCheckScope::PromptOnly
+        }
+        _ => StaleCheckScope::Auto,
+    };
+
+    let code_required_prompts = if scope == StaleCheckScope::Auto {
+        super::code_jit::local_code_required_prompts(plan, opts)
+    } else {
+        BTreeSet::new()
+    };
+
+    let stale_plan = plan_stale_stories_with_options(
+        &found,
+        &candidates,
+        scope,
+        &code_required_prompts,
+        orig_exclude_fixtures,
+    );
+
+    let root_opts = RunCliOptions {
+        cwd: &real_root,
+        ..*opts
+    };
+
+    // Enforce Code-Space freshness/safety blockers (`--ci`, `ci-stale`, `conflict`,
+    // `failed-contract`, and `--target both` build/start incompatibility) BEFORE any
+    // early `"all proved"` exit!
+    if !preview {
+        let mut check_plan = plan.clone();
+        check_plan.options.remove("--stale");
+        let candidate_paths: Vec<String> =
+            candidates.iter().map(|t| t.path().to_string()).collect();
+        if let Some(code) = super::code_jit::check_blockers_for_plan(
+            &check_plan,
+            &root_opts,
+            (!candidate_paths.is_empty()).then_some(candidate_paths.as_slice()),
+            !orig_exclude_fixtures,
+        ) {
+            return code;
+        }
+    }
+
+    let summary_line = if stale_plan.total_stories == 0 {
+        "0 Stories discovered; nothing to run. 0 AI calls.".to_string()
+    } else if stale_plan.outstanding_stories == 0 {
+        format!(
+            "All {} of {} Story(s) already proved; 0 outstanding. 0 AI calls.",
+            stale_plan.proved_stories, stale_plan.total_stories
+        )
+    } else {
+        format!(
+            "{} of {} Story(s) already proved; {} outstanding Story(s) ({} scenario file(s)). 0 AI calls.",
+            stale_plan.proved_stories,
+            stale_plan.total_stories,
+            stale_plan.outstanding_stories,
+            stale_plan.stale_tests.len()
+        )
+    };
+
+    if preview || stale_plan.outstanding_stories == 0 {
+        if as_json {
+            let story_paths: Vec<&str> = stale_plan
+                .stale_stories
+                .iter()
+                .map(|s| s.story.as_str())
+                .collect();
+            let payload = serde_json::json!({
+                "repo": real_root.to_string_lossy(),
+                "exit_code": 0,
+                "summary_line": summary_line,
+                "total_stories": stale_plan.total_stories,
+                "proved_stories": stale_plan.proved_stories,
+                "outstanding_stories": stale_plan.outstanding_stories,
+                "stale_stories": stale_plan.stale_stories,
+                "stale_story_paths": story_paths,
+                "stale_tests": stale_plan.stale_tests,
+                "files": stale_plan.stale_tests,
+                "rows": [],
+                "warnings": [],
+            });
+            let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+            return 0;
+        }
+        let mut out = format!("{summary_line}\n");
+        if preview && !stale_plan.stale_stories.is_empty() {
+            for entry in &stale_plan.stale_stories {
+                let test_lbl = if entry.tests.is_empty() {
+                    "no scenario test".to_string()
+                } else {
+                    entry.tests.join(", ")
+                };
+                out.push_str(&format!(
+                    "  outstanding: {} ({}) — {}\n",
+                    entry.story,
+                    test_lbl,
+                    entry.reasons.join("; ")
+                ));
+            }
+        }
+        let _ = write_stdout_epipe_safe(&out);
+        return 0;
+    }
+
+    // Fail closed if any outstanding Story lacks a scenario JSON test (e.g. a newly added
+    // Story or a Story whose last scenario was deleted).
+    let untested_stories: Vec<&str> = stale_plan
+        .stale_stories
+        .iter()
+        .filter(|s| s.tests.is_empty())
+        .map(|s| s.story.as_str())
+        .collect();
+    if !untested_stories.is_empty() {
+        let msg = format!(
+            "Outstanding Story(s) have no scenario test: {}.",
+            untested_stories.join(", ")
+        );
+        if as_json {
+            let mut payload = stale_summary_json(&stale_plan);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".to_string(), serde_json::json!(false));
+                obj.insert("exit_code".to_string(), serde_json::json!(1));
+                obj.insert(
+                    "error".to_string(),
+                    serde_json::json!({
+                        "code": "untested-story",
+                        "message": msg,
+                    }),
+                );
+            }
+            let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+        } else {
+            write_stderr_safe(&format!("{msg}\n"));
+        }
+        return 1;
+    }
+
+    if let Some(code) = refuse_missing_index(found.tests(), as_json, |path| {
+        stale_plan
+            .stale_tests
+            .iter()
+            .any(|selected| selected == path)
+    }) {
+        return code;
+    }
+
+    if !as_json {
+        write_stderr_safe(&format!(
+            "{} of {} Story(s) already proved; running {} outstanding Story(s)...\n",
+            stale_plan.proved_stories, stale_plan.total_stories, stale_plan.outstanding_stories
+        ));
+    }
+
+    let stale_meta = stale_summary_json(&stale_plan);
+    let mut scoped = plan.clone();
+    scoped.options.remove("--stale");
+    scoped.operands = stale_plan
+        .stale_stories
+        .iter()
+        .map(|s| s.story.clone())
+        .collect();
+    let jit_extras = super::code_jit::CodeJitExtras {
+        exclude_fixture_projects: Some(orig_exclude_fixtures),
+        stale_summary: as_json.then_some(&stale_meta),
+    };
+
+    if target == Some("code") {
+        if let Some(code) = super::code_jit::dispatch_with_selection_extras(
+            &scoped,
+            &root_opts,
+            None,
+            Some(stale_plan.stale_tests.as_slice()),
+            false,
+            jit_extras,
+        ) {
+            return code;
+        }
+        let code_opts = CodeTestOptions {
+            ports: opt_str(&scoped.options, "--ports").map(String::from),
+            exclude_fixture_projects: Some(orig_exclude_fixtures),
+            stale_summary: as_json.then_some(stale_meta),
+            ..CodeTestOptions::default()
+        };
+        return run_compiled_test_with_options(
+            &real_root,
+            &scoped.operands,
+            as_json,
+            has_flag(&scoped.options, "--verbose"),
+            &code_opts,
+            opts.env,
+        );
+    }
+
+    if target == Some("both") {
+        let tb_opts = TargetBothOptions {
+            json: as_json,
+            verbose: has_flag(&scoped.options, "--verbose"),
+            ports: opt_str(&scoped.options, "--ports").map(String::from),
+            fresh: has_flag(&scoped.options, "--fresh"),
+            max_calls: opt_u64(&scoped.options, "--max-calls"),
+            timeout_secs: opt_minutes_to_secs(&scoped.options, "--timeout"),
+            exclude_fixture_projects: Some(orig_exclude_fixtures),
+            stale_summary: as_json.then_some(stale_meta),
+        };
+        return run_target_both(&real_root, &scoped.operands, &tb_opts, opts.env);
+    }
+
+    if let Some(code) = super::code_jit::dispatch_with_selection_extras(
+        &scoped,
+        &root_opts,
+        None,
+        Some(stale_plan.stale_tests.as_slice()),
+        false,
+        jit_extras,
+    ) {
+        return code;
+    }
+
+    let mut check_opts = build_test_check_options(&scoped);
+    check_opts.exclude_fixture_projects = Some(orig_exclude_fixtures);
+    let ext = CheckOptionsExt {
+        base: check_opts,
+        retry_unresolved: None,
+        live_local,
+        skip_auto_reconcile: false,
+        suppress_stdout: as_json,
+        real_code: super::code_jit::real_code_handoff(&scoped, &root_opts, true),
+    };
+    if as_json {
+        let (exit_code, captured) =
+            run_check_ext_captured(&real_root, &scoped.operands, &ext, opts.env);
+        if let Some(raw) = captured {
+            let merged = merge_json_object(&raw, &stale_meta);
+            let _ = write_stdout_epipe_safe(&format!("{merged}\n"));
+        }
+        return exit_code;
+    }
+    let exit_code = run_check_ext(&real_root, &scoped.operands, &ext, opts.env);
+    if exit_code == 0 {
+        maybe_emit_stage1_live_hint(&real_root, opts.env);
+    }
+    exit_code
 }
 
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).
