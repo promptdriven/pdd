@@ -548,3 +548,61 @@ fn slice_overloaded_expands_ranges_counts_pending_across_modes_and_honors_info_t
         "expected untrusted override reason for broken-dependency-link: {pdoc:#}"
     );
 }
+
+#[test]
+fn slice_stories_accepts_markdown_links_hyphenated_ids_and_two_segment_slugs() {
+    let s = Sandbox::new();
+    for i in 1..=8 {
+        s.write(
+            &format!("user_stories/studio/US-{i}-feature.md"),
+            &format!("# US-{i}\n\nAs a user, I want US-{i}.\n\n## Acceptance criteria\n\n1. **ok** US-{i} works.\n"),
+        );
+        s.write(
+            &format!("user_stories/server/STAGE-{i:03}-work.md"),
+            &format!("# STAGE-{i:03}\n\nAs a user, I want STAGE-{i:03}.\n\n## Acceptance criteria\n\n1. **ok** STAGE-{i:03} works.\n"),
+        );
+    }
+    s.write(
+        "user_stories/api-inventory.md",
+        "# Inventory\n\nAs a user, I want inventory.\n\n## Acceptance criteria\n\n1. **ok** Inventory works.\n",
+    );
+    s.write(
+        "product/plan.md",
+        "# App: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R-md | api | Linked | [api-inventory](../user_stories/api-inventory.md) | — | prompts/api/inv.prompt.md |\n| R-us-built | studio | Built US | US-1–4, US-5-US-8 | — | prompts/studio/a.prompt.md |\n| R-stage-built | server | Built Stage | STAGE-001-STAGE-008 | — | prompts/server/a.prompt.md |\n| R-slugs | web | Slugs | S01-v2, S01-oauth2, S01-http2, S01-v2-m1, S01-404 | — | prompts/web/a.prompt.md |\n| R-us-pending | studio | Pending US | US-10–17 | R-us-built | prompts/studio/b.prompt.md |\n",
+    );
+    s.init("main");
+    s.commit("real-repo regressions plan");
+
+    for args in [
+        &["lint", "--contracts", "--no-fix", "--json"][..],
+        &["lint", "--no-fix", "--json"][..],
+        &["status", "--slices", "--json"][..],
+    ] {
+        let out = s.run(args);
+        assert_eq!(out.code, 0, "{args:?}: {out:?}");
+        let doc = out.json();
+        let findings = doc["findings"].as_array().unwrap();
+        let unparseable: Vec<&Value> = findings
+            .iter()
+            .filter(|f| f["code"] == "slice-stories-unparseable")
+            .collect();
+        assert!(
+            unparseable.is_empty(),
+            "zero false-positive unparseable warnings expected for {args:?}: {unparseable:#?}"
+        );
+        let overloaded: Vec<&Value> = findings
+            .iter()
+            .filter(|f| f["code"] == "slice-overloaded")
+            .collect();
+        assert_eq!(
+            overloaded.len(),
+            1,
+            "only unauthored R-us-pending (US-10..US-17, 8 pending) should warn for {args:?}: {overloaded:#?}"
+        );
+        let msg = overloaded[0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("R-us-pending") && msg.contains("8 pending"),
+            "{args:?}: {msg}"
+        );
+    }
+}

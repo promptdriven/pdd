@@ -147,7 +147,7 @@ Emitted by offline `pdd lint` and advisory `pdd lint --ai` for one violation wit
 |---|---|---|---|
 | path | text | yes | Canonical repo-relative file path (prompt, Story, [ScenarioSpec](#scenariospec), contract, drawing, or code). |
 | line | integer | yes | 1-based line number. |
-| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`, `dropped-negative-probes`, `slice-duplicate-run`, `slice-unknown-need`, `slice-dependency-cycle`, `slice-empty-owns`, `slice-invalid-owns-path`, `slice-claims-frozen-stage0`, `slice-owns-overlap`). |
+| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`, `dropped-negative-probes`, `slice-duplicate-run`, `slice-unknown-need`, `slice-dependency-cycle`, `slice-empty-owns`, `slice-invalid-owns-path`, `slice-claims-frozen-stage0`, `slice-owns-overlap`, `slice-overloaded`, `slice-stories-unparseable`). |
 | category | text | yes | `prompt dependency`, `product boundary`, `slice plan`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, `diff gate`, or `ai-lint`. |
 | severity | text | yes | `error`, `warn`, or `info`; Offline errors exit `1`. Offline warnings exit `1` when the count exceeds the requested limit. AI findings stay advisory. |
 | message | text | yes | Violation detail, invariant, and fix; AI findings require verified file:line quotes. |
@@ -223,4 +223,4 @@ Derived offline from `product/plan.md ## Runs` by `pdd lint` and `pdd status --s
 | frozen_stage0_paths | array | yes | Stage 0 protected paths that Stage 1+ runs may never claim (`["product/", "contracts/", "pdd.json", "AGENTS.md", "CLAUDE.md", ".gitattributes", ".pdd/"]`). |
 | waves | array | yes | Ordered 1-based `{ wave: int, runs: { run, part, slice, stories, needs, owns, shared_surfaces, is_journey, line, verify_commands }[] }` topological waves; empty when `present` or `valid` is false. |
 | rollup_commands | array | yes | Deterministic post-wave rollup commands (`["pdd draw", "pdd lint", "pdd test --no-open"]`, plus `"pdd test --journeys --no-open"` when any run has `is_journey: true`); empty when `present` or `valid` is false. |
-| findings | array | yes | Sorted [LintFinding](#lintfinding) errors (`slice-duplicate-run`, `slice-unknown-need`, `slice-dependency-cycle`, `slice-empty-owns`, `slice-invalid-owns-path`, `slice-claims-frozen-stage0`, `slice-owns-overlap`). |
+| findings | array | yes | Sorted [LintFinding](#lintfinding) errors (`slice-duplicate-run`, `slice-unknown-need`, `slice-dependency-cycle`, `slice-empty-owns`, `slice-invalid-owns-path`, `slice-claims-frozen-stage0`, `slice-owns-overlap`) and non-blocking warnings (`slice-overloaded`, `slice-stories-unparseable`). |
