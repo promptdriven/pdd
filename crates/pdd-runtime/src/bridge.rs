@@ -1334,6 +1334,12 @@ pub fn run_check_ext_captured(
         write_private_payload_file(&path, b"").ok()?;
         Some(PayloadTempFile(path))
     });
+    let failed_receipt = verification.as_ref().and_then(|_| {
+        let path =
+            std::env::temp_dir().join(format!("pdd-failed-stories-{}.json", uuid::Uuid::new_v4()));
+        write_private_payload_file(&path, b"").ok()?;
+        Some(PayloadTempFile(path))
+    });
     let output = ext.base.json.then(CheckOutput::default);
     let code = run_check_command(
         cwd,
@@ -1341,6 +1347,7 @@ pub fn run_check_ext_captured(
         ext,
         env,
         receipt.as_ref(),
+        failed_receipt.as_ref(),
         output.as_ref().map(|slot| (slot.clone(), None)),
     );
     let passed_tests = if code == 0 {
@@ -1352,6 +1359,11 @@ pub fn run_check_ext_captured(
     } else {
         BTreeSet::new()
     };
+    let (failed_tests, failed_stories) = if code == 1 {
+        read_failed_receipt(failed_receipt.as_ref())
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
     let stdout = output
         .and_then(Arc::into_inner)
         .and_then(|slot| slot.into_inner().ok())
@@ -1360,6 +1372,8 @@ pub fn run_check_ext_captured(
         exit_code: code,
         stdout,
         passed_tests,
+        failed_tests,
+        failed_stories,
         verification,
     }
 }
@@ -1371,7 +1385,7 @@ pub fn run_check_ext(
     env: &BTreeMap<String, String>,
 ) -> i32 {
     if ext.suppress_stdout {
-        return run_check_command(cwd, words, ext, env, None, None);
+        return run_check_command(cwd, words, ext, env, None, None, None);
     }
     let mut captured = run_check_ext_captured(cwd, words, ext, env);
     if captured.exit_code == 0 {
@@ -1381,12 +1395,43 @@ pub fn run_check_ext(
     }
     captured.exit_code
 }
+
+fn read_failed_receipt(receipt: Option<&PayloadTempFile>) -> (BTreeSet<String>, BTreeSet<String>) {
+    let Some(file) = receipt else {
+        return (BTreeSet::new(), BTreeSet::new());
+    };
+    let Some(val) = fs::read(&file.0)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+    else {
+        return (BTreeSet::new(), BTreeSet::new());
+    };
+    let tests: BTreeSet<String> = val
+        .get("tests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let stories: BTreeSet<String> = val
+        .get("stories")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    (tests, stories)
+}
+
 fn run_check_command(
     cwd: &Path,
     words: &[String],
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
     receipt: Option<&PayloadTempFile>,
+    failed_receipt: Option<&PayloadTempFile>,
     check_output: Option<(CheckOutput, Option<CheckOutput>)>,
 ) -> i32 {
     let refusal_slot = check_output.as_ref().map(|(s, _)| s.clone());
@@ -1758,6 +1803,7 @@ fn run_check_command(
         "compiled_scenarios": compiled_scenarios,
         "authored_line_counts": authored_line_counts,
         "verification_receipt": receipt.map(|receipt| &receipt.0),
+        "failed_stories_receipt": failed_receipt.map(|receipt| &receipt.0),
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
         "report_measured_checks": bridge.measured_output.is_some(),

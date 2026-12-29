@@ -191,3 +191,30 @@ test('SKILLS6: built-in pdd lint --ai review checklists stay bounded and wired',
     assert.match(source, new RegExp(`"${name}" => Some\\(CHECKLIST_${name.toUpperCase()}_MD\\)`), `builtin_checklist_text serves ${name}`);
   }
 });
+
+test('SKILLS7: public packaged autopilot files and docs contain zero internal leak tokens', () => {
+  const leakPatterns = [
+    { label: 'personal maintainer name', re: /\bserhan\b/i },
+    { label: 'internal/nonexistent model name', re: /\b(?:claude-opus-5-\d+|gpt-6\.\d+(?:-\w+)?)\b/i },
+    { label: 'hardcoded Android test framework scar', re: /\brobolectric\b/i },
+    { label: 'local host home path', re: /(?:\/Users\/serhan|\/home\/ubuntu)\b/i },
+  ];
+  const targets = [
+    ...filesUnder(join(skills, 'autopilot')),
+    ...filesUnder(join(root, 'docs')),
+  ].filter(f => f.endsWith('.md'));
+  assert.ok(targets.length > 0, 'expected packaged autopilot and docs markdown files');
+
+  const violations = [];
+  for (const absFile of targets) {
+    const rel = absFile.slice(root.length + (root.endsWith('/') ? 0 : 1));
+    const lines = readFileSync(absFile, 'utf8').split('\n');
+    lines.forEach((line, idx) => {
+      for (const { label, re } of leakPatterns) {
+        const hit = line.match(re);
+        if (hit) violations.push(`${rel}:${idx + 1} (${label}): ${hit[0]}`);
+      }
+    });
+  }
+  assert.deepEqual(violations, [], `internal leak token(s) found in public packaged files:\n${violations.join('\n')}`);
+});

@@ -54,12 +54,12 @@ As a player sharing a screen with a friend, I want to take turns placing X and O
 
 ## Acceptance criteria
 
-1. Opening the game shows an empty 3x3 grid, status "Player X's turn", and a "New Game" button.
-2. Clicking the top-left square places "X" there and changes the status to "Player O's turn".
-3. Clicking an already filled square does nothing and keeps the current player's turn.
-4. Completing a row, column, or diagonal highlights the three winning squares, shows "Player X wins!" (or "Player O wins!"), and ignores further board clicks.
-5. Filling all 9 squares with no winner shows "Draw!".
-6. Clicking "New Game" clears all 9 squares and resets the status to "Player X's turn".
+1. **open-board** Opening the game shows an empty 3x3 grid, status "Player X's turn", and a "New Game" button.
+2. **first-move** Clicking the top-left square places "X" there and changes the status to "Player O's turn".
+3. **filled-square** Clicking an already filled square does nothing and keeps the current player's turn.
+4. **win-line** Completing a row, column, or diagonal highlights the three winning squares, shows "Player X wins!" (or "Player O wins!"), and ignores further board clicks.
+5. **draw-board** Filling all 9 squares with no winner shows "Draw!".
+6. **new-game** Clicking "New Game" clears all 9 squares and resets the status to "Player X's turn".
 ```
 
 <details>
@@ -74,9 +74,9 @@ As a person keeping a to-do list in the terminal, I want to mark a task as done,
 
 ## Acceptance criteria
 
-1. `todo done 4` prints "Done #4: Call mom", exits with code 0, and saves task #4 as done.
-2. Task #1 stays not done.
-3. `todo done 9` prints "todo: no task #9" to stderr, exits with code 1, and saves nothing.
+1. **done-task** `todo done 4` prints "Done #4: Call mom", exits with code 0, and saves task #4 as done.
+2. **other-tasks-unchanged** Task #1 stays not done.
+3. **missing-task** `todo done 9` prints "todo: no task #9" to stderr, exits with code 1, and saves nothing.
 ```
 
 Run `pdd finish-a-task` to run `todo done 4` in a real shell before writing code.
@@ -370,7 +370,7 @@ Your agent writes these cases in `tests/<slug>.json`, verifies them offline with
       "op": "render",
       "input": { "state": {} },
       "checks": {
-        "1": [
+        "open-board": [
           ["html_text", "p#status", "=", "Player X's turn"],
           ["html_exists", "button#new-game"]
         ]
@@ -384,7 +384,7 @@ Your agent writes these cases in `tests/<slug>.json`, verifies them offline with
         "event": { "kind": "button", "target": "cell-0", "value": "cell-0" }
       },
       "checks": {
-        "2": [
+        "first-move": [
           ["html_text", "button#cell-0", "=", "X"],
           ["html_text", "p#status", "=", "Player O's turn"]
         ]
