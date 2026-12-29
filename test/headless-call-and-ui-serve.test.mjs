@@ -13,11 +13,14 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = join(HERE, '..', 'runtime-jit', 'runtime-runner.mjs');
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import {
   UI_BRIDGE_CLIENT_JS,
   analyzePromptForPlainUi,
   classifyPlainUiServe,
   createPlainUiHttpServer,
+  maybeServePlainUiTry,
   parsePlainUiServeOptions,
   wrapUiHtmlDocument,
 } from '../runtime-jit/plain-ui-serve.mjs';
@@ -438,5 +441,288 @@ test('createPlainUiHttpServer serves render/handle_event interactively with secu
     assert.equal(err, '');
   } finally {
     await handle.close();
+  }
+});
+
+test('createPlainUiHttpServer handles pre-aborted signal, onReady abort, and throwing onReady without hanging or leaking', async () => {
+  const serveConfig = parsePlainUiServeOptions({ '--serve': '0' });
+  const noop = { write() { return true; } };
+  const callOp = async () => ({ result: { state: {}, html: '<main>ok</main>' } });
+
+  // 1. Pre-aborted signal never binds and resolves `closed` immediately.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const h1 = await createPlainUiHttpServer({
+    promptPath: 'prompts/counter.prompt.md',
+    title: 'Counter',
+    operations: ['render'],
+    callOp,
+    serveConfig,
+    stdout: noop,
+    stderr: noop,
+    signal: preAborted.signal,
+  });
+  assert.equal(h1.server.listening, false);
+  assert.equal(h1.port, 0);
+  assert.equal(h1.url, null);
+  await h1.closed;
+  await Promise.all([h1.close(), h1.close()]);
+
+  // 2. Abort fired during onReady closes server and resolves `closed` even before caller awaits it.
+  const midAbort = new AbortController();
+  const h2 = await createPlainUiHttpServer({
+    promptPath: 'prompts/counter.prompt.md',
+    title: 'Counter',
+    operations: ['render'],
+    callOp,
+    serveConfig,
+    stdout: noop,
+    stderr: noop,
+    signal: midAbort.signal,
+    async onReady({ close }) {
+      midAbort.abort();
+      await close();
+    },
+  });
+  assert.equal(h2.server.listening, false);
+  await h2.closed;
+
+  // 3. Throwing onReady closes the listening server before rethrowing.
+  let leakedServer = null;
+  await assert.rejects(
+    createPlainUiHttpServer({
+      promptPath: 'prompts/counter.prompt.md',
+      title: 'Counter',
+      operations: ['render'],
+      callOp,
+      serveConfig,
+      stdout: noop,
+      stderr: noop,
+      async onReady({ server }) {
+        leakedServer = server;
+        assert.equal(server.listening, true);
+        throw new Error('ready boom');
+      },
+    }),
+    /ready boom/,
+  );
+  assert.ok(leakedServer);
+  assert.equal(leakedServer.listening, false);
+});
+
+test('maybeServePlainUiTry closes listener in finally when ports.serve throws', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-plain-ui-'));
+  try {
+    mkdirSync(join(dir, 'prompts'), { recursive: true });
+    mkdirSync(join(dir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(dir, 'prompts/counter.prompt.md'),
+      '# Counter\n\n## Appearance\n![Ready](views/ready.ui.svg)\n\n## Controls\n| Control | Tag#id |\n|---|---|\n| Go | `button#go` |\n',
+    );
+    writeFileSync(
+      join(dir, 'tests/counter.json'),
+      JSON.stringify({ entry_path: 'prompts/counter.prompt.md', steps: [{ id: 's1', op: 'render', input: { state: {} } }] }),
+    );
+    let capturedServer = null;
+    let capturedHandle = null;
+    let errText = '';
+    const testEntry = {
+      path: 'tests/counter.json',
+      doc: { entry_path: 'prompts/counter.prompt.md', steps: [{ id: 's1', op: 'render', input: { state: {} } }] },
+    };
+    const mod = {
+      findTests() {
+        return { tests: [testEntry] };
+      },
+      async readTryOwner() {
+        return {
+          root: dir,
+          test: { path: 'tests/counter.json', doc: { entry_path: 'prompts/counter.prompt.md', steps: [] } },
+          record: { id: 'sess-1', origin: 'https://runtime.promptdriven.ai', login: 'dev' },
+          model: {
+            entries: [
+              { entry_path: 'prompts/counter.prompt.md', operation: 'render' },
+              { entry_path: 'prompts/counter.prompt.md', operation: 'handle_event' },
+            ],
+            calls: { cap: 400, remaining: 399 },
+          },
+        };
+      },
+      async runDoorCall() {
+        return { result: { state: {}, html: '<main>ok</main>' } };
+      },
+    };
+    const code = await maybeServePlainUiTry({
+      mod,
+      located: { version: '2.5.0' },
+      payload: {
+        cwd: dir,
+        root: dir,
+        words: ['counter'],
+        options: { '--serve': '0' },
+      },
+      ports: {
+        clientVersion: '0.2.12',
+        selectTests(found) {
+          return { selected: found.tests };
+        },
+        stdout: { write() { return true; } },
+        stderr: { write(chunk) { errText += String(chunk); return true; } },
+        async serve(server, handle) {
+          capturedServer = server;
+          capturedHandle = handle;
+          assert.equal(server.listening, true);
+          throw new Error('serve callback failed');
+        },
+      },
+    });
+    assert.equal(code, 5);
+    assert.match(errText, /serve callback failed/);
+    assert.ok(capturedServer);
+    assert.equal(capturedServer.listening, false);
+    await capturedHandle.closed;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createPlainUiHttpServer handles immediate abort, process.nextTick abort, throwing stdout.write, and post-bind server error', async () => {
+  const serveConfig = parsePlainUiServeOptions({ '--serve': '0' });
+  const noop = { write() { return true; } };
+  const callOp = async () => ({ result: { state: {}, html: '<main>ok</main>' } });
+
+  // 1. Immediate abort right after calling createPlainUiHttpServer (before bind finishes).
+  const immediate = new AbortController();
+  const p1 = createPlainUiHttpServer({
+    promptPath: 'prompts/counter.prompt.md',
+    title: 'Counter',
+    operations: ['render'],
+    callOp,
+    serveConfig,
+    stdout: noop,
+    stderr: noop,
+    signal: immediate.signal,
+  });
+  immediate.abort();
+  const h1 = await p1;
+  assert.equal(h1.aborted, true);
+  assert.equal(h1.server.listening, false);
+  await h1.closed;
+
+  // 2. Abort scheduled in process.nextTick during pending bind never hangs or leaks.
+  const tickCtrl = new AbortController();
+  const p2 = createPlainUiHttpServer({
+    promptPath: 'prompts/counter.prompt.md',
+    title: 'Counter',
+    operations: ['render'],
+    callOp,
+    serveConfig,
+    stdout: noop,
+    stderr: noop,
+    signal: tickCtrl.signal,
+  });
+  process.nextTick(() => tickCtrl.abort());
+  const h2 = await p2;
+  assert.equal(h2.aborted, true);
+  assert.equal(h2.server.listening, false);
+  await h2.closed;
+
+  // 3. Throwing stdout.write() closes the bound listener cleanly before rejecting.
+  let boundPortSeen = null;
+  let capturedWriteErr = false;
+  await assert.rejects(
+    createPlainUiHttpServer({
+      promptPath: 'prompts/counter.prompt.md',
+      title: 'Counter',
+      operations: ['render'],
+      callOp,
+      serveConfig,
+      stdout: {
+        write(chunk) {
+          const m = /http:\/\/127\.0\.0\.1:(\d+)/.exec(String(chunk));
+          if (m) boundPortSeen = Number(m[1]);
+          capturedWriteErr = true;
+          throw new Error('stdout broken pipe');
+        },
+      },
+      stderr: noop,
+    }),
+    /stdout broken pipe/,
+  );
+  assert.equal(capturedWriteErr, true);
+  assert.ok(boundPortSeen > 0);
+  // Confirm the previously bound port is closed (connection refused).
+  await assert.rejects(fetch(`http://127.0.0.1:${boundPortSeen}/`));
+
+  // 4. Post-bind server `error` event (e.g. EMFILE) stays handled, closes server, and rejects `closed`.
+  const h4 = await createPlainUiHttpServer({
+    promptPath: 'prompts/counter.prompt.md',
+    title: 'Counter',
+    operations: ['render'],
+    callOp,
+    serveConfig,
+    stdout: noop,
+    stderr: noop,
+  });
+  assert.equal(h4.server.listening, true);
+  const acceptErr = Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+  h4.server.emit('error', acceptErr);
+  await assert.rejects(h4.closed, /too many open files/);
+  await h4.close();
+  assert.equal(h4.server.listening, false);
+});
+
+test('maybeServePlainUiTry propagates post-bind runtime server error to exit 5 without crashing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-plain-ui-err-'));
+  try {
+    mkdirSync(join(dir, 'prompts'), { recursive: true });
+    mkdirSync(join(dir, 'tests'), { recursive: true });
+    writeFileSync(
+      join(dir, 'prompts/counter.prompt.md'),
+      '# Counter\n\n## Appearance\n![Ready](views/ready.ui.svg)\n\n## Controls\n| Control | Tag#id |\n|---|---|\n| Go | `button#go` |\n',
+    );
+    const testEntry = {
+      path: 'tests/counter.json',
+      doc: { entry_path: 'prompts/counter.prompt.md', steps: [{ id: 's1', op: 'render', input: { state: {} } }] },
+    };
+    const mod = {
+      findTests() { return { tests: [testEntry] }; },
+      async readTryOwner() {
+        return {
+          root: dir,
+          test: testEntry,
+          record: { id: 'sess-1', origin: 'https://runtime.promptdriven.ai', login: 'dev' },
+          model: {
+            entries: [{ entry_path: 'prompts/counter.prompt.md', operation: 'render' }],
+            calls: { cap: 400, remaining: 399 },
+          },
+        };
+      },
+      async runDoorCall() { return { result: { state: {}, html: '<main>ok</main>' } }; },
+    };
+    let errText = '';
+    let leakedServer = null;
+    const code = await maybeServePlainUiTry({
+      mod,
+      located: { version: '2.5.0' },
+      payload: { cwd: dir, root: dir, words: ['counter'], options: { '--serve': '0' } },
+      ports: {
+        clientVersion: '0.2.12',
+        selectTests(found) { return { selected: found.tests }; },
+        stdout: { write() { return true; } },
+        stderr: { write(chunk) { errText += String(chunk); return true; } },
+        async serve(server, handle) {
+          leakedServer = server;
+          server.emit('error', Object.assign(new Error('accept EMFILE'), { code: 'EMFILE' }));
+          await handle.closed;
+        },
+      },
+    });
+    assert.equal(code, 5);
+    assert.match(errText, /accept EMFILE/);
+    assert.ok(leakedServer);
+    assert.equal(leakedServer.listening, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -248,6 +248,8 @@ Decides whether `pdd <STORY|PROMPT.md> --serve` starts the local plain-prose UI 
 
 For example: a plain-prose UI Story with `has_ui_render: true` and `has_app_map: false`, `has_http_routes: false`, `has_surfaces: false` returns `{ mode: "plain_ui" }`, while an API Story with `has_http_routes: true` returns `{ mode: "delegate" }`.
 
+When serving a plain-prose UI locally, the HTTP server creates its completion promise (`closed`) and idempotent `close()` before binding, tracks pending bind state so an abort before bind, immediately after start, or during readiness never leaks a listener or hangs startup (skipping `ports.serve` for aborted handles), protects post-bind setup (including `stdout.write` and `onReady`) with cleanup, keeps an `error` listener attached for the entire server lifetime (closing the listener and returning exit `5` on runtime errors), and closes the listener in `finally` even when a host `serve` callback throws.
+
 ## Architecture graph attachment and world writers
 
 ### `plan_arch_graph_attachment`

@@ -893,17 +893,49 @@ fn canonical_pdd_run_help_passthrough_and_removed_targets() {
         dot_all.stdout
     );
 
-    // 3. Post-target --help passes through for prompt targets and after `--` for Story targets.
-    let prompt_help = parse_argv(&argv(&["prompts/a.prompt.md", "--help"]), rt).unwrap();
-    assert_eq!(prompt_help.local, "runtime-try");
-    assert_eq!(prompt_help.operands, vec!["prompts/a.prompt.md", "--help"]);
-    let slug_help = parse_argv(&argv(&["todo", "--help"]), rt).unwrap();
-    assert_eq!(slug_help.local, "runtime-try");
-    assert_eq!(slug_help.operands, vec!["prompts/todo.prompt.md", "--help"]);
-
+    // 3. Bare post-target --help/-h shows focused CLI help (0 runtime calls); `-- --help` passes through.
+    for words in [
+        &["prompts/a.prompt.md", "--help"][..],
+        &["prompts/a.prompt.md", "-h"],
+        &["todo", "--help"],
+        &["my-story", "--help"],
+    ] {
+        let p = parse_argv(&argv(words), rt).unwrap();
+        assert_eq!(p.local, "help", "{words:?}");
+        assert_eq!(p.help_prefix, vec![".".to_string()], "{words:?}");
+        assert!(!p.show_all, "{words:?}");
+    }
+    let prompt_passthrough =
+        parse_argv(&argv(&["prompts/a.prompt.md", "--", "--help"]), rt).unwrap();
+    assert_eq!(prompt_passthrough.local, "runtime-try");
+    assert_eq!(
+        prompt_passthrough.operands,
+        vec!["prompts/a.prompt.md", "--help"]
+    );
+    let slug_passthrough = parse_argv(&argv(&["todo", "--", "--help"]), rt).unwrap();
+    assert_eq!(slug_passthrough.local, "runtime-try");
+    assert_eq!(
+        slug_passthrough.operands,
+        vec!["prompts/todo.prompt.md", "--help"]
+    );
     let story_passthrough = parse_argv(&argv(&["my-story", "--", "--help"]), rt).unwrap();
     assert_eq!(story_passthrough.local, "runtime-try");
     assert_eq!(story_passthrough.operands, vec!["my-story", "--help"]);
+
+    // Real binary check: `pdd prompts/a.prompt.md --help` / `-h` exits 0 offline with 0 runtime calls.
+    for help_args in [
+        &["prompts/a.prompt.md", "--help"][..],
+        &["prompts/a.prompt.md", "-h"],
+    ] {
+        let out = pdd(&sb, help_args);
+        assert_eq!(out.code, 0, "{help_args:?}: {}", out.stderr);
+        assert_eq!(out.stderr, "", "{help_args:?}");
+        assert!(
+            out.stdout.contains("<PROMPT.md|STORY|.>"),
+            "{help_args:?}: {}",
+            out.stdout
+        );
+    }
 
     // 4. Unknown `run` (no special tombstone), retired `app-map.json`, and `pdd product` fail (exit 2).
     for words in [
