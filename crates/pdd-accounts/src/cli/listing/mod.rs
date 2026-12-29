@@ -2,16 +2,17 @@
 
 //! Cloud account listing and verification display.
 
+pub(super) mod reauth;
 pub(crate) mod sessions;
 pub(super) mod verify;
 
+use self::reauth::{evaluate_owned_reauth_seat, format_owned_reauth_hint, EligibleReauthSeat};
 use self::sessions::{selection_state_for_seat, LiveSeatUsage};
 
 use super::format::{
     account_provider_email, compute_left_percent, extract_credit_balance,
-    extract_effective_reauth_reason, extract_extra_credits_display, format_compact_age,
-    format_timestamp_with_tz_and_relative, humanize_reauth_reason, reauth_reason_action_hint,
-    sanitize_label, sanitize_status_text, ExtraCreditsIndicator, SeatCheckAges,
+    extract_extra_credits_display, format_compact_age, format_timestamp_with_tz_and_relative,
+    sanitize_status_text, ExtraCreditsIndicator, SeatCheckAges,
 };
 use super::reset_advisory::{extract_account_reset_credits, summarize_accounts_reset_status};
 use super::share::is_owned_account;
@@ -21,7 +22,7 @@ use pdd_infra::redact::redact_secrets;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MISSING: &str = "—";
+pub(super) const MISSING: &str = "—";
 const PROVIDERS: [&str; 3] = ["codex", "claude", "agy"];
 const PROVIDER_NAMES: [&str; 3] = ["Codex", "Claude", "Antigravity"];
 const STATES: [&str; 5] = ["ready", "cooling", "draining", "paused", "reauth_required"];
@@ -285,117 +286,6 @@ fn format_shared_with(recipients: &[String]) -> String {
     } else {
         format!("{} +{}", recipients[..3].join(", "), recipients.len() - 3)
     }
-}
-
-struct OwnedReauthSeat {
-    provider: String,
-    raw_provider: Option<String>,
-    supported: bool,
-    display_label: String,
-    safe_label: Option<String>,
-    email: Option<String>,
-    reason_label: Option<String>,
-    action_hint: Option<String>,
-}
-
-fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
-    if seats.is_empty() {
-        return None;
-    }
-    let mut providers_in_order: Vec<&str> = Vec::new();
-    for seat in seats {
-        if !providers_in_order.contains(&seat.provider.as_str()) {
-            providers_in_order.push(&seat.provider);
-        }
-    }
-    let seat_word = if seats.len() == 1 { "seat" } else { "seats" };
-    let seat_display = |seat: &OwnedReauthSeat| {
-        if seats.len() == 1 {
-            match seat.reason_label.as_deref() {
-                Some(reason) => format!("{} — {reason}", seat.display_label),
-                None => seat.display_label.clone(),
-            }
-        } else {
-            match (seat.email.as_deref(), seat.reason_label.as_deref()) {
-                (Some(email), Some(reason)) => {
-                    format!("{} ({email}; {reason})", seat.display_label)
-                }
-                (Some(email), None) => format!("{} ({email})", seat.display_label),
-                (None, Some(reason)) => format!("{} ({reason})", seat.display_label),
-                (None, None) => seat.display_label.clone(),
-            }
-        }
-    };
-    let shown_seats = &seats[..seats.len().min(MAX_ATTENTION_REAUTH_SEATS)];
-    let hidden_reauth = seats.len().saturating_sub(MAX_ATTENTION_REAUTH_SEATS);
-    let mut labels_list = if providers_in_order.len() == 1 {
-        shown_seats
-            .iter()
-            .map(seat_display)
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        providers_in_order
-            .iter()
-            .filter_map(|prov| {
-                let names: Vec<String> = shown_seats
-                    .iter()
-                    .filter(|s| s.provider == *prov)
-                    .map(seat_display)
-                    .collect();
-                if names.is_empty() {
-                    None
-                } else {
-                    Some(format!("{prov}: {}", names.join(", ")))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
-    };
-    if hidden_reauth > 0 {
-        labels_list.push_str(&format!(" +{hidden_reauth} more"));
-    }
-    let any_supported = seats.iter().any(|s| s.supported);
-    let single_email_note = if seats.len() == 1 {
-        seats[0]
-            .email
-            .as_deref()
-            .map(|email| format!("  (sign-in email: {email})"))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let mut line = if seats.len() == 1 && seats[0].supported {
-        if let (Some(prov), Some(label_arg)) = (
-            seats[0].raw_provider.as_deref(),
-            seats[0].safe_label.as_deref(),
-        ) {
-            format!(
-                "Re-sign in your seat ({labels_list}): pdd accounts add --provider {prov} --label {label_arg} --replace{single_email_note}"
-            )
-        } else {
-            format!(
-                "Re-sign in your seat ({labels_list}): select an unambiguous seat in pdd accounts status before replacing{single_email_note}"
-            )
-        }
-    } else if any_supported {
-        format!(
-            "Re-sign in your {seat_word} ({labels_list}): select an unambiguous seat in pdd accounts status before replacing{single_email_note}"
-        )
-    } else {
-        format!("Sign-in required for your {seat_word} ({labels_list}).{single_email_note}")
-    };
-    let mut seen_hints: Vec<&str> = Vec::new();
-    for seat in seats {
-        if let Some(hint) = seat.action_hint.as_deref() {
-            if !seen_hints.contains(&hint) {
-                seen_hints.push(hint);
-                line.push_str("\n  Hint: ");
-                line.push_str(hint);
-            }
-        }
-    }
-    Some(line)
 }
 
 struct TableAccount<'a> {
@@ -680,13 +570,12 @@ fn format_provider_pool_summary(
     redact_secrets(&format!("  {title}: {}", parts.join(" · ")), &[])
 }
 
-const MAX_ATTENTION_REAUTH_SEATS: usize = 5;
 const MAX_ATTENTION_COOLING_PINS: usize = 5;
 const MAX_ATTENTION_EXPIRY_ALERTS: usize = 5;
 const MAX_ATTENTION_PENDING_INVITES: usize = 5;
-const MAX_ATTENTION_DISPLAY_FIELD_CHARS: usize = 64;
+pub(super) const MAX_ATTENTION_DISPLAY_FIELD_CHARS: usize = 64;
 
-fn truncate_display_field(text: &str) -> String {
+pub(super) fn truncate_display_field(text: &str) -> String {
     if text.chars().count() <= MAX_ATTENTION_DISPLAY_FIELD_CHARS {
         return text.to_string();
     }
@@ -818,6 +707,7 @@ fn render_accounts_table_with_usage(
     )
 }
 
+#[cfg(test)]
 pub fn render_accounts_overview(
     accounts: &[Value],
     pending_invites: &[Value],
@@ -827,7 +717,29 @@ pub fn render_accounts_overview(
     color: bool,
     opts: &OverviewRenderOptions<'_>,
 ) -> String {
+    render_accounts_overview_with_reauth(
+        accounts,
+        pending_invites,
+        active_by_provider,
+        live_usage,
+        now_ms,
+        color,
+        opts,
+    )
+    .0
+}
+
+pub(in crate::cli) fn render_accounts_overview_with_reauth(
+    accounts: &[Value],
+    pending_invites: &[Value],
+    active_by_provider: &Map<String, Value>,
+    live_usage: &BTreeMap<String, BTreeMap<String, LiveSeatUsage>>,
+    now_ms: i64,
+    color: bool,
+    opts: &OverviewRenderOptions<'_>,
+) -> (String, Vec<EligibleReauthSeat>) {
     let mut lines = Vec::new();
+    let mut eligible_reauth: Vec<EligibleReauthSeat> = Vec::new();
     let all_accounts = accounts;
     let enrolled_keys: BTreeSet<(String, String)> = all_accounts
         .iter()
@@ -1159,90 +1071,19 @@ pub fn render_accounts_overview(
                     },
                 ];
                 if sign_in && owned {
-                    let raw_id = account
-                        .get("account_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty() && s.trim() == *s);
-                    let raw_prov = account
-                        .get("provider")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty() && s.trim() == *s);
-                    let exact_supported_provider =
-                        raw_prov.filter(|p| matches!(*p, "codex" | "claude" | "agy"));
-                    let raw_lbl = account.get("label").and_then(Value::as_str);
-                    let id_unique_in_full_pool = raw_id.is_some_and(|aid| {
-                        all_accounts
-                            .iter()
-                            .filter(|a| a.get("account_id").and_then(Value::as_str) == Some(aid))
-                            .count()
-                            == 1
-                    });
-                    let same_label_count = match (exact_supported_provider, raw_lbl) {
-                        (Some(rp), Some(rl)) if !rl.is_empty() => all_accounts
-                            .iter()
-                            .filter(|a| {
-                                a.get("provider").and_then(Value::as_str) == Some(rp)
-                                    && a.get("label").and_then(Value::as_str) == Some(rl)
-                            })
-                            .count(),
-                        _ => 0,
-                    };
-                    let label_collides_with_other_id = match (raw_id, raw_lbl) {
-                        (Some(aid), Some(rl)) if !rl.is_empty() => all_accounts.iter().any(|a| {
-                            a.get("account_id").and_then(Value::as_str) == Some(rl)
-                                && a.get("account_id").and_then(Value::as_str) != Some(aid)
-                        }),
-                        _ => false,
-                    };
-                    let safe_label = if exact_supported_provider.is_some()
-                        && id_unique_in_full_pool
-                        && same_label_count == 1
-                        && !label_collides_with_other_id
-                    {
-                        raw_lbl
-                            .filter(|label| {
-                                !label.is_empty()
-                                    && label.chars().count() <= MAX_ATTENTION_DISPLAY_FIELD_CHARS
-                                    && label.trim() == *label
-                                    && !label.starts_with('-')
-                                    && sanitize_label(label, "") == *label
-                                    && redact_secrets(label, &[]) == *label
-                            })
-                            .map(String::from)
-                    } else {
-                        None
-                    };
-                    let clean_provider = redact_secrets(&sanitize_status_text(Some(provider)), &[])
-                        .trim()
-                        .to_string();
-                    let display_label = redact_secrets(&row.label, &[]).trim().to_string();
-                    let raw_reason = extract_effective_reauth_reason(account, true);
-                    let reason_label = raw_reason
-                        .as_deref()
-                        .map(humanize_reauth_reason)
-                        .filter(|s| !s.is_empty());
-                    let action_hint = raw_reason
-                        .as_deref()
-                        .and_then(|r| reauth_reason_action_hint(r, Some(provider)));
-                    owned_reauth.push(OwnedReauthSeat {
-                        provider: if clean_provider.is_empty() {
-                            "-".to_string()
-                        } else {
-                            truncate_display_field(&clean_provider)
-                        },
-                        raw_provider: exact_supported_provider.map(String::from),
-                        supported: exact_supported_provider.is_some(),
-                        display_label: if display_label.is_empty() {
-                            MISSING.to_string()
-                        } else {
-                            truncate_display_field(&display_label)
-                        },
-                        safe_label,
-                        email: email
-                            .map(|value| truncate_display_field(&redact_secrets(&value, &[]))),
-                        reason_label,
-                        action_hint,
-                    });
+                    let seat = evaluate_owned_reauth_seat(
+                        account,
+                        all_accounts,
+                        provider,
+                        &row.label,
+                        email,
+                    );
+                    if let Some(target) = seat.to_eligible() {
+                        if !eligible_reauth.contains(&target) {
+                            eligible_reauth.push(target);
+                        }
+                    }
+                    owned_reauth.push(seat);
                 }
                 let group_rows: Vec<_> = row
                     .quota_groups
@@ -1532,7 +1373,7 @@ pub fn render_accounts_overview(
             }
         }
     }
-    lines.join("\n")
+    (lines.join("\n"), eligible_reauth)
 }
 
 #[cfg(test)]
@@ -1853,19 +1694,52 @@ mod tests {
         );
         assert!(!out.lines().last().unwrap().contains("b1"));
 
-        // Multiple owned reauth_required seats in one provider use a single concise hint line.
+        // Multiple unambiguous owned reauth_required seats emit exact per-seat --replace commands.
         let two_owned = [
             json!({
                 "account_id": "cx6", "label": "cx6", "provider": "codex",
-                "state": "reauth_required", "is_owner": true
+                "state": "reauth_required", "is_owner": true, "provider_email": "maya@example.com"
             }),
             json!({
                 "account_id": "cx5", "label": "cx5", "provider": "codex",
-                "state": "reauth_required", "is_owner": true
+                "state": "reauth_required", "is_owner": true, "provider_email": "maya-home@example.com"
             }),
         ];
         let out = render_accounts_table(&two_owned, &[], &Map::new(), &BTreeMap::new(), 0, false);
-        assert!(out.contains("Re-sign in your seats (cx6, cx5): select an unambiguous seat in pdd accounts status before replacing") && !out.contains("--label <label>") && !out.contains("add --provider codex --replace"), "{out}");
+        assert!(
+            out.contains("Re-sign in your seats:")
+                && out.contains(
+                    "cx6 (maya@example.com): pdd accounts add --provider codex --label cx6 --replace"
+                )
+                && out.contains(
+                    "cx5 (maya-home@example.com): pdd accounts add --provider codex --label cx5 --replace"
+                )
+                && !out.contains("select an unambiguous seat")
+                && !out.contains("--label <label>")
+                && !out.contains("add --provider codex --replace"),
+            "{out}"
+        );
+
+        // 7 owned reauth_required seats cap display at 5 commands with +2 more.
+        let seven_owned: Vec<Value> = (1..=7)
+            .map(|i| {
+                json!({
+                    "account_id": format!("acc_{i}"),
+                    "label": format!("cx{i}"),
+                    "provider": "codex",
+                    "state": "reauth_required",
+                    "is_owner": true
+                })
+            })
+            .collect();
+        let out = render_accounts_table(&seven_owned, &[], &Map::new(), &BTreeMap::new(), 0, false);
+        assert!(
+            out.contains("pdd accounts add --provider codex --label cx1 --replace")
+                && out.contains("pdd accounts add --provider codex --label cx5 --replace")
+                && !out.contains("--label cx6 --replace")
+                && out.contains("+2 more — run pdd accounts status for full list"),
+            "{out}"
+        );
 
         // Single owned seat with an unsafe/secret label never substitutes it into --label and redacts secrets.
         let unsafe_owned = [json!({
@@ -3447,13 +3321,16 @@ mod tests {
             &super::OverviewRenderOptions::default(),
         );
         assert!(
-            mixed_out
-                .contains("select an unambiguous seat in pdd accounts status before replacing")
+            mixed_out.contains("cx-ok (refresh token reused): pdd accounts add --provider codex --label cx-ok --replace")
+                && mixed_out.contains(
+                    "custom-ok: select an unambiguous seat in pdd accounts status before replacing"
+                )
+                && !mixed_out.contains("--label custom-ok --replace")
                 && !mixed_out.contains("run pdd accounts add --replace")
                 && mixed_out.contains(
                     "Check for older pdd versions or stock codex logins on machines sharing this seat."
                 ),
-            "mixed supported + unsupported reauth group must suppress executable --replace while preserving #4382 hint:\n{mixed_out}"
+            "mixed supported + unsupported reauth group must emit exact command only for unambiguous supported seat while preserving #4382 hint:\n{mixed_out}"
         );
 
         // Rows without an account_id are excluded from distinct-seat saved-reset totals.
@@ -3504,13 +3381,16 @@ mod tests {
             &super::OverviewRenderOptions::default(),
         );
         assert!(
-            collapsed_out
-                .contains("select an unambiguous seat in pdd accounts status before replacing")
+            collapsed_out.contains("cx-real (refresh token reused): pdd accounts add --provider codex --label cx-real --replace")
+                && collapsed_out.contains(
+                    "cx-spoof: select an unambiguous seat in pdd accounts status before replacing"
+                )
+                && !collapsed_out.contains("--label cx-spoof --replace")
                 && !collapsed_out.contains("pdd accounts add --provider codex --replace")
                 && collapsed_out.contains(
                     "Check for older pdd versions or stock codex logins on machines sharing this seat."
                 ),
-            "sanitized-provider collapse must suppress executable --replace while preserving #4382 hint:\n{collapsed_out}"
+            "sanitized-provider collapse must emit exact command only for genuine codex seat and suppress spoofed provider while preserving #4382 hint:\n{collapsed_out}"
         );
 
         // Duplicate account rows where first lacks credits and second has 2 credits must still report

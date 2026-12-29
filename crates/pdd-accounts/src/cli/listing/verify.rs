@@ -57,15 +57,13 @@ pub(in crate::cli) fn run_verify(input: &AccountsCliInput<'_>) -> AccountsCliRes
     };
 
     let now_ms = now_epoch_ms();
-    let Some(seats) = payload
-        .get("accounts")
-        .and_then(Value::as_array)
-        .and_then(|accounts| {
-            accounts
-                .iter()
-                .map(|account| VerifiedSeat::from_reply(account, now_ms))
-                .collect::<Option<Vec<_>>>()
-        })
+    let Some(raw_accounts) = payload.get("accounts").and_then(Value::as_array) else {
+        return AccountsCliResult::new(1, VERIFY_FAILED);
+    };
+    let Some(seats) = raw_accounts
+        .iter()
+        .map(|account| VerifiedSeat::from_reply(account, now_ms))
+        .collect::<Option<Vec<_>>>()
     else {
         return AccountsCliResult::new(1, VERIFY_FAILED);
     };
@@ -106,27 +104,35 @@ pub(in crate::cli) fn run_verify(input: &AccountsCliInput<'_>) -> AccountsCliRes
         })
         .collect();
 
-    let message = if opt_flag(input.options, "--json") {
+    if opt_flag(input.options, "--json") {
         let accounts: Vec<_> = seats.into_iter().map(VerifiedSeat::into_json).collect();
         let payload = redact_json_value(&json!({ "accounts": accounts }), &[]);
-        serde_json::to_string_pretty(&payload).expect("JSON value serializes")
-    } else {
-        let mut lines = vec![VERIFY_HEADING.to_string()];
-        if seats.is_empty() {
-            if total_unfiltered == 0 {
-                lines.push("No enrolled seats to verify.".to_string());
-            } else if active_only {
-                lines.push("No active Cloud seats to verify.".to_string());
-            } else if let Some(pf) = provider_filter {
-                lines.push(format!("No enrolled {pf} seats to verify."));
-            } else {
-                lines.push("No matching seats to verify.".to_string());
-            }
+        let message = serde_json::to_string_pretty(&payload).expect("JSON value serializes");
+        return AccountsCliResult::new(0, message);
+    }
+
+    let mut lines = vec![VERIFY_HEADING.to_string()];
+    if seats.is_empty() {
+        if total_unfiltered == 0 {
+            lines.push("No enrolled seats to verify.".to_string());
+        } else if active_only {
+            lines.push("No active Cloud seats to verify.".to_string());
+        } else if let Some(pf) = provider_filter {
+            lines.push(format!("No enrolled {pf} seats to verify."));
+        } else {
+            lines.push("No matching seats to verify.".to_string());
         }
-        lines.extend(seats.iter().map(VerifiedSeat::line));
-        redact_secrets(&lines.join("\n"), &[])
-    };
-    AccountsCliResult::new(0, message)
+    }
+    lines.extend(seats.iter().map(VerifiedSeat::line));
+    let message = redact_secrets(&lines.join("\n"), &[]);
+    let visible_refused: Vec<&Value> = seats
+        .iter()
+        .filter(|seat| seat.outcome == "sign in")
+        .map(|seat| seat.account)
+        .collect();
+    let eligible_reauth =
+        super::reauth::collect_eligible_reauth_seats_from_refused(&visible_refused, raw_accounts);
+    super::reauth::maybe_run_interactive_reauth(message, &eligible_reauth, input)
 }
 
 pub(in crate::cli) struct SingleSeatVerification {
