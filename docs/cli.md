@@ -256,12 +256,12 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--no-interpreter] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud (Codex enables Prompt Interpreter by default unless --no-interpreter is passed). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account. |
 | `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--no-interpreter] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud (Codex enables Prompt Interpreter by default unless --no-interpreter is passed). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account. |
 | `pdd accounts use LABEL [--provider codex\|claude\|agy] [--pin]` | Prefer LABEL in PDD's isolated Codex/Claude home (auto-rotating if it cools) or set the default agy seat; pass --pin (or select a cooling seat) to hard-pin it. For one-off agy pinning, run pdd agy --account LABEL [AGY_ARGS...] with --account before Antigravity flags such as --conversation. |
-| `pdd accounts next [--provider codex\|claude]` | Skip the active login and switch to the next ready account sorted by soonest weekly reset. |
+| `pdd accounts next [--provider codex\|claude\|agy]` | Skip the active seat and switch to the next ready account sorted by soonest weekly reset. |
 | `pdd accounts policy LABEL [--provider codex\|claude\|agy] [--extra-credits on\|off] [--shared-extra-credits on\|off] [--reset-credits auto\|expiring\|manual] [--free-credits-until WHEN] [--json]` | View or update extra-credits and reset-credits policy for LABEL. |
 | `pdd accounts policy --all --reset-credits auto\|expiring\|manual [--json]` | Set the saved-reset mode once for every Codex account that you own. |
 | `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--reset-type general\|fable_opus\|fable\|opus] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex or Claude usage-limit reset credit for LABEL (works on cooling seats). |
-| `pdd accounts pause LABEL [--provider codex\|claude]` | Pause automatic leasing for LABEL. |
-| `pdd accounts unpause LABEL [--provider codex\|claude]` | Resume automatic leasing for LABEL. |
+| `pdd accounts pause LABEL [--provider codex\|claude\|agy]` | Pause automatic leasing for LABEL. |
+| `pdd accounts unpause LABEL [--provider codex\|claude\|agy]` | Resume automatic leasing for LABEL. |
 | `pdd accounts interpreter on\|off LABEL [--provider codex] [--json]` | Enable or disable Prompt Interpreter use of a Codex account (owner or authorized org admin). |
 | `pdd accounts share LABEL [--provider codex\|claude\|agy] --with USER\|ORG/TEAM[,...]` | Share LABEL with GitHub users, organization teams, or @ORG targets without exposing raw credentials. |
 | `pdd accounts share --all [--provider codex\|claude\|agy] --with USER\|ORG/TEAM[,...]` | Share all owned Cloud accounts (optionally filtered by provider) with GitHub users, organization teams, or @ORG targets. |

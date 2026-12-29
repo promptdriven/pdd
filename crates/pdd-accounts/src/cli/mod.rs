@@ -23,9 +23,9 @@ use enroll::{
 };
 use format::{
     account_display_state, account_display_state_with_saved_marks, account_email_metadata,
-    account_provider_email, format_account_quota_summary, format_agy_select_hint,
-    format_reauth_show_lines, insert_reauth_json_fields, quote_shell_arg_portable, sanitize_label,
-    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields, SeatCheckAges,
+    account_provider_email, format_account_quota_summary, format_reauth_show_lines,
+    insert_reauth_json_fields, quote_shell_arg_portable, sanitize_label, sanitize_status_text,
+    with_left_percent_active_map, with_left_percent_fields, SeatCheckAges,
 };
 use listing::render_accounts_table_with_usage;
 use listing::sessions::{
@@ -550,8 +550,14 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
                 "codex".to_string()
             }
         });
-    if provider == "agy" {
-        return Ok(AccountsCliResult::new(2, format_agy_select_hint(None)));
+    if !matches!(provider.as_str(), "codex" | "claude" | "agy") {
+        return Ok(AccountsCliResult::new(
+            2,
+            redact_secrets(
+                &format!("Unsupported provider \"{provider}\". Choose one of: codex, claude, agy."),
+                &[],
+            ),
+        ));
     }
     let current_id = saved
         .active_for(&provider)
@@ -676,9 +682,12 @@ fn handle_next(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, CloudA
         .unwrap_or("");
     Ok(AccountsCliResult::new(
         0,
-        format!(
-            "Switched {provider} account to \"{label}\"{}.",
-            format_account_quota_summary(acc_val)
+        redact_secrets(
+            &format!(
+                "Switched {provider} account to \"{label}\"{}.",
+                format_account_quota_summary(acc_val)
+            ),
+            &[],
         ),
     ))
 }
@@ -1469,6 +1478,19 @@ fn dispatch_accounts_inner(
         )),
         "pause" => {
             let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            if let Some(p) = provider_filter {
+                if !matches!(p, "codex" | "claude" | "agy") {
+                    return Ok(AccountsCliResult::new(
+                        2,
+                        redact_secrets(
+                            &format!(
+                                "Unsupported provider \"{p}\". Choose one of: codex, claude, agy."
+                            ),
+                            &[],
+                        ),
+                    ));
+                }
+            }
             let resolved = resolve_account(
                 input.operands.first().map(String::as_str),
                 input.cwd,
@@ -1543,11 +1565,24 @@ fn dispatch_accounts_inner(
             invalidate_seat_runtime(prov, input.env);
             Ok(AccountsCliResult::new(
                 0,
-                format!("Paused account \"{lbl}\"."),
+                redact_secrets(&format!("Paused account \"{lbl}\"."), &[]),
             ))
         }
         "unpause" => {
             let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
+            if let Some(p) = provider_filter {
+                if !matches!(p, "codex" | "claude" | "agy") {
+                    return Ok(AccountsCliResult::new(
+                        2,
+                        redact_secrets(
+                            &format!(
+                                "Unsupported provider \"{p}\". Choose one of: codex, claude, agy."
+                            ),
+                            &[],
+                        ),
+                    ));
+                }
+            }
             let resolved = resolve_account(
                 input.operands.first().map(String::as_str),
                 input.cwd,
@@ -1579,7 +1614,7 @@ fn dispatch_accounts_inner(
             invalidate_seat_runtime(account["provider"].as_str().unwrap_or(""), input.env);
             Ok(AccountsCliResult::new(
                 0,
-                format!("Unpaused account \"{lbl}\"."),
+                redact_secrets(&format!("Unpaused account \"{lbl}\"."), &[]),
             ))
         }
         "share" => handle_share(input),
