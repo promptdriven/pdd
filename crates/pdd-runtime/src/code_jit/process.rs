@@ -1701,19 +1701,47 @@ fn build_prompt_dependency_graph(
     for (caller_prompt, target_val) in target_map {
         if let Some(invokes) = target_val.get("invokes") {
             validate_target_invokes(invokes)?;
-            let Some(caller_norm) = normalize_prompt_ref(&caller_prompt, None, visible) else {
-                return Err(io::Error::other(format!(
-                    "pdd.json target with invokes has invalid prompt key: {caller_prompt}"
-                )));
-            };
-            let entry = deps.entry(caller_norm).or_default();
+            let mut callees = Vec::new();
             for (callee_prompt, _op) in super::session::target_invokes(&target_val) {
                 let Some(norm) = normalize_prompt_ref(&callee_prompt, None, visible) else {
                     return Err(io::Error::other(format!(
                         "pdd.json target invokes has invalid callee prompt: {callee_prompt}"
                     )));
                 };
-                entry.insert(norm);
+                callees.push(norm);
+            }
+            if caller_prompt.contains('*') {
+                let is_catch_all = caller_prompt == "*";
+                let re = if is_catch_all {
+                    None
+                } else {
+                    Some(
+                        crate::compiled_test::binding::glob_to_regex(&caller_prompt).ok_or_else(
+                            || {
+                                io::Error::other(format!(
+                                    "pdd.json target with invokes has invalid glob key: {caller_prompt}"
+                                ))
+                            },
+                        )?,
+                    )
+                };
+                for p in found.visible() {
+                    if !p.ends_with(".prompt.md") {
+                        continue;
+                    }
+                    if is_catch_all || re.as_ref().is_some_and(|r| r.is_match(p)) {
+                        deps.entry(p.clone())
+                            .or_default()
+                            .extend(callees.iter().cloned());
+                    }
+                }
+            } else {
+                let Some(caller_norm) = normalize_prompt_ref(&caller_prompt, None, visible) else {
+                    return Err(io::Error::other(format!(
+                        "pdd.json target with invokes has invalid prompt key: {caller_prompt}"
+                    )));
+                };
+                deps.entry(caller_norm).or_default().extend(callees);
             }
         }
     }
@@ -1723,12 +1751,51 @@ fn build_prompt_dependency_graph(
     })
 }
 
+fn contains_on_path_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let before_ok = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b'/' | b'\\'
+                    | b'"'
+                    | b'\''
+                    | b'('
+                    | b'['
+                    | b'`'
+                    | b'<'
+                    | b' '
+                    | b'\t'
+                    | b'\n'
+                    | b'\r'
+                    | b':'
+                    | b','
+            );
+        let after_idx = idx + needle.len();
+        let after_ok = after_idx == bytes.len()
+            || (!bytes[after_idx].is_ascii_alphanumeric()
+                && !matches!(bytes[after_idx], b'_' | b'-'));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 fn raw_mentions_any_prompt(raw: &str, prompts: &BTreeSet<String>) -> bool {
     prompts.iter().any(|p| {
-        raw.contains(p)
+        contains_on_path_boundary(raw, p)
             || p.strip_prefix("prompts/")
-                .is_some_and(|short| raw.contains(short))
-            || p.rsplit('/').next().is_some_and(|base| raw.contains(base))
+                .is_some_and(|short| contains_on_path_boundary(raw, short))
+            || p.rsplit('/')
+                .next()
+                .is_some_and(|base| contains_on_path_boundary(raw, base))
     })
 }
 
@@ -2825,11 +2892,51 @@ mod tests {
                 .is_err(),
             "malformed prompt mentioning owner by basename MUST fail closed"
         );
+        // Path-boundary check: an unrelated malformed prompt mentioning `data.prompt.md` must NOT
+        // falsely match `a.prompt.md`!
+        fs::write(
+            root.join("prompts/bad.prompt.md"),
+            "---\nkind: native-only\n---\n# Bad\n\nCalls ./data.prompt.md.\n",
+        )
+        .unwrap();
+        let found_unrelated_bad = pdd_core::discovery::discover_project(root, true).unwrap();
+        assert!(
+            collect_owner_reaching_proof_scope(root, &found_unrelated_bad, "prompts/a.prompt.md")
+                .is_ok(),
+            "unrelated malformed prompt mentioning data.prompt.md must not falsely match a.prompt.md"
+        );
         fs::remove_file(root.join("prompts/bad.prompt.md")).unwrap();
+
+        // Glob-keyed `pdd.json` target (`prompts/b*.prompt.md`) with `invokes` MUST expand
+        // against visible prompts and pull matching callers into proof scope!
+        let saved_pdd = fs::read_to_string(root.join("pdd.json")).unwrap();
+        fs::write(
+            root.join("pdd.json"),
+            json!({
+                "code": {
+                    "targets": {
+                        "prompts/b*.prompt.md": {
+                            "kind": "door",
+                            "start": ["python3", "b.py"],
+                            "invokes": [{"prompt": "prompts/a.prompt.md", "op": "calc"}]
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let found_glob_key = pdd_core::discovery::discover_project(root, true).unwrap();
+        let (sc_glob_key, _) =
+            collect_owner_reaching_proof_scope(root, &found_glob_key, "prompts/a.prompt.md")
+                .unwrap();
+        assert!(
+            sc_glob_key.contains("tests/b.json"),
+            "glob-keyed pdd.json target prompts/b*.prompt.md with invokes must include tests/b.json: {sc_glob_key:?}"
+        );
 
         // Non-canonical caller key (`./prompts/e.prompt.md`) in pdd.json MUST normalize cleanly,
         // and malformed `invokes` on a non-owner target MUST fail closed!
-        let saved_pdd = fs::read_to_string(root.join("pdd.json")).unwrap();
         fs::write(
             root.join("pdd.json"),
             json!({

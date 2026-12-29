@@ -365,7 +365,7 @@ pub fn normalize_binding_spec(
     })
 }
 
-fn glob_to_regex(pattern: &str) -> Option<Regex> {
+pub(crate) fn glob_to_regex(pattern: &str) -> Option<Regex> {
     let mut out = String::from("^");
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
