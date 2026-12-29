@@ -136,7 +136,7 @@ fn is_standard_system_prefix(dir: &Path) -> bool {
     [dir, canon.as_path()].iter().any(|raw| {
         matches!(
             raw.to_str(),
-            Some("/" | "/usr" | "/usr/local" | "/opt" | "/opt/homebrew" | "/opt/local")
+            Some("/usr" | "/usr/local" | "/opt/homebrew" | "/opt/local")
         )
     })
 }
@@ -148,8 +148,14 @@ fn has_strong_project_marker(dir: &Path) -> bool {
         "prompts",
         "Cargo.toml",
         "package.json",
+        "tsconfig.json",
         "pyproject.toml",
+        "setup.py",
+        "requirements.txt",
+        ".venv",
         "go.mod",
+        "Gemfile",
+        "Package.swift",
         "pom.xml",
         "build.gradle",
         "build.gradle.kts",
@@ -166,10 +172,10 @@ fn is_go_toolchain_root(dir: &Path) -> bool {
         return false;
     }
     let has_go_bin = dir.join("bin/go").is_file() || dir.join("bin/go.exe").is_file();
-    let has_stdlib = dir.join("src").is_dir()
-        && (dir.join("VERSION").is_file()
-            || (dir.join("pkg").is_dir() && dir.join("src/runtime").is_dir()));
-    has_go_bin && has_stdlib
+    has_go_bin
+        && dir.join("VERSION").is_file()
+        && dir.join("pkg").is_dir()
+        && dir.join("src/runtime").is_dir()
 }
 
 fn has_non_empty_src_dir(dir: &Path) -> bool {
@@ -177,12 +183,16 @@ fn has_non_empty_src_dir(dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(&src) else {
         return false;
     };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
     if !meta.is_dir() {
         return false;
     }
-    fs::read_dir(&src)
-        .ok()
-        .is_some_and(|mut it| it.next().is_some())
+    match fs::read_dir(&src) {
+        Ok(mut it) => it.next().is_some(),
+        Err(_) => true,
+    }
 }
 
 fn looks_like_project_root(dir: &Path) -> bool {
@@ -3177,6 +3187,20 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
                 find_in_path_list_safe("my-node", Some(sib_bin.as_os_str()), Some(&repo)),
                 None,
                 "{label} ({marker}) bin MUST be excluded from safe PATH lookup"
+            );
+        }
+
+        // Verify a symlinked `src` fails closed as a project root!
+        #[cfg(unix)]
+        {
+            let sib_link = home.join("sib-symlink-src");
+            let target_dir = tmp.path().join("real-src-dir");
+            fs::create_dir_all(sib_link.join("bin")).unwrap();
+            fs::create_dir_all(&target_dir).unwrap();
+            std::os::unix::fs::symlink(&target_dir, sib_link.join("src")).unwrap();
+            assert!(
+                looks_like_project_root(&sib_link),
+                "symlinked src/ MUST fail closed as a project root"
             );
         }
 
