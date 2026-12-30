@@ -2649,35 +2649,71 @@ mod tests {
         // P0-1: Aged displaced backup MUST NOT be pruned while an editor still holds an open FD,
         // and on Linux is pruned cleanly once all other FDs close!
         let aged_file = tmp.path().join("aged.orig");
-        fs::write(&aged_file, "old-baseline").unwrap();
-        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
-        fs::File::open(&aged_file)
-            .unwrap()
-            .set_modified(old_time)
-            .unwrap();
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        let aged_at = now_s.saturating_sub(48 * 3600);
         let aged_meta = RetainedDisplacedMeta {
             rel: "src/aged.rs".into(),
             expected_old_hash: hash("old-baseline"),
-            retained_at: now_s.saturating_sub(48 * 3600),
+            retained_at: aged_at,
         };
-        let held_writer = fs::OpenOptions::new().write(true).open(&aged_file).unwrap();
-        assert!(
-            !try_prune_exclusively_if_intact(&aged_file, &aged_meta, now_s),
-            "P0-1: pruning MUST refuse to unlink while another open writer FD exists"
-        );
-        assert!(aged_file.exists());
-        drop(held_writer);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
+            use std::io::{BufRead, BufReader};
+            use std::process::{Command, Stdio};
+
+            // Create and hold the writer FD in an isolated child process so sibling test threads
+            // calling `fork()` can never inherit the descriptor and keep `F_SETLEASE` busy past drop.
+            let mut holder = Command::new("python3")
+                .args([
+                    "-u",
+                    "-c",
+                    "import os, sys; p, ts = sys.argv[1], int(sys.argv[2]); f = open(p, 'wb'); f.write(b'old-baseline'); f.flush(); os.utime(p, (ts, ts)); print('READY', flush=True); sys.stdin.read(); f.close()",
+                    aged_file.to_str().unwrap(),
+                    &aged_at.to_string(),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn fd holder child");
+            let mut reader = BufReader::new(holder.stdout.take().unwrap());
+            let mut ready = String::new();
+            reader.read_line(&mut ready).unwrap();
+            assert_eq!(ready.trim(), "READY");
             assert!(
-                try_prune_exclusively_if_intact(&aged_file, &aged_meta, now_s),
-                "once all other FDs close on Linux, exclusive F_SETLEASE prune succeeds"
+                !try_prune_exclusively_if_intact(&aged_file, &aged_meta, now_s),
+                "P0-1: pruning MUST refuse to unlink while another open writer FD exists"
             );
-            assert!(!aged_file.exists());
+            assert!(aged_file.exists());
+            drop(holder.stdin.take());
+            let status = holder.wait().unwrap();
+            assert!(status.success(), "fd holder child exited with {status}");
+            #[cfg(target_os = "linux")]
+            {
+                assert!(
+                    try_prune_exclusively_if_intact(&aged_file, &aged_meta, now_s),
+                    "once all other FDs close on Linux, exclusive F_SETLEASE prune succeeds"
+                );
+                assert!(!aged_file.exists());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&aged_file, "old-baseline").unwrap();
+            let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+            fs::File::open(&aged_file)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+            let held_writer = fs::OpenOptions::new().write(true).open(&aged_file).unwrap();
+            assert!(
+                !try_prune_exclusively_if_intact(&aged_file, &aged_meta, now_s),
+                "P0-1: pruning MUST refuse to unlink while another open writer FD exists"
+            );
+            assert!(aged_file.exists());
+            drop(held_writer);
         }
 
         // P0-4: Expanded credential-bearing files are recognized as secrets.

@@ -1940,7 +1940,6 @@ fn live_local_bypasses_jit_interception_with_matching_binding() {
 #[test]
 fn page_opens_browser_with_opt_outs_and_bare_serve_defaults_to_8080() {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -1996,8 +1995,7 @@ HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
     let launcher = format!("#!/bin/sh\necho \"$1\" >> '{}'\n", browser_log.display());
     for name in ["xdg-open", "open"] {
         let p = fake_bin.join(name);
-        fs::write(&p, &launcher).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&p, &launcher, 0o755);
     }
     let path_with_fake = format!("{}:{}", fake_bin.display(), test_path());
 

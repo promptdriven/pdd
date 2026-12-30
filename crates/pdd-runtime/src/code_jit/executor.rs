@@ -938,6 +938,13 @@ impl Executor {
                 Err(TryLockError::Error(err)) => return Err(err),
             }
         }
+        struct BuildLock(File);
+        impl Drop for BuildLock {
+            fn drop(&mut self) {
+                let _ = self.0.unlock();
+            }
+        }
+        let _build_lock = BuildLock(lock);
         self.check()?;
         let proofs: Vec<_> = self
             .units

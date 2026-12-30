@@ -16,6 +16,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tempfile::TempDir;
+
+#[cfg(unix)]
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
 const OWNER: &str = "prompts/add.prompt.md";
 const TARGET: &str = "math/add.py";
 fn binding() -> Binding {
@@ -523,15 +527,9 @@ fn new_revision_supersedes_obsolete_review_without_rewriting_live_code() {
 #[test]
 fn prompt_edit_stops_a_real_inflight_process() {
     use pdd_runtime::code_jit::process::ProcessAdapter;
-    use std::os::unix::fs::PermissionsExt;
     let (tmp, ws, unit) = project();
     let compiler = tmp.path().join("compiler");
-    fs::write(
-        &compiler,
-        "#!/usr/bin/env python3\nimport os, pathlib, time\npathlib.Path(os.environ['TMPDIR'], 'started').write_text('1')\ntime.sleep(20)\n",
-    )
-    .unwrap();
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(&compiler, "#!/usr/bin/env python3\nimport os, pathlib, time\npathlib.Path(os.environ['TMPDIR'], 'started').write_text('1')\ntime.sleep(20)\n", 0o755);
     let adapter = ProcessAdapter {
         builder: Some(compiler),
         pdd: tmp.path().join("unused"),
@@ -1047,13 +1045,12 @@ fn shared_unowned_file_edit_saved_as_review_patch_without_prompt_header() {
 #[test]
 fn builder_process_cannot_read_sibling_host_project_or_live_repo() {
     use pdd_runtime::code_jit::process::ProcessAdapter;
-    use std::os::unix::fs::PermissionsExt;
     let (tmp, ws, unit) = project();
     let sibling = tmp.path().join("other-project");
     fs::create_dir_all(&sibling).unwrap();
     fs::write(sibling.join("secret.txt"), "top-secret").unwrap();
     let builder = tmp.path().join("probe-builder.py");
-    fs::write(
+    test_executable::write_executable(
         &builder,
         format!(
             r#"#!/usr/bin/env python3
@@ -1074,9 +1071,8 @@ print(json.dumps({{"files": {{}}, "needs_package": True, "binding": {{"kind": "c
             sibling = sibling.to_string_lossy(),
             live = ws.root().to_string_lossy(),
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let adapter = ProcessAdapter {
         builder: Some(builder),
         pdd: tmp.path().join("unused"),
@@ -2178,8 +2174,6 @@ fn commands_section_inputs_receive_identical_validation_and_fencing() {
 #[cfg(unix)]
 #[test]
 fn native_start_artifact_must_be_produced_by_build_not_preexisting() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let copy = tmp.path().join("rs-copy");
     for d in ["prompts", "user_stories", "tests", "src", "target/debug"] {
@@ -2220,8 +2214,7 @@ fn native_start_artifact_must_be_produced_by_build_not_preexisting() {
     .unwrap();
     // Pre-existing binary sitting at target/debug/demo before build runs MUST be rejected (P1-5)!
     let pre = copy.join("target/debug/demo");
-    fs::write(&pre, "#!/bin/sh\necho fake\n").unwrap();
-    fs::set_permissions(&pre, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(&pre, "#!/bin/sh\necho fake\n", 0o755);
 
     let adapter = pdd_runtime::code_jit::process::ProcessAdapter {
         builder: None,
@@ -2269,12 +2262,13 @@ fn native_start_artifact_must_be_produced_by_build_not_preexisting() {
 #[cfg(unix)]
 #[test]
 fn hung_builder_subprocess_times_out_kills_process_tree_and_unblocks_waiters() {
-    use std::os::unix::fs::PermissionsExt;
-
     let (tmp, ws, unit) = project();
     let builder_path = tmp.path().join("hang-builder");
-    fs::write(&builder_path, "#!/usr/bin/env sh\nsleep 30 &\nsleep 30\n").unwrap();
-    fs::set_permissions(&builder_path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(
+        &builder_path,
+        "#!/usr/bin/env sh\nsleep 30 &\nsleep 30\n",
+        0o755,
+    );
 
     // P2-3: Inject timeout directly on ProcessAdapter without mutating process-global env.
     let adapter = pdd_runtime::code_jit::process::ProcessAdapter {
@@ -2597,8 +2591,6 @@ fn post_publish_write_to_open_descriptor_is_preserved_in_retained_displaced_inod
 #[cfg(unix)]
 #[test]
 fn verify_rejects_unix_exe_fallback_and_ignores_repo_local_git_on_path() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let copy = tmp.path().join("copy");
     let answers = tmp.path().join("answers");
@@ -2627,12 +2619,11 @@ fn verify_rejects_unix_exe_fallback_and_ignores_repo_local_git_on_path() {
     // P0-3: Plant a fake `git` executable inside the repo root — trusted_git_bin must NEVER select it!
     let marker = tmp.path().join("fake_git_ran");
     let fake_git = copy.join("git");
-    fs::write(
+    test_executable::write_executable(
         &fake_git,
         format!("#!/bin/sh\necho PWNED > {:?}\nexit 0\n", marker),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let resolved_git = pdd_runtime::code_jit::sandbox::trusted_git_bin(Some(&copy)).unwrap();
     assert_ne!(resolved_git, fs::canonicalize(&fake_git).unwrap());
 
@@ -2655,8 +2646,7 @@ fn verify_rejects_unix_exe_fallback_and_ignores_repo_local_git_on_path() {
     )
     .unwrap();
     let exe_sibling = copy.join("target/debug/demo.exe");
-    fs::write(&exe_sibling, [0x7f, b'E', b'L', b'F', 2, 1, 1, 0]).unwrap();
-    fs::set_permissions(&exe_sibling, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(&exe_sibling, [0x7f, b'E', b'L', b'F', 2, 1, 1, 0], 0o755);
 
     let adapter = pdd_runtime::code_jit::process::ProcessAdapter {
         builder: None,
@@ -2799,8 +2789,6 @@ fn unit_scoped_receipt_migrates_via_local_verification_with_zero_ai_calls() {
 #[cfg(unix)]
 #[test]
 fn process_adapter_verify_honors_explicit_package_approval_and_blocks_package_start() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let copy = tmp.path().join("py-pkg-copy");
     let answers = tmp.path().join("answers");
@@ -2827,7 +2815,7 @@ fn process_adapter_verify_honors_explicit_package_approval_and_blocks_package_st
 
     // Fake `pdd` test harness that writes valid Story verification output for local code proof.
     let fake_pdd = tmp.path().join("fake-pdd.py");
-    fs::write(
+    test_executable::write_executable(
         &fake_pdd,
         r##"#!/usr/bin/env python3
 import json, pathlib
@@ -2841,9 +2829,8 @@ print(json.dumps({
     "summary": {"disagree": 0, "not_compared": 0, "compared": 1}
 }))
 "##,
-    )
-    .unwrap();
-    fs::set_permissions(&fake_pdd, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     // Binding with a package-manager build command (`python3 -m pip --version` is classified
     // as a Python package-install invocation by our fail-closed grammar and requires zero network).
