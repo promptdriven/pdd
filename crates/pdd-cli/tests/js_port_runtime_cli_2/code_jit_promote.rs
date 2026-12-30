@@ -2222,6 +2222,8 @@ fn a_prompt_can_be_built_while_another_prompt_has_no_code() {
             .env("PDD_JIT_RUN_ID", format!("bg-run-{run_idx}"))
             .env("PDD_JIT_INTERACTIVE", "1")
             .env("PDD_JIT_BG_OWNERS", &owners_json)
+            .env_remove("CI")
+            .env_remove("PDD_AGENT_ROLE")
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .output()
