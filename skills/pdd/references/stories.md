@@ -1,54 +1,84 @@
-# Stories, scenarios, and port bindings
+# Stories and scenario JSON
 
-A Story states one standalone user loop (~15–35 lines, 1–6 criteria). Its paired scenario JSON proves every criterion against the prompt.
+A Story gives a person one standalone user loop to approve in about a minute. Keep it within 35 lines and 1–6 criteria. Each criterion names an observable outcome and its paired scenario checks that outcome.
 
-## 1. Story format (`user_stories/<slug>.md`)
+## 1. When to write, edit, or skip a Story
 
-Start with `# Title` and `As a <role>, I want <action>, so that <reason>.` Under `## Acceptance criteria`, number one outcome per line from `1.` starting with a **bold kebab-case name**. Item 1 exercises the real user surface. Optional `## What must not change` or `## Rules to check` take bullets.
+- Keep related steps together, one Story per loop (1–3 Stories for a focused app). Extend an existing Story and scenario when extending its loop.
+- For internal refactoring, `kind: native-only` plumbing, or covered behavior, add no duplicate Story and record `No Story: <reason>` in the PR.
+- Put technical invariants (schema edges, normalization, buffer limits, security rules) in the owning prompt and verify them natively; capture visible behavior in the Story.
+- Sweep responsive layouts externally with `pdd test --screen` or a headless browser; keep viewport switchers and test controls out of Stories, contracts, and production UI. [Screen checks](ui-and-screens.md#6-run-and-test-the-screen)
+
+## 2. Story structure
+
+Use `# Title` and one role line `As a <specific role>, I want <action>, so that <reason>.` Under `## Acceptance criteria`, number one item per line from `1.` starting with a short **bold kebab-case name**. Item 1 exercises the real user-facing surface. Use straight quotes and concrete names, inputs, outcomes, and values; keep code out of Stories. Optional `## What must not change` and `## Rules to check` take bullets on user-visible forbidden outcomes. Keep numbering exclusive to criteria.
 
 ```markdown
-1. **return-loan** `loan return 4` prints "Returned #4: Dune", exits 0, and marks loan #4 returned.
-2. **missing-loan** `loan return 9` prints "loan: no loan #9" to stderr, exits 1, and writes nothing.
+# Finish a task
+
+As a person who keeps a to-do list in the terminal, I want to mark a task as done, so that I see what is left.
+
+## Acceptance criteria
+
+1. **done-task** `todo done 4` prints "Done #4: Call mom", exits with code 0 and saves task #4 as done.
+2. **other-task** Task #1 stays not done.
+3. **missing-task** `todo done 9` prints "todo: no task #9" to stderr, exits with code 1 and saves nothing.
 ```
 
-Keep one Story per loop and keep criterion names stable when renumbering. Skip duplicate Stories for internal refactors or `kind: native-only` adapters (`No Story: <reason>`).
+Keep a criterion name when moving, renumbering, or clarifying the same promise; rename it and its checks only if the outcome changes.
 
-## 2. Scenario JSON (`tests/<slug>.json`)
+## 3. Compact scenario JSON (`tests/<slug>.json`)
 
-Pair `tests/<slug>.json` with `user_stories/<slug>.md` by stem (or `tests/runtime/<slug>.json` when native tests occupy `tests/`). Keys: `entry_path`, optional `initial_world` and `simulation`, and `steps` (`id`, `op`, `input`, optional `entry_path`, `checks`, `simulation_overrides`).
+PDD pairs `tests/<slug>.json` with `user_stories/<slug>.md` by name (or `test/` / `tests/runtime/`). Put the prompt in `entry_path` and list steps with `id`, `op`, and `input`. Omit `model`, `schema_version`, `story_path`, `criteria`, `criteria_scope`, and `check_exemptions`.
 
 ```json
-{"id": "ret", "op": "main", "input": {"argv": ["return", "4"]},
- "checks": {"return-loan": [["result", "/stdout", "=", "Returned #4: Dune\n"], ["result", "/exit_code", "=", 0], ["world", "/kv/loans/1/returned", "=", true]]}}
+{
+  "entry_path": "prompts/counter.prompt.md",
+  "steps": [
+    {
+      "id": "open", "op": "render", "input": {"state": {}},
+      "checks": {"render-controls": [["html_exists", "button#increment"], ["html_text", "span#count", "=", "0"], ["html_count", "button", "=", 2]]}
+    },
+    {
+      "id": "bump", "op": "handle_event",
+      "input": {"state": {"$step": "open#/state"}, "event": {"kind": "button", "target": "increment", "value": "increment"}}
+    },
+    {
+      "id": "reset", "op": "handle_event",
+      "input": {"state": {"$step": "bump#/state"}, "event": {"kind": "button", "target": "reset", "value": "reset"}},
+      "checks": {"reset-count": [["result", "/state/count", "=", 0], ["html_text", "span#count", "=", "0"]]}
+    }
+  ]
+}
 ```
 
-Full scenarios: [screen app](../examples/interactive-app/tests/add-parking-time.json), [terminal tool](../examples/cli-service/tests/return-book.json).
+### Checks and transitions
 
-## Checks and transitions
+- Group `checks` by literal Story criterion names; omit `checks` on pure setup/steering steps. Derive expected values while drafting per [approval rules](prompting.md#5-expected-values-approvals-and-merges). Give every criterion at least one exact check across its scenarios.
+- Use `result`, `error`, `world`, `calls`, `html_exists`, `html_text`, `html_attr`, or `html_count`. Exact operators: `=`, `!=`, `<`, `<=`, `>`, `>=`, `not_contains`, `one_of`, `count`, `all_in`, `integer_relation` (`calls`: `=`, `!=`, `one_of`, `count`; `error`: `=`, `!=`, `one_of`, e.g., `["error", "/code", "=", "not_found"]`). Pair `contains`/`exists` with an exact check.
+- Prefer focused fields (`/exit_code`, `/state/score`, `/body#json:/field`). For JSON CLI `/stdout`, assert parsed JSON fields (e.g., `/stdout#json:/field`) rather than fragile raw JSON key-order strings unless the Story explicitly requires fixed key order. On formatted text, pair a substring with an exact field/status check; avoid full HTML or raw serialized JSON strings.
+- Normal `pdd test --no-open` steps may chain `$step` inputs and focused pointer checks; only opt-in Client JIT compilation vectors (`pdd jit compile`) require literal object inputs and whole-outcome `=` checks.
+- Check forbidden calls with unchanged `world` or `["calls", "<port>.<op>", "=", 0]` ([call counts](story-harnesses.md#call-counts) for peer ports). Lets `pdd lint` skip that binding only when the Story forbids the call; bind any port that can run. Check failure effects (audit/retries) and use [per-step faults](story-harnesses.md#per-step-faults) for port failures.
+- Chain real transitions in `input` with `{"$step": "step-id#/field"}` (retries, save/reload, pause/resume). Write literal check expectations; assert changed outcomes and protected invariants without repeating unchanged fields every step.
 
-- **Group `checks` by literal criterion name** matching the Story's bold kebab-case names; omit `checks` on setup steps. Every criterion needs at least one exact check.
-- **Kinds:** `result`, `error`, `world`, `calls`, `html_exists`, `html_text`, `html_attr`, `html_count`.
-- **Exact operators:** `=`, `!=`, `<`, `<=`, `>`, `>=`, `not_contains`, `one_of`, `count`, `all_in`, `integer_relation` (pair `contains`/`exists` with an exact check).
-- **Focused pointers:** Assert specific fields (`/exit_code`, `/state/minutes`, `/stdout#json:/field`, `/body#json:/code`), not full HTML or raw serialized JSON.
-- **Chaining & closure narrowing:** Pass prior outputs via `{"$step": "step-id#/field"}`. Override `"entry_path"` on a step to chain across prompts or parts. If a Story or Journey triggers a large-closure warning, narrow its prompt closure with one top-level ```` ```pdd-boundary ```` fenced block (surrounded by blank lines, one repo-relative `.prompt.md` path per line) inside `user_stories/<slug>.md`.
-- **Prove every promised rule:** Every user-visible behavior, refusal, edge condition, and safety or privacy guarantee in the request or prompt needs at least one Story criterion with exact test checks — never leave security, redaction, refusal, or state-isolation rules prose-only.
-- **Negative & security checks:** For refusals, guards, role limits, or redaction, assert the error code/message, unchanged `world` (or `not_contains` for masked secrets), and forbidden calls via `["calls", "<port>.<op>", "=", 0]` (`"<peer_stem>.<port>.<op>"` for downstream peers; `"internal:<peer>"` for peer prompts). `calls = 0` allows omitting a binding only on branches forbidding that port; bind every port that can run.
-- **Keep scenarios focused:** Start near the behavior under test (seeded state or direct inputs) instead of repeating long setup walks; fewer targeted steps prove the same rule faster and more reliably.
-- **Splitting:** One scenario per Story by default; split into `<slug>.<variant>.json` siblings only when a flow grows hard to read or needs distinct starting worlds.
+### Screen scenarios
 
-## 3. Worlds, simulation bindings, and faults
+Open with `render` (`{"state": {}}`) and send `button`, `key`, `submit`, `link`, or `tick` via `handle_event` (`submit` puts fields in `event.value` by name or ID). Record via `pdd mcp` (`try_open` → `try_run` → `try_save_case`) or write JSON directly (workers draft from the locked contract).
 
-Seed `initial_world` directly or via `{"$seed": "contracts/seed-world.json", "set": {...}}` (`<= 16 KiB`; ISO-8601 clocks).
+Assert rendered `html_*` on initial `render` and genuine view, screen, modal, or status switches (e.g., error, win, or game-over overlay), and assert repeated in-screen ticks or updates via `/state/...` so the runtime skips full HTML re-renders on those steps. Target elements with simple tag-prefixed selectors (`span#score`, `div.cell`; no combinators or bare IDs). Check boolean attrs via `html_attr` `=` `""` or `html_exists` `[attr=""]` paired with an exact check. [UI and screens](ui-and-screens.md)
 
-| Family | Binding / shorthand | Notes |
-|---|---|---|
-| KV / world | `"kv.get(/kv, key=/key)"`, `"kv.put(/kv, key=/key, value=/value)"`, `"world.read(/p)"`, `"world.write(/p, value=/v)"` | State containers |
-| Collection | `collection.get` / `collection.get-or-null` / `collection.merge` | `world_pointer`, `key_argument_pointer`, `item_key_pointer` |
-| SQL | `"sql.rows(/db)"`, `"sql.exec(/db)"` | In-memory SQLite (`statement=/sql`, `params=/params`) |
-| Clock / files | `"clock.now"`, `"blob.read(/files)"` / `"blob.write(/files)"` / `"blob.stat(/files)"` | Time or UTF-8 files |
-| Write / fake | `"port.write(/events)"`, `fixture.lookup` | Stateless `cases: [{args, result}]`, or indexed (`world_pointer` from `0` + 1-based `call_index`) |
-| Peer prompt | `"fake.prompt(prompts/svc.prompt.md#op)"`, `"port.prompt(target#op)"`, `"http.prompt(target#op)"` | Target under `## Dependencies` |
+### Keep scenarios focused
 
-- **Prefix consistency:** Keys sharing `<resource>.*` must use compatible kinds (e.g., pair `port.write` with indexed `fixture.lookup` using `world_pointer`, or use separate prefixes).
-- **Per-step faults:** `"simulation_overrides": [{"operation": "<port>.<op>", "criterion_id": "<criterion>", "failure_quote": "<exact Story phrase>", "reason": "<why>", "binding": ...}]` on a step checking that criterion.
-- **Live-local:** Only when real services/tools/APIs are needed, configure `pdd.json` (`needs`: `spawn`, `tool`, `test-api`, `real`) and run `pdd test <STORY> --live-local`. Report each part `Simulated`, `Live-local`, or `Not proved`.
+Aim for 5–8 readable steps (advisory `scenario-oversized` triggers above 15 steps or 1,000 lines). Keep compact single-Story flows (`<12` steps) in one scenario file instead of unnecessarily splitting into 3+ files; split genuinely long flows into `<slug>.<variant>.json` siblings with independent starting worlds. Check coverage across siblings (one variant is partial evidence) and keep negative/security probes.
+
+Run offline `pdd lint` after integrating prompt, Story, and scenario and before [Prompt Space proof](../SKILL.md#3-prove-and-review-in-prompt-space) (checks pointers, operators, mocks, coverage; zero AI/network). See [Story harnesses](story-harnesses.md) for ports/fixtures/local proof (default; `--mock` simulated-only)/cross-space runs and [Ports and native code](ports-and-native.md) for CLI/native adapters.
+
+### Full Story & test coverage
+
+Before reporting done, every requirement rule, UI control/state, error path, and security guard needs an exact check from its part's real entry, with expected values derived from the PRD/contract (never copied from prompt prose):
+- **Negative & security probes:** every guard, role limit, disabled toggle, or secret-masking rule needs a refusal/suppression/synthetic-secret check (`calls = 0`, unchanged `world`).
+- **Real logic, round-trips & boundaries:** no canned stubs/pre-computed booleans bypassing prompt logic; assert computed outputs, world deltas, refusal precedence, secondary UI states, replays, Cancel/Revert, and pause→resume (split `<slug>.<variant>.json` instead of dropping checks). Report gaps under `Not proved:`. [Checklists](story-harnesses.md#coverage-checklists-for-high-signal-scenarios)
+
+### Real dependencies
+
+Only when the request or PRD requires real services, tools, or test APIs, configure `pdd.json` and run local proof (default; `--mock` for simulated-only) per [Local proof](story-harnesses.md#local-proof-pddjson). Report each part `Simulated`, `Live-local`, or `Not proved`; one part never covers another.

@@ -41,7 +41,7 @@ use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_exec, git_files, split_null_tokens, walk_workspace_files};
-use pdd_infra::path::{is_bundled_skill_example_path, is_canonical_repo_path, is_secret_path};
+use pdd_infra::path::{is_canonical_repo_path, is_secret_path};
 use pdd_infra::redact::{format_diagnostic_line, format_teaching_detail, DiagnosticSpec};
 use pdd_infra::test_paths::looks_like_pdd_scenario_text;
 use serde::Serialize;
@@ -532,12 +532,7 @@ pub(crate) fn lint_repo_project_with_options(
     let has_explicit_scope = req.scope.as_ref().is_some_and(|s| !s.is_full_repo());
     let allowed_files: Vec<String> = raw_files
         .into_iter()
-        .filter(|p| {
-            is_canonical_repo_path(p)
-                && !is_secret_path(p)
-                && !is_bundled_skill_example_path(p)
-                && policy.allows(p)
-        })
+        .filter(|p| is_canonical_repo_path(p) && !is_secret_path(p) && policy.allows(p))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();

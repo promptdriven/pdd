@@ -26,11 +26,13 @@ Open **Codex**, **Claude Code**, or **Antigravity** in your repository and invok
 
 1. **Orient offline:** The agent runs `pdd status --json` (and `pdd owner <file...>` for planned files) to inspect prompts, Stories, tests, ownership headers, and `pdd.json` `verify.checks`.
 2. **Load only the needed references on demand:**
-   - Prompt layout, clear rules, ports, and approvals. [Prompting guide](../skills/pdd/references/prompting.md)
-   - Acceptance criteria, compact scenario JSON, worlds, and port bindings. [Story guide](../skills/pdd/references/stories.md)
-   - [`skills/pdd/references/screens.md`](../skills/pdd/references/screens.md): UI screens in plain prose, `.ui.svg` mockups, `Fidelity:`, timers, keys, and screen checks.
+   - Module ownership, prompt layout, and `// Prompt:` headers. [Prompting guide](../skills/pdd/references/prompting.md)
+   - Acceptance criteria and compact scenario JSON. [Story guide](../skills/pdd/references/stories.md)
+   - External ports, CLI boundaries, `kind: native-only`, and brownfield adoption. [Ports and native code](../skills/pdd/references/ports-and-native.md)
+   - Shared worlds, simulation bindings, faults, and local proof (real local execution by default; `--mock` for simulated-only). [Story harnesses](../skills/pdd/references/story-harnesses.md)
+   - [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md): UI screens in plain prose, `.ui.svg` mockups, `Fidelity:`, timers, keys, and live runs.
    - [`skills/pdd/references/product.md`](../skills/pdd/references/product.md): multi-part roadmaps, topic contracts, and `product/architecture.md`.
-   - [`skills/pdd/references/code-space.md`](../skills/pdd/references/code-space.md): `// Prompt:` ownership headers, `kind: native-only` adapters, brownfield adoption, and `pdd prove`.
+   - [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md): real-path verification, property checks, Deliberate-Break Probe, and `pdd prove`.
    - [`skills/pdd/references/review.md`](../skills/pdd/references/review.md): 30-second human reader check, `pdd lint --ai`, external-premise challenge, and blind review.
 3. **Author Prompt Space first (`feature` and prompt-level `bug`):**
    - For a `bug`, reproduce the defect first with the smallest failing test and check ownership. If the owning prompt is already right (a pure code bug), proceed straight to Red→Green TDD.
@@ -45,7 +47,7 @@ Open **Codex**, **Claude Code**, or **Antigravity** in your repository and invok
    - Implement code from the approved prompts and keep top-of-file owner lines current (`pdd status --changed --check`).
    - Run `pdd prove --base origin/main` for offline diff lint, diff hygiene, matched `verify.checks`, and native repository tests. It trusts merge-base configuration by default (`--trust-base`); pass `--trust-worktree` to opt into local configuration, or `--isolated` to run in a disposable Git worktree. For bug fixes, run `pdd prove contrast --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
    - On non-trivial changes, run a writable Fresh Verifier (with a Deliberate-Break Probe) plus a Blind Read-Only Reviewer using clean file paths only.
-   - Open one PR when ready (or a staged prompt PR when `product/plan.md` sets `Through: prompt-pr`); merge only on an explicit human request under [Prompting guide §5](../skills/pdd/references/prompting.md#5-expected-values-and-approvals).
+   - Open one PR when ready (or a staged prompt PR when `product/plan.md` sets `Through: prompt-pr`); merge only on an explicit human request under [Prompting guide §5](../skills/pdd/references/prompting.md#5-expected-values-approvals-and-merges).
    - For `Through: prompt-pr` and multi-wave brownfield workflows, edit the Story's single `tests/<name>.json` file directly in place (never create `.delta.json` companion forks): prompt-only PRs run Prompt Space only, code PRs scope `pdd test --target code --affected` strictly to changed modules, rare mixed-module edits mark an unimplemented step with 1 line `"target": "prompt"` until Code Space catches up, and `pdd lint --diff` enforces `dropped-negative-probes` on surviving criteria.
 
 ## Live testing

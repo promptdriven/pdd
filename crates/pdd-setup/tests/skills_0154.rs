@@ -5,20 +5,14 @@ use std::path::Path;
 
 const EXPECTED_PDD_FILES: &[&str] = &[
     "SKILL.md",
-    "references/code-space.md",
+    "references/ports-and-native.md",
     "references/product.md",
     "references/prompting.md",
     "references/review.md",
-    "references/screens.md",
     "references/stories.md",
-    "examples/cli-service/prompts/loan.prompt.md",
-    "examples/cli-service/tests/return-book.json",
-    "examples/cli-service/user_stories/return-book.md",
-    "examples/interactive-app/prompts/parking-meter.prompt.md",
-    "examples/interactive-app/prompts/views/ready__panel.ui.svg",
-    "examples/interactive-app/tests/add-parking-time.json",
-    "examples/interactive-app/user_stories/add-parking-time.md",
-    "examples/multi-part/product/map.md",
+    "references/story-harnesses.md",
+    "references/ui-and-screens.md",
+    "references/verification.md",
 ];
 
 const EXPECTED_AUTOPILOT_FILES: &[&str] = &[
@@ -76,7 +70,7 @@ fn setup_skills_installs_all_canonical_embedded_pdd_and_autopilot_files() {
         assert!(skill_md.contains(&format!("pdd-skills: {}", env!("CARGO_PKG_VERSION"))));
     }
 
-    let ui_md = fs::read_to_string(dest_dir.join("pdd/references/screens.md")).unwrap();
+    let ui_md = fs::read_to_string(dest_dir.join("pdd/references/ui-and-screens.md")).unwrap();
     assert!(ui_md.contains("handle_event"));
     assert!(
         !dest_dir.join("pdd-autopilot").exists(),

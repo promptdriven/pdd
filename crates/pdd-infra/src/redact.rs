@@ -1259,7 +1259,7 @@ pub fn format_diagnostic_line(spec: &DiagnosticSpec<'_>, severity: &str) -> Stri
         } else if spec.category == "prompt" || spec.category == "native-only port parity" {
             "prompting.md"
         } else {
-            "stories.md"
+            "verification.md"
         };
         let fallback_fix = if spec.category == "custom rule" {
             format!(
