@@ -334,11 +334,14 @@ pub fn verify_candidate_findings(
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
-        let checklist = if REVIEW_CHECKLISTS.contains(&raw_cl.as_str()) {
-            raw_cl
-        } else {
-            "contracts".to_string()
-        };
+        let checklist = match raw_cl.as_str() {
+            "contracts" | "contract" | "interfaces" | "architecture" => "contracts",
+            "coverage" | "trace" => "coverage",
+            "security" | "abuse" => "security",
+            other if REVIEW_CHECKLISTS.contains(&other) => other,
+            _ => "contracts",
+        }
+        .to_string();
 
         let raw_sev = obj
             .get("severity")
@@ -673,7 +676,7 @@ pub fn rank_and_cap_findings(
 }
 
 // Earlier cache entries may have been written after applying a caller's cap.
-pub const AI_LINT_CACHE_SCHEMA: &str = "pdd.ai-lint-cache.v3";
+pub const AI_LINT_CACHE_SCHEMA: &str = "pdd.ai-lint-cache.v4";
 
 #[allow(clippy::too_many_arguments)]
 pub fn compute_ai_lint_cache_key(

@@ -19,7 +19,7 @@ pub const MAX_AI_LINT_FINDINGS: usize = 7;
 
 pub const CHECKLIST_CONTRACTS_MD: &str = r####"# Contracts review checklist (`contracts`)
 
-Check target prompts, shared contracts, boundaries, and `kind: native-only` adapters for internal soundness and cross-file contract parity. Read linked files on disk before reporting any cross-file conflict; never guess.
+Check target prompts, shared contracts, boundaries, and `kind: native-only` adapters for internal soundness and cross-file contract parity. Inspect linked files (from the inline linked-file excerpts below, or on disk when read-only tools are available) before reporting any cross-file conflict; never guess.
 
 ## What to flag
 
@@ -27,6 +27,7 @@ Check target prompts, shared contracts, boundaries, and `kind: native-only` adap
 2. **Underspecified I/O or missing outcomes:** Operations accept or return untyped `object`/`any`, omit units/rounding/error codes, or leave external port errors, null/empty/oversized inputs, or authorization refusals undefined.
 3. **Cross-file interface & boundary mismatch:** Caller and callee, prompt and shared contract, `native-only` adapter and checkable prompt, or two sides of a `## Boundaries` crossing disagree on route, `<port>.<op>` signature, direction (dialer vs. listener, e.g. NAT or adb reverse), payload shape, error code, or duplicate policy ownership.
 4. **Unbacked world key or leaked code:** Prompts save a state key without a clear writer, paste imperative implementation code, or keep change history inside contracts.
+5. **Service kind collision or stale prose ownership:** One service/port name is used for two incompatible kinds of service, or the prompt text names an owned file that does not exist on disk.
 
 ## Reporting rules
 
@@ -37,7 +38,7 @@ Check target prompts, shared contracts, boundaries, and `kind: native-only` adap
 
 pub const CHECKLIST_COVERAGE_MD: &str = r####"# Coverage review checklist (`coverage`)
 
-Check alignment across requirements/product docs, Stories, prompts, and scenarios or native tests. Read paired Stories, `tests/*.json`, product docs, and owned code files (including inline Rust `#[cfg(test)]` or doctests) on disk before reporting a gap.
+Check alignment across requirements/product docs, Stories, prompts, and scenarios or native tests. Inspect paired Stories, `tests/*.json`, product docs, and owned code files (including inline Rust `#[cfg(test)]` or doctests) from the inline linked-file excerpts below (or on disk when read-only tools are available) before reporting a gap.
 
 ## What to flag
 
@@ -45,11 +46,12 @@ Check alignment across requirements/product docs, Stories, prompts, and scenario
 2. **Untested required rules & negative paths:** A prompt rule, guard, role restriction, disabled toggle, rate/budget limit, or error path has no deterministic scenario or test verifying refusal and zero downstream side effects (`calls = 0`, unchanged world).
 3. **Missing secondary UI or round-trip checks:** Scenarios stop after opening a screen or saving a setting without checking declared UI states/controls, error banners, Cancel/Revert, replays, or pause->resume cycles.
 4. **Weak or tautological assertions:** Checks accept stubs, assert only `"truthy"`/`!= null`, or copy values from a buggy prompt instead of the PRD or contract.
+5. **Scenario simulation & UI reachability judgment:** Flag when a test loads sample data it seems to need but never uses (note: data from a shared sample file is NOT a problem merely because one test uses only a part of it), expects a world change nothing in the test can make, uses a control the screen prompt does not describe, passes a simulated service an input name its prompt does not know, leaves a UI screen unreachable or without a way back when needed, or tests a first screen only with prepared data and never empty.
 
 ## Reporting rules
 
 - Use `"checklist": "coverage"`. Quote exact verbatim text (`file`, `line`, `quote`) from the uncovered rule, Story, or scenario.
-- Cite paired files only after reading them on disk.
+- Cite paired files only from the inline excerpts below or after reading them on disk.
 - Report concrete coverage and alignment gaps only; return empty `findings` when coverage is strong."####;
 
 pub const CHECKLIST_SECURITY_MD: &str = r####"# Security review checklist (`security`)

@@ -1,0 +1,16 @@
+{
+  "prompt": "prompts/cli/ai-lint.prompt.md",
+  "prompt_verification": {
+    "code_files": {},
+    "contracts": {
+      "contracts/lint-and-prove.md": "6e0cff43345814d700679055264d79f3bcb2b9147f59f8c3e89bf077ade74ccb"
+    },
+    "prompt_sha256": "d5cd35151c76c2dce6f64d0159cacd00162cda20103a88bc965b78fa1fa866cc",
+    "stories": {
+      "user_stories/ai-lint-security-delta.md": "cddde064bfb5c2cc85322eb8d768041df1eeae0f03c1ec32528fa4787b18b5dc",
+      "user_stories/ai-lint-verify-and-gate.md": "95f280395135bd1c84e51147e734b94e39d07d17f05d626f3dc8cf5fcc6321d5"
+    },
+    "verification_scope": "prompt"
+  },
+  "schema_version": 1
+}

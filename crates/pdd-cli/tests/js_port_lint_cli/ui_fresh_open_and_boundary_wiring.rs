@@ -1,15 +1,15 @@
 use super::*;
 
 #[test]
-fn cli_lint_warns_on_unlinked_boundary_and_seeded_only_root_ui_and_respects_fail_on_warning() {
+fn cli_lint_warns_on_unlinked_boundary_and_respects_fail_on_warning() {
     let s = Sandbox::new();
     s.write(
         "product/map.md",
-        "# Shop: map\n\n## Parts\n\n| Part | Folder | What it is |\n|---|---|---|\n| web | prompts/web | User-facing web app |\n| api | prompts/api | Orders API |\n| billing | prompts/billing | Planned unbuilt slice |\n| transport | prompts/transport | Native HTTP transport |\n",
+        "# App map\n\n## Parts\n\n| Part | Folder | Owns |\n|---|---|---|\n| web | prompts/web/ | UI |\n| api | prompts/api/ | API |\n| billing | prompts/billing/ | Unbuilt |\n| transport | prompts/transport/ | HTTP |\n",
     );
     s.write(
         "product/plan.md",
-        "# Shop: plan\n\n## Boundaries\n| From | To | What crosses | Contract |\n|---|---|---|---|\n| web | api | orders | contracts/orders.md |\n| web | billing | invoices | contracts/orders.md |\n| web | transport | sockets | contracts/orders.md |\n",
+        "# Plan\n\n## Boundaries\n\n| From | To | What crosses | Contract |\n|---|---|---|---|\n| web | api | Order calls | contracts/orders.md#order |\n| web | billing | Invoices | contracts/orders.md#order |\n| web | transport | HTTP | contracts/orders.md#order |\n",
     );
     s.write(
         "contracts/orders.md",
@@ -53,28 +53,10 @@ fn cli_lint_warns_on_unlinked_boundary_and_seeded_only_root_ui_and_respects_fail
             ]
         }),
     );
-    s.write(
-        "user_stories/detail.md",
-        "# Detail\n\nAs a shopper, I want to open an order detail screen, so that I inspect it.\n\n## Acceptance criteria\n\n1. **open-detail** Opening order detail shows Back.\n",
-    );
-    s.write_json(
-        "tests/detail.json",
-        &json!({
-            "entry_path": "prompts/web/detail.prompt.md",
-            "steps": [
-                {
-                    "id": "open-detail-seeded",
-                    "op": "render",
-                    "input": {"state": {"order_id": "ord-1"}},
-                    "checks": {"open-detail": [["html_exists", "button#back"]]}
-                }
-            ]
-        }),
-    );
     s.init("main");
     s.commit("broken wiring and seeded-only root UI");
 
-    // 1. Plain `pdd lint --json` exits 0 with both advisory warnings (and zero warning on child detail or exempt parts).
+    // 1. Plain `pdd lint --json` exits 0 with only boundary-unlinked-prompts (and zero ui-missing-fresh-open).
     let plain = s.run(&["lint", "--json"]);
     assert_eq!(plain.code, 0, "{plain:?}");
     let doc = plain.json();
@@ -84,37 +66,21 @@ fn cli_lint_warns_on_unlinked_boundary_and_seeded_only_root_ui_and_respects_fail
         vec!["product/plan.md"],
         "{doc}"
     );
-    assert_eq!(
-        codes_at(&doc, "ui-missing-fresh-open"),
-        vec!["prompts/web/home.prompt.md"],
-        "{doc}"
+    assert!(
+        codes_at(&doc, "ui-missing-fresh-open").is_empty(),
+        "ui-missing-fresh-open must no longer fire in normal lint: {doc}"
     );
 
-    // 2. `--fail-on-warning` exits 1 while warnings exist.
+    // 2. `--fail-on-warning` exits 1 while boundary warning exists.
     let strict = s.run(&["lint", "--fail-on-warning", "--json"]);
     assert_eq!(strict.code, 1, "{strict:?}");
     assert_eq!(strict.json()["ok"], false, "{strict:?}");
 
-    // 3. Fix both issues: link real sibling prompt + add fresh-open render step.
+    // 3. Fix boundary link -> passes strict lint even with seeded-only UI test.
     s.write(
         "prompts/web/home.prompt.md",
         "# Home screen\n\nShows orders.\n\n## Appearance\n\nFidelity: Relational\n\n![Home](views/home.ui.svg)\n\n## Controls\n\n| Control | Tag#id | Takes | Returns | Calls |\n|---|---|---|---|---|\n| Start | `button#start` | `click` | `state.phase` | — |\n\n## Dependencies\n\n- [Order](../../contracts/orders.md#order)\n- [Orders API](../api/orders.prompt.md)\n- [Order detail](detail.prompt.md)\n",
     );
-    s.write_json(
-        "tests/home.json",
-        &json!({
-            "entry_path": "prompts/web/home.prompt.md",
-            "steps": [
-                {
-                    "id": "open-fresh",
-                    "op": "render",
-                    "input": {"state": {}},
-                    "checks": {"open-home": [["html_exists", "button#start"]]}
-                }
-            ]
-        }),
-    );
-
     let fixed = s.run(&["lint", "--fail-on-warning", "--json"]);
     assert_eq!(fixed.code, 0, "{fixed:?}");
     let fixed_doc = fixed.json();

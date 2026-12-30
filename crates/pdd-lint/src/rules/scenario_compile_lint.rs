@@ -595,8 +595,6 @@ fn push_simulation_findings<F>(
     collect_scenario_parity_findings_with_lines(
         doc_for_parity,
         rel_path,
-        visible_set,
-        declared_deps.as_ref(),
         line_map,
         read_file,
         findings,
