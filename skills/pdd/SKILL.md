@@ -2,7 +2,7 @@
 name: pdd
 description: Build and change software using plain-language prompts, Stories, and tests that run as a working app before code exists. Use for products, features, bugs, or small changes.
 metadata:
-  pdd-skills: 0.2.13
+  pdd-skills: 0.2.14
 ---
 
 # PDD
