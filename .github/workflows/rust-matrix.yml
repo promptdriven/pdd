@@ -3,6 +3,12 @@ name: Rust 5-Platform Matrix
 on:
   # Called by ci.yml (`native`) on every PR, merge-queue run and push to main; also runnable by hand.
   workflow_call:
+    inputs:
+      full_matrix:
+        description: 'Build all 5 release platforms including darwin-x64 cross-compile'
+        required: false
+        default: true
+        type: boolean
   workflow_dispatch:
 
 permissions:
@@ -16,37 +22,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform_key: darwin-arm64
-            target: aarch64-apple-darwin
-            runner: macos-latest
-            ext: ""
-            static_musl: false
-            can_run_native: true
-          - platform_key: darwin-x64
-            target: x86_64-apple-darwin
-            runner: macos-latest
-            ext: ""
-            static_musl: false
-            can_run_native: false
-          - platform_key: linux-x64-musl
-            target: x86_64-unknown-linux-musl
-            runner: ubuntu-24.04
-            ext: ""
-            static_musl: true
-            can_run_native: true
-          - platform_key: linux-arm64-musl
-            target: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
-            ext: ""
-            static_musl: true
-            can_run_native: true
-          - platform_key: win32-x64
-            target: x86_64-pc-windows-msvc
-            runner: windows-latest
-            ext: ".exe"
-            static_musl: false
-            can_run_native: true
+        # Normal PRs (`full_matrix: false`) build all 3 OSes + both Linux arches (4 targets)
+        # and skip the redundant darwin-x64 cross-compile on a 2nd macos-latest VM;
+        # main, merge_group, release_set PRs, and workflow_dispatch build all 5 targets.
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"platform_key":"darwin-arm64","target":"aarch64-apple-darwin","runner":"macos-latest","ext":"","static_musl":false,"can_run_native":true},{"platform_key":"linux-x64-musl","target":"x86_64-unknown-linux-musl","runner":"ubuntu-24.04","ext":"","static_musl":true,"can_run_native":true},{"platform_key":"linux-arm64-musl","target":"aarch64-unknown-linux-musl","runner":"ubuntu-24.04-arm","ext":"","static_musl":true,"can_run_native":true},{"platform_key":"win32-x64","target":"x86_64-pc-windows-msvc","runner":"windows-latest","ext":".exe","static_musl":false,"can_run_native":true}',
+            (github.event_name == 'workflow_dispatch' || inputs.full_matrix) && ',{"platform_key":"darwin-x64","target":"x86_64-apple-darwin","runner":"macos-latest","ext":"","static_musl":false,"can_run_native":false}' || ''
+          )) }}
 
     steps:
       - uses: actions/checkout@v7
