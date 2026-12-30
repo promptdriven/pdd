@@ -309,6 +309,57 @@ impl LiveLocalDeclarations {
             .any(|c| c.level == ProofLevel::LiveLocal)
     }
 
+    /// Returns true when `needs` declares at least one non-`real` dependency
+    /// (`tool`, `spawn`, `test-api`, or fail-closed `unknown`) that runs automatically
+    /// without manual `--real <need>` opt-in.
+    pub fn has_automatic_needs(&self) -> bool {
+        self.needs
+            .values()
+            .any(|spec| !matches!(spec, NeedSpec::Real { .. }))
+    }
+
+    /// Returns true when default execution activates live-local proof: either explicit
+    /// `Live-local` `proof_clauses` exist, or `proof_clauses` is omitted/empty and at
+    /// least one automatic need is declared under `needs`.
+    ///
+    /// Explicit `proof_clauses` with zero `Live-local` clauses (e.g. `Simulated`-only)
+    /// are respected and return `false`.
+    pub fn requires_default_live_proof(&self) -> bool {
+        self.has_live_clauses() || (self.proof_clauses.is_empty() && self.has_automatic_needs())
+    }
+
+    /// Synthesize a default `"live-local"` `Live-local` proof clause covering all
+    /// declared automatic (non-`real`) needs whenever declarations are valid,
+    /// `proof_clauses` is empty, and at least one automatic need is declared.
+    ///
+    /// Invalid declarations, declarations with explicit `proof_clauses`, and declarations
+    /// with no automatic needs are returned unchanged.
+    pub fn with_default_live_clause_if_needed(&self) -> Self {
+        if !self.is_valid() || !self.proof_clauses.is_empty() {
+            return self.clone();
+        }
+        let need_ids: Vec<String> = self
+            .needs
+            .iter()
+            .filter(|(_, spec)| !matches!(spec, NeedSpec::Real { .. }))
+            .map(|(nid, _)| nid.clone())
+            .collect();
+        if need_ids.is_empty() {
+            return self.clone();
+        }
+        let parts = if self.runtime_parts.is_empty() {
+            vec!["app".to_string()]
+        } else {
+            self.runtime_parts.clone()
+        };
+        let mut clauses = BTreeMap::new();
+        clauses.insert(
+            "live-local".to_string(),
+            ProofClause::new(parts.clone(), ProofLevel::LiveLocal, need_ids),
+        );
+        Self::from_parts(self.needs.clone(), parts, clauses)
+    }
+
     pub fn from_parts(
         needs: BTreeMap<String, NeedSpec>,
         runtime_parts: Vec<String>,
@@ -1163,5 +1214,86 @@ mod tests {
             let decl = parse_live_local_declarations(raw);
             assert!(!decl.is_valid(), "expected invalid: {raw}");
         }
+    }
+
+    #[test]
+    fn default_live_clause_synthesis_respects_needs_explicit_clauses_real_only_and_errors() {
+        // 1. Plain repo: neither needs nor proof_clauses.
+        let empty = parse_live_local_declarations("{}");
+        assert!(!empty.has_automatic_needs());
+        assert!(!empty.requires_default_live_proof());
+        assert!(!empty
+            .with_default_live_clause_if_needed()
+            .has_live_clauses());
+
+        // 2. Needs-only with automatic needs + manual real need (excludes real from default clause).
+        let needs_only = parse_live_local_declarations(
+            r#"{
+                "runtime_parts": ["api", "worker"],
+                "needs": {
+                    "git": {"kind": "tool", "binary": "git"},
+                    "postgres": {"kind": "spawn", "image": "postgres"},
+                    "device": {"kind": "real", "target": "adb-01", "limits": {"max_calls_per_run": 1}}
+                }
+            }"#,
+        );
+        assert!(needs_only.is_valid(), "{:?}", needs_only.errors());
+        assert!(!needs_only.has_live_clauses());
+        assert!(needs_only.has_automatic_needs());
+        assert!(needs_only.requires_default_live_proof());
+        let synth = needs_only.with_default_live_clause_if_needed();
+        assert!(synth.has_live_clauses());
+        let clause = synth
+            .proof_clauses()
+            .get("live-local")
+            .expect("synthesized");
+        assert_eq!(clause.level(), ProofLevel::LiveLocal);
+        assert_eq!(clause.parts(), &["api".to_string(), "worker".to_string()]);
+        assert_eq!(clause.needs(), &["git".to_string(), "postgres".to_string()]);
+
+        // 3. Needs-only with default runtime_parts omitted -> defaults to ["app"].
+        let default_part =
+            parse_live_local_declarations(r#"{"needs":{"git":{"kind":"tool","binary":"git"}}}"#);
+        let default_synth = default_part.with_default_live_clause_if_needed();
+        assert_eq!(default_synth.runtime_parts(), &["app".to_string()]);
+        assert_eq!(
+            default_synth.proof_clauses()["live-local"].parts(),
+            &["app".to_string()]
+        );
+
+        // 4. Real-only needs without proof_clauses stay manual opt-in (no automatic default clause).
+        let real_only = parse_live_local_declarations(
+            r#"{"needs":{"device":{"kind":"real","target":"adb-01","limits":{"max_calls_per_run":1}}}}"#,
+        );
+        assert!(real_only.is_valid());
+        assert!(!real_only.has_automatic_needs());
+        assert!(!real_only.requires_default_live_proof());
+        assert!(!real_only
+            .with_default_live_clause_if_needed()
+            .has_live_clauses());
+
+        // 5. Explicit Simulated-only proof_clauses with needs stay Simulated (never overridden).
+        let explicit_sim = parse_live_local_declarations(
+            r#"{
+                "runtime_parts": ["app"],
+                "needs": {"git": {"kind": "tool", "binary": "git"}},
+                "proof_clauses": {"unit": {"parts": ["app"], "level": "Simulated", "needs": []}}
+            }"#,
+        );
+        assert!(explicit_sim.is_valid());
+        assert!(!explicit_sim.requires_default_live_proof());
+        let sim_after = explicit_sim.with_default_live_clause_if_needed();
+        assert!(!sim_after.has_live_clauses());
+        assert!(sim_after.proof_clauses().contains_key("unit"));
+        assert!(!sim_after.proof_clauses().contains_key("live-local"));
+
+        // 6. Invalid declarations preserve validation errors unchanged.
+        let invalid = parse_live_local_declarations(
+            r#"{"needs":{"pg":{"kind":"spawn","image":"postgres","mounts":["/tmp"]}}}"#,
+        );
+        assert!(!invalid.is_valid());
+        let invalid_after = invalid.with_default_live_clause_if_needed();
+        assert!(!invalid_after.is_valid());
+        assert_eq!(invalid_after.errors(), invalid.errors());
     }
 }

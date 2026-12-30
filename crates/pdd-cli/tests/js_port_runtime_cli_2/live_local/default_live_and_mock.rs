@@ -225,8 +225,8 @@ fn p1_1_needs_only_story_scoped_gating_and_prove_explicit_no_clauses() {
     fs::create_dir_all(&state).unwrap();
     write_fake_runtime_client(&fake_client, &log_file);
 
-    // 1. Repo with `needs` and ZERO `Live-local` clauses: plain `pdd test` and `pdd prove` stay ordinary (exit 0),
-    //    while explicit `pdd prove --sandbox vm` exits 3 (no mapped live clauses).
+    // 1. Repo with `needs` WITHOUT `proof_clauses`: default execution activates live-local
+    //    across `pdd test`, `pdd .` / `pdd <STORY>`, and `pdd prove`, while preserving `--mock`.
     let needs_only = tmp.path().join("needs-only");
     init_git(&needs_only);
     fs::write(
@@ -242,7 +242,8 @@ fn p1_1_needs_only_story_scoped_gating_and_prove_explicit_no_clauses() {
     commit_all(&needs_only, "init");
     fs::write(needs_only.join("app.txt"), "v2\n").unwrap();
 
-    let (c_test, o_test, e_test) = run_pdd(
+    // 1a. Unapproved `pdd test my-app` and `pdd test` enter default live-local (exit 3).
+    let (c_test_unapp, o_test_unapp, e_test_unapp) = run_pdd(
         &needs_only,
         &home,
         &state,
@@ -251,12 +252,81 @@ fn p1_1_needs_only_story_scoped_gating_and_prove_explicit_no_clauses() {
         &[],
     );
     assert_eq!(
-        c_test, 0,
-        "needs-only plain pdd test must stay ordinary: {o_test}{e_test}"
+        c_test_unapp, 3,
+        "needs-only unapproved pdd test must activate default live-local: {o_test_unapp}{e_test_unapp}"
     );
-    assert!(!e_test.contains("Local proof is not ready"), "{e_test}");
+    assert!(
+        e_test_unapp.contains("Local proof is not ready. Run pdd doctor, or pass --mock"),
+        "{e_test_unapp}"
+    );
 
-    let (c_prove, o_prove, e_prove) = run_pdd(
+    // 1b. `pdd test my-app --mock` and `--mock --json` opt out cleanly with honest Simulated report + hint.
+    let (c_mock_plain, o_mock_plain, e_mock_plain) = run_pdd(
+        &needs_only,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app", "--mock"],
+        &[],
+    );
+    assert_eq!(c_mock_plain, 0, "{o_mock_plain}{e_mock_plain}");
+    assert!(
+        o_mock_plain.contains("Run pdd test for local proof."),
+        "{o_mock_plain}"
+    );
+
+    let (c_mock_json, o_mock_json, e_mock_json) = run_pdd(
+        &needs_only,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app", "--mock", "--json"],
+        &[],
+    );
+    assert_eq!(c_mock_json, 0, "{o_mock_json}{e_mock_json}");
+    let jm: Value = serde_json::from_str(o_mock_json.trim()).expect("valid JSON");
+    assert_eq!(jm["live_local"]["outcome"], "Simulated");
+    assert_eq!(
+        jm["live_local"]["coverage"]["live-local"]["status"],
+        "Simulated"
+    );
+    assert_eq!(jm["live_local"]["hint"], "Run pdd test for local proof.");
+
+    // 1c. `pdd my-app` and `pdd .` activate live-local gate (non-TTY auto-fallback emits note + hint),
+    //     while `pdd my-app --mock` bypasses live-local gate and emits hint without fallback note.
+    for argv in [&["my-app"][..], &["."][..]] {
+        let (c_try, o_try, e_try) =
+            run_pdd(&needs_only, &home, &state, Some(&fake_client), argv, &[]);
+        assert_eq!(c_try, 0, "{argv:?}: stdout={o_try} stderr={e_try}");
+        assert!(
+            e_try.contains("Note: running mocked Prompt Space session"),
+            "{argv:?} must hit live-local auto-try gate: stderr={e_try}"
+        );
+        assert!(
+            o_try.contains("Run pdd test for local proof."),
+            "{argv:?} must emit local proof hint: stdout={o_try}"
+        );
+    }
+    let (c_try_mock, o_try_mock, e_try_mock) = run_pdd(
+        &needs_only,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["my-app", "--mock"],
+        &[],
+    );
+    assert_eq!(c_try_mock, 0, "{o_try_mock}{e_try_mock}");
+    assert!(
+        !e_try_mock.contains("Note: running mocked Prompt Space session"),
+        "{e_try_mock}"
+    );
+    assert!(
+        o_try_mock.contains("Run pdd test for local proof."),
+        "{o_try_mock}"
+    );
+
+    // 1d. Unapproved `pdd prove --focused` activates live-local stage (exit 3, Not proved).
+    let (c_prove_unapp, o_prove_unapp, e_prove_unapp) = run_pdd(
         &needs_only,
         &home,
         &state,
@@ -265,12 +335,127 @@ fn p1_1_needs_only_story_scoped_gating_and_prove_explicit_no_clauses() {
         &[],
     );
     assert_eq!(
-        c_prove, 0,
-        "needs-only plain pdd prove must stay ordinary: {o_prove}{e_prove}"
+        c_prove_unapp, 3,
+        "needs-only unapproved pdd prove must exit 3: {o_prove_unapp}{e_prove_unapp}"
+    );
+    assert!(
+        e_prove_unapp.contains("Local proof is not ready. Run pdd doctor, or pass --mock"),
+        "{e_prove_unapp}"
     );
 
-    let (c_prove_vm, o_prove_vm, e_prove_vm) = run_pdd(
+    // 1e. Once approved: `pdd test my-app --json` AND `pdd prove --focused --json` BOTH run live
+    //     inside the throwaway sandbox and return `Proved` (exit 0), while `pdd prove --focused --mock --json`
+    //     fails closed with exit 3 and `[mock-mode]`.
+    approve_repo(&needs_only, &state);
+    let (c_test_live, o_test_live, e_test_live) = run_pdd(
         &needs_only,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app", "--json"],
+        &[],
+    );
+    assert_eq!(
+        c_test_live, 0,
+        "approved needs-only pdd test must run live and pass: stdout={o_test_live} stderr={e_test_live}"
+    );
+    let jtl: Value = serde_json::from_str(o_test_live.trim()).expect("valid JSON");
+    assert_eq!(jtl["live_local"]["outcome"], "Proved");
+    assert_eq!(
+        jtl["live_local"]["coverage"]["live-local"]["status"],
+        "Live-local"
+    );
+
+    let (c_prove_live, o_prove_live, e_prove_live) = run_pdd(
+        &needs_only,
+        &home,
+        &state,
+        None,
+        &["prove", "--focused", "--json"],
+        &[],
+    );
+    assert_eq!(
+        c_prove_live, 0,
+        "approved needs-only pdd prove must run live and pass: stdout={o_prove_live} stderr={e_prove_live}"
+    );
+    let jpl: Value = serde_json::from_str(o_prove_live.trim()).expect("valid JSON");
+    assert_eq!(jpl["outcome"], "Proved");
+    assert_eq!(jpl["live_local"]["outcome"], "Proved");
+    assert_eq!(
+        jpl["live_local"]["coverage"]["live-local"]["status"],
+        "Live-local"
+    );
+
+    let (c_prove_mock, o_prove_mock, e_prove_mock) = run_pdd(
+        &needs_only,
+        &home,
+        &state,
+        None,
+        &["prove", "--focused", "--mock", "--json"],
+        &[],
+    );
+    assert_eq!(
+        c_prove_mock, 3,
+        "needs-only pdd prove --mock must fail closed with exit 3: stdout={o_prove_mock} stderr={e_prove_mock}"
+    );
+    let jpm: Value = serde_json::from_str(o_prove_mock.trim()).expect("valid JSON");
+    assert_eq!(jpm["outcome"], "Not proved");
+    assert_eq!(jpm["live_local"]["outcome"], "Not proved");
+    assert_eq!(
+        jpm["live_local"]["reasons"]["live-local"],
+        "Skipped local proof (--mock)."
+    );
+    assert!(jpm["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r.as_str().unwrap_or("").contains("[mock-mode]")));
+
+    // 2. Repo with `needs` AND explicit Simulated-only `proof_clauses` (zero Live-local clauses):
+    //    plain `pdd test` and `pdd prove` stay ordinary (exit 0), while explicit `pdd prove --sandbox vm` exits 3.
+    let sim_only = tmp.path().join("sim-only");
+    init_git(&sim_only);
+    fs::write(
+        sim_only.join("pdd.json"),
+        r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {"unit": {"parts": ["app"], "level": "Simulated", "needs": []}},
+  "verify": {"checks": [{"id": "unit", "when": ["**"], "run": "true"}]}
+}"#,
+    )
+    .unwrap();
+    add_story(&sim_only, "my-app", "app", false);
+    fs::write(sim_only.join("app.txt"), "v1\n").unwrap();
+    commit_all(&sim_only, "init sim-only");
+    fs::write(sim_only.join("app.txt"), "v2\n").unwrap();
+
+    let (c_sim_test, o_sim_test, e_sim_test) = run_pdd(
+        &sim_only,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app"],
+        &[],
+    );
+    assert_eq!(
+        c_sim_test, 0,
+        "explicit Simulated-only pdd test must stay ordinary: {o_sim_test}{e_sim_test}"
+    );
+    assert!(
+        !e_sim_test.contains("Local proof is not ready"),
+        "{e_sim_test}"
+    );
+
+    let (c_sim_prove, o_sim_prove, e_sim_prove) =
+        run_pdd(&sim_only, &home, &state, None, &["prove", "--focused"], &[]);
+    assert_eq!(
+        c_sim_prove, 0,
+        "explicit Simulated-only pdd prove must stay ordinary: {o_sim_prove}{e_sim_prove}"
+    );
+
+    let (c_sim_vm, o_sim_vm, e_sim_vm) = run_pdd(
+        &sim_only,
         &home,
         &state,
         None,
@@ -278,11 +463,97 @@ fn p1_1_needs_only_story_scoped_gating_and_prove_explicit_no_clauses() {
         &[],
     );
     assert_eq!(
-        c_prove_vm, 3,
-        "explicit `pdd prove --sandbox vm` with zero live clauses must exit 3: {o_prove_vm}{e_prove_vm}"
+        c_sim_vm, 3,
+        "explicit `pdd prove --sandbox vm` with zero live clauses must exit 3: {o_sim_vm}{e_sim_vm}"
     );
 
-    // 2. Repo with live clauses `checkout` and `notify`:
+    // 3. Plain repo with NEITHER `needs` NOR `proof_clauses` stays completely ordinary.
+    let plain = tmp.path().join("plain");
+    init_git(&plain);
+    fs::write(
+        plain.join("pdd.json"),
+        r#"{"verify": {"checks": [{"id": "unit", "when": ["**"], "run": "true"}]}}"#,
+    )
+    .unwrap();
+    add_story(&plain, "my-app", "app", false);
+    fs::write(plain.join("app.txt"), "v1\n").unwrap();
+    commit_all(&plain, "init plain");
+    fs::write(plain.join("app.txt"), "v2\n").unwrap();
+
+    let (c_plain_test, o_plain_test, e_plain_test) = run_pdd(
+        &plain,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app"],
+        &[],
+    );
+    assert_eq!(c_plain_test, 0, "{o_plain_test}{e_plain_test}");
+    assert!(
+        !e_plain_test.contains("Local proof is not ready"),
+        "{e_plain_test}"
+    );
+    let (c_plain_prove, o_plain_prove, e_plain_prove) =
+        run_pdd(&plain, &home, &state, None, &["prove", "--focused"], &[]);
+    assert_eq!(c_plain_prove, 0, "{o_plain_prove}{e_plain_prove}");
+
+    // 4. Pure Prompt Space `needs`-only repo (zero `verify.checks`): Story declaring external port
+    //    activates live-local by default (unapproved -> exit 3; --mock -> exit 0 + hint), while
+    //    unrelated pure in-memory sibling Story stays ordinary.
+    let pure_ps = tmp.path().join("pure-prompt-space-needs");
+    init_git(&pure_ps);
+    fs::write(
+        pure_ps.join("pdd.json"),
+        r#"{"needs": {"git": {"kind": "tool", "binary": "git"}}}"#,
+    )
+    .unwrap();
+    add_story(&pure_ps, "health", "health", true);
+    add_story(&pure_ps, "about", "about", false);
+    commit_all(&pure_ps, "init pure prompt space needs");
+
+    let (c_ps_live, o_ps_live, e_ps_live) = run_pdd(
+        &pure_ps,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "health"],
+        &[],
+    );
+    assert_eq!(
+        c_ps_live, 3,
+        "pure Prompt Space needs-only Story with external port must activate default live-local: {o_ps_live}{e_ps_live}"
+    );
+    assert!(
+        e_ps_live.contains("Local proof is not ready. Run pdd doctor, or pass --mock"),
+        "{e_ps_live}"
+    );
+    let (c_ps_mock, o_ps_mock, e_ps_mock) = run_pdd(
+        &pure_ps,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "health", "--mock"],
+        &[],
+    );
+    assert_eq!(c_ps_mock, 0, "{o_ps_mock}{e_ps_mock}");
+    assert!(
+        o_ps_mock.contains("Run pdd test for local proof."),
+        "{o_ps_mock}"
+    );
+    let (c_ps_about, o_ps_about, e_ps_about) = run_pdd(
+        &pure_ps,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "about"],
+        &[],
+    );
+    assert_eq!(
+        c_ps_about, 0,
+        "zero-port sibling Story in multi-Story pure Prompt Space repo must stay ordinary: {o_ps_about}{e_ps_about}"
+    );
+
+    // 5. Repo with explicit live clauses `checkout` and `notify`:
     //    - `pdd test my-app` (unrelated Story) runs ordinary hosted check (exit 0) even when unapproved!
     //    - `pdd test checkout` enters local proof (unapproved -> exit 3)!
     let scoped = tmp.path().join("scoped");
