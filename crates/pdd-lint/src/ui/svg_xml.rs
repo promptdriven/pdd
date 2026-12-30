@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/svg-layout.prompt.md
 
-use super::svg_appearance::{line_at, validate_declarations, validate_elements};
+use super::svg_appearance::{collect_declaration_errors, collect_element_errors, line_at};
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use regex::Regex;
 use roxmltree::{Document, Node, ParsingOptions};
@@ -190,10 +190,11 @@ fn collect_url_fragment_refs(text: &str, out: &mut Vec<String>) {
     }
 }
 
-fn validate_lint_resources(doc: &Document<'_>) -> Result<(), (String, usize)> {
+fn collect_lint_resource_errors(doc: &Document<'_>) -> Vec<(String, usize)> {
     let mut seen_ids: HashSet<&str> = HashSet::new();
     let mut references: Vec<(String, String, usize)> = Vec::new();
     let mut tmp_refs: Vec<String> = Vec::new();
+    let mut errors: Vec<(String, usize)> = Vec::new();
 
     for node in doc.descendants().filter(Node::is_element) {
         let tag = node.tag_name().name();
@@ -209,12 +210,13 @@ fn validate_lint_resources(doc: &Document<'_>) -> Result<(), (String, usize)> {
                     ""
                 };
             if !message.is_empty() {
-                return Err((message.to_string(), line));
-            }
-            tmp_refs.clear();
-            collect_url_fragment_refs(&css, &mut tmp_refs);
-            for id in tmp_refs.drain(..) {
-                references.push(("<style>".to_string(), id, line));
+                errors.push((message.to_string(), line));
+            } else {
+                tmp_refs.clear();
+                collect_url_fragment_refs(&css, &mut tmp_refs);
+                for id in tmp_refs.drain(..) {
+                    references.push(("<style>".to_string(), id, line));
+                }
             }
         }
         for attr in node.attributes() {
@@ -223,7 +225,7 @@ fn validate_lint_resources(doc: &Document<'_>) -> Result<(), (String, usize)> {
             let attr_line = line_at(doc.input_text(), attr.range().start);
             if name == "id" {
                 if value.is_empty() || !seen_ids.insert(value) {
-                    return Err((format!("duplicate or empty SVG id \"{value}\""), attr_line));
+                    errors.push((format!("duplicate or empty SVG id \"{value}\""), attr_line));
                 }
                 continue;
             }
@@ -257,7 +259,7 @@ fn validate_lint_resources(doc: &Document<'_>) -> Result<(), (String, usize)> {
                         let message = format!(
                             "external SVG resources are not allowed in attribute \"{name}\" on <{tag}>"
                         );
-                        return Err((message, attr_line));
+                        errors.push((message, attr_line));
                     }
                 }
                 continue;
@@ -266,7 +268,8 @@ fn validate_lint_resources(doc: &Document<'_>) -> Result<(), (String, usize)> {
                 let message = format!(
                     "external SVG resources are not allowed in attribute \"{name}\" on <{tag}>"
                 );
-                return Err((message, attr_line));
+                errors.push((message, attr_line));
+                continue;
             }
             tmp_refs.clear();
             collect_url_fragment_refs(value, &mut tmp_refs);
@@ -278,13 +281,13 @@ fn validate_lint_resources(doc: &Document<'_>) -> Result<(), (String, usize)> {
 
     for (place, target_id, line) in references {
         if !seen_ids.contains(target_id.as_str()) {
-            return Err((
+            errors.push((
                 format!("unresolved SVG reference \"#{target_id}\" in {place}"),
                 line,
             ));
         }
     }
-    Ok(())
+    errors
 }
 
 fn validate_svg_view_box(raw: &str) -> Result<(), String> {
@@ -314,45 +317,78 @@ fn validate_svg_view_box(raw: &str) -> Result<(), String> {
 }
 
 /// Validate SVG XML well-formedness, hosted appearance allowlist parity, resource safety,
-/// and root `viewBox`.
+/// and root `viewBox`, returning the first error when invalid.
 pub fn validate_svg_xml(source: &str) -> Result<Option<String>, (&'static str, String)> {
-    validate_svg_xml_with_location(source).map_err(|(part, message, _)| (part, message))
+    validate_svg_xml_all(source).map_err(|mut errs| {
+        let (part, message, _) = errs.remove(0);
+        (part, message)
+    })
 }
 
-pub(super) fn validate_svg_xml_with_location(
+/// Validate SVG XML well-formedness, hosted appearance allowlist parity, resource safety,
+/// and root `viewBox`, collecting every error in the drawing at once.
+pub fn validate_svg_xml_all(
     source: &str,
-) -> Result<Option<String>, (&'static str, String, usize)> {
-    validate_declarations(source).map_err(|err| ("drawing", err.message, err.line))?;
-    let doc = Document::parse_with_options(
+) -> Result<Option<String>, Vec<(&'static str, String, usize)>> {
+    let mut errors: Vec<(&'static str, String, usize)> = collect_declaration_errors(source)
+        .into_iter()
+        .map(|err| ("drawing", err.message, err.line))
+        .collect();
+
+    let doc = match Document::parse_with_options(
         source,
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 50_000,
         },
-    )
-    .map_err(|e| {
-        let msg = match e {
-            roxmltree::Error::UnexpectedCloseTag(..) => "malformed XML closing tag",
-            _ => "malformed SVG",
-        };
-        ("drawing", msg.to_string(), e.pos().row as usize)
-    })?;
+    ) {
+        Ok(doc) => doc,
+        Err(e) => {
+            if errors.is_empty() {
+                let msg = match e {
+                    roxmltree::Error::UnexpectedCloseTag(..) => "malformed XML closing tag",
+                    _ => "malformed SVG",
+                };
+                errors.push(("drawing", msg.to_string(), e.pos().row as usize));
+            }
+            return Err(errors);
+        }
+    };
 
     let root_elem = doc.root_element();
+    let mut vb: Option<String> = None;
     if root_elem.tag_name().name() != "svg" {
-        return Err(("drawing", "expected one SVG root".to_string(), 1));
+        errors.push(("drawing", "expected one SVG root".to_string(), 1));
+    } else {
+        for err in collect_element_errors(&doc) {
+            errors.push(("drawing", err.message, err.line));
+        }
+        for (message, line) in collect_lint_resource_errors(&doc) {
+            errors.push(("drawing", message, line));
+        }
+        let root_line = doc.text_pos_at(root_elem.range().start).row as usize;
+        vb = root_elem.attribute("viewBox").map(str::to_string);
+        match vb.as_deref() {
+            None => errors.push(("viewBox", "missing SVG viewBox".to_string(), root_line)),
+            Some(raw_vb) => {
+                if let Err(e) = validate_svg_view_box(raw_vb) {
+                    errors.push(("viewBox", e, root_line));
+                }
+            }
+        }
     }
-    validate_elements(&doc).map_err(|err| ("drawing", err.message, err.line))?;
-    validate_lint_resources(&doc).map_err(|(message, line)| ("drawing", message, line))?;
-    let vb = root_elem.attribute("viewBox").map(str::to_string);
-    let raw_vb = vb.as_deref().ok_or_else(|| {
-        (
-            "viewBox",
-            "missing SVG viewBox".to_string(),
-            doc.text_pos_at(root_elem.range().start).row as usize,
-        )
-    })?;
-    validate_svg_view_box(raw_vb).map_err(|e| ("viewBox", e, 1))?;
+
+    if !errors.is_empty() {
+        let mut deduped: Vec<(&'static str, String, usize)> = Vec::with_capacity(errors.len());
+        let mut seen: HashSet<(&'static str, String, usize)> = HashSet::new();
+        for item in errors {
+            if seen.insert(item.clone()) {
+                deduped.push(item);
+            }
+        }
+        deduped.sort_by_key(|(_, _, line)| *line);
+        return Err(deduped);
+    }
     Ok(vb)
 }
 

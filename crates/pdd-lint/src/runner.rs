@@ -806,7 +806,10 @@ fn run_lint(
     let mut warnings = Vec::new();
     let mut seen_warn = HashSet::new();
     for w in project.warnings().iter().cloned().chain(diff_warnings) {
-        if contracts_only && w.contains("[product-prompt-inventory-drift]") {
+        if contracts_only
+            && (w.contains("[product-prompt-inventory-drift]")
+                || w.contains("[product-map-missing-core-stories]"))
+        {
             continue;
         }
         if seen_warn.insert(w.clone()) {
@@ -835,7 +838,13 @@ fn run_lint(
         .iter()
         .cloned()
         .chain(diff_findings)
-        .filter(|f| !(contracts_only && f.code() == "product-prompt-inventory-drift"))
+        .filter(|f| {
+            !(contracts_only
+                && matches!(
+                    f.code(),
+                    "product-prompt-inventory-drift" | "product-map-missing-core-stories"
+                ))
+        })
         .collect();
 
     let mut notes = project.notes().to_vec();
@@ -1155,6 +1164,53 @@ fn runtime_findings(
             .as_deref()
             .or(file.compiled.as_deref())
             .map(crate::rules::scenario_compile_lint::JsonLineMap::from_source);
+        if !checked
+            .refusals()
+            .iter()
+            .any(|r| r.code() == "invalid-simulation-binding")
+            && !project.ignores_path(test.path())
+        {
+            if let Some(doc) = file
+                .compiled
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            {
+                for warn_prob in
+                    pdd_core::discovery::preflight::ports::unbound_multi_port_calls_problems(
+                        root,
+                        found.visible_set(),
+                        found.workspace(),
+                        &mut cache,
+                        test.path(),
+                        &doc,
+                    )
+                {
+                    if let Some(severity) = finding_severity(project, warn_prob.code(), "warn") {
+                        let line = scenario_line_map
+                            .as_ref()
+                            .map_or(1, |m| m.line_for_section(warn_prob.section(), None));
+                        let spec = DiagnosticSpec {
+                            category: "simulation",
+                            file_path: test.path(),
+                            line,
+                            code: warn_prob.code(),
+                            detail: warn_prob.message(),
+                            fix: warn_prob.hint(),
+                            rerun: None,
+                        };
+                        scenario_findings.push(LintFinding::new(
+                            spec.file_path,
+                            spec.line,
+                            spec.code,
+                            spec.category,
+                            severity,
+                            spec.detail,
+                            format_diagnostic_line(&spec, severity),
+                        ));
+                    }
+                }
+            }
+        }
         for refusal in checked.refusals() {
             let code = refusal.code();
             if raw.iter().any(|finding| finding.code() == code) {

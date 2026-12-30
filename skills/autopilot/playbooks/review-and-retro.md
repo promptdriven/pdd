@@ -2,7 +2,7 @@
 
 ## 1. Cross-family Blind Read-Only Review
 
-Spawn a fresh strictly read-only reviewer from a **different model family** than the builder (for example `claude-opus-5-6` reviewing a Google/OpenAI build, or Codex reviewing an Anthropic build). Hand it only `origin/<base>:REVIEW.md`, `origin/<base>:PRD.md`, the issue text, `git diff origin/<base>...<head_sha>`, and verification outputs — zero builder chat history.
+Spawn a fresh strictly read-only reviewer from a **different model family** than the builder (for example an Anthropic model reviewing an OpenAI/Google build, or an OpenAI/Google model reviewing an Anthropic build). Hand it only `origin/<base>:REVIEW.md`, `origin/<base>:PRD.md`, the issue text, `git diff origin/<base>...<head_sha>`, and verification outputs — zero builder chat history.
 
 The reviewer MUST independently check:
 1. All `P0` / `P1` rules in `origin/<base>:REVIEW.md` and `undeclared_surface` against the decision's `surface_delta`.

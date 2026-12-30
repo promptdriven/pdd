@@ -180,6 +180,344 @@ pub(crate) fn find_exact_case_on_disk(
     }
 }
 
+fn strip_mermaid_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => in_quote = !in_quote,
+            b'%' if !in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'%' => {
+                return &line[..i];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn split_mermaid_statements(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut in_pipe = false;
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => in_quote = !in_quote,
+            b'|' if !in_quote => in_pipe = !in_pipe,
+            b'[' if !in_quote && !in_pipe => bracket_depth += 1,
+            b']' if !in_quote && !in_pipe && bracket_depth > 0 => bracket_depth -= 1,
+            b'(' if !in_quote && !in_pipe => paren_depth += 1,
+            b')' if !in_quote && !in_pipe && paren_depth > 0 => paren_depth -= 1,
+            b'{' if !in_quote && !in_pipe => brace_depth += 1,
+            b'}' if !in_quote && !in_pipe && brace_depth > 0 => brace_depth -= 1,
+            b';' if !in_quote
+                && !in_pipe
+                && bracket_depth == 0
+                && paren_depth == 0
+                && brace_depth == 0 =>
+            {
+                out.push(&line[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&line[start..]);
+    out
+}
+
+fn is_mermaid_flowchart_header(header: &str) -> bool {
+    let first = header.split_whitespace().next().unwrap_or("");
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "flowchart" | "flowchart-v2" | "flowchart-elk" | "graph"
+    )
+}
+
+fn mask_mermaid_inline_edge_labels(stmt: &str) -> String {
+    // Strip Mermaid inline edge labels such as:
+    //   A -- label text --> B
+    //   A -- label text --- B
+    //   A -. label text .-> B
+    //   A == label text ==> B
+    // so prose words like `end` inside an edge label never false-positive,
+    // while keeping node IDs before and after the edge intact.
+    static INLINE_EDGE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = INLINE_EDGE_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?:^|\s)(?:--[ \t]+[^-\r\n][^\r\n]*?[ \t]+(?:--+[>ox]|---+)|-\.[ \t]+[^\r\n]*?[ \t]+\.-[>]|==[ \t]+[^\r\n]*?[ \t]+==+[>]|==[ \t]+[^\r\n]*?[ \t]+===+)(?:\s|$)"#,
+        )
+        .expect("mermaid inline edge regex")
+    });
+    let mut cur = stmt.to_string();
+    loop {
+        let next = re.replace(&cur, " ").into_owned();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn strip_mermaid_labels_and_connectors(stmt: &str) -> String {
+    let cleaned = mask_mermaid_inline_edge_labels(stmt);
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut i = 0usize;
+    let mut in_quote = false;
+    let mut in_pipe = false;
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut in_asym_label = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_quote {
+            if ch == '"' {
+                in_quote = false;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_quote = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if in_pipe {
+            if ch == '|' {
+                in_pipe = false;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if in_asym_label {
+            if ch == ']' {
+                in_asym_label = false;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 {
+            if ch == '[' {
+                bracket_depth += 1;
+            } else if ch == ']' {
+                bracket_depth -= 1;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if paren_depth > 0 {
+            if ch == '(' {
+                paren_depth += 1;
+            } else if ch == ')' {
+                paren_depth -= 1;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if brace_depth > 0 {
+            if ch == '{' {
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth -= 1;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        match ch {
+            '|' => {
+                in_pipe = true;
+                out.push(' ');
+            }
+            '[' => {
+                bracket_depth = 1;
+                out.push(' ');
+            }
+            '(' => {
+                paren_depth = 1;
+                out.push(' ');
+            }
+            '{' => {
+                brace_depth = 1;
+                out.push(' ');
+            }
+            // Asymmetric node shape `nodeId>Label]` (only when preceded by an identifier char,
+            // never an arrow head like `-->`, `==>`, `.->`).
+            '>' if i > 0
+                && (chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_')
+                && chars[i + 1..].contains(&']') =>
+            {
+                in_asym_label = true;
+                out.push(' ');
+            }
+            // Class shorthand `:::className`: skip `:::` and the class name token.
+            ':' if i + 2 < chars.len() && chars[i + 1] == ':' && chars[i + 2] == ':' => {
+                out.push(' ');
+                i += 3;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '-'))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            // Arrow / connector punctuation separates node IDs.
+            '&' | ',' | '<' | '>' | '=' | '~' | '.' => out.push(' '),
+            '-' => {
+                // Hyphens inside a node ID (e.g. `end-node`) stay attached, while link runs
+                // (`--`, `---`, `-->`, `-.->`, `-.-`, `--o`, `--x`) split tokens.
+                let prev_dash = i > 0 && chars[i - 1] == '-';
+                let next_dash_or_arrow =
+                    i + 1 < chars.len() && matches!(chars[i + 1], '-' | '>' | '.' | 'o' | 'x');
+                let prev_ws_or_start = i == 0 || chars[i - 1].is_ascii_whitespace();
+                let next_ws_or_end = i + 1 == chars.len() || chars[i + 1].is_ascii_whitespace();
+                if prev_dash || next_dash_or_arrow || prev_ws_or_start || next_ws_or_end {
+                    out.push(' ');
+                } else {
+                    out.push('-');
+                }
+            }
+            _ => out.push(ch),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn statement_uses_reserved_end_node(stmt: &str, subgraph_depth: &mut usize) -> bool {
+    let trimmed = stmt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first_word = trimmed.split_whitespace().next().unwrap_or("");
+    let first_lower = first_word.to_ascii_lowercase();
+    if first_lower == "subgraph" {
+        *subgraph_depth += 1;
+        return false;
+    }
+    if trimmed == "end" {
+        if *subgraph_depth > 0 {
+            *subgraph_depth -= 1;
+            return false;
+        }
+        return true;
+    }
+    if matches!(
+        first_lower.as_str(),
+        "direction" | "linkstyle" | "classdef" | "acctitle" | "accdescr"
+    ) || first_lower.starts_with("acctitle:")
+        || first_lower.starts_with("accdescr:")
+    {
+        return false;
+    }
+    if matches!(first_lower.as_str(), "style" | "click") {
+        let rest = trimmed[first_word.len()..].trim_start();
+        let target = rest.split_whitespace().next().unwrap_or("");
+        return target.split(',').any(|tok| tok.trim() == "end");
+    }
+    if first_lower == "class" {
+        let rest = trimmed[first_word.len()..].trim_start();
+        let target_list = rest.split_whitespace().next().unwrap_or("");
+        return target_list.split(',').any(|tok| tok.trim() == "end");
+    }
+
+    let skeleton = strip_mermaid_labels_and_connectors(trimmed);
+    skeleton.split_whitespace().any(|tok| tok == "end")
+}
+
+pub fn collect_mermaid_end_node_findings(text: &str, path: &str) -> Vec<RawFinding> {
+    let cleaned = strip_frontmatter_preserving_lines(text);
+    let scan = scan_markdown_lines_and_fences(&cleaned);
+    collect_mermaid_end_node_findings_from_scan(&scan, path)
+}
+
+fn collect_mermaid_end_node_findings_from_scan(
+    scan: &pdd_core::prompt_meta::MarkdownScan,
+    path: &str,
+) -> Vec<RawFinding> {
+    let mut findings = Vec::new();
+    for fence in scan.fences() {
+        let lang = fence.lang().split_whitespace().next().unwrap_or("");
+        if !lang.eq_ignore_ascii_case("mermaid") {
+            continue;
+        }
+        let body = fence.body_lines();
+        let mut idx = 0usize;
+        // Skip optional Mermaid YAML frontmatter (`--- ... ---`) at the top of the diagram.
+        while idx < body.len() && body[idx].text().trim().is_empty() {
+            idx += 1;
+        }
+        if idx < body.len() && body[idx].text().trim() == "---" {
+            idx += 1;
+            while idx < body.len() && body[idx].text().trim() != "---" {
+                idx += 1;
+            }
+            if idx < body.len() {
+                idx += 1;
+            }
+        }
+        let mut header_idx = None;
+        while idx < body.len() {
+            let trimmed = strip_mermaid_comment(body[idx].text()).trim();
+            if !trimmed.is_empty() {
+                header_idx = Some(idx);
+                break;
+            }
+            idx += 1;
+        }
+        let Some(h_idx) = header_idx else {
+            continue;
+        };
+        let header = strip_mermaid_comment(body[h_idx].text()).trim();
+        if !is_mermaid_flowchart_header(header) {
+            continue;
+        }
+
+        let mut subgraph_depth = 0usize;
+        for line in &body[h_idx + 1..] {
+            let no_comment = strip_mermaid_comment(line.text());
+            let mut line_flagged = false;
+            for stmt in split_mermaid_statements(no_comment) {
+                if statement_uses_reserved_end_node(stmt, &mut subgraph_depth) && !line_flagged {
+                    line_flagged = true;
+                    findings.push(RawFinding::with_fix(
+                        path,
+                        line.line_no(),
+                        1,
+                        "mermaid-reserved-end-node",
+                        "markdown integrity",
+                        "error",
+                        format!(
+                            "Mermaid diagram uses reserved lowercase keyword `end` as a node ID at {path}:{}, which breaks Mermaid flowchart rendering.",
+                            line.line_no()
+                        ),
+                        "Rename the `end` node ID to a non-reserved identifier such as `end_node` or `finish` (keep bare `end` only to close a `subgraph` block).",
+                    ));
+                }
+            }
+        }
+    }
+    findings
+}
+
 pub fn collect_markdown_integrity_findings(text: &str, path: &str) -> Vec<RawFinding> {
     let cleaned = strip_frontmatter_preserving_lines(text);
     let scan = scan_markdown_lines_and_fences(&cleaned);
@@ -213,6 +551,8 @@ pub fn collect_markdown_integrity_findings(text: &str, path: &str) -> Vec<RawFin
             ));
         }
     }
+
+    findings.extend(collect_mermaid_end_node_findings_from_scan(&scan, path));
 
     findings.sort_by(|a, b| {
         a.line()

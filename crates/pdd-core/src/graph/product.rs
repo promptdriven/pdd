@@ -54,6 +54,15 @@ pub struct WorldWriterRow {
     pub line: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapStoryRow {
+    pub id: String,
+    pub file_ref: Option<String>,
+    pub part: Option<String>,
+    pub tag: String,
+    pub line: usize,
+}
+
 type Row = (usize, Vec<String>);
 
 /// The rows of one Markdown table: the header first, separator rows dropped.
@@ -150,6 +159,107 @@ pub fn parse_parts(map_text: &str) -> Vec<ArchPart> {
         });
     }
     parts
+}
+
+fn clean_markdown_cell_label(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((label, tail)) = rest.split_once("](") {
+            if tail.ends_with(')') {
+                s = label.trim();
+            }
+        }
+    }
+    let s = s
+        .strip_prefix("**")
+        .and_then(|v| v.strip_suffix("**"))
+        .or_else(|| s.strip_prefix("__").and_then(|v| v.strip_suffix("__")))
+        .unwrap_or(s)
+        .trim();
+    s.trim_matches('`').trim().to_string()
+}
+
+fn extract_story_markdown_path(raw: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    scan_markdown_links_linear(raw, |_, _, _, target| {
+        if found.is_some() {
+            return;
+        }
+        let target = target.split('#').next().unwrap_or(target).trim();
+        let resolved = if target.starts_with("../") || target.starts_with("./") {
+            pdd_infra::path::join_posix("product", target)
+        } else {
+            target.to_string()
+        };
+        if let Some(norm) = normalize_repo_path(&resolved) {
+            if norm.ends_with(".md") {
+                found = Some(norm);
+            }
+        }
+    });
+    if found.is_some() {
+        return found;
+    }
+    let cleaned = raw.trim().trim_matches('`').trim();
+    if cleaned.ends_with(".md") && !cleaned.contains(char::is_whitespace) {
+        let resolved = if cleaned.starts_with("../") || cleaned.starts_with("./") {
+            pdd_infra::path::join_posix("product", cleaned)
+        } else {
+            cleaned.to_string()
+        };
+        return normalize_repo_path(&resolved);
+    }
+    None
+}
+
+/// `## Stories` in `product/map.md`: `Id`, `Part`, `Story`, `Tag` (`CORE` / `LATER`), optional `File`.
+pub fn parse_map_stories(map_text: &str) -> Vec<MapStoryRow> {
+    let rows = section_table(map_text, "Stories");
+    let Some((_, header)) = rows.first() else {
+        return Vec::new();
+    };
+    let id_col = column(header, &["Id", "ID", "Story ID", "Key"]);
+    let file_col = column(header, &["File", "Path", "Story file"]);
+    let tag_col = column(header, &["Tag", "Scope", "Priority", "Tier"]);
+    let (Some(tag_col), true) = (tag_col, id_col.is_some() || file_col.is_some()) else {
+        return Vec::new();
+    };
+    let part_col = column(header, &["Part", "Module", "Area"]);
+    let story_col = column(header, &["Story", "Title", "Description", "Summary"]);
+    let mut out = Vec::new();
+    for (line, row) in rows.iter().skip(1) {
+        let Some(raw_tag) = cell(row, Some(tag_col)) else {
+            continue;
+        };
+        let tag = clean_markdown_cell_label(&raw_tag);
+        if tag.is_empty() {
+            continue;
+        }
+        let raw_id = cell(row, id_col);
+        let raw_file = cell(row, file_col);
+        let raw_story = cell(row, story_col);
+        let file_ref = raw_file
+            .as_deref()
+            .and_then(extract_story_markdown_path)
+            .or_else(|| raw_id.as_deref().and_then(extract_story_markdown_path))
+            .or_else(|| raw_story.as_deref().and_then(extract_story_markdown_path));
+        let id = raw_id
+            .as_deref()
+            .map(clean_markdown_cell_label)
+            .filter(|s| !s.is_empty())
+            .or_else(|| file_ref.clone());
+        let Some(id) = id else {
+            continue;
+        };
+        out.push(MapStoryRow {
+            id,
+            file_ref,
+            part: cell(row, part_col).map(|p| clean_markdown_cell_label(&p)),
+            tag,
+            line: *line,
+        });
+    }
+    out
 }
 
 /// `## Boundaries` in `product/plan.md`: `From | To | What crosses | Contract`.
