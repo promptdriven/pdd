@@ -47,7 +47,7 @@ Jonah upgrades `pdd` to `0.9.0` and runs `pdd setup`. The installer checks his C
 
 Bundled skills are the 2 visible skills `pdd` and `autopilot`, each carrying `pdd-skills: VERSION` in its `SKILL.md` frontmatter. The 10 retired split skill names are `pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, and `pdd-graph`.
 
-The `/pdd` bundle includes `SKILL.md` and every canonical guide in `skills/pdd/references/`. Installed copies preserve the paths and bytes of the source files, including the on-demand `ports-and-native.md` and `story-harnesses.md` guides.
+The `/pdd` bundle includes `SKILL.md`, every canonical guide in `skills/pdd/references/`, and compact examples in `skills/pdd/examples/`. Installed copies preserve the paths and bytes of the source files.
 
 The repository checks these limits in CI. `SKILL.md` fits in `6,144` bytes. The core guides `prompting.md` and `stories.md` each fit in `8,192` bytes. Every other Markdown reference fits in `15,360` bytes.
 

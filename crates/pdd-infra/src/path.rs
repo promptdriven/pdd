@@ -152,6 +152,20 @@ pub fn rel_posix(root: &Path, target: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// True for standalone example files bundled inside a skill directory
+/// (`skills/<name>/examples/...`, such as `skills/pdd/examples/...`).
+/// These are reference examples shipped with a skill bundle rather than runnable
+/// prompts, Stories, or scenarios of the enclosing repository.
+pub fn is_bundled_skill_example_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    parts.windows(3).any(|w| {
+        w[0].eq_ignore_ascii_case("skills")
+            && !w[1].is_empty()
+            && w[2].eq_ignore_ascii_case("examples")
+    })
+}
+
 pub fn is_secret_path(file_path: &str) -> bool {
     let base = posix_basename(file_path);
     if base.starts_with(".env")
@@ -305,4 +319,30 @@ pub fn display_path(file_path: &str, home: Option<&str>) -> String {
         }
     }
     file_path.to_string()
+}
+
+#[cfg(test)]
+mod bundled_skill_example_tests {
+    use super::is_bundled_skill_example_path;
+
+    #[test]
+    fn recognizes_bundled_skill_examples_only() {
+        assert!(is_bundled_skill_example_path(
+            "skills/pdd/examples/cli-service/prompts/loan.prompt.md"
+        ));
+        assert!(is_bundled_skill_example_path(
+            "skills/pdd/examples/interactive-app/tests/add-parking-time.json"
+        ));
+        assert!(is_bundled_skill_example_path(
+            ".agents/skills/pdd/examples/multi-part/product/map.md"
+        ));
+        assert!(!is_bundled_skill_example_path(
+            "examples/ui-screen-snake/snake.prompt.md"
+        ));
+        assert!(!is_bundled_skill_example_path("skills/pdd/SKILL.md"));
+        assert!(!is_bundled_skill_example_path(
+            "prompts/cli/skills-install.prompt.md"
+        ));
+        assert!(!is_bundled_skill_example_path("prompts/loan.prompt.md"));
+    }
 }
