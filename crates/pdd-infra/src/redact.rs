@@ -163,7 +163,7 @@ fn mask_server_paths(text: &str) -> String {
 pub fn cause_text(value: &str, secrets: &[String]) -> String {
     static TOKENS_RE: OnceLock<Regex> = OnceLock::new();
     let re = TOKENS_RE.get_or_init(|| {
-        Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,})\b|Bearer\s+\S+")
+        Regex::new(r"(?:sk-ant-oat[A-Za-z0-9_-]+|sk-ant-[A-Za-z0-9_-]+)|\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,})\b|Bearer\s+\S+")
             .expect("valid regex")
     });
     let first = value
@@ -819,7 +819,7 @@ fn collect_token_pattern_spans(
     }
 
     let tok_re = TOKEN_RE.get_or_init(|| {
-        Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|pddg_[A-Za-z0-9_-]{12,}|rt_[A-Za-z0-9_.-]{12,}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+|ya29\.[A-Za-z0-9_.-]+)\b")
+        Regex::new(r"(?:sk-ant-oat[A-Za-z0-9_-]+|sk-ant-[A-Za-z0-9_-]+)|\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|pddg_[A-Za-z0-9_-]{12,}|rt_[A-Za-z0-9_.-]{12,}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+|ya29\.[A-Za-z0-9_.-]+)\b")
             .expect("valid regex")
     });
     for m in tok_re.find_iter(value) {
