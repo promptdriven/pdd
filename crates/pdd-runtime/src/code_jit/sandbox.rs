@@ -33,6 +33,16 @@ pub enum NetworkPolicy {
     LoopbackTcpPort(u16),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessSpawnPolicy {
+    /// Allow subprocess spawning (used by build tools and compilers).
+    #[default]
+    Allow,
+    /// Deny spawning any child process while permitting in-process runtime threads
+    /// (used by shared `DoorPool` guest execution).
+    DenyChildProcesses,
+}
+
 #[derive(Debug, Clone)]
 pub struct BuilderReadLimit {
     pub copy_dir: PathBuf,
@@ -43,9 +53,23 @@ pub struct BuilderReadLimit {
     pub real_repo_root: Option<PathBuf>,
     pub writable_copy: bool,
     pub network_policy: NetworkPolicy,
+    pub process_spawn_policy: ProcessSpawnPolicy,
+    pub allowed_exec_paths: Vec<PathBuf>,
+    pub working_dir: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
     pub rustup_home: Option<PathBuf>,
     pub extra_env: Vec<(String, String)>,
+}
+
+/// A sandboxed Door `Command` ready to spawn, carrying any Linux `bwrap --seccomp` pipe
+/// descriptor until `spawn()` completes and recording whether Unix process-group setup
+/// (`setpgid`) has already been installed before seccomp.
+pub struct PreparedDoorCommand {
+    pub command: Command,
+    pub pgid_configured: bool,
+    pub deny_child_processes: bool,
+    #[cfg(target_os = "linux")]
+    _seccomp_pipe_rx: Option<std::os::unix::io::OwnedFd>,
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -245,6 +269,7 @@ fn is_known_toolchain_prefix(dir: &Path) -> bool {
             Some(
                 "Cellar"
                     | "toolchains"
+                    | "hostedtoolcache"
                     | "versions"
                     | ".nvm"
                     | ".fnm"
@@ -255,6 +280,10 @@ fn is_known_toolchain_prefix(dir: &Path) -> bool {
                     | ".mise"
                     | ".sdkman"
                     | "jvm"
+                    | "JavaVirtualMachines"
+                    | "Python.framework"
+                    | "openjdk"
+                    | "dotnet"
             )
         )
     })
@@ -406,7 +435,17 @@ fn add_runtime_prefix(
                     && is_known_toolchain_prefix(grandparent)
                 {
                     let is_go_root = is_go_toolchain_root(grandparent);
-                    for sub in ["bin", "lib", "lib64", "libexec", "share", "include"] {
+                    for sub in [
+                        "bin",
+                        "lib",
+                        "lib64",
+                        "libexec",
+                        "share",
+                        "include",
+                        "conf",
+                        "Resources",
+                        "Frameworks",
+                    ] {
                         let subdir = grandparent.join(sub);
                         if subdir.is_dir() {
                             push_safe_ro(set, subdir, real_home, real_repo_root);
@@ -477,6 +516,9 @@ pub fn resolve_builder_read_limit(
         real_repo_root: real_repo_root.map(Path::to_path_buf),
         writable_copy: false,
         network_policy: NetworkPolicy::DenyAll,
+        process_spawn_policy: ProcessSpawnPolicy::Allow,
+        allowed_exec_paths: Vec::new(),
+        working_dir: None,
         codex_home: None,
         rustup_home: None,
         extra_env: Vec::new(),
@@ -563,6 +605,9 @@ pub fn resolve_hosted_inference_sandbox(
         real_repo_root: real_repo_root.map(Path::to_path_buf),
         writable_copy: false,
         network_policy: NetworkPolicy::HostedInferenceHttpsOnly,
+        process_spawn_policy: ProcessSpawnPolicy::Allow,
+        allowed_exec_paths: Vec::new(),
+        working_dir: None,
         codex_home: Some(scratch_codex_home),
         rustup_home: None,
         extra_env: Vec::new(),
@@ -1102,9 +1147,259 @@ pub fn resolve_build_sandbox(
         real_repo_root: real_repo_root.map(Path::to_path_buf),
         writable_copy: false,
         network_policy: NetworkPolicy::DenyAll,
+        process_spawn_policy: ProcessSpawnPolicy::Allow,
+        allowed_exec_paths: Vec::new(),
+        working_dir: None,
         codex_home: None,
         rustup_home,
         extra_env,
+    }
+}
+
+fn find_enclosing_python_framework(path: &Path) -> Option<PathBuf> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.file_name().and_then(|s| s.to_str()) == Some("Python.framework") && p.is_dir() {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn parse_shebang_line(path: &Path) -> Option<Vec<String>> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = f.read(&mut buf).ok()?;
+    let line = std::str::from_utf8(&buf[..n]).ok()?.lines().next()?;
+    let rest = line.strip_prefix("#!")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = rest.split_whitespace().map(ToOwned::to_owned).collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+/// Resolve OS-enforced sandbox grants for a shared `DoorPool` guest process:
+/// - `worktree` is mounted strictly READ-ONLY (`writable_copy: false`).
+/// - ONLY `scratch_tmp` is writable (blocking writes to `/tmp/outside-escape`, `../sibling`,
+///   `$HOME`, and project source files).
+/// - ALL network sockets (outbound and inbound) are denied (`NetworkPolicy::DenyAll`).
+/// - Spawning child processes is denied (`ProcessSpawnPolicy::DenyChildProcesses`) while
+///   in-process runtime threads remain permitted.
+pub fn resolve_door_sandbox(
+    worktree: &Path,
+    scratch_tmp: &Path,
+    program: &Path,
+    extra_ro_files: &[PathBuf],
+    real_home: Option<&Path>,
+) -> BuilderReadLimit {
+    let worktree_canon = canonical_or_self(worktree);
+    let scratch_canon = canonical_or_self(scratch_tmp);
+    let program_canon = canonical_or_self(program);
+    let mut ro = BTreeSet::new();
+    let mut exec_paths = BTreeSet::new();
+
+    if program.exists() {
+        exec_paths.insert(program.to_path_buf());
+        exec_paths.insert(program_canon.clone());
+    }
+    add_runtime_prefix(&mut ro, program, true, real_home, None);
+    if program.exists() && !is_forbidden_prefix(program, real_home, None) {
+        ro.insert(program.to_path_buf());
+    }
+    if program_canon.exists() && !is_forbidden_prefix(&program_canon, real_home, None) {
+        ro.insert(program_canon.clone());
+    }
+    // macOS Framework Python binaries trampoline via `posix_spawn(..., POSIX_SPAWN_SETEXEC)`
+    // into `Python.framework/Versions/.../Resources/Python.app/Contents/MacOS/Python`.
+    for cand in [program, program_canon.as_path()] {
+        if let Some(fw) = find_enclosing_python_framework(cand) {
+            push_safe_ro(&mut ro, fw.clone(), real_home, None);
+            exec_paths.insert(fw);
+        }
+    }
+
+    let base_name = program
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_csharp_host = base_name == "dotnet"
+        || program_canon
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .contains("/obj/pdd-door/");
+
+    if base_name == "java" {
+        if let Some(java_home) = env::var_os("JAVA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+        {
+            let jh = canonical_or_self(&java_home);
+            push_safe_ro(&mut ro, jh.clone(), real_home, None);
+            exec_paths.insert(jh);
+        }
+        for jvm_dir in [
+            "/Library/Java/JavaVirtualMachines",
+            "/opt/homebrew/opt/openjdk",
+            "/opt/homebrew/Cellar",
+            "/usr/lib/jvm",
+        ] {
+            let p = PathBuf::from(jvm_dir);
+            if p.is_dir() {
+                let c = canonical_or_self(&p);
+                push_safe_ro(&mut ro, c.clone(), real_home, None);
+                if jvm_dir != "/opt/homebrew/Cellar" {
+                    exec_paths.insert(p);
+                    exec_paths.insert(c);
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir("/opt/homebrew/Cellar") {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("openjdk"))
+                {
+                    let c = canonical_or_self(&entry.path());
+                    push_safe_ro(&mut ro, c.clone(), real_home, None);
+                    exec_paths.insert(c);
+                }
+            }
+        }
+    } else if is_csharp_host {
+        if let Some(dotnet_root) = env::var_os("DOTNET_ROOT")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+        {
+            let dr = canonical_or_self(&dotnet_root);
+            push_safe_ro(&mut ro, dr.clone(), real_home, None);
+            exec_paths.insert(dr);
+        }
+        for d in [
+            "/usr/share/dotnet",
+            "/usr/local/share/dotnet",
+            "/opt/homebrew/share/dotnet",
+            "/etc/dotnet",
+        ] {
+            let p = PathBuf::from(d);
+            if p.is_dir() {
+                let c = canonical_or_self(&p);
+                push_safe_ro(&mut ro, c.clone(), real_home, None);
+                if d != "/etc/dotnet" {
+                    exec_paths.insert(c);
+                }
+            }
+        }
+        if let Some(home) = real_home {
+            let dot = home.join(".dotnet");
+            if dot.is_dir() {
+                let c = canonical_or_self(&dot);
+                ro.insert(c.clone());
+                exec_paths.insert(c);
+            }
+        }
+    }
+
+    // If the launcher is a shebang script (e.g. `#!/usr/bin/env python3`, `#!/usr/bin/python3`,
+    // or a Volta/pyenv/asdf/mise shim), permit exec for its declared interpreter (and resolved
+    // env target + framework) while still hard-denying process-fork and shells.
+    if let Some(shebang) = parse_shebang_line(&program_canon) {
+        let interp = PathBuf::from(&shebang[0]);
+        if interp.is_absolute() && interp.exists() {
+            let interp_canon = canonical_or_self(&interp);
+            exec_paths.insert(interp.clone());
+            exec_paths.insert(interp_canon.clone());
+            add_runtime_prefix(&mut ro, &interp, true, real_home, None);
+            for cand in [interp.as_path(), interp_canon.as_path()] {
+                if let Some(fw) = find_enclosing_python_framework(cand) {
+                    push_safe_ro(&mut ro, fw.clone(), real_home, None);
+                    exec_paths.insert(fw);
+                }
+            }
+            if interp.file_name().and_then(|s| s.to_str()) == Some("env") {
+                if let Some(target_name) = shebang.iter().skip(1).find(|t| !t.starts_with('-')) {
+                    let mut target_bins = Vec::new();
+                    for sys_bin in ["/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin"] {
+                        let cand = Path::new(sys_bin).join(target_name);
+                        if cand.is_file() {
+                            target_bins.push(cand);
+                        }
+                    }
+                    if let Some(found) = find_in_path_safe(target_name, None) {
+                        target_bins.push(found);
+                    }
+                    for tb in target_bins {
+                        let tb_c = canonical_or_self(&tb);
+                        exec_paths.insert(tb.clone());
+                        exec_paths.insert(tb_c.clone());
+                        add_runtime_prefix(&mut ro, &tb, true, real_home, None);
+                        for cand in [tb.as_path(), tb_c.as_path()] {
+                            if let Some(fw) = find_enclosing_python_framework(cand) {
+                                push_safe_ro(&mut ro, fw.clone(), real_home, None);
+                                exec_paths.insert(fw);
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    if target_name.starts_with("python") {
+                        let clt_py = PathBuf::from(
+                            "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework",
+                        );
+                        if clt_py.is_dir() {
+                            push_safe_ro(&mut ro, clt_py.clone(), real_home, None);
+                            exec_paths.insert(clt_py);
+                        }
+                        let clt_bin = PathBuf::from("/Library/Developer/CommandLineTools/usr/bin");
+                        if clt_bin.is_dir() {
+                            exec_paths.insert(clt_bin);
+                        }
+                    }
+                }
+            }
+        }
+        for p in &ro {
+            if p.is_dir() {
+                exec_paths.insert(p.clone());
+            }
+        }
+    }
+
+    // Exact single-file read-only grants (e.g. bundled `door-v2-js.mjs` / `door-v2-py.py`
+    // even when installed under `~/.npm-global` or `~/.local/share/uv`).
+    for file in extra_ro_files {
+        if file.is_file() {
+            ro.insert(file.clone());
+            let canon = canonical_or_self(file);
+            if canon.is_file() {
+                ro.insert(canon);
+            }
+        }
+    }
+
+    BuilderReadLimit {
+        copy_dir: worktree_canon,
+        scratch_tmp: scratch_canon.clone(),
+        extra_ro_paths: ro.into_iter().collect(),
+        extra_rw_paths: Vec::new(),
+        real_home: real_home.map(Path::to_path_buf),
+        real_repo_root: None,
+        writable_copy: false,
+        network_policy: NetworkPolicy::DenyAll,
+        process_spawn_policy: ProcessSpawnPolicy::DenyChildProcesses,
+        allowed_exec_paths: exec_paths.into_iter().collect(),
+        working_dir: Some(scratch_canon),
+        codex_home: None,
+        rustup_home: None,
+        extra_env: Vec::new(),
     }
 }
 
@@ -1286,6 +1581,7 @@ const MACOS_SYSTEM_RO_DIRS: &[&str] = &[
     "/opt/homebrew/Frameworks",
     "/Library/Developer/CommandLineTools",
     "/Library/Frameworks",
+    "/Library/Java/JavaVirtualMachines",
     "/private/var/db/dyld",
     "/private/var/db/timezone",
     "/private/etc/ssl",
@@ -1491,6 +1787,7 @@ pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
     match limit.network_policy {
         NetworkPolicy::DenyAll => {
             sb.push_str("(deny network-outbound)\n");
+            sb.push_str("(deny network-bind)\n");
         }
         NetworkPolicy::HostedInferenceHttpsOnly => {
             sb.push_str("(deny network-outbound)\n");
@@ -1511,13 +1808,54 @@ pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
             ));
         }
     }
-    sb.push_str("(allow process-fork)\n");
-    sb.push_str("(allow process-exec)\n");
+    match limit.process_spawn_policy {
+        ProcessSpawnPolicy::Allow => {
+            sb.push_str("(allow process-fork)\n");
+            sb.push_str("(allow process-exec)\n");
+            sb.push_str("(allow mach-lookup)\n");
+        }
+        ProcessSpawnPolicy::DenyChildProcesses => {
+            sb.push_str("(deny process-fork)\n");
+            if !limit.allowed_exec_paths.is_empty() {
+                sb.push_str("(allow process-exec\n");
+                for path in &limit.allowed_exec_paths {
+                    if path.is_dir() {
+                        sb.push_str(&format!("  (subpath \"{}\")\n", sbpl_escape(path)));
+                    } else {
+                        sb.push_str(&format!("  (literal \"{}\")\n", sbpl_escape(path)));
+                    }
+                }
+                sb.push_str(")\n");
+            }
+            let denied_bins: Vec<&str> = [
+                "/bin/sh",
+                "/bin/bash",
+                "/bin/zsh",
+                "/usr/bin/open",
+                "/bin/launchctl",
+                "/usr/bin/osascript",
+                "/usr/bin/security",
+                "/usr/bin/ssh",
+                "/usr/bin/curl",
+                "/usr/bin/nc",
+            ]
+            .into_iter()
+            .filter(|b| !limit.allowed_exec_paths.iter().any(|p| p == Path::new(b)))
+            .collect();
+            if !denied_bins.is_empty() {
+                sb.push_str("(deny process-exec\n");
+                for b in denied_bins {
+                    sb.push_str(&format!("  (literal \"{b}\")\n"));
+                }
+                sb.push_str(")\n");
+            }
+            sb.push_str("(allow mach-lookup (global-name \"com.apple.system.logger\"))\n");
+        }
+    }
     sb.push_str("(allow file-map-executable)\n");
     sb.push_str("(allow process-info* (target same-sandbox))\n");
     sb.push_str("(allow signal (target same-sandbox))\n");
     sb.push_str("(allow sysctl-read)\n");
-    sb.push_str("(allow mach-lookup)\n");
     sb.push_str("(allow file-read-metadata)\n");
     sb.push_str("(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/tty\"))\n");
 
@@ -1657,9 +1995,20 @@ pub fn build_bwrap_read_limit_args(
             args.extend(["--bind".to_string(), s.clone(), s]);
         }
     }
+    // Remount `/tmp` and `/home` read-only AFTER creating child bind mountpoints
+    // (`copy_dir`, `scratch_tmp`, `extra_*`) inside them so `bwrap` can mkdir the
+    // mountpoints while leaving `/tmp` itself non-writable outside `scratch_tmp`.
+    if limit.process_spawn_policy == ProcessSpawnPolicy::DenyChildProcesses {
+        args.extend(["--remount-ro".to_string(), "/tmp".to_string()]);
+        args.extend(["--remount-ro".to_string(), "/home".to_string()]);
+    }
+    let chdir = limit
+        .working_dir
+        .as_deref()
+        .unwrap_or(limit.copy_dir.as_path());
     args.extend([
         "--chdir".to_string(),
-        limit.copy_dir.to_string_lossy().into_owned(),
+        chdir.to_string_lossy().into_owned(),
         "--".to_string(),
         program.to_string(),
     ]);
@@ -1679,7 +2028,7 @@ enum LinuxSandboxBackend {
     Bwrap(PathBuf),
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn linux_seccomp_supported() -> bool {
     cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
 }
@@ -1769,11 +2118,11 @@ mod linux_landlock {
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    mod seccomp_net {
+    pub(super) mod seccomp_net {
         use std::io;
 
         #[repr(C)]
-        struct SockFilter {
+        pub(super) struct SockFilter {
             code: u16,
             jt: u8,
             jf: u8,
@@ -1807,9 +2156,306 @@ mod linux_landlock {
         const SYS_SOCKET: u32 = libc::SYS_socket as u32;
         const SYS_SETSID: u32 = libc::SYS_setsid as u32;
         const SYS_SETPGID: u32 = libc::SYS_setpgid as u32;
+        const SYS_CLONE: u32 = libc::SYS_clone as u32;
+        const SYS_CLONE3: u32 = 435;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_FORK: u32 = libc::SYS_fork as u32;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_VFORK: u32 = libc::SYS_vfork as u32;
+        const CLONE_THREAD: u32 = 0x0001_0000;
         const AF_INET: u32 = libc::AF_INET as u32;
         const AF_INET6: u32 = libc::AF_INET6 as u32;
         const SOCK_STREAM: u32 = libc::SOCK_STREAM as u32;
+
+        /// Build a seccomp-BPF filter that denies all `SYS_socket` calls (`EACCES`),
+        /// denies `setsid`/`setpgid` (`EPERM`), returns `ENOSYS` for `clone3` (so glibc
+        /// `pthread_create` falls back cleanly to `clone(CLONE_THREAD)` while raw `clone3`
+        /// never creates child processes), denies `fork`/`vfork` (`EPERM`), and denies any
+        /// `clone` call lacking `CLONE_THREAD` (`EPERM`).
+        pub(super) fn build_deny_all_sockets_and_spawn_filter() -> Vec<SockFilter> {
+            let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
+            let deny_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0x0000_ffff);
+            let deny_enosys = SECCOMP_RET_ERRNO | (libc::ENOSYS as u32 & 0x0000_ffff);
+            #[cfg(target_arch = "x86_64")]
+            {
+                vec![
+                    // 0: load arch
+                    SockFilter {
+                        code: BPF_LD | BPF_W | BPF_ABS,
+                        jt: 0,
+                        jf: 0,
+                        k: 4,
+                    },
+                    // 1: arch == AUDIT_ARCH ? goto 3 : goto 2
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 1,
+                        jf: 0,
+                        k: AUDIT_ARCH,
+                    },
+                    // 2: wrong arch -> EPERM
+                    SockFilter {
+                        code: BPF_RET | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: deny_eperm,
+                    },
+                    // 3: load syscall nr
+                    SockFilter {
+                        code: BPF_LD | BPF_W | BPF_ABS,
+                        jt: 0,
+                        jf: 0,
+                        k: 0,
+                    },
+                    // 4: nr == SYS_SOCKET ? goto 16 (EACCES) : goto 5
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 11,
+                        jf: 0,
+                        k: SYS_SOCKET,
+                    },
+                    // 5: nr == SYS_CLONE3 ? goto 15 (ENOSYS) : goto 6
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 9,
+                        jf: 0,
+                        k: SYS_CLONE3,
+                    },
+                    // 6: nr == SYS_SETSID ? goto 14 (EPERM) : goto 7
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 7,
+                        jf: 0,
+                        k: SYS_SETSID,
+                    },
+                    // 7: nr == SYS_SETPGID ? goto 14 (EPERM) : goto 8
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 6,
+                        jf: 0,
+                        k: SYS_SETPGID,
+                    },
+                    // 8: nr == SYS_FORK ? goto 14 (EPERM) : goto 9
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 5,
+                        jf: 0,
+                        k: SYS_FORK,
+                    },
+                    // 9: nr == SYS_VFORK ? goto 14 (EPERM) : goto 10
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 4,
+                        jf: 0,
+                        k: SYS_VFORK,
+                    },
+                    // 10: nr == SYS_CLONE ? goto 11 : goto 17 (ALLOW)
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 0,
+                        jf: 6,
+                        k: SYS_CLONE,
+                    },
+                    // 11: load clone flags (args[0] low 32 bits)
+                    SockFilter {
+                        code: BPF_LD | BPF_W | BPF_ABS,
+                        jt: 0,
+                        jf: 0,
+                        k: 16,
+                    },
+                    // 12: flags & CLONE_THREAD
+                    SockFilter {
+                        code: BPF_ALU | BPF_AND | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: CLONE_THREAD,
+                    },
+                    // 13: (flags & CLONE_THREAD) == 0 ? goto 14 (EPERM) : goto 17 (ALLOW)
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 0,
+                        jf: 3,
+                        k: 0,
+                    },
+                    // 14: EPERM
+                    SockFilter {
+                        code: BPF_RET | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: deny_eperm,
+                    },
+                    // 15: ENOSYS
+                    SockFilter {
+                        code: BPF_RET | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: deny_enosys,
+                    },
+                    // 16: EACCES
+                    SockFilter {
+                        code: BPF_RET | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: deny_eacces,
+                    },
+                    // 17: ALLOW
+                    SockFilter {
+                        code: BPF_RET | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: SECCOMP_RET_ALLOW,
+                    },
+                ]
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                vec![
+                    // 0: load arch
+                    SockFilter {
+                        code: BPF_LD | BPF_W | BPF_ABS,
+                        jt: 0,
+                        jf: 0,
+                        k: 4,
+                    },
+                    // 1: arch == AUDIT_ARCH ? goto 3 : goto 2
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 1,
+                        jf: 0,
+                        k: AUDIT_ARCH,
+                    },
+                    // 2: wrong arch -> EPERM
+                    SockFilter {
+                        code: BPF_RET | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: deny_eperm,
+                    },
+                    // 3: load syscall nr
+                    SockFilter {
+                        code: BPF_LD | BPF_W | BPF_ABS,
+                        jt: 0,
+                        jf: 0,
+                        k: 0,
+                    },
+                    // 4: nr == SYS_SOCKET ? goto 14 (EACCES) : goto 5
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 9,
+                        jf: 0,
+                        k: SYS_SOCKET,
+                    },
+                    // 5: nr == SYS_CLONE3 ? goto 13 (ENOSYS) : goto 6
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 7,
+                        jf: 0,
+                        k: SYS_CLONE3,
+                    },
+                    // 6: nr == SYS_SETSID ? goto 12 (EPERM) : goto 7
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 5,
+                        jf: 0,
+                        k: SYS_SETSID,
+                    },
+                    // 7: nr == SYS_SETPGID ? goto 12 (EPERM) : goto 8
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 4,
+                        jf: 0,
+                        k: SYS_SETPGID,
+                    },
+                    // 8: nr == SYS_CLONE ? goto 9 : goto 15 (ALLOW)
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 0,
+                        jf: 6,
+                        k: SYS_CLONE,
+                    },
+                    // 9: load clone flags (args[0] low 32 bits)
+                    SockFilter {
+                        code: BPF_LD | BPF_W | BPF_ABS,
+                        jt: 0,
+                        jf: 0,
+                        k: 16,
+                    },
+                    // 10: flags & CLONE_THREAD
+                    SockFilter {
+                        code: BPF_ALU | BPF_AND | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: CLONE_THREAD,
+                    },
+                    // 11: (flags & CLONE_THREAD) == 0 ? goto 12 (EPERM) : goto 15 (ALLOW)
+                    SockFilter {
+                        code: BPF_JMP | BPF_JEQ | BPF_K,
+                        jt: 0,
+                        jf: 3,
+                        k: 0,
+                    },
+                    // 12: EPERM
+                    SockFilter {
+                        code: BPF_RET | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: deny_eperm,
+                    },
+                    // 13: ENOSYS
+                    SockFilter {
+                        code: BPF_RET | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: deny_enosys,
+                    },
+                    // 14: EACCES
+                    SockFilter {
+                        code: BPF_RET | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: deny_eacces,
+                    },
+                    // 15: ALLOW
+                    SockFilter {
+                        code: BPF_RET | BPF_K,
+                        jt: 0,
+                        jf: 0,
+                        k: SECCOMP_RET_ALLOW,
+                    },
+                ]
+            }
+        }
+
+        pub(in super::super) fn serialize_deny_all_sockets_and_spawn_filter() -> Vec<u8> {
+            let filter = build_deny_all_sockets_and_spawn_filter();
+            let byte_len = filter.len() * std::mem::size_of::<SockFilter>();
+            let mut out = Vec::with_capacity(byte_len);
+            for insn in &filter {
+                out.extend_from_slice(&insn.code.to_ne_bytes());
+                out.push(insn.jt);
+                out.push(insn.jf);
+                out.extend_from_slice(&insn.k.to_ne_bytes());
+            }
+            out
+        }
+
+        pub(super) unsafe fn install_deny_all_sockets_and_spawn(
+            filter: &[SockFilter],
+        ) -> io::Result<()> {
+            let prog = SockFprog {
+                len: filter.len() as u16,
+                filter: filter.as_ptr(),
+            };
+            let rc = libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &prog as *const SockFprog,
+            );
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
 
         /// For `DenyAll`, block ALL `SYS_SOCKET` domains (IP, Unix-domain, Netlink, Packet,
         /// Vsock, etc.) so host-local IPC services are unreachable (internal `socketpair`
@@ -2115,6 +2761,15 @@ mod linux_landlock {
         }
         let rules = collect_rules(limit)?;
         let net_policy = limit.network_policy;
+        let spawn_policy = limit.process_spawn_policy;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let deny_spawn_filter = if net_policy == NetworkPolicy::DenyAll
+            && spawn_policy == ProcessSpawnPolicy::DenyChildProcesses
+        {
+            Some(seccomp_net::build_deny_all_sockets_and_spawn_filter())
+        } else {
+            None
+        };
         let handled_fs = FS_V1_ALL | FS_REFER | FS_TRUNCATE;
         let handled_net = NET_BIND_TCP | NET_CONNECT_TCP;
         let ro_dir = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
@@ -2257,10 +2912,24 @@ mod linux_landlock {
                     return Err(io::Error::last_os_error());
                 }
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                match net_policy {
-                    NetworkPolicy::DenyAll => seccomp_net::install_deny_all_sockets()?,
-                    NetworkPolicy::HostedInferenceHttpsOnly | NetworkPolicy::LoopbackTcpPort(_) => {
-                        seccomp_net::install_hosted_inference_socket_filter()?
+                match (net_policy, spawn_policy) {
+                    (NetworkPolicy::DenyAll, ProcessSpawnPolicy::DenyChildProcesses) => {
+                        if let Some(filter) = deny_spawn_filter.as_deref() {
+                            seccomp_net::install_deny_all_sockets_and_spawn(filter)?;
+                        } else {
+                            return Err(io::Error::other(
+                                "seccomp door filter unexpectedly absent",
+                            ));
+                        }
+                    }
+                    (NetworkPolicy::DenyAll, ProcessSpawnPolicy::Allow) => {
+                        seccomp_net::install_deny_all_sockets()?;
+                    }
+                    (
+                        NetworkPolicy::HostedInferenceHttpsOnly | NetworkPolicy::LoopbackTcpPort(_),
+                        _,
+                    ) => {
+                        seccomp_net::install_hosted_inference_socket_filter()?;
                     }
                 }
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -2523,6 +3192,177 @@ pub fn prepare_builder_command(
     Err(io::Error::other(
         "Code Space JIT sandboxed generation is currently supported on Linux and macOS only",
     ))
+}
+
+fn apply_door_sandbox_env(
+    cmd: &mut Command,
+    env: &std::collections::BTreeMap<String, String>,
+    limit: &BuilderReadLimit,
+) -> io::Result<()> {
+    let scratch_home = limit.scratch_tmp.join("home");
+    fs::create_dir_all(&scratch_home)?;
+    cmd.env_clear().envs(env);
+    cmd.env("HOME", &scratch_home)
+        .env("TMPDIR", &limit.scratch_tmp)
+        .env("TEMP", &limit.scratch_tmp)
+        .env("TMP", &limit.scratch_tmp);
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", &scratch_home);
+    if !env.contains_key("PYTHONDONTWRITEBYTECODE") {
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    }
+    if !env.contains_key("DOTNET_EnableDiagnostics") {
+        cmd.env("DOTNET_EnableDiagnostics", "0");
+    }
+    if !env.contains_key("COMPlus_EnableDiagnostics") {
+        cmd.env("COMPlus_EnableDiagnostics", "0");
+    }
+    if !env.contains_key("DOTNET_CLI_TELEMETRY_OPTOUT") {
+        cmd.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
+    }
+    Ok(())
+}
+
+/// Prepare a shared `DoorPool` guest process with OS-enforced sandboxing:
+/// - macOS: Seatbelt (`sandbox-exec -p`) denying network, child-process fork, and writes
+///   outside `limit.scratch_tmp` (with `limit.copy_dir` strictly read-only).
+/// - Linux: Landlock ABI v4+ with `FS_TRUNCATE` + TCP network restriction + seccomp-BPF
+///   denying all sockets, `fork`/`vfork`, non-thread `clone`, and `clone3` (`ENOSYS` so
+///   in-process runtime threads fall back to `clone(CLONE_THREAD)`), or trusted root-owned
+///   `bwrap --unshare-net --remount-ro /tmp --seccomp <fd>` when Landlock < 4.
+/// - Windows: Job Object single-process enforcement (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1`,
+///   applied in `Executor`'s `Process::spawn_prepared`) alongside Node `--permission`.
+///
+/// Preserves the Executor's exact `try_environment` allowlist (zero ambient secret leakage).
+pub fn prepare_door_command(
+    program: &Path,
+    program_args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    limit: &BuilderReadLimit,
+) -> io::Result<PreparedDoorCommand> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::{AsRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+
+        let backend = select_linux_backend(
+            linux_landlock::probe_abi(),
+            linux_seccomp_supported(),
+            find_trusted_bwrap(None),
+            limit.network_policy,
+        )?;
+        let program_str = program.to_string_lossy().into_owned();
+        let (mut cmd, seccomp_rx) = match backend {
+            LinuxSandboxBackend::Landlock(abi) => {
+                let mut c = Command::new(program);
+                c.args(program_args);
+                unsafe {
+                    c.pre_exec(|| {
+                        if libc::setpgid(0, 0) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                linux_landlock::apply(&mut c, limit, abi)?;
+                (c, None)
+            }
+            LinuxSandboxBackend::Bwrap(bwrap) => {
+                let mut bwrap_args = build_bwrap_read_limit_args(limit, &program_str, program_args);
+                let mut seccomp_rx: Option<OwnedFd> = None;
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                if limit.process_spawn_policy == ProcessSpawnPolicy::DenyChildProcesses {
+                    use std::io::Write;
+                    use std::os::unix::io::FromRawFd;
+                    let bpf_bytes =
+                        linux_landlock::seccomp_net::serialize_deny_all_sockets_and_spawn_filter();
+                    let mut fds = [0i32; 2];
+                    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+                    let mut tx = unsafe { fs::File::from_raw_fd(fds[1]) };
+                    tx.write_all(&bpf_bytes)?;
+                    drop(tx);
+                    let raw_rx = rx.as_raw_fd();
+                    // Insert `--seccomp <fd>` right before `--`.
+                    if let Some(sep_pos) = bwrap_args.iter().position(|a| a == "--") {
+                        bwrap_args.insert(sep_pos, raw_rx.to_string());
+                        bwrap_args.insert(sep_pos, "--seccomp".to_string());
+                    }
+                    seccomp_rx = Some(rx);
+                }
+                let mut c = Command::new(bwrap);
+                c.args(&bwrap_args);
+                let inherit_fd = seccomp_rx.as_ref().map(AsRawFd::as_raw_fd);
+                unsafe {
+                    c.pre_exec(move || {
+                        if let Some(fd) = inherit_fd {
+                            let flags = libc::fcntl(fd, libc::F_GETFD);
+                            if flags < 0
+                                || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0
+                            {
+                                return Err(io::Error::last_os_error());
+                            }
+                        }
+                        if libc::setpgid(0, 0) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                (c, seccomp_rx)
+            }
+        };
+        cmd.current_dir(&limit.scratch_tmp);
+        apply_door_sandbox_env(&mut cmd, env, limit)?;
+        Ok(PreparedDoorCommand {
+            command: cmd,
+            pgid_configured: true,
+            deny_child_processes: limit.process_spawn_policy
+                == ProcessSpawnPolicy::DenyChildProcesses,
+            _seccomp_pipe_rx: seccomp_rx,
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt;
+        let profile = render_builder_seatbelt_profile(limit);
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p")
+            .arg(profile)
+            .arg("--")
+            .arg(program)
+            .args(program_args)
+            .current_dir(&limit.scratch_tmp);
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        apply_door_sandbox_env(&mut cmd, env, limit)?;
+        Ok(PreparedDoorCommand {
+            command: cmd,
+            pgid_configured: true,
+            deny_child_processes: limit.process_spawn_policy
+                == ProcessSpawnPolicy::DenyChildProcesses,
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let mut cmd = Command::new(program);
+        cmd.args(program_args).current_dir(&limit.scratch_tmp);
+        apply_door_sandbox_env(&mut cmd, env, limit)?;
+        Ok(PreparedDoorCommand {
+            command: cmd,
+            pgid_configured: false,
+            deny_child_processes: limit.process_spawn_policy
+                == ProcessSpawnPolicy::DenyChildProcesses,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2956,6 +3796,9 @@ name = "privpkg"
             real_repo_root: Some(repo.clone()),
             writable_copy: false,
             network_policy: NetworkPolicy::DenyAll,
+            process_spawn_policy: ProcessSpawnPolicy::Allow,
+            allowed_exec_paths: vec![],
+            working_dir: None,
             codex_home: Some(codex_home.clone()),
             rustup_home: None,
             extra_env: vec![],
@@ -3340,6 +4183,9 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
                 real_repo_root: Some(repo.clone()),
                 writable_copy: false,
                 network_policy: NetworkPolicy::DenyAll,
+                process_spawn_policy: ProcessSpawnPolicy::Allow,
+                allowed_exec_paths: vec![],
+                working_dir: None,
                 codex_home: None,
                 rustup_home: None,
                 extra_env: vec![],
@@ -3371,6 +4217,9 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
                 real_repo_root: Some(repo.clone()),
                 writable_copy: false,
                 network_policy: NetworkPolicy::DenyAll,
+                process_spawn_policy: ProcessSpawnPolicy::Allow,
+                allowed_exec_paths: vec![],
+                working_dir: None,
                 codex_home: None,
                 rustup_home: None,
                 extra_env: vec![],
@@ -3444,5 +4293,171 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
         assert!(stdout.contains("TOOL_EXEC_OK"), "{stdout}");
         assert!(stdout.contains("SIBLING_BLOCKED"), "{stdout}");
         assert!(!stdout.contains("LEAKED_SIBLING"), "{stdout}");
+    }
+
+    #[test]
+    fn door_sandbox_profile_denies_network_fork_and_outside_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("proj");
+        let scratch = tmp.path().join("scratch");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let fake_prog = worktree.join("pdd_door");
+        fs::write(&fake_prog, "bin").unwrap();
+
+        let limit = resolve_door_sandbox(&worktree, &scratch, &fake_prog, &[], Some(&home));
+        assert!(!limit.writable_copy);
+        assert_eq!(limit.network_policy, NetworkPolicy::DenyAll);
+        assert_eq!(
+            limit.process_spawn_policy,
+            ProcessSpawnPolicy::DenyChildProcesses
+        );
+        assert_eq!(
+            limit.working_dir.as_deref(),
+            Some(limit.scratch_tmp.as_path())
+        );
+
+        let sb = render_builder_seatbelt_profile(&limit);
+        assert!(sb.contains("(deny default)"));
+        assert!(sb.contains("(deny network-inbound)"));
+        assert!(sb.contains("(deny network-outbound)"));
+        assert!(sb.contains("(deny network-bind)"));
+        assert!(sb.contains("(deny process-fork)"));
+        assert!(!sb.contains("(allow process-fork)"));
+        assert!(!sb.contains("(allow process-exec)\n"));
+        assert!(sb.contains("(deny process-exec\n  (literal \"/bin/sh\")"));
+
+        let bwrap = build_bwrap_read_limit_args(&limit, "/bin/true", &[]);
+        assert!(bwrap.iter().any(|a| a == "--unshare-net"));
+        let scratch_bind_pos = bwrap
+            .windows(2)
+            .position(|w| w == ["--bind", &limit.scratch_tmp.to_string_lossy()])
+            .expect("scratch bind present");
+        let remount_tmp_pos = bwrap
+            .windows(2)
+            .position(|w| w == ["--remount-ro", "/tmp"])
+            .expect("remount-ro /tmp present");
+        assert!(
+            remount_tmp_pos > scratch_bind_pos,
+            "--remount-ro /tmp must follow --bind scratch_tmp: {bwrap:?}"
+        );
+        assert!(bwrap
+            .windows(2)
+            .any(|w| w == ["--chdir", &limit.scratch_tmp.to_string_lossy()]));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn linux_door_seccomp_bpf_offsets_and_live_enforcement() {
+        let bytes = linux_landlock::seccomp_net::serialize_deny_all_sockets_and_spawn_filter();
+        assert_eq!(bytes.len() % 8, 0);
+        assert!(!bytes.is_empty());
+
+        // Live kernel check: prepare_door_command denies socket(), outside/project writes,
+        // and subprocess spawning while allowing in-process threading + scratch writes!
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("proj");
+        let scratch = tmp.path().join("scratch");
+        let sibling = tmp.path().join("sibling");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let outside_file = format!("/tmp/pdd-door-sb-unit-escape-{}", std::process::id());
+        let _ = fs::remove_file(&outside_file);
+        let sibling_file = sibling.join("escape.txt");
+        let proj_file = worktree.join("tamper.txt");
+
+        let py = find_in_path_safe("python3", None).expect("python3 on Linux CI");
+        let limit = resolve_door_sandbox(&worktree, &scratch, &py, &[], None);
+        let script = format!(
+            r#"import json, os, socket, subprocess, threading
+res = {{}}
+# In-process thread must succeed (clone3 -> ENOSYS -> clone(CLONE_THREAD))
+th_ok = []
+t = threading.Thread(target=lambda: th_ok.append(1))
+t.start(); t.join()
+res['thread'] = len(th_ok) == 1
+# Scratch write must succeed
+open('scratch_ok.txt', 'w').write('ok')
+res['scratch'] = open('scratch_ok.txt').read() == 'ok'
+# Network socket must fail closed
+try:
+    socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    res['net'] = 'ALLOWED'
+except OSError as e:
+    res['net'] = f'BLOCKED:{{e.errno}}'
+# Outside /tmp write must fail closed
+try:
+    open({outside:?}, 'w').write('escape')
+    res['outside'] = 'ALLOWED'
+except OSError as e:
+    res['outside'] = f'BLOCKED:{{e.errno}}'
+# Sibling write must fail closed
+try:
+    open({sib:?}, 'w').write('escape')
+    res['sibling'] = 'ALLOWED'
+except OSError as e:
+    res['sibling'] = f'BLOCKED:{{e.errno}}'
+# Project write must fail closed
+try:
+    open({proj:?}, 'w').write('escape')
+    res['proj'] = 'ALLOWED'
+except OSError as e:
+    res['proj'] = f'BLOCKED:{{e.errno}}'
+# Subprocess spawn must fail closed
+try:
+    subprocess.run(['/bin/echo', 'hi'])
+    res['spawn'] = 'ALLOWED'
+except OSError as e:
+    res['spawn'] = f'BLOCKED:{{e.errno}}'
+print(json.dumps(res))
+"#,
+            outside = outside_file,
+            sib = sibling_file.to_string_lossy(),
+            proj = proj_file.to_string_lossy(),
+        );
+        let env = std::collections::BTreeMap::from([(
+            "PATH".into(),
+            "/usr/local/bin:/usr/bin:/bin".into(),
+        )]);
+        let mut prepared = prepare_door_command(&py, &["-c".into(), script], &env, &limit).unwrap();
+        let out = prepared.command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "linux door sandbox probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["thread"], true, "{parsed}");
+        assert_eq!(parsed["scratch"], true, "{parsed}");
+        assert!(
+            parsed["net"].as_str().unwrap().starts_with("BLOCKED:"),
+            "{parsed}"
+        );
+        assert!(
+            parsed["outside"].as_str().unwrap().starts_with("BLOCKED:"),
+            "{parsed}"
+        );
+        assert!(
+            parsed["sibling"].as_str().unwrap().starts_with("BLOCKED:"),
+            "{parsed}"
+        );
+        assert!(
+            parsed["proj"].as_str().unwrap().starts_with("BLOCKED:"),
+            "{parsed}"
+        );
+        assert!(
+            parsed["spawn"].as_str().unwrap().starts_with("BLOCKED:"),
+            "{parsed}"
+        );
+        assert!(!Path::new(&outside_file).exists());
+        assert!(!sibling_file.exists());
+        assert!(!proj_file.exists());
     }
 }
