@@ -393,6 +393,21 @@
         "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli ui_"
       },
       {
+        "id": "migration-batch",
+        "name": "Staged prompt migration batch generation and atomic swaps",
+        "tier": "real-host",
+        "when": [
+          "runtime-jit/migration-batch.mjs",
+          "prompts/cli/migration-batch.prompt.md",
+          "test/migration-batch.test.mjs",
+          "test/migration-batch-named-input.test.mjs",
+          "test/review-4254.test.mjs",
+          "test/review-4254-b.test.mjs"
+        ],
+        "needs": ["node"],
+        "run": "node --test test/migration-batch.test.mjs test/migration-batch-named-input.test.mjs test/review-4254.test.mjs test/review-4254-b.test.mjs"
+      },
+      {
         "id": "prompt-cards-and-lint",
         "name": "Prompt SVG cards and offline PDD lint",
         "tier": "real-host",

@@ -212,6 +212,40 @@ Returned by `plan_prompt_batches` as deterministic JSON (`pdd.migration-plan.v1`
 | build_inputs | array | yes | Nearest `package.json` and `tsconfig.json` (or `jsconfig.json`) of each file that runs, and the config files it extends or refers to, with `sha256`. |
 | diagnostics | array | yes | Sorted `{ code, severity, module?, path?, line?, specifier?, message, options[] }`. An `error` blocks its module and every selected module that needs it, directly or through code modules. |
 
+### CaseInventory
+
+Taken by `generatePromptBatch` (`pdd.case-inventory.v1`) and written by the capture of #4262: the cases the original code was seen to pass, frozen for one batch of a [MigrationPlan](#migrationplan) before any prompt is written. Never sent to the provider that writes the prompt.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema | text | yes | `pdd.case-inventory.v1`. |
+| inventory_id | text | yes | `cases:` plus the sha256 of the record without this field. Any later edit makes it invalid. |
+| plan_id | text | yes | The plan the cases were captured for. |
+| batch | text | yes | The batch ID. |
+| batch_key | text | yes | The batch's `key` at capture time. A different key means the cases are stale. |
+| sources | array | yes | `{ path, sha256 }` of every file the capture ran. A changed file makes the cases stale. |
+| rules | object | yes | Reviewed comparison rules. Empty means exact comparison only. |
+| cases | array | yes | In order. Each has `case_id` (kebab-case, unique), `module` (in the batch), `origin` (`existing-test`, `contract`, `request`, `reviewed`, `challenge`), `ref`, `summary`, `held_out`, `initial_world` (object), `resources` (`{ resource, mode, digest }` it ran with), `runs` (identical runs from a clean state, at least 2) and `steps`. |
+| cases[].steps | array | yes | At least 1. Each has `step_id` (kebab-case), `operation` (exported by the case's module), `input` (literal object keyed by parameter name), `outcome` and, when the case uses a resource, `effects`. |
+| cases[].steps[].outcome | object | yes | Whole outcome only: `{ status: "returned", result }` or `{ status: "domain-error", error: { code } }`. |
+| cases[].steps[].effects | array | when the case has resources | `{ resource, access: "read" \| "write", count }` as observed. An empty count is `0`, never left out. |
+| cases[].steps[].trace | array | no | Each resource call in order: `{ resource, access: "read" \| "write", args, result? }`. `args` is a JSON array, `result` any JSON value. No other keys. |
+| cases[].steps[].calls | array | no | Each call to code outside the batch in order: `{ module, operation, input, outcome }`. `input` is an object keyed by parameter name and `outcome` a whole outcome. Both are left out when a value is not plain JSON or must stay on this machine. `[]` means no call was made; without the field, calls were not recorded. |
+| cases[].final_resources | array | no | The resources after the case, in the same `{ resource, ... }` shape as `resources`. |
+
+### LocalComparison
+
+Written by `generatePromptBatch` (`pdd.local-comparison.v1`) beside each staged test, at `.pdd/local-comparison/<test path>`, and read during discovery for a local comparison (#4268). It holds what a [CaseInventory](#caseinventory) case saw beyond its outcome. Scenario steps accept no such keys, so it is never inside the test. `.pdd/local-comparison/.gitignore` keeps it out of Git and `pdd lint`.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema | text | yes | `pdd.local-comparison.v1`. |
+| test_path | text | yes | The test this record belongs to, such as `tests/runtime/checkout.buy-two-of-one.json`. |
+| case_id | text | yes | The case the test came from. |
+| resources | array | yes | The case's `resources`: the starting state. |
+| final_resources | array | no | The case's `final_resources`. Left out when the case has none. |
+| steps | array | yes | Per step in order: `step_id`, then `effects`, `trace` and `calls` when the step has them. |
+
 ### SlicePlan
 Derived offline from `product/plan.md ## Runs` by `pdd lint` and `pdd status --slices [--json]` as deterministic JSON (`pdd.slices.v1`) for topological parallel slice waves and disjoint write-boundary enforcement; never saved.
 
