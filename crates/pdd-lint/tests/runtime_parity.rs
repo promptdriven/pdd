@@ -1216,6 +1216,7 @@ fn lint_with_fix(root: &Path, fix: bool, contracts_only: bool) -> (i32, Value) {
         fix,
         no_fix: !fix,
         contracts_only,
+        ci: Some(false),
         ..LocalLintOptions::default()
     };
     let (mut stdout, mut stderr) = (String::new(), String::new());
@@ -1226,7 +1227,7 @@ fn lint_with_fix(root: &Path, fix: bool, contracts_only: bool) -> (i32, Value) {
 }
 
 #[test]
-fn m2_local_lint_parity_for_wire_check_exemptions_and_compiled_interface_errors() {
+fn local_lint_parity_for_wire_check_exemptions_and_compiled_interface_errors() {
     // 1. Hosted 3-key wire check_exemptions `{ criterion_id, reason, detail }` is accepted offline.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1310,7 +1311,7 @@ fn m2_local_lint_parity_for_wire_check_exemptions_and_compiled_interface_errors(
 }
 
 #[test]
-fn m4_and_m5_seed_pointer_and_clock_diagnostics_and_safe_autofix() {
+fn seed_pointer_and_clock_diagnostics_and_safe_autofix() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let prompt = "# App\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `run` | Object | Object | `clock.now` |\n\n## External ports\n\n- `clock.now`\n";
@@ -1404,7 +1405,7 @@ fn m4_and_m5_seed_pointer_and_clock_diagnostics_and_safe_autofix() {
 }
 
 #[test]
-fn m6_selector_tag_conflict_is_fact_only_and_autofixes_unambiguous_tags() {
+fn selector_tag_conflict_is_fact_only_and_autofixes_unambiguous_tags() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let screen_prompt = "\
@@ -1499,7 +1500,7 @@ Display-only: score `span#score`, status `span#status`.
 }
 
 #[test]
-fn m3_requirement_link_resolution_validates_stories_journeys_and_verify_checks() {
+fn requirement_link_resolution_validates_stories_journeys_and_verify_checks() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(root, PROMPT_PATH, PROMPT);
