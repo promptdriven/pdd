@@ -576,6 +576,22 @@ pub fn verify_materialized_isolation(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_temp_symlink(probe: &Path) -> bool {
+    let expected_target = match probe.to_str() {
+        Some("/tmp") => Some(Path::new("/private/tmp")),
+        Some("/var") => Some(Path::new("/private/var")),
+        _ => None,
+    };
+    expected_target
+        .is_some_and(|expected| fs::canonicalize(probe).is_ok_and(|canon| canon == expected))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_system_temp_symlink(_probe: &Path) -> bool {
+    false
+}
+
 /// Returns true ONLY for well-known OS-managed canonical system temp prefixes
 /// (such as macOS `/tmp -> /private/tmp` and `/var -> /private/var`, or strict
 /// top-level prefixes of `std::env::temp_dir()`). Any user-created symlink
@@ -585,25 +601,8 @@ fn is_allowed_os_temp_symlink_prefix(probe: &Path, resolved: &Path) -> bool {
         return false;
     }
     let os_tmp = std::env::temp_dir();
-    if os_tmp.starts_with(probe) && probe != os_tmp && probe.components().count() <= 2 {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let expected_target = match probe.to_str() {
-            Some("/tmp") => Some(Path::new("/private/tmp")),
-            Some("/var") => Some(Path::new("/private/var")),
-            _ => None,
-        };
-        if let Some(expected) = expected_target {
-            if let Ok(canon) = fs::canonicalize(probe) {
-                if canon == expected {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    (os_tmp.starts_with(probe) && probe != os_tmp && probe.components().count() <= 2)
+        || is_macos_system_temp_symlink(probe)
 }
 
 /// Validates a user-supplied output path (`--export-bundle` or `--receipt-out`) against NUL,
