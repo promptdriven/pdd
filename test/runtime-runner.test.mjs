@@ -3807,3 +3807,179 @@ test('runtime-runner respects headless/agent env vars and forwards --no-wait unl
   assert.equal(optedIn.options['--interactive'], true);
   assert.equal(optedIn.interactive, true);
 });
+
+test('runtime-runner logs concise Cache reuse/rerun reasons and writes failed_stories_receipt on exit 1', (t) => {
+  const tmp = makeTmp(t);
+  const clientDir = join(tmp, 'client');
+  writeFakeClient(clientDir, '2.6.3');
+  const cacheDir = join(tmp, '.pdd', 'cache', 'test');
+  mkdirSync(cacheDir, { recursive: true });
+  writeFileSync(join(cacheDir, 'stories.json'), JSON.stringify({
+    schema_version: 1,
+    epoch: 'e1',
+    generation: 2,
+    stories: {
+      'user_stories/a.md': { generation: 1, outcome: 'passed', pass: { fingerprint: 'fp-a' } },
+      'user_stories/b.md': { generation: 2, outcome: 'passed', pass: { fingerprint: 'fp-b' } },
+    },
+  }));
+  writeFileSync(join(clientDir, 'src/runtime/index.mjs'), `
+    export async function runCheck(req, ports) {
+      const mode = process.env.TEST_CACHE_MODE;
+      const rows = mode === 'reused'
+        ? [
+            { story: 'a', story_path: 'user_stories/a.md', test: 'tests/a.json', state: 'passed', cached: true, checks: { passed: 1, total: 1 } },
+          ]
+        : mode === 'mixed'
+        ? [
+            { story: 'a', story_path: 'user_stories/a.md', test: 'tests/a.json', state: 'passed', cached: true, checks: { passed: 1, total: 1 } },
+            { story: 'b', story_path: 'user_stories/b.md', test: 'tests/b.json', state: 'passed', cached: false, checks: { passed: 1, total: 1 } },
+          ]
+        : [
+            { story: 'a', story_path: 'user_stories/a.md', test: 'tests/a.json', state: 'failed', cached: false, checks: { passed: 0, total: 1 } },
+          ];
+      const code = ports.exitCodeFor(rows, req.options, { outcomeOverall: () => (mode === 'failed' ? 'failed' : 'passed') });
+      if (req.options?.['--json']) {
+        ports.stdout.write(JSON.stringify({ exit_code: code, rows }) + '\\n');
+      } else {
+        ports.stdout.write('Report table\\n');
+      }
+      return mode === 'failed' ? 1 : 0;
+    }
+  `);
+
+  const runMode = (mode, options = {}, extraPayload = {}) => spawnSync(process.execPath, [RUNNER_PATH, 'check'], {
+    cwd: tmp,
+    encoding: 'utf8',
+    timeout: 15000,
+    env: {
+      ...process.env,
+      CI: '',
+      TEST_CACHE_MODE: mode,
+      PDD_RUNTIME_CLIENT_PATH: clientDir,
+      PDD_RUNTIME_PAYLOAD: JSON.stringify({ cwd: tmp, words: [], options, ...extraPayload }),
+      PDD_NO_BACKGROUND_REFRESH: '1',
+    },
+  });
+
+  const reused = runMode('reused');
+  assert.equal(reused.status, 0, reused.stderr);
+  assert.match(reused.stdout, /Cache: 1 Story reused from \.pdd\/cache\/test\/ \(0 AI calls\)\./);
+
+  const mixed = runMode('mixed');
+  assert.equal(mixed.status, 0, mixed.stderr);
+  assert.match(mixed.stdout, /Cache: 1 reused, 1 rerun \(inputs changed\)\./);
+
+  const jsonMode = runMode('reused', { '--json': true });
+  assert.equal(jsonMode.status, 0, jsonMode.stderr);
+  assert.doesNotMatch(jsonMode.stdout, /Cache:/);
+  assert.doesNotThrow(() => JSON.parse(jsonMode.stdout));
+
+  const failedReceipt = join(tmp, 'failed-receipt.json');
+  const failed = runMode('failed', { '--fresh': true }, { failed_stories_receipt: failedReceipt });
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stdout, /Cache: 0 reused, 1 rerun \(--fresh\/--cache-clear\)\./);
+  assert.deepEqual(JSON.parse(readFileSync(failedReceipt, 'utf8')), {
+    tests: ['tests/a.json'],
+    stories: ['user_stories/a.md'],
+  });
+});
+
+test('runtime-runner binds PDD shared Host as ports.executeReal alongside realCode and fails closed on opt-out (#4247)', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'pdd-exec-real-runner-'));
+  const clientDir = join(tmp, 'client');
+  mkdirSync(join(clientDir, 'src', 'runtime'), { recursive: true });
+  writeFileSync(join(clientDir, 'package.json'), JSON.stringify({ name: '@promptdriven/runtime-client', version: '2.6.5', type: 'module' }));
+  writeFileSync(join(clientDir, 'src', 'index.mjs'), "export * from './runtime/index.mjs';\n");
+  const workDir = join(tmp, 'repo');
+  mkdirSync(workDir, { recursive: true });
+  const scriptPath = join(workDir, 'app.mjs');
+  writeFileSync(scriptPath, 'export const ok = true;\n');
+  const scriptHash = createHash('sha256').update('export const ok = true;\n').digest('hex');
+
+  writeFileSync(join(clientDir, 'src', 'runtime', 'index.mjs'), `
+    export const version = '2.6.5';
+    export const findTests = () => ({ tests: [] });
+    export const selectTests = () => ({ selected: [], unknown: [], untested: [] });
+    export const exitCodeFor = () => 0;
+    export const outcomeOverall = () => 'passed';
+    export async function runCheck(req, ports) {
+      ports.stdout.write(JSON.stringify({
+        cmd: 'check',
+        hasRealCode: Boolean(req.realCode),
+        hasExecuteReal: typeof ports.executeReal === 'function',
+        hostTag: ports.executeReal?.host ?? null,
+        clientJitHasExecuteReal: typeof ports.clientJit?.executeReal === 'function',
+      }) + '\\n');
+      return 0;
+    }
+    export async function runTry(req, ports) {
+      ports.stdout.write(JSON.stringify({
+        cmd: 'try',
+        hasRealCode: Boolean(req.realCode),
+        hasExecuteReal: typeof ports.executeReal === 'function',
+        hostTag: ports.executeReal?.host ?? null,
+      }) + '\\n');
+      return 0;
+    }
+  `);
+
+  const realWorkDir = realpathSync(workDir);
+  const handoff = {
+    schema_version: 'pdd.real-code-handoff.v1',
+    commit: '0'.repeat(40),
+    worktree: realWorkDir,
+    units: {
+      'prompts/app.prompt.md': {
+        prompt: 'prompts/app.prompt.md',
+        state: 'ready',
+        kind: 'door',
+        program: ['node', 'app.mjs'],
+        cwd: realWorkDir,
+        env: {},
+        operations: ['run'],
+        files: ['app.mjs'],
+        file_hashes: { 'app.mjs': scriptHash },
+      },
+    },
+  };
+
+  const run = (cmd, payload) => spawnSync(process.execPath, [RUNNER_PATH, cmd], {
+    cwd: realWorkDir,
+    encoding: 'utf8',
+    timeout: 15000,
+    env: {
+      ...process.env,
+      CI: '',
+      PDD_RUNTIME_CLIENT_PATH: clientDir,
+      PDD_RUNTIME_PAYLOAD: JSON.stringify({ cwd: realWorkDir, words: [], options: {}, ...payload }),
+      PDD_NO_BACKGROUND_REFRESH: '1',
+    },
+  });
+
+  const checkOk = run('check', { real_code: handoff, host_executable: process.execPath });
+  assert.equal(checkOk.status, 0, checkOk.stderr);
+  const checkJson = JSON.parse(checkOk.stdout.trim());
+  assert.equal(checkJson.hasRealCode, true);
+  assert.equal(checkJson.hasExecuteReal, true);
+  assert.equal(checkJson.hostTag, 'pdd-shared-host');
+
+  const tryOk = run('try', { real_code: handoff, host_executable: process.execPath });
+  assert.equal(tryOk.status, 0, tryOk.stderr);
+  const tryJson = JSON.parse(tryOk.stdout.trim());
+  assert.equal(tryJson.hasRealCode, true);
+  assert.equal(tryJson.hasExecuteReal, true);
+  assert.equal(tryJson.hostTag, 'pdd-shared-host');
+
+  const checkOptOut = run('check', { options: { '--no-jit': true }, real_code: handoff, host_executable: process.execPath });
+  assert.equal(checkOptOut.status, 0, checkOptOut.stderr);
+  const optOutJson = JSON.parse(checkOptOut.stdout.trim());
+  assert.equal(optOutJson.hasRealCode, false);
+  assert.equal(optOutJson.hasExecuteReal, false);
+
+  const checkMissing = run('check', {});
+  assert.equal(checkMissing.status, 0, checkMissing.stderr);
+  const missingJson = JSON.parse(checkMissing.stdout.trim());
+  assert.equal(missingJson.hasRealCode, false);
+  assert.equal(missingJson.hasExecuteReal, false);
+});

@@ -189,3 +189,226 @@ pub(super) fn missing_simulation_binding(
         ))
     })
 }
+
+fn step_only_forbids_calls(step: &Map<String, Value>) -> bool {
+    let Some(checks) = step.get("checks").and_then(Value::as_array) else {
+        return false;
+    };
+    !checks.is_empty()
+        && checks
+            .iter()
+            .all(|check| check.get("target").and_then(Value::as_str) == Some("calls"))
+}
+
+/// Detect unbound external ports when an operation declares 2+ ports in `Calls` (such as
+/// `tasks.load`, `tasks.save`) and a non-error scenario step leaves storage/service ports
+/// unbound without an owning prompt provider or zero-call assertion.
+pub fn unbound_multi_port_calls_problems(
+    root: &Path,
+    visible: &HashSet<String>,
+    workspace: &WorkspacePolicy,
+    cache: &mut PreflightCache,
+    test_path: &str,
+    doc: &Value,
+) -> Vec<PreflightProblem> {
+    let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let doc_sim: HashSet<&str> = doc
+        .get("simulation")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let default_entry = doc.get("entry_path").and_then(Value::as_str);
+
+    // Keyed by (entry_path, operation) -> (all_external_ports, unbound_port -> compact_target)
+    type UnboundOpEntry = (BTreeSet<String>, BTreeMap<String, String>);
+    let mut findings_by_op: BTreeMap<(String, String), UnboundOpEntry> = BTreeMap::new();
+
+    for step_val in steps {
+        let Some(step) = step_val.as_object() else {
+            continue;
+        };
+        if step.contains_key("expected_error") {
+            continue;
+        }
+        let Some(entry_path) = step
+            .get("entry_path")
+            .and_then(Value::as_str)
+            .or(default_entry)
+        else {
+            continue;
+        };
+        let Some(operation) = step
+            .get("operation")
+            .or_else(|| step.get("op"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Ok(entry_prompt) = cache.load_prompt(root, visible, entry_path, workspace) else {
+            continue;
+        };
+        if entry_prompt.native_only() {
+            continue;
+        }
+
+        let overrides = step.get("simulation_overrides").and_then(Value::as_array);
+        let binding_keys: HashSet<&str> = doc_sim
+            .iter()
+            .copied()
+            .chain(
+                overrides
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| row.get("operation").and_then(Value::as_str)),
+            )
+            .collect();
+
+        // Skip steps that already trigger a hard `invalid-simulation-binding` error.
+        if missing_simulation_binding(
+            root,
+            visible,
+            workspace,
+            cache,
+            &entry_prompt,
+            operation,
+            step,
+            &binding_keys,
+        )
+        .is_some()
+        {
+            continue;
+        }
+
+        let mut pending = vec![(entry_path.to_owned(), operation.to_owned(), true)];
+        let mut seen = HashSet::new();
+        let mut external_with_origin: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+        while let Some((current, op, reached_explicitly)) = pending.pop() {
+            if !seen.insert((current.clone(), op.clone(), reached_explicitly)) {
+                continue;
+            }
+            let Ok(prompt) = cache.load_prompt(root, visible, &current, workspace) else {
+                continue;
+            };
+            if prompt.native_only() {
+                continue;
+            }
+
+            let ports = cache.plain_ports_for_prompt(&current, prompt.text());
+            let calls = cache.plain_calls_for_prompt(&current, prompt.text());
+            for call in calls.into_iter().filter(|call| {
+                call.valid
+                    && call
+                        .source_operation
+                        .as_ref()
+                        .is_none_or(|source| source == &op)
+            }) {
+                let explicitly_called =
+                    reached_explicitly && (call.operation_section || call.explicit_peer);
+                if call.module.is_empty() {
+                    pending.push((current.clone(), call.operation, explicitly_called));
+                    continue;
+                }
+                if call.explicit_peer {
+                    if let Some(peer) = resolve_plain_markdown_call_target(
+                        &call.module,
+                        &current,
+                        prompt.text(),
+                        visible,
+                        cache,
+                    ) {
+                        pending.push((peer, call.operation, explicitly_called));
+                    }
+                    continue;
+                }
+                if built_in(&call.full) {
+                    continue;
+                }
+                if ports.contains(&call.full) || ports.contains(&call.module) {
+                    let compact_target = if current == entry_path {
+                        call.full.clone()
+                    } else {
+                        posix_basename(&current)
+                            .strip_suffix(".prompt.md")
+                            .map_or_else(
+                                || call.full.clone(),
+                                |stem| format!("{stem}.{}", call.full),
+                            )
+                    };
+                    external_with_origin
+                        .entry(call.full)
+                        .or_insert((current.clone(), compact_target));
+                    continue;
+                }
+                if binding_keys.contains(call.full.as_str()) {
+                    continue;
+                }
+                if let Some(peer) = resolve_plain_markdown_call_target(
+                    &call.module,
+                    &current,
+                    prompt.text(),
+                    visible,
+                    cache,
+                ) {
+                    pending.push((peer, call.operation, explicitly_called));
+                }
+            }
+        }
+
+        if external_with_origin.len() < 2 {
+            continue;
+        }
+        let mut any_forbids = false;
+        let mut any_bound = false;
+        let mut step_unbound: BTreeMap<String, String> = BTreeMap::new();
+        for (port, (origin_prompt, compact_target)) in &external_with_origin {
+            let (_, forbids_call) = call_assertions(step, origin_prompt, port);
+            if forbids_call {
+                any_forbids = true;
+                continue;
+            }
+            if binding_keys.contains(port.as_str()) {
+                any_bound = true;
+            } else {
+                step_unbound.insert(port.clone(), compact_target.clone());
+            }
+        }
+        // Only warn when a multi-port operation leaves ALL of its declared external ports
+        // unbound on a non-error step (with no zero-call assertion). Partial bindings on
+        // multi-branch routers (e.g. a CLI testing one subcommand) stay noise-free.
+        if any_bound || any_forbids || step_only_forbids_calls(step) {
+            continue;
+        }
+        if !step_unbound.is_empty() {
+            let entry = findings_by_op
+                .entry((entry_path.to_owned(), operation.to_owned()))
+                .or_insert_with(|| (BTreeSet::new(), BTreeMap::new()));
+            entry.0.extend(external_with_origin.keys().cloned());
+            for (port, target) in step_unbound {
+                entry.1.entry(port).or_insert(target);
+            }
+        }
+    }
+
+    findings_by_op
+        .into_iter()
+        .map(|((entry_path, operation), (all_ports, unbound))| {
+            let unbound_list = unbound.keys().cloned().collect::<Vec<_>>().join(", ");
+            let all_list = all_ports.into_iter().collect::<Vec<_>>().join(", ");
+            let example_target = unbound.values().next().expect("non-empty unbound");
+            PreflightProblem::new(
+                test_path,
+                "unbound-multi-port-calls",
+                "simulation",
+                format!(
+                    "Unbound multi-port Calls for {entry_path}#{operation}: {unbound_list} (declared external ports: {all_list}) have no simulation binding."
+                ),
+            )
+            .with_hint(format!(
+                "Add simulation binding(s) for {unbound_list} in simulation or simulation_overrides, or assert [\"calls\", \"{example_target}\", \"=\", 0] on steps that must never call them."
+            ))
+        })
+        .collect()
+}

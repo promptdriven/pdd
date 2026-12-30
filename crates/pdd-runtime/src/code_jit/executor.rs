@@ -673,8 +673,16 @@ impl From<(Workspace, DoorSetup)> for Opening {
         }
     }
 }
+struct HandoffExec {
+    worktree: PathBuf,
+    cwd: PathBuf,
+    binding: Binding,
+    file_hashes: BTreeMap<String, String>,
+}
+
 pub struct Executor {
-    workspace: Workspace,
+    workspace: Option<Workspace>,
+    handoff: Option<HandoffExec>,
     setup: Option<DoorSetup>,
     units: Vec<Required>,
     usage: Use,
@@ -747,7 +755,8 @@ impl Executor {
         }
         let mut host = Self {
             artifact: None,
-            workspace,
+            workspace: Some(workspace),
+            handoff: None,
             setup,
             units,
             usage,
@@ -756,6 +765,62 @@ impl Executor {
         };
         host.check()?;
         host.artifact = host.build_with_timeout(build_timeout)?;
+        host.check()?;
+        Ok(host)
+    }
+    /// Construct a shared-Host `Executor` directly from a validated `RealCodeUnit`
+    /// handed off by PDD's tracker (used by `pdd __pdd-host-exec-real` / `executeReal`).
+    /// Re-verifies every pinned SHA-256 in `unit.file_hashes` inside `worktree` on creation
+    /// and before every launch.
+    pub fn from_handoff(worktree: &Path, unit: &crate::bridge::RealCodeUnit) -> io::Result<Self> {
+        let canon_worktree = strip_windows_verbatim(fs::canonicalize(worktree)?);
+        if !canon_worktree.is_dir() {
+            return Err(error("permission"));
+        }
+        let canon_cwd = strip_windows_verbatim(fs::canonicalize(&unit.cwd)?);
+        if !canon_cwd.is_dir() || !canon_cwd.starts_with(&canon_worktree) {
+            return Err(error("permission"));
+        }
+        let binding = Binding {
+            kind: unit.kind.clone(),
+            build: Vec::new(),
+            start: unit.program.clone(),
+            env: unit.env.keys().cloned().collect(),
+        };
+        validate(&binding)?;
+        if let Some(setup) = &unit.setup {
+            if binding.kind != "door" {
+                return Err(error("wrong-boundary"));
+            }
+            validate_setup(setup, None)?;
+        }
+        let scratch = tempfile::tempdir()?;
+        let mut env = try_environment(&binding.env, &unit.env, scratch.path());
+        if let Some(setup) = &unit.setup {
+            let path = scratch.path().join("door-setup.json");
+            fs::write(&path, serde_json::to_vec(setup)?)?;
+            env.insert("PDD_DOOR_SETUP".into(), path.to_string_lossy().into_owned());
+        }
+        let usage = match unit.state.as_str() {
+            "declared-unowned" => Use::Unowned,
+            "unverified" => Use::Development,
+            _ => Use::Verified,
+        };
+        let host = Self {
+            workspace: None,
+            handoff: Some(HandoffExec {
+                worktree: canon_worktree,
+                cwd: canon_cwd,
+                binding,
+                file_hashes: unit.file_hashes.clone(),
+            }),
+            setup: unit.setup.clone(),
+            units: Vec::new(),
+            usage,
+            env,
+            scratch,
+            artifact: None,
+        };
         host.check()?;
         Ok(host)
     }
@@ -808,17 +873,43 @@ impl Executor {
         self.usage == Use::Verified
     }
     pub(super) fn check(&self) -> io::Result<()> {
+        if let Some(h) = &self.handoff {
+            for (rel, expected) in &h.file_hashes {
+                if rel.is_empty()
+                    || rel.contains('\0')
+                    || Path::new(rel).is_absolute()
+                    || rel.split(['/', '\\']).any(|seg| seg == "..")
+                {
+                    return Err(error("door-hash-mismatch"));
+                }
+                let canon = fs::canonicalize(h.worktree.join(rel))
+                    .map(strip_windows_verbatim)
+                    .map_err(|_| error("door-hash-mismatch"))?;
+                if !canon.starts_with(&h.worktree) || canon == h.worktree {
+                    return Err(error("door-hash-mismatch"));
+                }
+                let actual =
+                    artifact_digest_for_path(&canon).map_err(|_| error("door-hash-mismatch"))?;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(error("door-hash-mismatch"));
+                }
+            }
+            return Ok(());
+        }
+        let workspace = self
+            .workspace
+            .as_ref()
+            .ok_or_else(|| error("missing-binding"))?;
         for unit in &self.units {
             let now = &unit.snapshot;
-            let trust = self.workspace.workspace_trust(&unit.stem, now)?;
+            let trust = workspace.workspace_trust(&unit.stem, now)?;
             if matches!(trust.route, Route::Interpreter | Route::Blocked)
-                || !now.current(self.workspace.root())
+                || !now.current(workspace.root())
             {
                 return Err(error("permission"));
             }
             if self.usage == Use::Development
-                && self
-                    .workspace
+                && workspace
                     .history(&unit.stem)?
                     .is_none_or(|h| h.code != now.code_revision() || h.prompt != now.prompt_hash)
             {
@@ -849,7 +940,14 @@ impl Executor {
         Ok(())
     }
     fn binding(&self) -> &Binding {
-        self.workspace.binding(&self.units[0].stem).unwrap()
+        if let Some(h) = &self.handoff {
+            return &h.binding;
+        }
+        self.workspace
+            .as_ref()
+            .unwrap()
+            .binding(&self.units[0].stem)
+            .unwrap()
     }
     // Resolve the script or jar against the checkout before switching to scratch.
     fn artifact_index(&self) -> Option<usize> {
@@ -865,8 +963,13 @@ impl Executor {
         door_target_index_for(&self.binding().kind, &self.binding().start)
     }
     fn artifact_path(&self) -> Option<PathBuf> {
+        let base = self
+            .handoff
+            .as_ref()
+            .map(|h| h.cwd.as_path())
+            .or_else(|| self.workspace.as_ref().map(|w| w.root()))?;
         self.artifact_index()
-            .map(|i| self.workspace.root().join(&self.binding().start[i]))
+            .map(|i| base.join(&self.binding().start[i]))
     }
     fn artifact_digest(&self) -> io::Result<Option<String>> {
         let Some(path) = self.artifact_path() else {
@@ -875,26 +978,91 @@ impl Executor {
         artifact_digest_for_path(&path).map(Some)
     }
     fn command(&self, args: &[String], build: bool) -> Command {
+        let custom_path = self
+            .binding()
+            .env
+            .iter()
+            .any(|k| k == "PATH")
+            .then(|| self.env.get("PATH").map(String::as_str))
+            .flatten();
+        if let Some(h) = &self.handoff {
+            let exe_path = Path::new(&args[0]);
+            let resolved_exe = if exe_path.components().count() > 1 {
+                if exe_path.is_absolute() {
+                    exe_path.to_path_buf()
+                } else {
+                    h.cwd.join(exe_path)
+                }
+            } else {
+                resolve_bare_executable_in_path(&args[0], custom_path)
+                    .unwrap_or_else(|| exe_path.to_path_buf())
+            };
+            let mut cmd = Command::new(resolved_exe);
+            let artifact_idx = self.artifact_index();
+            let bundled_door = self.bundled_door_script();
+            let (has_existing_root, handoff_target_idx) =
+                if let Some((script_idx, door_kind)) = bundled_door {
+                    let next_is_root = args
+                        .get(script_idx + 1)
+                        .is_some_and(|a| a == "--root" || a.starts_with("--root="));
+                    let target_idx = if next_is_root {
+                        parse_handoff_bundled_door_target(door_kind, script_idx, args, &h.worktree)
+                            .ok()
+                            .flatten()
+                    } else {
+                        parse_bundled_door_launch_target(door_kind, script_idx, args)
+                            .ok()
+                            .flatten()
+                    };
+                    (next_is_root, target_idx)
+                } else {
+                    (false, None)
+                };
+            let bundled_door_idx = bundled_door.map(|(i, _)| i);
+            for (i, arg) in args.iter().enumerate().skip(1) {
+                if !build && (artifact_idx == Some(i) || handoff_target_idx == Some(i)) {
+                    let p = Path::new(arg);
+                    if p.is_absolute() {
+                        cmd.arg(p);
+                    } else {
+                        cmd.arg(h.cwd.join(p));
+                    }
+                } else {
+                    cmd.arg(arg);
+                }
+                if !build && bundled_door_idx == Some(i) && !has_existing_root {
+                    cmd.arg("--root").arg(&h.worktree);
+                }
+            }
+            cmd.env_clear().envs(&self.env).current_dir(if build {
+                h.worktree.as_path()
+            } else {
+                self.scratch.path()
+            });
+            return cmd;
+        }
+        let workspace = self.workspace.as_ref().unwrap();
         let path = Path::new(&args[0]);
         let mut cmd = Command::new(if path.components().count() > 1 {
-            self.workspace.root().join(path)
+            workspace.root().join(path)
         } else {
-            path.to_owned()
+            resolve_bare_executable_in_path(&args[0], custom_path)
+                .unwrap_or_else(|| path.to_owned())
         });
         let artifact_idx = self.artifact_index();
         let bundled_door_idx = self.bundled_door_script().map(|(i, _)| i);
         let door_target_idx = self.door_target_index();
         let authoritative_root = if !build && bundled_door_idx.is_some() {
-            fs::canonicalize(self.workspace.root())
+            fs::canonicalize(workspace.root())
                 .ok()
                 .map(strip_windows_verbatim)
-                .or_else(|| Some(self.workspace.root().to_path_buf()))
+                .or_else(|| Some(workspace.root().to_path_buf()))
         } else {
             None
         };
         for (i, arg) in args.iter().enumerate().skip(1) {
             if !build && (artifact_idx == Some(i) || door_target_idx == Some(i)) {
-                cmd.arg(self.workspace.root().join(arg));
+                cmd.arg(workspace.root().join(arg));
             } else {
                 cmd.arg(arg);
             }
@@ -905,7 +1073,7 @@ impl Executor {
             }
         }
         cmd.env_clear().envs(&self.env).current_dir(if build {
-            self.workspace.root()
+            workspace.root()
         } else {
             self.scratch.path()
         });
@@ -916,9 +1084,13 @@ impl Executor {
         if build.is_empty() {
             return self.artifact_digest();
         }
+        let workspace = self
+            .workspace
+            .as_ref()
+            .ok_or_else(|| error("missing-binding"))?;
         let deadline = Instant::now() + timeout;
         let first = &self.units[0];
-        let dir = self.workspace.build_dir(&first.stem);
+        let dir = workspace.build_dir(&first.stem);
         fs::create_dir_all(&dir)?;
         let lock = File::options()
             .create(true)
@@ -938,6 +1110,13 @@ impl Executor {
                 Err(TryLockError::Error(err)) => return Err(err),
             }
         }
+        struct BuildLock(File);
+        impl Drop for BuildLock {
+            fn drop(&mut self) {
+                let _ = self.0.unlock();
+            }
+        }
+        let _build_lock = BuildLock(lock);
         self.check()?;
         let proofs: Vec<_> = self
             .units
@@ -986,12 +1165,53 @@ impl Executor {
     }
     fn start(&self, kind: &str) -> io::Result<Command> {
         self.check()?;
-        if self.artifact_digest()? != self.artifact {
+        if self.handoff.is_none() && self.artifact_digest()? != self.artifact {
             return Err(error("artifact-changed"));
         }
         if self.binding().kind != kind {
             return Err(error("wrong-boundary"));
         }
+        if let Some(h) = &self.handoff {
+            if let Some((script_idx, door_kind)) = self.bundled_door_script() {
+                let next_is_root = h
+                    .binding
+                    .start
+                    .get(script_idx + 1)
+                    .is_some_and(|a| a == "--root" || a.starts_with("--root="));
+                let target_idx = if next_is_root {
+                    parse_handoff_bundled_door_target(
+                        door_kind,
+                        script_idx,
+                        &h.binding.start,
+                        &h.worktree,
+                    )?
+                } else {
+                    parse_bundled_door_launch_target(door_kind, script_idx, &h.binding.start)?
+                };
+                if let Some(target_idx) = target_idx {
+                    let raw_target = &h.binding.start[target_idx];
+                    if raw_target.contains('\0')
+                        || raw_target.split(['/', '\\']).any(|seg| seg == "..")
+                    {
+                        return Err(error("permission"));
+                    }
+                    let target_path = Path::new(raw_target);
+                    let lexical = if target_path.is_absolute() {
+                        target_path.to_path_buf()
+                    } else {
+                        h.cwd.join(target_path)
+                    };
+                    let target = strip_windows_verbatim(fs::canonicalize(&lexical)?);
+                    if !target.starts_with(&h.worktree)
+                        || (door_kind == BundledDoorKind::Js && target == h.worktree)
+                    {
+                        return Err(error("permission"));
+                    }
+                }
+            }
+            return Ok(self.command(&h.binding.start, false));
+        }
+        let workspace = self.workspace.as_ref().unwrap();
         if let Some((script_idx, door_kind)) = self.bundled_door_script() {
             let target_idx =
                 parse_bundled_door_launch_target(door_kind, script_idx, &self.binding().start)?;
@@ -1001,8 +1221,8 @@ impl Executor {
                 {
                     return Err(error("permission"));
                 }
-                let root = fs::canonicalize(self.workspace.root())?;
-                let target = fs::canonicalize(self.workspace.root().join(raw_target))?;
+                let root = fs::canonicalize(workspace.root())?;
+                let target = fs::canonicalize(workspace.root().join(raw_target))?;
                 if !target.starts_with(&root)
                     || (door_kind == BundledDoorKind::Js && target == root)
                 {
@@ -1563,6 +1783,97 @@ fn parse_bundled_door_launch_target(
                 return Err(error("permission"));
             }
             Ok(Some(script_idx + 1))
+        }
+        _ => Err(error("permission")),
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_in_path_list(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{name}.{ext}"));
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_bare_executable_in_path(name: &str, explicit_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = explicit_path {
+        if let Some(found) = find_in_path_list(name, std::ffi::OsStr::new(p)) {
+            return Some(found);
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    find_in_path_list(name, &path_var)
+}
+
+fn parse_handoff_bundled_door_target(
+    door_kind: BundledDoorKind,
+    script_idx: usize,
+    args: &[String],
+    worktree: &Path,
+) -> io::Result<Option<usize>> {
+    let idx = script_idx + 1;
+    let (root_val, target_idx) = if args.get(idx).map(String::as_str) == Some("--root") {
+        (args.get(idx + 1).map(String::as_str), idx + 2)
+    } else if let Some(val) = args.get(idx).and_then(|a| a.strip_prefix("--root=")) {
+        (Some(val), idx + 1)
+    } else {
+        return Err(error("permission"));
+    };
+    let Some(root_str) = root_val else {
+        return Err(error("permission"));
+    };
+    let canon_arg = strip_windows_verbatim(
+        fs::canonicalize(root_str).unwrap_or_else(|_| PathBuf::from(root_str)),
+    );
+    if canon_arg != worktree {
+        return Err(error("permission"));
+    }
+    if args[target_idx..]
+        .iter()
+        .any(|a| a == "--root" || a.starts_with("--root="))
+    {
+        return Err(error("permission"));
+    }
+    match args.len().saturating_sub(target_idx) {
+        0 => match door_kind {
+            BundledDoorKind::Js => Err(error("permission")),
+            BundledDoorKind::Python => Ok(None),
+        },
+        1 => {
+            if args[target_idx].is_empty() || args[target_idx].starts_with('-') {
+                return Err(error("permission"));
+            }
+            Ok(Some(target_idx))
         }
         _ => Err(error("permission")),
     }

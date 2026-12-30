@@ -39,8 +39,6 @@ use comparison::capture_story_results;
 pub(crate) use comparison::run_check_for_comparison;
 use pdd_core::discovery::discover_project_with_runtime_policy;
 use pdd_core::discovery::story_plan::{summarize, ReportingPlan, RunResults, Verdict};
-use pdd_core::runtime_scope::load_runtime_upload_policy;
-use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env, write_stdout_epipe_safe};
@@ -57,7 +55,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use verification::is_verification;
 
 pub const RUNTIME_RUNNER_PATH_ENV: &str = "PDD_RUNTIME_RUNNER_PATH";
 pub const RUNTIME_RUNNER_RELATIVE_PATH: &str = "runtime-jit/runtime-runner.mjs";
@@ -347,6 +344,9 @@ pub struct CheckOptionsExt {
     pub skip_auto_reconcile: bool,
     pub suppress_stdout: bool,
     pub real_code: Option<RealCodeHandoff>,
+    /// Preserves whole-repo fixture exclusion when a whole-repo local-proof run dispatches
+    /// individual Stories sequentially.
+    pub whole_repo_verification: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1319,123 +1319,154 @@ pub fn run_check(
     run_check_ext(cwd, words, &ext, env)
 }
 
+pub use verification::CapturedCheckRun;
+
+pub fn run_check_ext_captured(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+) -> CapturedCheckRun {
+    let verification = verification::capture_verification_run(cwd, words, ext);
+    let receipt = verification.as_ref().and_then(|_| {
+        let path =
+            std::env::temp_dir().join(format!("pdd-verification-{}.json", uuid::Uuid::new_v4()));
+        write_private_payload_file(&path, b"").ok()?;
+        Some(PayloadTempFile(path))
+    });
+    let failed_receipt = verification.as_ref().and_then(|_| {
+        let path =
+            std::env::temp_dir().join(format!("pdd-failed-stories-{}.json", uuid::Uuid::new_v4()));
+        write_private_payload_file(&path, b"").ok()?;
+        Some(PayloadTempFile(path))
+    });
+    let output = ext.base.json.then(CheckOutput::default);
+    let code = run_check_command(
+        cwd,
+        words,
+        ext,
+        env,
+        receipt.as_ref(),
+        failed_receipt.as_ref(),
+        output.as_ref().map(|slot| (slot.clone(), None)),
+    );
+    let passed_tests = if code == 0 {
+        receipt
+            .as_ref()
+            .and_then(|r| fs::read(&r.0).ok())
+            .and_then(|raw| serde_json::from_slice::<BTreeSet<String>>(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    let (failed_tests, failed_stories) = if code == 1 {
+        read_failed_receipt(failed_receipt.as_ref())
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
+    let stdout = output
+        .and_then(Arc::into_inner)
+        .and_then(|slot| slot.into_inner().ok())
+        .flatten();
+    CapturedCheckRun {
+        exit_code: code,
+        stdout,
+        passed_tests,
+        failed_tests,
+        failed_stories,
+        verification,
+    }
+}
+
 pub fn run_check_ext(
     cwd: &Path,
     words: &[String],
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let verification = if !ext.suppress_stdout && is_verification(ext) {
-        git_root(cwd).and_then(|root| {
-            let exclude_fixture_projects = ext
-                .base
-                .exclude_fixture_projects
-                .unwrap_or(words.is_empty());
-            let runtime_policy = load_runtime_upload_policy(&root).ok()?;
-            let found = discover_project_with_runtime_policy(
-                &root,
-                exclude_fixture_projects,
-                &runtime_policy,
-            )
-            .ok()?;
-            Some(VerificationRun::capture(
-                &found,
-                found.tests(),
-                false,
-                exclude_fixture_projects,
-            ))
-        })
-    } else {
-        None
-    };
-    let receipt = verification.as_ref().and_then(|_| {
-        let path =
-            std::env::temp_dir().join(format!("pdd-verification-{}.json", uuid::Uuid::new_v4()));
-        write_private_payload_file(&path, b"").ok()?;
-        Some(PayloadTempFile(path))
-    });
-    let code = run_check_command(cwd, words, ext, env, receipt.as_ref(), None);
-    if code == 0 {
-        if let (Some(verification), Some(receipt)) = (verification, receipt) {
-            let tests: BTreeSet<String> = fs::read(&receipt.0)
-                .ok()
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
-                .unwrap_or_default();
-            verification.save_passed(VerificationScope::Prompt, &tests);
-        }
-    } else if code == 1 {
-        if let Some(verification) = verification {
-            verification.save_failed(VerificationScope::Prompt, &BTreeSet::new());
-        }
+    if ext.suppress_stdout {
+        return run_check_command(cwd, words, ext, env, None, None, None);
     }
-    code
+    let mut captured = run_check_ext_captured(cwd, words, ext, env);
+    if captured.exit_code == 0 {
+        captured.save_prompt_verification();
+    } else if captured.exit_code == 1 {
+        captured.save_prompt_failure();
+    }
+    captured.exit_code
 }
 
-/// Run a hosted `pdd test --json` batch while capturing its JSON stdout instead
-/// of writing it directly, so mixed local+hosted runs can emit one combined JSON envelope.
-pub fn run_check_ext_captured(
-    cwd: &Path,
-    words: &[String],
+const NON_ORDINARY_CHECK_FLAGS: &[&str] = &[
+    "--step",
+    "--lf",
+    "--retry",
+    "--request",
+    "--read",
+    "--reconcile",
+    "--reconcile-stale",
+    "--screen",
+    "--drawing",
+    "--affected",
+    "--journeys",
+    "--files",
+    "--explain-bindings",
+    "--live-local",
+];
+
+fn is_ordinary_check(options_map: &Map<String, Value>) -> bool {
+    !NON_ORDINARY_CHECK_FLAGS
+        .iter()
+        .any(|flag| options_map.contains_key(*flag))
+}
+
+fn is_client_narrowed_check(ext: &CheckOptionsExt, single_story_lf: bool) -> bool {
+    ext.base.affected || ext.base.journeys.is_some() || (ext.base.last_failed && !single_story_lf)
+}
+
+fn is_scoped_files_check(
     ext: &CheckOptionsExt,
-    env: &BTreeMap<String, String>,
-) -> (i32, Option<String>) {
-    let verification = if is_verification(ext) {
-        git_root(cwd).and_then(|root| {
-            let exclude_fixture_projects = ext
-                .base
-                .exclude_fixture_projects
-                .unwrap_or(words.is_empty());
-            let runtime_policy = load_runtime_upload_policy(&root).ok()?;
-            let found = discover_project_with_runtime_policy(
-                &root,
-                exclude_fixture_projects,
-                &runtime_policy,
-            )
-            .ok()?;
-            Some(VerificationRun::capture(
-                &found,
-                found.tests(),
-                false,
-                exclude_fixture_projects,
-            ))
-        })
-    } else {
-        None
+    options_map: &Map<String, Value>,
+    client_narrows: bool,
+) -> bool {
+    ext.base.files
+        && !client_narrows
+        && !ext.base.lint_only
+        && !ext.base.local_only
+        && !ext.base.remote
+        && !ext.base.scenario_only
+        && !NON_ORDINARY_CHECK_FLAGS
+            .iter()
+            .filter(|&&flag| flag != "--files")
+            .any(|flag| options_map.contains_key(*flag))
+}
+
+fn read_failed_receipt(receipt: Option<&PayloadTempFile>) -> (BTreeSet<String>, BTreeSet<String>) {
+    let Some(file) = receipt else {
+        return (BTreeSet::new(), BTreeSet::new());
     };
-    let receipt = verification.as_ref().and_then(|_| {
-        let path =
-            std::env::temp_dir().join(format!("pdd-verification-{}.json", uuid::Uuid::new_v4()));
-        write_private_payload_file(&path, b"").ok()?;
-        Some(PayloadTempFile(path))
-    });
-    let mut silent = ext.clone();
-    silent.suppress_stdout = true;
-    let output = CheckOutput::default();
-    let code = run_check_command(
-        cwd,
-        words,
-        &silent,
-        env,
-        receipt.as_ref(),
-        Some((output.clone(), None)),
-    );
-    if code == 0 {
-        if let (Some(verification), Some(receipt)) = (verification, receipt) {
-            let tests: BTreeSet<String> = fs::read(&receipt.0)
-                .ok()
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
-                .unwrap_or_default();
-            verification.save_passed(VerificationScope::Prompt, &tests);
-        }
-    } else if code == 1 {
-        if let Some(verification) = verification {
-            verification.save_failed(VerificationScope::Prompt, &BTreeSet::new());
-        }
-    }
-    let captured = Arc::into_inner(output)
-        .and_then(|slot| slot.into_inner().ok())
-        .flatten();
-    (code, captured)
+    let Some(val) = fs::read(&file.0)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+    else {
+        return (BTreeSet::new(), BTreeSet::new());
+    };
+    let tests: BTreeSet<String> = val
+        .get("tests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let stories: BTreeSet<String> = val
+        .get("stories")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    (tests, stories)
 }
 
 fn run_check_command(
@@ -1444,6 +1475,7 @@ fn run_check_command(
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
     receipt: Option<&PayloadTempFile>,
+    failed_receipt: Option<&PayloadTempFile>,
     check_output: Option<(CheckOutput, Option<CheckOutput>)>,
 ) -> i32 {
     let refusal_slot = check_output.as_ref().map(|(s, _)| s.clone());
@@ -1516,7 +1548,28 @@ fn run_check_command(
     }
     let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
         Ok(loaded) => loaded,
-        Err(err) => return write_runtime_scope_error(&err, ext.base.json),
+        Err(err) => {
+            if ext.suppress_stdout && ext.base.json {
+                if let Some(slot) = refusal_slot.as_ref() {
+                    let payload = json!({
+                        "exit_code": err.exit_code(),
+                        "ok": false,
+                        "rows": [],
+                        "problems": [{
+                            "path": "pdd.json",
+                            "code": err.code(),
+                            "section": "runtime",
+                            "message": err.message(),
+                        }],
+                    });
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(format!("{payload}\n"));
+                    }
+                    return err.exit_code();
+                }
+            }
+            return write_runtime_scope_error(&err, ext.base.json);
+        }
     };
     let non_path_words = ext.base.read.is_some()
         || ext.base.retry.is_some()
@@ -1529,6 +1582,25 @@ fn run_check_command(
             words,
             &runtime_policy,
         ) {
+            if ext.suppress_stdout && ext.base.json {
+                if let Some(slot) = refusal_slot.as_ref() {
+                    let payload = json!({
+                        "exit_code": err.exit_code(),
+                        "ok": false,
+                        "rows": [],
+                        "problems": [{
+                            "path": "pdd.json",
+                            "code": err.code(),
+                            "section": "runtime",
+                            "message": err.message(),
+                        }],
+                    });
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(format!("{payload}\n"));
+                    }
+                    return err.exit_code();
+                }
+            }
             return write_runtime_scope_error(&err, ext.base.json);
         }
     }
@@ -1574,52 +1646,52 @@ fn run_check_command(
             let selection = select_tests(&found, &normalized);
             let selected: Vec<_> = selection.selected().iter().collect();
             let is_step = !ext.base.steps.is_empty();
-            let ordinary = ![
-                "--step",
-                "--lf",
-                "--retry",
-                "--request",
-                "--read",
-                "--reconcile",
-                "--reconcile-stale",
-                "--screen",
-                "--drawing",
-                "--affected",
-                "--journeys",
-                "--files",
-                "--explain-bindings",
-                "--live-local",
-            ]
-            .iter()
-            .any(|flag| options_map.contains_key(*flag));
+            let ordinary = is_ordinary_check(&options_map);
             // A refused compact scenario has no compiled overlay. Delegating it
             // would diagnose the raw document as a malformed canonical scenario.
-            // Client-narrowed runs (--affected or multi-Story --lf) may drop a
-            // malformed scenario in the runtime client, so only refuse when the
-            // bridge owns the final selection. Two tests without a Story
-            // (story_path == None) are unrelated and never count as one Story.
+            // Client-narrowed runs (--affected, --journeys, or multi-Story --lf) may
+            // drop a malformed scenario in the runtime client, so only refuse or
+            // scope planning when the bridge owns the final selection. Two tests
+            // without a Story (story_path == None) are unrelated and never count as
+            // one Story.
             let single_story_lf = ext.base.last_failed
+                && !ext.base.files
+                && !ext.base.explain_bindings
+                && ext.base.read.is_none()
+                && ext.base.retry.is_none()
+                && ext.base.reconcile.is_none()
+                && !ext.base.reconcile_stale
                 && selected
                     .first()
                     .and_then(|first| first.story_path())
                     .is_some_and(|story| {
                         selected.iter().all(|test| test.story_path() == Some(story))
                     });
-            let client_narrows = ext.base.affected || (ext.base.last_failed && !single_story_lf);
+            let client_narrows = is_client_narrowed_check(ext, single_story_lf);
+            let scoped_files = is_scoped_files_check(ext, &options_map, client_narrows);
+            let live_local_direct = ext.live_local.enabled
+                && !ext.base.files
+                && !ext.base.explain_bindings
+                && ext.base.read.is_none()
+                && ext.base.retry.is_none()
+                && ext.base.reconcile.is_none()
+                && !ext.base.reconcile_stale;
             let refused_binding = !client_narrows
-                && (ext.base.files || is_step || single_story_lf || ext.live_local.enabled)
+                && (scoped_files || is_step || single_story_lf || live_local_direct)
                 && selected.iter().any(|test| {
                     test.short_refusal()
                         .is_some_and(|r| r.code() == "invalid-simulation-binding")
                 });
-            let all: Vec<_> = found.tests().iter().collect();
+            let all: Vec<_>;
+            let plan_selection = if ordinary || is_step || scoped_files || refused_binding {
+                &selected
+            } else {
+                all = found.tests().iter().collect();
+                &all
+            };
             let plan = plan(
                 &found,
-                if ordinary || is_step || refused_binding {
-                    &selected
-                } else {
-                    &all
-                },
+                plan_selection,
                 PlanOptions {
                     include_documents: true,
                     explicit_file: ordinary
@@ -1775,6 +1847,7 @@ fn run_check_command(
         "compiled_scenarios": compiled_scenarios,
         "authored_line_counts": authored_line_counts,
         "verification_receipt": receipt.map(|receipt| &receipt.0),
+        "failed_stories_receipt": failed_receipt.map(|receipt| &receipt.0),
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
         "report_measured_checks": bridge.measured_output.is_some(),
@@ -1796,6 +1869,12 @@ fn run_check_command(
         if let Some(handoff) = ext.real_code.as_ref().filter(|h| h.is_valid(false)) {
             if let (Some(map), Ok(val)) = (payload.as_object_mut(), serde_json::to_value(handoff)) {
                 map.insert("real_code".to_string(), val);
+                if let Ok(exe) = std::env::current_exe() {
+                    map.insert(
+                        "host_executable".to_string(),
+                        Value::String(exe.to_string_lossy().into_owned()),
+                    );
+                }
             }
         }
     }
@@ -1951,6 +2030,12 @@ pub fn run_try_ext(
                 map.insert("real_code".to_string(), val);
                 if allow_unverified {
                     map.insert("real_code_dev".to_string(), Value::Bool(true));
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    map.insert(
+                        "host_executable".to_string(),
+                        Value::String(exe.to_string_lossy().into_owned()),
+                    );
                 }
             }
         }

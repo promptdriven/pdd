@@ -4,6 +4,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 mod attack_probes;
 mod cli_flows;
+mod default_live_and_mock;
 mod p1_access_and_proxy;
 mod p2_real_vm_and_agent;
 mod prompt_space_and_spawns;

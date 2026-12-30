@@ -2,6 +2,7 @@
 
 //! Diff-scoped branch verification and proof receipts.
 
+use crate::blind_audit::sandbox::load_and_verify_cached_receipt;
 use crate::contrast::run_bug_contrast;
 pub use crate::detect::{
     detect_repo_test_command, detect_repo_test_command_with_env,
@@ -694,6 +695,30 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
     };
 
+    let base_raw = read_pdd_json_raw(&root, Some(&base_sha));
+    let wt_raw = read_pdd_json_raw(&root, None);
+    let active_raw = if trust_base {
+        base_raw.as_deref()
+    } else {
+        wt_raw.as_deref()
+    };
+    let active_live_decl = match active_raw {
+        Some(raw) => parse_live_local_declarations(raw),
+        None => LiveLocalDeclarations::default(),
+    };
+    let active_json_syntax_ok =
+        active_raw.is_some_and(|raw| serde_json::from_str::<Value>(raw).is_ok());
+    if active_json_syntax_ok && active_live_decl.is_declared() && !active_live_decl.is_valid() {
+        for err in active_live_decl.errors() {
+            write_stderr_safe(&format!("{}\n", err.message()));
+        }
+        return ProveOutput {
+            exit_code: EXIT_USAGE,
+            outcome: OUTCOME_FAILED.to_string(),
+            receipt: None,
+        };
+    }
+
     let mut completed_phases: Vec<Value> = Vec::new();
     let mut not_proved_reasons: Vec<String> = Vec::new();
 
@@ -775,38 +800,10 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
 
     let base_verify = load_verify_config(&root, Some(&base_sha));
     let wt_verify = load_verify_config(&root, None);
-    let base_raw = read_pdd_json_raw(&root, Some(&base_sha));
-    let wt_raw = read_pdd_json_raw(&root, None);
     let base_fp = raw_verify_fingerprint(base_raw.as_deref());
     let wt_fp = raw_verify_fingerprint(wt_raw.as_deref());
     let base_ll_fp = raw_live_local_fingerprint(base_raw.as_deref());
     let wt_ll_fp = raw_live_local_fingerprint(wt_raw.as_deref());
-    let active_live_decl = match if trust_base {
-        base_raw.as_deref()
-    } else {
-        wt_raw.as_deref()
-    } {
-        Some(raw) => parse_live_local_declarations(raw),
-        None => LiveLocalDeclarations::default(),
-    };
-    let pdd_json_syntax_ok = !matches!(
-        if trust_base {
-            base_verify.load_status()
-        } else {
-            wt_verify.load_status()
-        },
-        VerifyLoadStatus::Invalid | VerifyLoadStatus::Unreadable
-    );
-    if pdd_json_syntax_ok && active_live_decl.is_declared() && !active_live_decl.is_valid() {
-        for err in active_live_decl.errors() {
-            write_stderr_safe(&format!("{}\n", err.message()));
-        }
-        return ProveOutput {
-            exit_code: EXIT_USAGE,
-            outcome: OUTCOME_FAILED.to_string(),
-            receipt: None,
-        };
-    }
     let mut untrusted_files = Vec::new();
     let mut protected_candidates = collected.touched_files.clone();
     let active_verify = if trust_base {
@@ -1228,15 +1225,33 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
     }
 
-    // 4c. Live-local proof stage when project declares live-local proof clauses.
+    // 4c. Live-local proof stage when project declares live-local proof clauses or explicit local-proof options are passed.
     let mut live_local_report: Option<LiveLocalReport> = None;
     let mut live_local_exit: Option<i32> = None;
     if active_live_decl.is_declared() && !active_live_decl.is_valid() {
         for err in active_live_decl.errors() {
-            config_errors.push(err.message().to_string());
+            write_stderr_safe(&format!("{}\n", err.message()));
         }
-    } else if active_live_decl.has_live_clauses() {
-        if commands_blocked {
+        live_local_exit = Some(EXIT_USAGE);
+    } else if active_live_decl.has_live_clauses() || opts.explicit_local_proof {
+        if opts.mock {
+            let mut blocked = BTreeSet::new();
+            let mut reasons = std::collections::BTreeMap::new();
+            for (cid, clause) in active_live_decl.proof_clauses() {
+                if clause.level() == pdd_core::live_local::ProofLevel::LiveLocal {
+                    blocked.insert(cid.clone());
+                    reasons.insert(cid.clone(), "Skipped local proof (--mock).".to_string());
+                }
+            }
+            let (rep, code) = build_live_report(&active_live_decl, &[], &[], &blocked, true);
+            live_local_report = Some(rep.with_reasons(reasons));
+            live_local_exit = Some(code);
+            not_proved_reasons.push(
+                "[mock-mode] Local proof skipped (--mock); run pdd prove without --mock for full proof."
+                    .to_string(),
+            );
+            completed_phases.push(json!({ "phase": "live_local", "status": "skipped-mock" }));
+        } else if commands_blocked {
             let blocked: BTreeSet<String> =
                 active_live_decl.proof_clauses().keys().cloned().collect();
             let (rep, code) = build_live_report(&active_live_decl, &[], &[], &blocked, true);
@@ -1366,7 +1381,17 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             status: c.status.as_str(),
         })
         .collect();
-    let proof_tiers = summarize_proof_tiers(test_tier_input.as_ref(), &check_tier_inputs);
+    let mut proof_tiers = summarize_proof_tiers(test_tier_input.as_ref(), &check_tier_inputs);
+    let blind_audit_status = head_sha
+        .as_deref()
+        .and_then(|sha| load_and_verify_cached_receipt(&root, sha));
+    if let Some(ref ba) = blind_audit_status {
+        if ba.verification.valid {
+            if let Some(ref sha) = ba.verification.manifest_sha256 {
+                proof_tiers = proof_tiers.with_blind_consumer_adversarial(sha);
+            }
+        }
+    }
 
     // 5c. Record modified `kind: native-only` boundaries and enforce real-host / required_tiers floors.
     let mut native_only_boundaries: Vec<Value> = Vec::new();
@@ -1517,6 +1542,26 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         "proofTiers".into(),
         serde_json::to_value(&proof_tiers).unwrap_or(Value::Null),
     );
+    if let Some(ref ba) = blind_audit_status {
+        let mut ba_obj = serde_json::Map::new();
+        ba_obj.insert("status".into(), json!(ba.verification.status));
+        if let Some(ref sha) = ba.verification.manifest_sha256 {
+            ba_obj.insert("manifestSha256".into(), json!(sha));
+        }
+        if let Some(fc) = ba.file_count {
+            ba_obj.insert("fileCount".into(), json!(fc));
+        }
+        if let Some(ref hs) = ba.head_sha {
+            ba_obj.insert("headSha".into(), json!(hs));
+        }
+        if let Some(ref out_s) = ba.outcome {
+            ba_obj.insert("outcome".into(), json!(out_s));
+        }
+        if let Some(ref reason) = ba.verification.reason {
+            ba_obj.insert("reason".into(), json!(reason));
+        }
+        rec.insert("blindAudit".into(), Value::Object(ba_obj));
+    }
     if !native_only_boundaries.is_empty() {
         rec.insert("nativeOnlyBoundaries".into(), json!(native_only_boundaries));
     }

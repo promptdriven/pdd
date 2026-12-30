@@ -271,13 +271,16 @@ exit 0
 fn background_refresh_triggers_only_on_strictly_higher_server_hint() {
     let tmp = tempdir().unwrap();
     let marker = tmp.path().join("spawned.txt");
+    let marker_tmp = tmp.path().join("spawned.txt.tmp");
     let fake_node = tmp.path().join("fake-node");
     let fake_runner = tmp.path().join("runner.mjs");
     fs::write(&fake_runner, "// stub\n").unwrap();
     write_executable(
         &fake_node,
         &format!(
-            "#!/bin/sh\nprintf '%s:%s\\n' \"$2\" \"$PDD_RUNTIME_CLIENT_HINT_VERSION\" > '{}'\n",
+            "#!/bin/sh\nprintf '%s:%s\\n' \"$2\" \"$PDD_RUNTIME_CLIENT_HINT_VERSION\" > '{}' && mv '{}' '{}'\n",
+            marker_tmp.display(),
+            marker_tmp.display(),
             marker.display()
         ),
     );
@@ -333,7 +336,7 @@ fn background_refresh_triggers_only_on_strictly_higher_server_hint() {
         &fake_runner,
         &env
     ));
-    for _ in 0..50 {
+    for _ in 0..250 {
         if marker.exists() {
             break;
         }
@@ -1171,4 +1174,655 @@ fn client_narrowed_and_unpaired_lf_checks_do_not_refuse_in_bridge() {
         42,
         "two unpaired tests (story_path == None) must not count as one Story under --lf"
     );
+}
+
+#[test]
+fn files_mode_scopes_story_plan_to_selected_tests_without_opening_unrelated_tests_or_prompts() {
+    use pdd_runtime::bridge::{run_check, CheckOptions};
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let client = root.join("client");
+    write_fake_runtime_client(&client, "2.6.0");
+    let capture = tmp.path().join("payload.json");
+    let runner = tmp.path().join("probe.mjs");
+    fs::write(
+        &runner,
+        format!(
+            r#"import fs from 'node:fs';
+const fd = process.env.PDD_RUNTIME_PAYLOAD_FD ? Number(process.env.PDD_RUNTIME_PAYLOAD_FD) : null;
+const raw = fd !== null ? fs.readFileSync(fd, 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD_FILE ? fs.readFileSync(process.env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD || '{{}}';
+fs.writeFileSync({capture:?}, raw);
+"#
+        ),
+    )
+    .unwrap();
+
+    for (rel, content) in [
+        (
+            "contracts/domain.md",
+            "# Domain\n\n## AlphaItem\n\n- `label: text`\n",
+        ),
+        (
+            "contracts/other.md",
+            "# Other\n\n## BetaItem\n\n- `label: text`\n",
+        ),
+        (
+            "contracts/alpha-seed.json",
+            r#"{"alpha_ready": true}"#,
+        ),
+        (
+            "prompts/shared.prompt.md",
+            "# Shared helper\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `tag` | `{}` | `{ label: text }` |\n\n### `tag`\n\nReturn `\"alpha\"`.\n",
+        ),
+        (
+            "prompts/alpha.prompt.md",
+            "# Alpha\n\nUses [Shared](shared.prompt.md) and [Domain](../contracts/domain.md#alphaitem).\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `run` | `{}` | `{ label: text }` | `shared.tag` |\n\n### `run`\n\nReturn the shared tag.\n",
+        ),
+        (
+            "prompts/beta.prompt.md",
+            "# Beta\n\nUses [Other](../contracts/other.md#betaitem).\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `run` | `{}` | `{ label: text }` |\n\n### `run`\n\nReturn `\"beta\"`.\n",
+        ),
+        (
+            "prompts/gamma.prompt.md",
+            "# Gamma\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `run` | `{}` | `{ label: text }` |\n\n### `run`\n\nReturn `\"gamma\"`.\n",
+        ),
+        (
+            "user_stories/alpha.md",
+            "# Alpha\n\nAs a user, I want alpha.\n\n## Acceptance criteria\n\n1. **alpha-ok** Return alpha.\n",
+        ),
+        (
+            "user_stories/beta.md",
+            "# Beta\n\nAs a user, I want beta.\n\n## Acceptance criteria\n\n1. **beta-ok** Return beta.\n",
+        ),
+        (
+            "user_stories/gamma.md",
+            "# Gamma\n\nAs a user, I want gamma.\n\n## Acceptance criteria\n\n1. **gamma-ok** Return gamma.\n",
+        ),
+        (
+            "tests/alpha.json",
+            &serde_json::json!({
+                "entry_path": "prompts/alpha.prompt.md",
+                "initial_world": {"$seed": "contracts/alpha-seed.json"},
+                "steps": [{
+                    "id": "s1",
+                    "op": "run",
+                    "input": {},
+                    "checks": {"alpha-ok": [["result", "/label", "=", "alpha"]]}
+                }]
+            })
+            .to_string(),
+        ),
+        (
+            "tests/beta.json",
+            &serde_json::json!({
+                "entry_path": "prompts/beta.prompt.md",
+                "steps": [{
+                    "id": "s1",
+                    "op": "run",
+                    "input": {},
+                    "checks": {"beta-ok": [["result", "/label", "=", "beta"]]}
+                }]
+            })
+            .to_string(),
+        ),
+        (
+            "tests/gamma.json",
+            &serde_json::json!({
+                "entry_path": "prompts/gamma.prompt.md",
+                "steps": [{
+                    "id": "s1",
+                    "op": "run",
+                    "input": {},
+                    "checks": {"gamma-ok": [["result", "/label", "=", "gamma"]]}
+                }]
+            })
+            .to_string(),
+        ),
+        // Fixture subproject to verify bare `--files` still excludes nested fixtures.
+        (
+            "test/fixtures/nested/prompts/demo.prompt.md",
+            "# Demo\n\n### `run`\n\nReturn ok.\n",
+        ),
+        (
+            "test/fixtures/nested/user_stories/demo.md",
+            "# Demo\n\n## Acceptance criteria\n\n1. **demo-ok** Return ok.\n",
+        ),
+        (
+            "test/fixtures/nested/tests/demo.json",
+            &serde_json::json!({
+                "entry_path": "test/fixtures/nested/prompts/demo.prompt.md",
+                "steps": [{
+                    "id": "s1",
+                    "op": "run",
+                    "input": {},
+                    "checks": {"demo-ok": [["result", "/label", "=", "ok"]]}
+                }]
+            })
+            .to_string(),
+        ),
+    ] {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "init",
+        ][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let env = BTreeMap::from([
+        (
+            RUNTIME_CLIENT_PATH_ENV.to_string(),
+            client.display().to_string(),
+        ),
+        (
+            RUNTIME_RUNNER_PATH_ENV.to_string(),
+            runner.display().to_string(),
+        ),
+    ]);
+    let files_opts = CheckOptions {
+        files: true,
+        ..Default::default()
+    };
+    let read_payload = || -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap()
+    };
+
+    // 1. Selecting only `alpha` (by Story name or scenario path) must plan ONLY `alpha`
+    // and never compile or count unselected `beta` or `gamma` tests/Stories/prompts.
+    for target in ["alpha", "tests/alpha.json"] {
+        assert_eq!(run_check(root, &[target.to_string()], &files_opts, &env), 0);
+        let payload = read_payload();
+        let compiled_keys: Vec<String> = payload["compiled_scenarios"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let line_count_keys: Vec<String> = payload["authored_line_counts"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let criterion_vals: Vec<String> = payload["criterion_names"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+
+        assert_eq!(
+            line_count_keys,
+            vec!["tests/alpha.json".to_string()],
+            "{target}: authored_line_counts must contain ONLY tests/alpha.json, got {line_count_keys:?}"
+        );
+        assert!(
+            compiled_keys
+                .iter()
+                .any(|k| k.replace('\\', "/").ends_with("/tests/alpha.json")),
+            "{target}: compiled_scenarios missing tests/alpha.json: {compiled_keys:?}"
+        );
+        assert!(
+            !compiled_keys
+                .iter()
+                .any(|k| k.contains("beta") || k.contains("gamma")),
+            "{target}: compiled_scenarios must NOT contain unselected beta/gamma: {compiled_keys:?}"
+        );
+        assert!(
+            criterion_vals.iter().any(|v| v == "alpha-ok")
+                && !criterion_vals
+                    .iter()
+                    .any(|v| v == "beta-ok" || v == "gamma-ok"),
+            "{target}: criterion_names must contain ONLY alpha-ok, got {criterion_vals:?}"
+        );
+        // Selected scenario still retains its `$seed` dependency in the compiled document.
+        let alpha_compiled = payload["compiled_scenarios"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.replace('\\', "/").ends_with("/tests/alpha.json"))
+            .unwrap()
+            .1
+            .as_str()
+            .unwrap();
+        assert!(
+            alpha_compiled.contains("contracts/alpha-seed.json"),
+            "alpha compiled document must retain seed reference: {alpha_compiled}"
+        );
+    }
+
+    // 2. Mechanical proof: make unselected `tests/beta.json` and `prompts/beta.prompt.md`
+    // unreadable (0o000 on Unix) and also verify poisoned JSON / malformed frontmatter on all
+    // platforms never affects selecting `alpha`.
+    let beta_test = root.join("tests/beta.json");
+    let beta_prompt = root.join("prompts/beta.prompt.md");
+    let orig_beta_test = fs::read_to_string(&beta_test).unwrap();
+    let orig_beta_prompt = fs::read_to_string(&beta_prompt).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&beta_test, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&beta_prompt, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = run_check(root, &["tests/alpha.json".to_string()], &files_opts, &env);
+        let _ = fs::set_permissions(&beta_test, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(&beta_prompt, fs::Permissions::from_mode(0o644));
+        assert_eq!(res, 0);
+        let payload = read_payload();
+        let line_count_keys: Vec<&str> = payload["authored_line_counts"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(line_count_keys, vec!["tests/alpha.json"]);
+    }
+    fs::write(&beta_test, "{not valid json").unwrap();
+    fs::write(&beta_prompt, "---\ninvalid_key: oops\n---\n# Broken\n").unwrap();
+    let poisoned_res = run_check(root, &["tests/alpha.json".to_string()], &files_opts, &env);
+    fs::write(&beta_test, orig_beta_test).unwrap();
+    fs::write(&beta_prompt, orig_beta_prompt).unwrap();
+    assert_eq!(poisoned_res, 0);
+    let payload = read_payload();
+    let line_count_keys: Vec<&str> = payload["authored_line_counts"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(line_count_keys, vec!["tests/alpha.json"]);
+
+    // 3. Selecting multiple targets (`alpha` and `beta`) plans BOTH while skipping `gamma`.
+    assert_eq!(
+        run_check(
+            root,
+            &["alpha".to_string(), "beta".to_string()],
+            &files_opts,
+            &env
+        ),
+        0
+    );
+    let payload = read_payload();
+    let mut line_count_keys: Vec<String> = payload["authored_line_counts"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    line_count_keys.sort();
+    assert_eq!(
+        line_count_keys,
+        vec![
+            "tests/alpha.json".to_string(),
+            "tests/beta.json".to_string()
+        ]
+    );
+    assert!(!payload["compiled_scenarios"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k.contains("gamma")));
+
+    // 4. Bare `--files` (no targets) plans all non-fixture tests and still excludes fixtures.
+    assert_eq!(run_check(root, &[], &files_opts, &env), 0);
+    let payload = read_payload();
+    let mut line_count_keys: Vec<String> = payload["authored_line_counts"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    line_count_keys.sort();
+    assert_eq!(
+        line_count_keys,
+        vec![
+            "tests/alpha.json".to_string(),
+            "tests/beta.json".to_string(),
+            "tests/gamma.json".to_string(),
+        ]
+    );
+    assert!(!payload["compiled_scenarios"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k.replace('\\', "/").contains("/fixtures/")));
+
+    // 5. Explicit fixture subproject selection plans ONLY the selected fixture test
+    // without opening or compiling unrelated root tests.
+    assert_eq!(
+        run_check(
+            root,
+            &["test/fixtures/nested/tests/demo.json".to_string()],
+            &files_opts,
+            &env
+        ),
+        0
+    );
+    let payload = read_payload();
+    let fixture_keys: Vec<&str> = payload["authored_line_counts"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(fixture_keys, vec!["test/fixtures/nested/tests/demo.json"]);
+}
+
+#[test]
+fn files_mode_preserves_same_story_siblings_nested_layouts_and_client_narrowed_guardrails() {
+    use pdd_runtime::bridge::{run_check, CheckOptions};
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let client = root.join("client");
+    write_fake_runtime_client(&client, "2.6.0");
+    let capture = tmp.path().join("payload.json");
+    let runner = tmp.path().join("probe.mjs");
+    fs::write(
+        &runner,
+        format!(
+            r#"import fs from 'node:fs';
+const fd = process.env.PDD_RUNTIME_PAYLOAD_FD ? Number(process.env.PDD_RUNTIME_PAYLOAD_FD) : null;
+const raw = fd !== null ? fs.readFileSync(fd, 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD_FILE ? fs.readFileSync(process.env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD || '{{}}';
+fs.writeFileSync({capture:?}, raw);
+"#
+        ),
+    )
+    .unwrap();
+
+    let indexed: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test/runtime/indexed-fixture.json")).unwrap();
+    let broken_binding_doc = indexed["steps"][0]["input"]["doc"].to_string();
+    let broken_binding_story = indexed["steps"][0]["input"]["storySource"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (rel, content) in [
+        // Split Story with two sibling scenario files
+        (
+            "prompts/split.prompt.md",
+            "# Split\n\n### `run`\n\nReturn part.\n",
+        ),
+        (
+            "user_stories/split.md",
+            "# Split\n\nAs a user, I want split coverage.\n\n## Acceptance criteria\n\n1. **part-a** Return a.\n2. **part-b** Return b.\n",
+        ),
+        (
+            "tests/split.a.json",
+            &serde_json::json!({
+                "entry_path": "prompts/split.prompt.md",
+                "steps": [{"id": "sa", "op": "run", "input": {}, "checks": {"part-a": [["result", "/part", "=", "a"]]}}]
+            })
+            .to_string(),
+        ),
+        (
+            "tests/split.b.json",
+            &serde_json::json!({
+                "entry_path": "prompts/split.prompt.md",
+                "steps": [{"id": "sb", "op": "run", "input": {}, "checks": {"part-b": [["result", "/part", "=", "b"]]}}]
+            })
+            .to_string(),
+        ),
+        // Journey Story under user_stories/journeys/
+        (
+            "prompts/checkout.prompt.md",
+            "# Checkout\n\n### `run`\n\nComplete checkout.\n",
+        ),
+        (
+            "user_stories/journeys/checkout.md",
+            "# Checkout journey\n\nAs a shopper, I want to check out.\n\n## Acceptance criteria\n\n1. **checkout-ok** Checkout completes.\n",
+        ),
+        (
+            "tests/checkout.json",
+            &serde_json::json!({
+                "entry_path": "prompts/checkout.prompt.md",
+                "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"checkout-ok": [["result", "/ok", "=", true]]}}]
+            })
+            .to_string(),
+        ),
+        // Nested multi-service layout
+        (
+            "contracts/money.md",
+            "# Money\n\n- `cents: int`\n",
+        ),
+        (
+            "services/py-billing/prompts/bill.prompt.md",
+            "# Billing\n\nUses [Money](../../../contracts/money.md).\n\n### `charge`\n\nCharge amount.\n",
+        ),
+        (
+            "services/py-billing/user_stories/bill.md",
+            "# Billing\n\n## Acceptance criteria\n\n1. **bill-ok** Charge succeeds.\n",
+        ),
+        (
+            "services/py-billing/tests/bill.json",
+            &serde_json::json!({
+                "entry_path": "services/py-billing/prompts/bill.prompt.md",
+                "steps": [{"id": "s1", "op": "charge", "input": {}, "checks": {"bill-ok": [["result", "/ok", "=", true]]}}]
+            })
+            .to_string(),
+        ),
+        (
+            "services/ts-shipping/prompts/ship.prompt.md",
+            "# Shipping\n\n### `dispatch`\n\nDispatch parcel.\n",
+        ),
+        (
+            "services/ts-shipping/user_stories/ship.md",
+            "# Shipping\n\n## Acceptance criteria\n\n1. **ship-ok** Parcel ships.\n",
+        ),
+        (
+            "services/ts-shipping/tests/ship.json",
+            &serde_json::json!({
+                "entry_path": "services/ts-shipping/prompts/ship.prompt.md",
+                "steps": [{"id": "s1", "op": "dispatch", "input": {}, "checks": {"ship-ok": [["result", "/ok", "=", true]]}}]
+            })
+            .to_string(),
+        ),
+        // Unrelated non-journey Story with missing call_index (invalid-simulation-binding)
+        (
+            "prompts/worker.prompt.md",
+            "# Worker\n\n### `run`\n\nRead clock.\n",
+        ),
+        ("user_stories/bad_worker.md", broken_binding_story.as_str()),
+        ("tests/bad_worker.json", broken_binding_doc.as_str()),
+    ] {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, content).unwrap();
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "init",
+        ][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let env = BTreeMap::from([
+        (
+            RUNTIME_CLIENT_PATH_ENV.to_string(),
+            client.display().to_string(),
+        ),
+        (
+            RUNTIME_RUNNER_PATH_ENV.to_string(),
+            runner.display().to_string(),
+        ),
+    ]);
+    let read_line_keys = || -> Vec<String> {
+        let payload: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+        let mut keys: Vec<String> = payload["authored_line_counts"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    // 1. Same-Story sibling dependency safety: selecting `tests/split.a.json` includes
+    // its same-Story sibling `tests/split.b.json` for coverage while excluding every
+    // unrelated Story (checkout, bill, ship, bad_worker).
+    let files_opts = CheckOptions {
+        files: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        run_check(root, &["tests/split.a.json".to_string()], &files_opts, &env),
+        0
+    );
+    assert_eq!(
+        read_line_keys(),
+        vec![
+            "tests/split.a.json".to_string(),
+            "tests/split.b.json".to_string(),
+        ]
+    );
+
+    // 2. Nested directory & subdirectory cwd: selecting `services/py-billing` from repo root
+    // OR `tests/bill.json` from `services/py-billing` plans ONLY `services/py-billing/tests/bill.json`.
+    assert_eq!(
+        run_check(
+            root,
+            &["services/py-billing".to_string()],
+            &files_opts,
+            &env
+        ),
+        0
+    );
+    assert_eq!(
+        read_line_keys(),
+        vec!["services/py-billing/tests/bill.json".to_string()]
+    );
+    assert_eq!(
+        run_check(
+            &root.join("services/py-billing"),
+            &["tests/bill.json".to_string()],
+            &files_opts,
+            &env
+        ),
+        0
+    );
+    assert_eq!(
+        read_line_keys(),
+        vec!["services/py-billing/tests/bill.json".to_string()]
+    );
+
+    // 3. Guardrail: `--journeys --files` and `--journeys checkout --files` are client-narrowed.
+    // They must NOT trigger false refused_binding from unrelated non-journey `tests/bad_worker.json`,
+    // and they must keep full planning so the runtime client has compiled journey scenarios.
+    for journeys in [Some(None), Some(Some("checkout".to_string()))] {
+        let j_opts = CheckOptions {
+            files: true,
+            journeys,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_check(root, &[], &j_opts, &env),
+            0,
+            "journeys --files must delegate with full planning instead of falsely refusing unrelated bad_worker"
+        );
+        let keys = read_line_keys();
+        assert!(
+            keys.contains(&"tests/checkout.json".to_string())
+                && keys.contains(&"tests/split.a.json".to_string())
+                && keys.contains(&"services/py-billing/tests/bill.json".to_string()),
+            "journeys --files must retain full planning set: {keys:?}"
+        );
+    }
+
+    // 4. Guardrail: `--affected --files` (client-narrowed) keeps full planning and does not refuse
+    // unrelated `tests/bad_worker.json`.
+    let aff_opts = CheckOptions {
+        files: true,
+        affected: true,
+        ..Default::default()
+    };
+    assert_eq!(run_check(root, &[], &aff_opts, &env), 0);
+    let keys = read_line_keys();
+    assert!(
+        keys.contains(&"tests/checkout.json".to_string())
+            && keys.contains(&"tests/split.a.json".to_string()),
+        "--affected --files must retain full planning set: {keys:?}"
+    );
+
+    // 5. Guardrail: conflicting `--files` mode mixes (`--read`, `--retry`, `--explain-bindings`,
+    // `--lf` even on a single broken Story) delegate to the runtime client (exit 0 from probe,
+    // which in production exits 2 `invalid_flags`) instead of falsely short-circuiting with
+    // exit 4 `invalid-simulation-binding`.
+    for (words, opts) in [
+        (
+            vec![],
+            CheckOptions {
+                files: true,
+                explain_bindings: true,
+                ..Default::default()
+            },
+        ),
+        (
+            vec![],
+            CheckOptions {
+                files: true,
+                read: Some(None),
+                ..Default::default()
+            },
+        ),
+        (
+            vec![],
+            CheckOptions {
+                files: true,
+                retry: Some("20261220-100000-ab12".to_string()),
+                ..Default::default()
+            },
+        ),
+        (
+            vec!["bad_worker".to_string()],
+            CheckOptions {
+                files: true,
+                last_failed: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        assert_eq!(
+            run_check(root, &words, &opts, &env),
+            0,
+            "conflicting --files mode mix must delegate instead of refusing with exit 4: {opts:?}"
+        );
+    }
 }

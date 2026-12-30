@@ -323,6 +323,67 @@ test('runHeadlessCall emits pure redacted JSON and proper exit codes without lea
   assert.equal(parsed.result.order_id, 'ord-1');
   assert.equal(parsed.result.note, 'never leak [redacted-session-url]');
   assert.equal(parsed.run_id, 'run-42');
+  assert.equal(parsed.base_world_revision, undefined);
+  assert.equal(parsed.world_revision, undefined);
+});
+
+test('runHeadlessCall forwards optional revision fields and realCode/executeReal when supplied', async () => {
+  let out = '';
+  let err = '';
+  const stdout = { write(chunk) { out += String(chunk); return true; } };
+  const stderr = { write(chunk) { err += String(chunk); return true; } };
+  const fakeRealCode = { schema_version: 'pdd.real-code-handoff.v1', commit: '0'.repeat(40), worktree: '/tmp/repo', units: {} };
+  const fakeExecuteReal = async () => ({ status: 'returned', result: {} });
+  let seenExecuteReal = null;
+
+  const mod = {
+    async readTryOwner(_req, ports) {
+      seenExecuteReal = ports.executeReal;
+      return {
+        root: '/tmp/repo',
+        test: { path: 'tests/orders.json', doc: { steps: [] } },
+        record: { id: 'try-2', origin: 'https://runtime.promptdriven.ai', login: 'alice' },
+        model: { entries: [{ entry_path: 'prompts/orders.prompt.md', operation: 'place_order', errors: [] }] },
+      };
+    },
+    async runDoorCall() {
+      return {
+        id: 'run-43',
+        replayed: false,
+        result: { cents: 1100 },
+        error: null,
+        base_world_revision: 1,
+        world_revision: 2,
+        usage: { calls: 1 },
+      };
+    },
+  };
+
+  const code = await runHeadlessCall({
+    mod,
+    located: { version: '2.6.5' },
+    payload: {
+      cwd: '/tmp/repo',
+      root: '/tmp/repo',
+      target: 'orders',
+      operation: 'place_order',
+      input: { cents: 1000 },
+      real_code: fakeRealCode,
+      json: true,
+    },
+    ports: { clientVersion: '0.2.14', executeReal: fakeExecuteReal },
+    stdout,
+    stderr,
+  });
+
+  assert.equal(code, 0);
+  assert.equal(err, '');
+  assert.equal(seenExecuteReal, fakeExecuteReal);
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.result.cents, 1100);
+  assert.equal(parsed.base_world_revision, 1);
+  assert.equal(parsed.world_revision, 2);
 });
 
 test('createPlainUiHttpServer serves render/handle_event interactively with security guards', async () => {

@@ -174,16 +174,17 @@ pub(super) fn line_at(source: &str, offset: usize) -> usize {
         .count()
 }
 
-pub(super) fn validate_declarations(source: &str) -> Result<(), AppearanceError> {
+pub(super) fn collect_declaration_errors(source: &str) -> Vec<AppearanceError> {
     static XML_DECLARATION: OnceLock<Regex> = OnceLock::new();
     static REFUSED: OnceLock<Regex> = OnceLock::new();
     let start = XML_DECLARATION
         .get_or_init(|| Regex::new(r"(?s)\A\u{feff}?<\?xml\s.*?\?>").unwrap())
         .find(source)
         .map_or(0, |declaration| declaration.end());
-    if let Some(found) = REFUSED
+    let mut errors = Vec::new();
+    for found in REFUSED
         .get_or_init(|| Regex::new(r"(?i)<!\s*(DOCTYPE|ENTITY)|<\?([^\s?]*)").unwrap())
-        .captures(&source[start..])
+        .captures_iter(&source[start..])
     {
         let offset = start + found.get(0).unwrap().start();
         let name = if let Some(declaration) = found.get(1) {
@@ -192,12 +193,12 @@ pub(super) fn validate_declarations(source: &str) -> Result<(), AppearanceError>
             let target = &found[2];
             if target.is_empty() { "<?" } else { target }.to_string()
         };
-        return Err(AppearanceError {
+        errors.push(AppearanceError {
             line: line_at(source, offset),
             message: format!("unsafe SVG declaration {name}"),
         });
     }
-    Ok(())
+    errors
 }
 
 fn valid_decoration(value: &str) -> bool {
@@ -295,19 +296,26 @@ fn valid_attribute(tag: &str, name: &str, namespace: Option<&str>, value: &str) 
             })
 }
 
-pub(super) fn validate_elements(doc: &Document<'_>) -> Result<(), AppearanceError> {
+pub(super) fn collect_element_errors(doc: &Document<'_>) -> Vec<AppearanceError> {
+    let mut errors = Vec::new();
+    let root = doc.root_element();
+    let root_missing_ns = root.tag_name().namespace().is_none();
     for node in doc.descendants().filter(|node| node.is_element()) {
         let tag = node.tag_name();
         let name = tag.name();
-        if tag.namespace() != Some(SVG_NS) || !RULES.elements.contains(name) {
-            return Err(AppearanceError {
+        let inherited_missing_ns = root_missing_ns && node != root && tag.namespace().is_none();
+        if (!inherited_missing_ns && tag.namespace() != Some(SVG_NS))
+            || !RULES.elements.contains(name)
+        {
+            errors.push(AppearanceError {
                 line: line_at(doc.input_text(), node.range().start),
                 message: format!("unsafe SVG content: element <{name}>"),
             });
+            continue;
         }
         for attr in node.attributes() {
             if !valid_attribute(name, attr.name(), attr.namespace(), attr.value()) {
-                return Err(AppearanceError {
+                errors.push(AppearanceError {
                     line: line_at(doc.input_text(), attr.range().start),
                     message: format!(
                         "unsafe SVG content: attribute \"{}\" on <{name}>",
@@ -317,5 +325,5 @@ pub(super) fn validate_elements(doc: &Document<'_>) -> Result<(), AppearanceErro
             }
         }
     }
-    Ok(())
+    errors
 }

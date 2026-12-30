@@ -1,0 +1,23 @@
+{
+  "prompt": "prompts/cli/wrapper-native-parity.prompt.md",
+  "prompt_verification": {
+    "code_files": {},
+    "config_files": {
+      "pdd.json": "1ad110a578c18d59b0cfeb2c0997c12fd4433e0294cd8d53f95495d16103ca0d"
+    },
+    "contracts": {
+      "contracts/accounts.md": "8e9e8f81d90c17af8d43ba1386e12252b104420e6c5793886a2a883f8b7a3529"
+    },
+    "prompt_sha256": "ff96333d5f96a1df677bca1e52fba72a6a1a49e1d5bb589772eadda5e008de03",
+    "scenarios": {
+      "test/runtime/claude-native-parity.json": "3a9377c167f21f46b05a434ec6e9df1a28378aac5ab6325f21f1f6c17e7c6bc9",
+      "test/runtime/codex-native-parity.json": "26f95a2777a1a4007845e8eb112a14db509ac6bea62ee3b1a0847f6ff4ecef5b"
+    },
+    "stories": {
+      "user_stories/claude-native-parity.md": "eabb8912199d4334905a655d10a207e5d699711be0591f522aab63d192dc6a35",
+      "user_stories/codex-native-parity.md": "713a75c02b6543e8946b0177b3a627f7c50e6589fbc4b8bffdbb741d4f5af4d7"
+    },
+    "verification_scope": "prompt"
+  },
+  "schema_version": 1
+}

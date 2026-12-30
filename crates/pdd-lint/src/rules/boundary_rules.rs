@@ -7,7 +7,8 @@
 
 use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;
-use pdd_core::graph::product::{MAP_PATH, PLAN_PATH, WORLD_PATH};
+use pdd_core::discovery::slice_plan::story_token_is_authored;
+use pdd_core::graph::product::{parse_map_stories, MAP_PATH, PLAN_PATH, WORLD_PATH};
 use pdd_core::graph::{derive_arch_graph, ArchGraph};
 use pdd_core::markdown::{find_section_lines, is_separator_row, table_cells, SHARED_SURFACE_COLS};
 use pdd_infra::path::{join_posix, posix_dirname};
@@ -445,4 +446,96 @@ pub fn collect_plan_missing_prompt_findings(
         }
     }
     out
+}
+
+fn is_abstract_numbered_story_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    let Some(digit_start) = trimmed.find(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    if digit_start == 0 {
+        return false;
+    }
+    let prefix = &trimmed[..digit_start];
+    let digits = &trimmed[digit_start..];
+    !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '_'))
+        && prefix.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+pub fn collect_map_missing_core_story_findings(
+    map_text: &str,
+    existing_stories: &[String],
+) -> Vec<RawFinding> {
+    let core_rows: Vec<_> = parse_map_stories(map_text)
+        .into_iter()
+        .filter(|row| row.tag.eq_ignore_ascii_case("CORE"))
+        .collect();
+    if core_rows.is_empty() {
+        return Vec::new();
+    }
+    let authored_stories: Vec<String> = existing_stories
+        .iter()
+        .filter(|path| !pdd_core::graph::facts::is_fixture_dir(path))
+        .cloned()
+        .collect();
+
+    let mut matched_count = 0usize;
+    let mut missing_explicit: Vec<(usize, String)> = Vec::new();
+    let mut missing_abstract: Vec<(usize, String)> = Vec::new();
+
+    for row in &core_rows {
+        let matched = if let Some(ref file_ref) = row.file_ref {
+            story_token_is_authored(file_ref, &authored_stories)
+        } else {
+            story_token_is_authored(&row.id, &authored_stories)
+        };
+        if matched {
+            matched_count += 1;
+        } else if row.file_ref.is_some() || !is_abstract_numbered_story_id(&row.id) {
+            let label = row.file_ref.clone().unwrap_or_else(|| row.id.clone());
+            missing_explicit.push((row.line, label));
+        } else {
+            missing_abstract.push((row.line, row.id.clone()));
+        }
+    }
+
+    let mut missing: Vec<(usize, String)> = Vec::new();
+    missing.extend(missing_explicit);
+    // For abstract numbered IDs (such as S01..S14), emit missing warnings whenever
+    // the repository names Story files by those IDs (matched_count > 0) OR fewer Story
+    // files exist on disk than mapped CORE Stories (catching partial/collapsed builds).
+    if !missing_abstract.is_empty()
+        && (matched_count > 0 || authored_stories.len() < core_rows.len())
+    {
+        missing.extend(missing_abstract);
+    }
+
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    missing.sort_by_key(|(line, _)| *line);
+    let first_line = missing[0].0;
+    let missing_ids: Vec<String> = missing.into_iter().map(|(_, id)| id).collect();
+    let detail = format!(
+        "Mapped CORE Stories in {MAP_PATH} are missing Story files on disk ({} Story file(s) found for {} CORE Stories; missing: {}).",
+        authored_stories.len(),
+        core_rows.len(),
+        missing_ids.join(", ")
+    );
+    vec![RawFinding::with_fix(
+        MAP_PATH,
+        first_line,
+        4,
+        "product-map-missing-core-stories",
+        "product map",
+        "warn",
+        detail,
+        format!(
+            "Create the missing CORE Story file(s) under user_stories/ (with paired tests/) or mark deferred rows LATER in {MAP_PATH}"
+        ),
+    )]
 }

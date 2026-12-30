@@ -1,3 +1,4 @@
+pub mod blind_http;
 pub mod cli_version;
 pub mod fs_safe;
 pub mod git;

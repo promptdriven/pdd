@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/prove.prompt.md
 
+pub mod blind_audit;
 pub mod contrast;
 pub mod detect;
 pub mod exec;

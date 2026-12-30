@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
+import { createHostExecuteReal } from './execute-real.mjs';
 
 const PDD_HOSTED_SESSION_URL_RE = /https?:\/\/[^/\s"'`<>]*promptdriven\.ai(?::\d+)?\/(?:s|t|r)\/[^\s"'`<>]+/gi;
 const ANY_TRY_LINK_RE = /https?:\/\/[^/\s"'`<>]+\/(?:s|t|r)\/[^\s"'`<>]+/gi;
@@ -336,6 +337,7 @@ export async function openOrReuseTargetSession({
   ports,
   env = process.env,
   secrets = [],
+  realCode = undefined,
 }) {
   const { silentPorts, getCapturedText } = createSilentPorts(ports, secrets);
   const client = {
@@ -371,7 +373,10 @@ export async function openOrReuseTargetSession({
         : {}),
       ...(maxCalls !== undefined && maxCalls !== null ? { '--max-calls': maxCalls } : {}),
     };
-    const code = await mod.runTry({ cwd, words: [promptEntry], options: tryOpts, client }, silentPorts);
+    const code = await mod.runTry(
+      { cwd, words: [promptEntry], options: tryOpts, ...(realCode ? { realCode } : {}), client },
+      silentPorts,
+    );
     const found = readProgramSessionRecord(realRoot, promptEntry, env);
     const confirmedAfterPostStartupCheck = code === 3
       && found
@@ -524,6 +529,22 @@ export async function runHeadlessCall({
   const fresh = plan.fresh;
   const newSession = plan.new_session;
   const maxCalls = payload.max_calls ?? undefined;
+  const realCode = payload.real_code && typeof payload.real_code === 'object' ? payload.real_code : undefined;
+  const hostExecutable = typeof payload.host_executable === 'string' && payload.host_executable.trim()
+    ? payload.host_executable.trim()
+    : undefined;
+  const ownedExecuteReal = realCode && !ports?.executeReal && hostExecutable
+    ? createHostExecuteReal({ realCode, hostExecutable, allowUnverified: false, env })
+    : undefined;
+  const effectivePorts = ownedExecuteReal
+    ? {
+      ...ports,
+      executeReal: ownedExecuteReal,
+      ...(ports?.clientJit && typeof ports.clientJit === 'object'
+        ? { clientJit: { ...ports.clientJit, executeReal: ownedExecuteReal } }
+        : {}),
+    }
+    : ports;
 
   try {
     const session = await openOrReuseTargetSession({
@@ -534,9 +555,10 @@ export async function runHeadlessCall({
       target,
       newSession,
       maxCalls,
-      ports,
+      ports: effectivePorts,
       env,
       secrets,
+      realCode,
     });
 
     let descriptor;
@@ -614,6 +636,23 @@ export async function runHeadlessCall({
     const publicUsage = sanitizePublicUsage(confirmed?.usage, env);
     const cleanUsage = publicUsage ? redactHostedOutput(publicUsage, secrets, redactOpts) : undefined;
     const runId = confirmed?.id ? redactHostedString(String(confirmed.id), secrets, redactOpts) : undefined;
+    const revisionFields = {
+      ...(Number.isSafeInteger(confirmed?.base_world_revision) && confirmed.base_world_revision >= 0
+        ? { base_world_revision: confirmed.base_world_revision }
+        : {}),
+      ...(Number.isSafeInteger(confirmed?.expected_world_revision) && confirmed.expected_world_revision >= 0
+        ? { expected_world_revision: confirmed.expected_world_revision }
+        : {}),
+      ...(Number.isSafeInteger(confirmed?.world_revision) && confirmed.world_revision >= 0
+        ? { world_revision: confirmed.world_revision }
+        : {}),
+      ...(confirmed?.world !== undefined && confirmed.world !== null
+        ? { world: redactHostedOutput(confirmed.world, secrets, redactOpts) }
+        : {}),
+      ...(confirmed?.next_world !== undefined && confirmed.next_world !== null
+        ? { next_world: redactHostedOutput(confirmed.next_world, secrets, redactOpts) }
+        : {}),
+    };
 
     if (isProgramError) {
       const cleanError = redactHostedOutput(confirmed.error, secrets, redactOpts);
@@ -624,6 +663,7 @@ export async function runHeadlessCall({
           prompt: resolvedPrompt,
           operation,
           ...(runId ? { run_id: runId } : {}),
+          ...revisionFields,
           ...(cleanUsage ? { usage: cleanUsage } : {}),
         };
         stdout.write(JSON.stringify(envelope) + '\n');
@@ -647,6 +687,7 @@ export async function runHeadlessCall({
         operation,
         ...(runId ? { run_id: runId } : {}),
         ...(confirmed?.replayed !== undefined ? { replayed: Boolean(confirmed.replayed) } : {}),
+        ...revisionFields,
         ...(cleanUsage ? { usage: cleanUsage } : {}),
       };
       stdout.write(JSON.stringify(envelope) + '\n');
@@ -669,5 +710,7 @@ export async function runHeadlessCall({
       secrets,
       origin: activeOrigin,
     });
+  } finally {
+    await ownedExecuteReal?.close?.();
   }
 }

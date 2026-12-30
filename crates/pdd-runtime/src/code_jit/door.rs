@@ -158,7 +158,13 @@ pub struct DoorConfig {
     pub record: bool,
     /// Optional per-frame read/write timeout override (defaults to 5 seconds).
     pub timeout: Option<Duration>,
+    /// Declared `invokes` targets that belong to prompt-only / Interpreter-routed modules
+    /// (no local Door binding). Invoking one without an external invoke handler returns
+    /// `door-callee-interpreter` so callers can fall back cleanly without failing contract proof.
+    pub external_invokes: BTreeSet<Target>,
 }
+
+pub type ExternalInvokeFn<'a> = &'a mut dyn FnMut(&Call) -> io::Result<Result<Value, DoorError>>;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Check {
@@ -428,6 +434,10 @@ impl DoorPool {
         self.setups.remove(&name);
         self.doors.insert(name, wire);
         Ok(())
+    }
+
+    pub fn ensure_route(&mut self, target: Target, route: DoorRoute) {
+        self.config.routes.entry(target).or_insert(route);
     }
 
     pub fn bind_with_setup(
@@ -1016,6 +1026,7 @@ impl DoorPool {
                 | "door-sql-timeout"
                 | "door-invalid-action"
                 | "door-invoke-denied"
+                | "door-callee-interpreter"
                 | "door-depth-limit"
                 | "door-frame-limit"
                 | "door-invalid-setup"
@@ -1092,6 +1103,7 @@ impl DoorPool {
                 recording_bytes,
                 nested_counter: 0,
                 side_effect_started: false,
+                external_invoke: None,
             };
             let result = turn.invoke(call);
             (
@@ -1162,6 +1174,16 @@ impl DoorPool {
             return Err(error(code));
         }
 
+        if let Err(err) = self
+            .dbs
+            .as_mut()
+            .expect("dbs initialized")
+            .rollback_uncommitted_user_transactions()
+        {
+            self.rollback_savepoint("pdd_turn");
+            return Err(err);
+        }
+
         if let Some(rec) = recording.as_mut() {
             let after_tables = match self
                 .dbs
@@ -1221,6 +1243,15 @@ impl DoorPool {
         self.run_step_at(call, comparison_only, self.revision)
     }
 
+    pub fn run_step_with_external_invoke(
+        &mut self,
+        call: Call,
+        comparison_only: bool,
+        external_invoke: ExternalInvokeFn<'_>,
+    ) -> io::Result<DoorStepResult> {
+        self.run_step_at_inner(call, comparison_only, self.revision, Some(external_invoke))
+    }
+
     fn world_snapshot(&self, tables: &TableSnapshots) -> Value {
         let mut root = serde_json::Map::new();
         for (k, v) in &self.extra_world {
@@ -1273,6 +1304,16 @@ impl DoorPool {
         call: Call,
         comparison_only: bool,
         expected_world_revision: u64,
+    ) -> io::Result<DoorStepResult> {
+        self.run_step_at_inner(call, comparison_only, expected_world_revision, None)
+    }
+
+    fn run_step_at_inner(
+        &mut self,
+        call: Call,
+        comparison_only: bool,
+        expected_world_revision: u64,
+        external_invoke: Option<ExternalInvokeFn<'_>>,
     ) -> io::Result<DoorStepResult> {
         if self.uncertain {
             return Err(error("uncertain-effect"));
@@ -1330,6 +1371,7 @@ impl DoorPool {
                 recording_bytes,
                 nested_counter: 0,
                 side_effect_started: false,
+                external_invoke,
             };
             let result = turn.invoke(call);
             (
@@ -1396,6 +1438,15 @@ impl DoorPool {
         if let Some(code) = advance.error_code {
             self.rollback_savepoint("pdd_turn");
             return Err(error(code));
+        }
+        if let Err(err) = self
+            .dbs
+            .as_mut()
+            .expect("dbs initialized")
+            .rollback_uncommitted_user_transactions()
+        {
+            self.rollback_savepoint("pdd_turn");
+            return Err(err);
         }
         let after_tables = match self
             .dbs
@@ -1545,7 +1596,7 @@ impl DoorPool {
 
 type Reply = Result<Value, DoorError>;
 
-struct Turn<'a> {
+struct Turn<'a, 'ext> {
     failed: Option<String>,
     dbs: &'a mut DbPool,
     config: &'a DoorConfig,
@@ -1561,9 +1612,10 @@ struct Turn<'a> {
     recording_bytes: usize,
     nested_counter: u64,
     side_effect_started: bool,
+    external_invoke: Option<ExternalInvokeFn<'ext>>,
 }
 
-impl Turn<'_> {
+impl Turn<'_, '_> {
     fn charge_recording(&mut self, bytes: usize) -> io::Result<()> {
         let next = self.recording_bytes.saturating_add(bytes);
         if next > MAX_TURN_RECORDING_BYTES {
@@ -1629,12 +1681,18 @@ impl Turn<'_> {
         if self.stack.len() > 8 {
             return Err(error("door-depth-limit"));
         }
-        let route = self
-            .config
-            .routes
-            .get(&target)
-            .ok_or_else(|| error("door-invoke-denied"))?
-            .clone();
+        let Some(route) = self.config.routes.get(&target).cloned() else {
+            if let Some(handler) = self.external_invoke.as_mut() {
+                self.stack.push(target);
+                let res = handler(&call);
+                self.stack.pop();
+                return res;
+            }
+            if self.config.external_invokes.contains(&target) {
+                return Err(error("door-callee-interpreter"));
+            }
+            return Err(error("door-invoke-denied"));
+        };
         if !self.doors.contains_key(&route.door) {
             return Err(error("door-transport-busy"));
         }
@@ -2015,21 +2073,13 @@ impl Turn<'_> {
                     return Err(invalid_action());
                 }
                 let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
-                let exec = {
-                    let (mounted, grants) = self.resolve_db(route, resource)?;
-                    execute_sql(
-                        &mounted.conn,
-                        sql,
-                        params,
-                        SqlExecOptions {
-                            grants,
-                            enforce_single_stmt: true,
-                            local_query: true,
-                            timeout,
-                            active_deadline: Some(std::sync::Arc::clone(&mounted.active_deadline)),
-                        },
-                    )?
+                let grants = {
+                    let (_, grants) = self.resolve_db(route, resource)?;
+                    grants
                 };
+                let exec = self
+                    .dbs
+                    .execute_local_query(resource, sql, params, grants, timeout)?;
                 self.report.resource = Some(resource.to_owned());
                 if exec.did_write {
                     self.dbs.mark_dirty(resource);

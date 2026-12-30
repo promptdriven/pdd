@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultStateDir, openArtifactCache } from './cache.mjs';
+import { createHostExecuteReal } from './execute-real.mjs';
 import {
   COMPILER_UNKNOWN, createPddModuleHost, evaluateCompilerReceipt, findExecutable,
   isSafeRequestedSetting, normalizeRequestedSetting, parseJson, PROVIDERS, sanitizeProvenance,
@@ -516,7 +517,18 @@ export async function operationReport(host, root) {
 // A hosted Check through the Runtime Client's own Check path, with this host as its Client JIT config. Cold steps go
 // to the hosted interpreter; compile hints compile here; validated artifacts run on this machine. The token stays in
 // the gh port and request headers: it never reaches stdout, the agent or the sandbox.
-export async function hostedCheck(host, { root, stories = [], env, stateDir, origin, token, stderr, authoredLineCount = null }) {
+export async function hostedCheck(host, {
+  root,
+  stories = [],
+  env,
+  stateDir,
+  origin,
+  token,
+  stderr,
+  authoredLineCount = null,
+  realCode = undefined,
+  hostExecutable = undefined,
+}) {
   const seamPath = join(host.runtime.dir ?? '', 'src', 'runtime-seam.mjs');
   const pkgIndexPath = join(host.runtime.dir ?? '', 'src', 'runtime', 'index.mjs');
   let runHostedCheck = null;
@@ -546,17 +558,38 @@ export async function hostedCheck(host, { root, stories = [], env, stateDir, ori
   }
   const redact = text => String(text).split(token).join('[redacted]');
   const gh = findExecutable('gh', env);
+  const ownedExecuteReal = realCode && !host?.config?.executeReal
+    ? createHostExecuteReal({ realCode, hostExecutable: hostExecutable ?? findExecutable('pdd', env), env })
+    : undefined;
+  const effectiveExecuteReal = host?.config?.executeReal ?? ownedExecuteReal;
+  const effectiveClientJit = effectiveExecuteReal
+    ? { ...host.config, executeReal: effectiveExecuteReal }
+    : host.config;
   let output = '';
-  const exitCode = await runHostedCheck({ words: stories, cwd: root, options: { '--json': true } }, {
-    ...extraPorts,
-    env: { ...hostedCheckEnv(env), PDD_RUNTIME_URL: origin, PDD_STATE_DIR: stateDir },
-    clientJit: host.config,
-    stdout: { write: chunk => { output += chunk; return true; } },
-    stderr: { write: chunk => stderr.write(redact(chunk)) },
-    gh: args => args[0] === 'auth' && args[1] === 'token' ? { status: 0, stdout: token + '\n', stderr: '' }
-      : gh ? spawnSync(gh, args, { encoding: 'utf8', env: { ...hostedCheckEnv(env), GH_TOKEN: token } })
-        : { status: 1, stdout: '', stderr: 'gh is not on PATH' },
-  });
+  let exitCode;
+  try {
+    exitCode = await runHostedCheck(
+      {
+        words: stories,
+        cwd: root,
+        options: { '--json': true },
+        ...(realCode ? { realCode } : {}),
+      },
+      {
+        ...extraPorts,
+        env: { ...hostedCheckEnv(env), PDD_RUNTIME_URL: origin, PDD_STATE_DIR: stateDir },
+        clientJit: effectiveClientJit,
+        ...(effectiveExecuteReal ? { executeReal: effectiveExecuteReal } : {}),
+        stdout: { write: chunk => { output += chunk; return true; } },
+        stderr: { write: chunk => stderr.write(redact(chunk)) },
+        gh: args => args[0] === 'auth' && args[1] === 'token' ? { status: 0, stdout: token + '\n', stderr: '' }
+          : gh ? spawnSync(gh, args, { encoding: 'utf8', env: { ...hostedCheckEnv(env), GH_TOKEN: token } })
+            : { status: 1, stdout: '', stderr: 'gh is not on PATH' },
+      },
+    );
+  } finally {
+    await ownedExecuteReal?.close?.();
+  }
   // runCheck returns after the compile that a hint from this Check started, so status shows it at once.
   let report = null;
   try { report = parseJson(output); } catch { /* reported below */ }

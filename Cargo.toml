@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.13"
+version = "0.2.14"
 edition = "2021"
 license = "MIT"
 
@@ -28,6 +28,7 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 regex = "1.13.2"
 roxmltree = "0.20.0"
 sha2 = "0.10.9"
+zeroize = "1.9"
 hex = "0.4.3"
 tempfile = "3.27.0"
 libc = "0.2.191"

@@ -1927,20 +1927,33 @@ fn live_local_bypasses_jit_interception_with_matching_binding() {
         .env("HOME", home.path())
         .env("PATH", test_path())
         .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
-        .args(["test", "--live-local"])
+        .args(["test", "--sandbox", "os"])
         .output()
         .unwrap();
     let log = stderr(&out);
     assert!(
         !log.contains("unsupported local options") && !log.contains("blocked:"),
-        "pdd test --live-local must bypass JIT interception: {log}"
+        "pdd test --sandbox os must bypass JIT interception: {log}"
+    );
+    let out_mock = Command::new(BIN)
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", test_path())
+        .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+        .args(["test", "--mock"])
+        .output()
+        .unwrap();
+    let mock_log = stderr(&out_mock);
+    assert!(
+        !mock_log.contains("unsupported local options") && !mock_log.contains("blocked:"),
+        "pdd test --mock must bypass JIT interception: {mock_log}"
     );
 }
 
 #[test]
 fn page_opens_browser_with_opt_outs_and_bare_serve_defaults_to_8080() {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -1996,8 +2009,7 @@ HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
     let launcher = format!("#!/bin/sh\necho \"$1\" >> '{}'\n", browser_log.display());
     for name in ["xdg-open", "open"] {
         let p = fake_bin.join(name);
-        fs::write(&p, &launcher).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&p, &launcher, 0o755);
     }
     let path_with_fake = format!("{}:{}", fake_bin.display(), test_path());
 
@@ -3097,20 +3109,36 @@ fn live_local_enforces_ci_stale_guard_while_non_ci_bypasses_jit() {
     passed(&run(&["test", "--approve-workspace"]));
     fs::write(repo.join(owner), "# Inc v2 stale\n").unwrap();
 
-    let ci_ll = run(&["test", "--ci", "--live-local"]);
+    let ci_ll = run(&["test", "--ci", "--sandbox", "os"]);
     assert_eq!(ci_ll.status.code(), Some(1), "{}", stderr(&ci_ll));
     assert!(
         stderr(&ci_ll).contains("ci-stale"),
-        "CI --live-local must block stale code: {}",
+        "CI --sandbox os must block stale code: {}",
         stderr(&ci_ll)
     );
 
-    let non_ci_ll = run(&["test", "--live-local"]);
+    let non_ci_ll = run(&["test", "--sandbox", "os"]);
     assert!(
         !stderr(&non_ci_ll).contains("ci-stale")
             && !stderr(&non_ci_ll).contains("unsupported local options"),
-        "non-CI --live-local must bypass JIT: {}",
+        "non-CI --sandbox os must bypass JIT: {}",
         stderr(&non_ci_ll)
+    );
+
+    let ci_mock = run(&["test", "--ci", "--mock"]);
+    assert_eq!(ci_mock.status.code(), Some(1), "{}", stderr(&ci_mock));
+    assert!(
+        stderr(&ci_mock).contains("ci-stale"),
+        "CI --mock must block stale code: {}",
+        stderr(&ci_mock)
+    );
+
+    let non_ci_mock = run(&["test", "--mock"]);
+    assert!(
+        !stderr(&non_ci_mock).contains("ci-stale")
+            && !stderr(&non_ci_mock).contains("unsupported local options"),
+        "non-CI --mock must bypass JIT: {}",
+        stderr(&non_ci_mock)
     );
 }
 
@@ -3671,16 +3699,28 @@ if (mode === 'pure') {{
     // 1. R2 P1 #6: Pure hosted turn in the middle preserves collection key `"alpha"`, BLOB bytes, and 1 trigger fire!
     passed(&run_mode("pure", &["test", "pure_middle"]));
 
-    // 2. R2 P1 #4: Hosted reply publishing a `world` without revision proof OR with contradictory revision is rejected!
-    for bad_mode in ["world_no_rev", "contradictory_rev"] {
-        let rej = run_mode(bad_mode, &["test", "pure_middle"]);
-        assert_eq!(rej.status.code(), Some(1), "{bad_mode}: {}", stderr(&rej));
-        assert!(
-            stderr(&rej).contains("revision-mismatch"),
-            "{bad_mode}: {}",
-            stderr(&rej)
-        );
-    }
+    // 2. Q2 locked contract (#4247): Hosted reply omitting revision completely falls back to
+    //    running the Story wholly on the Interpreter (without publishing unversioned world state),
+    //    while an explicit contradictory revision is still rejected with `revision-mismatch`!
+    let fallback_world = run_mode("world_no_rev", &["test", "pure_middle"]);
+    passed(&fallback_world);
+    assert!(
+        stderr(&fallback_world).contains("tests/pure_middle.json: Interpreter"),
+        "world_no_rev must fall back wholly to Interpreter: {}",
+        stderr(&fallback_world)
+    );
+    let rej = run_mode("contradictory_rev", &["test", "pure_middle"]);
+    assert_eq!(
+        rej.status.code(),
+        Some(1),
+        "contradictory_rev: {}",
+        stderr(&rej)
+    );
+    assert!(
+        stderr(&rej).contains("revision-mismatch"),
+        "contradictory_rev: {}",
+        stderr(&rej)
+    );
 
     // 3. R2 P1 #5: Uncertain hosted write halts with `uncertain-effect` even when `expected_error: "uncertain-effect"`!
     {
@@ -4291,8 +4331,37 @@ console.log(JSON.stringify({ exit_code: 0, rows: [] }));
     let _ = fs::remove_file(repo.join("tests/rollback_check.json"));
     let _ = fs::remove_file(repo.join("user_stories/rollback_check.md"));
 
-    // 4. R4 P1 #7: Removing callee binding while caller declares `invokes` blocks BEFORE starting caller!
+    // 4. Q2 locked contract (#4247): Removing a callee binding while its prompt file still exists
+    //    treats it as prompt-only and falls back cleanly to Interpreter (`callee-interpreter`) when
+    //    invoked instead of blocking with `missing-binding`. A declared `invokes` target whose prompt
+    //    file does NOT exist on disk still blocks with `missing-binding`.
     write_cfg(false, false, None);
+    let prompt_only_callee = run(&["test", "--approve-workspace", "caller"]);
+    passed(&prompt_only_callee);
+    assert!(
+        stderr(&prompt_only_callee)
+            .contains("prompts/caller.prompt.md: Interpreter (callee-interpreter)"),
+        "{}",
+        stderr(&prompt_only_callee)
+    );
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (caller): {
+                        "kind": "door",
+                        "start": ["python3", "-u", "caller.py"],
+                        "env": ["SECRET_TEST_KEY"],
+                        "errors": ["bad_req"],
+                        "invokes": [["prompts/nonexistent_callee.prompt.md", "double"]]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
     let missing_callee = run(&["test", "--approve-workspace", "caller"]);
     assert_eq!(
         missing_callee.status.code(),
@@ -4869,10 +4938,17 @@ if (process.argv[2] === 'call') {
     let bool_door_json: serde_json::Value = serde_json::from_slice(&bool_door.stdout).unwrap();
     assert_eq!(bool_door_json["result"]["flag"], "[REDACTED]");
 
-    // 4. R5 P1 #7 & #8: Missing revision on pure reply, contradictory expected_world_revision,
-    //    AND `{"ok":true,"side_effect_started":true,"error":{"code":"uncertain-effect"}}` MUST fail!
+    // 4. Q2 locked contract (#4247) + R5 P1 #7 & #8: A pure hosted reply omitting revision falls
+    //    back cleanly to running that Story wholly on the Interpreter; contradictory expected_world_revision
+    //    and `{"ok":true,"side_effect_started":true,"error":{"code":"uncertain-effect"}}` MUST still fail!
+    let no_rev_fallback = run("pure_no_rev", None, &["test", "mix_env"]);
+    passed(&no_rev_fallback);
+    assert!(
+        stderr(&no_rev_fallback).contains("tests/mix_env.json: Interpreter"),
+        "pure_no_rev must fall back wholly to Interpreter: {}",
+        stderr(&no_rev_fallback)
+    );
     for (mode, expect_err) in [
-        ("pure_no_rev", "revision-mismatch"),
         ("contradict_expected", "revision-mismatch"),
         ("ok_true_uncertain", "uncertain-effect"),
     ] {
@@ -8105,4 +8181,1053 @@ fn compiled_pdd_binary_runs_c_and_cpp_door_v2_adapters() {
         assert_eq!(cv["result"]["msg"], "Hi, Grace!", "{cv}");
         assert_eq!(cv["result"]["epoch"], 1781519400, "{cv}");
     }
+}
+
+/// Pricing has local code. Tax is a prompt without code. PDD makes each hosted call with its
+/// own `headless-call.mjs`, and only the service behind it is a stand-in.
+fn half_migrated_shop(pricing_calls_tax: bool) -> tempfile::TempDir {
+    let shop = tempfile::tempdir().unwrap();
+    let (repo, home) = (shop.path().join("repo"), shop.path().join("home"));
+    for folder in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(repo.join(folder)).unwrap();
+    }
+    fs::create_dir(&home).unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let (pricing, tax) = ("prompts/pricing.prompt.md", "prompts/tax.prompt.md");
+    let mut code = json!({"kind": "door", "start": ["python3", "pricing.py"]});
+    if pricing_calls_tax {
+        code["invokes"] = json!([{"prompt": tax, "op": "add"}]);
+    }
+    let price = json!({"id": "s1", "entry_path": pricing, "op": "total", "input": {"price": 500, "qty": 2}, "checks": {"price": [["result", "/cents", "=", 1000]]}});
+    let taxed = json!({"id": "s2", "entry_path": tax, "op": "add", "input": {"cents": {"$step_result": {"step_id": "s1", "path": "/cents"}}}, "checks": {"tax": [["result", "/cents", "=", 1100]]}});
+    for (name, text) in [
+        (
+            pricing,
+            "# Pricing\n\nMultiply the price by the quantity.\n".to_owned(),
+        ),
+        (tax, "# Tax\n\nAdd 10% tax.\n".to_owned()),
+        (
+            "pricing.py",
+            "# Prompt: prompts/pricing.prompt.md\nimport sys, json\nfor line in sys.stdin:\n    call = json.loads(line)\n    given = call['call']['input']\n    print(json.dumps({'id': call['id'], 'result': {'cents': given['price'] * given['qty']}}), flush=True)\n".to_owned(),
+        ),
+        (
+            "pdd.json",
+            json!({"code": {"targets": {(pricing): code}}}).to_string(),
+        ),
+        (
+            "user_stories/price.md",
+            "# Price\n\n## Acceptance criteria\n\n1. **price** Two at 500 cost 1000.\n".to_owned(),
+        ),
+        (
+            "tests/price.json",
+            json!({"entry_path": pricing, "steps": [price]}).to_string(),
+        ),
+        (
+            "user_stories/checkout.md",
+            "# Checkout\n\n## Acceptance criteria\n\n1. **price** Two at 500 cost 1000.\n2. **tax** Tax makes it 1100.\n".to_owned(),
+        ),
+        (
+            "tests/checkout.json",
+            json!({"entry_path": pricing, "steps": [price, taxed]}).to_string(),
+        ),
+    ] {
+        fs::write(repo.join(name), text).unwrap();
+    }
+    let headless_call = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../runtime-jit/headless-call.mjs"
+    );
+    let service = r#"
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { runHeadlessCall } from HEADLESS_CALL;
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+if (process.argv[2] === 'check') process.exit(0); // The whole Story may run on the Interpreter.
+const sha = text => createHash('sha256').update(text).digest('hex');
+const revision = payload.expected_world_revision;
+const mod = {
+  async runTry({ cwd, words: [entry] }) {
+    const root = fs.realpathSync(cwd), saved = join(process.env.HOME, '.pdd', 'runtime');
+    for (const name of ['programs', 'tries']) fs.mkdirSync(join(saved, name), { recursive: true });
+    fs.writeFileSync(join(saved, 'programs', `${sha(`${root}\0${entry}`)}.json`), JSON.stringify({ id: 'try', entry,
+      origin: 'https://runtime.example', login: 'dev', prompt_hashes: { [entry]: sha(fs.readFileSync(join(root, entry))) } }));
+    fs.writeFileSync(join(saved, 'tries', 'try.json'), JSON.stringify({ state: 'passed', session_state: 'running' }));
+    return 0;
+  },
+  runDoorCall: async (_, { cents }) => ({ id: 'run', replayed: false, result: { cents: cents * 1.1 }, error: null,
+    usage: { calls: 1 }, base_world_revision: revision, world_revision: revision + 1 }),
+};
+process.exitCode = await runHeadlessCall({ mod, located: { version: '2.6.3' }, payload, ports: { clientVersion: '0.2.12' } });
+"#;
+    let service = service.replace("HEADLESS_CALL", &json!(headless_call).to_string());
+    fs::write(home.join("service.mjs"), service).unwrap();
+    shop
+}
+
+fn pdd_in(shop: &tempfile::TempDir, args: &[&str]) -> Output {
+    let home = shop.path().join("home");
+    Command::new(BIN)
+        .current_dir(shop.path().join("repo"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", test_path())
+        .envs(mock_lint::HOSTED_TEST_ENV)
+        .env("PDD_RUNTIME_RUNNER_PATH", home.join("service.mjs"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_story_can_use_local_code_and_a_prompt_without_code() {
+    let shop = half_migrated_shop(false);
+    let price = pdd_in(&shop, &["test", "price", "--approve-workspace"]);
+    passed(&price);
+    assert!(
+        stderr(&price).contains("pricing.prompt.md: local code"),
+        "{}",
+        stderr(&price)
+    );
+    passed(&pdd_in(&shop, &["test", "checkout"]));
+}
+
+/// The price Story never makes the call. The code may run, or its whole Story may move to the Interpreter.
+#[test]
+fn local_code_that_can_call_a_prompt_without_code_is_not_blocked() {
+    let shop = half_migrated_shop(true);
+    let price = pdd_in(&shop, &["test", "price", "--approve-workspace"]);
+    passed(&price);
+    assert!(
+        stderr(&price).contains("pricing.prompt.md: "),
+        "{}",
+        stderr(&price)
+    );
+}
+
+/// Covers Q2 (#4247) end-to-end with real `headless-call.mjs`:
+/// 1. Prompt without code when hosted replies OMIT revision -> `pricing` mints its receipt via
+///    prompt-scoped verification, enters `RealCodeHandoff` (breaking the deadlock!), and `checkout`
+///    falls back cleanly to Interpreter `check` carrying `pricing` in `real_code` + `host_executable`.
+/// 2. Edited stale prompt mixed with fresh local code -> `checkout` falls back cleanly to Interpreter
+///    carrying ONLY the fresh local unit in `real_code`, while `--ci` still blocks `ci-stale`.
+#[test]
+fn mixed_story_omitted_revision_fallback_stale_prompt_and_prompt_scoped_real_code_handoff() {
+    use serde_json::Value;
+    let shop = tempfile::tempdir().unwrap();
+    let (repo, home) = (shop.path().join("repo"), shop.path().join("home"));
+    for folder in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(repo.join(folder)).unwrap();
+    }
+    fs::create_dir(&home).unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let (pricing, tax) = ("prompts/pricing.prompt.md", "prompts/tax.prompt.md");
+    let price_step = json!({"id": "s1", "entry_path": pricing, "op": "total", "input": {"price": 500, "qty": 2}, "checks": {"price": [["result", "/cents", "=", 1000]]}});
+    let tax_step = json!({"id": "s2", "entry_path": tax, "op": "add", "input": {"cents": {"$step_result": {"step_id": "s1", "path": "/cents"}}}, "checks": {"tax": [["result", "/cents", "=", 1100]]}});
+    let tax_only_step = json!({"id": "s1", "entry_path": tax, "op": "add", "input": {"cents": 1000}, "checks": {"tax": [["result", "/cents", "=", 1100]]}});
+
+    for (name, text) in [
+        (pricing, "# Pricing\n\nMultiply price by qty.\n".to_owned()),
+        (tax, "# Tax\n\nAdd 10% tax.\n".to_owned()),
+        (
+            "pricing.py",
+            "# Prompt: prompts/pricing.prompt.md\nimport sys, json\nfor line in sys.stdin:\n    call = json.loads(line)\n    given = call['call']['input']\n    if call['call']['op'] == 'total_with_tax':\n        print(json.dumps({'id': call['id'], 'invoke': {'prompt': 'prompts/tax.prompt.md', 'op': 'add', 'input': {'cents': given['price'] * given['qty']}}}), flush=True)\n        nested = json.loads(next(sys.stdin))\n        print(json.dumps({'id': call['id'], 'result': nested['invoke_result']}), flush=True)\n    else:\n        print(json.dumps({'id': call['id'], 'result': {'cents': given['price'] * given['qty']}}), flush=True)\n".to_owned(),
+        ),
+        (
+            "tax.py",
+            "# Prompt: prompts/tax.prompt.md\nimport sys, json\nfor line in sys.stdin:\n    call = json.loads(line)\n    cents = call['call']['input']['cents']\n    print(json.dumps({'id': call['id'], 'result': {'cents': int(cents * 1.1)}}), flush=True)\n".to_owned(),
+        ),
+        (
+            "pdd.json",
+            json!({
+                "code": {
+                    "targets": {
+                        (pricing): {
+                            "kind": "door",
+                            "start": ["python3", "pricing.py"],
+                            "invokes": [{"prompt": tax, "op": "add"}]
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        ),
+        (
+            "user_stories/price.md",
+            "# Price\n\n## Acceptance criteria\n\n1. **price** Two at 500 cost 1000.\n".to_owned(),
+        ),
+        (
+            "tests/price.json",
+            json!({"entry_path": pricing, "steps": [price_step]}).to_string(),
+        ),
+        (
+            "user_stories/checkout.md",
+            "# Checkout\n\n## Acceptance criteria\n\n1. **price** Two at 500 cost 1000.\n2. **tax** Tax makes it 1100.\n".to_owned(),
+        ),
+        (
+            "tests/checkout.json",
+            json!({"entry_path": pricing, "steps": [price_step, tax_step]}).to_string(),
+        ),
+        (
+            "user_stories/nested.md",
+            "# Nested\n\n## Acceptance criteria\n\n1. **nested** Pricing invokes tax.\n".to_owned(),
+        ),
+        (
+            "tests/nested.json",
+            json!({"entry_path": pricing, "steps": [{"id": "s1", "entry_path": pricing, "op": "total_with_tax", "input": {"price": 500, "qty": 2}, "checks": {"nested": [["result", "/cents", "=", 1100]]}}]}).to_string(),
+        ),
+    ] {
+        fs::write(repo.join(name), text).unwrap();
+    }
+
+    let check_capture = home.join("check-payload.json");
+    let headless_call = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../runtime-jit/headless-call.mjs"
+    );
+    // Stand-in service whose `runDoorCall` OMITS `base_world_revision` and `world_revision`,
+    // matching the current live hosted service! Captures the fallback `check` payload.
+    let service = format!(
+        r#"
+import fs from 'node:fs';
+import {{ createHash }} from 'node:crypto';
+import {{ join }} from 'node:path';
+import {{ runHeadlessCall }} from {headless};
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+if (process.argv[2] === 'check') {{
+  fs.writeFileSync({cap}, JSON.stringify(payload));
+  process.exit(0);
+}}
+const sha = text => createHash('sha256').update(text).digest('hex');
+const mod = {{
+  async runTry({{ cwd, words: [entry] }}) {{
+    const root = fs.realpathSync(cwd), saved = join(process.env.HOME, '.pdd', 'runtime');
+    for (const name of ['programs', 'tries']) fs.mkdirSync(join(saved, name), {{ recursive: true }});
+    fs.writeFileSync(join(saved, 'programs', `${{sha(`${{root}}\0${{entry}}`)}}.json`), JSON.stringify({{ id: 'try', entry,
+      origin: 'https://runtime.example', login: 'dev', prompt_hashes: {{ [entry]: sha(fs.readFileSync(join(root, entry))) }} }}));
+    fs.writeFileSync(join(saved, 'tries', 'try.json'), JSON.stringify({{ state: 'passed', session_state: 'running' }}));
+    return 0;
+  }},
+  // Explicitly OMITS base_world_revision and world_revision!
+  runDoorCall: async (_, {{ cents }}) => ({{ id: 'run', replayed: false, result: {{ cents: Math.round(cents * 1.1) }}, error: null, usage: {{ calls: 1 }} }}),
+}};
+process.exitCode = await runHeadlessCall({{ mod, located: {{ version: '2.6.5' }}, payload, ports: {{ clientVersion: '0.2.14' }} }});
+"#,
+        headless = json!(headless_call),
+        cap = json!(check_capture.to_string_lossy()),
+    );
+    fs::write(home.join("service.mjs"), service).unwrap();
+
+    // 1. Prompt-scoped local verification warms `pricing` (even though `checkout` has prompt-only `tax`!).
+    let price = pdd_in(&shop, &["test", "price", "--approve-workspace"]);
+    passed(&price);
+    assert!(
+        stderr(&price)
+            .contains("prompts/pricing.prompt.md: local code (verified Stories, 0 AI calls)"),
+        "{}",
+        stderr(&price)
+    );
+
+    // 2. Mixed Story `checkout` with omitted revision falls back wholly to Interpreter `check`,
+    //    AND `RealCodeHandoff` ALREADY contains `pricing.prompt.md` + `host_executable`!
+    let _ = fs::remove_file(&check_capture);
+    let checkout = pdd_in(&shop, &["test", "checkout"]);
+    passed(&checkout);
+    assert!(
+        stderr(&checkout).contains("tests/checkout.json: Interpreter"),
+        "{}",
+        stderr(&checkout)
+    );
+    let cap1: Value = serde_json::from_str(&fs::read_to_string(&check_capture).unwrap()).unwrap();
+    assert!(
+        cap1["real_code"]["units"].get(pricing).is_some(),
+        "pricing must be admitted to RealCodeHandoff once its prompt-scoped Story passed: {cap1}"
+    );
+    assert!(
+        cap1["host_executable"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "host_executable must accompany real_code: {cap1}"
+    );
+
+    // 3. Local Door actually invoking prompt-only `tax` falls back cleanly to Interpreter (`callee-interpreter`)
+    //    WITHOUT poisoning `pricing`'s receipt; `--offline` fails honestly with `callee-unavailable`.
+    let _ = fs::remove_file(&check_capture);
+    let nested = pdd_in(&shop, &["test", "nested"]);
+    passed(&nested);
+    assert!(
+        stderr(&nested).contains("prompts/pricing.prompt.md: Interpreter (callee-interpreter)"),
+        "{}",
+        stderr(&nested)
+    );
+    let offline_nested = pdd_in(&shop, &["test", "nested", "--jit", "--offline"]);
+    assert_eq!(offline_nested.status.code(), Some(1));
+    assert!(
+        stderr(&offline_nested).contains("callee-unavailable"),
+        "{}",
+        stderr(&offline_nested)
+    );
+
+    // 4. Edited stale prompt mixed with fresh local code (in a fresh 2-module repo):
+    //    Both `pricing` and `tax` start with passing local code, then `prompts/tax.prompt.md`
+    //    is edited without committing so `tax` goes stale while `pricing` stays ready.
+    let shop2 = tempfile::tempdir().unwrap();
+    let (repo2, home2) = (shop2.path().join("repo"), shop2.path().join("home"));
+    for folder in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(repo2.join(folder)).unwrap();
+    }
+    fs::create_dir(&home2).unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo2)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    for file in [
+        pricing,
+        tax,
+        "pricing.py",
+        "tax.py",
+        "user_stories/price.md",
+        "tests/price.json",
+        "user_stories/checkout.md",
+        "tests/checkout.json",
+    ] {
+        fs::copy(repo.join(file), repo2.join(file)).unwrap();
+    }
+    fs::write(
+        repo2.join("user_stories/tax_only.md"),
+        "# Tax Only\n\n## Acceptance criteria\n\n1. **tax** 1000 becomes 1100.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo2.join("tests/tax_only.json"),
+        json!({"entry_path": tax, "steps": [tax_only_step]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo2.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (pricing): {"kind": "door", "start": ["python3", "pricing.py"]},
+                    (tax): {"kind": "door", "start": ["python3", "tax.py"]}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let check_capture2 = home2.join("check-payload.json");
+    let service2 = format!(
+        r#"
+import fs from 'node:fs';
+import {{ createHash }} from 'node:crypto';
+import {{ join }} from 'node:path';
+import {{ runHeadlessCall }} from {headless};
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+if (process.argv[2] === 'check') {{
+  fs.writeFileSync({cap}, JSON.stringify(payload));
+  process.exit(0);
+}}
+const sha = text => createHash('sha256').update(text).digest('hex');
+const mod = {{
+  async runTry({{ cwd, words: [entry] }}) {{
+    const root = fs.realpathSync(cwd), saved = join(process.env.HOME, '.pdd', 'runtime');
+    for (const name of ['programs', 'tries']) fs.mkdirSync(join(saved, name), {{ recursive: true }});
+    fs.writeFileSync(join(saved, 'programs', `${{sha(`${{root}}\0${{entry}}`)}}.json`), JSON.stringify({{ id: 'try', entry,
+      origin: 'https://runtime.example', login: 'dev', prompt_hashes: {{ [entry]: sha(fs.readFileSync(join(root, entry))) }} }}));
+    fs.writeFileSync(join(saved, 'tries', 'try.json'), JSON.stringify({{ state: 'passed', session_state: 'running' }}));
+    return 0;
+  }},
+  runDoorCall: async (_, {{ cents }}) => ({{ id: 'run', replayed: false, result: {{ cents: Math.round(cents * 1.1) }}, error: null, usage: {{ calls: 1 }} }}),
+}};
+process.exitCode = await runHeadlessCall({{ mod, located: {{ version: '2.6.5' }}, payload, ports: {{ clientVersion: '0.2.14' }} }});
+"#,
+        headless = json!(headless_call),
+        cap = json!(check_capture2.to_string_lossy()),
+    );
+    fs::write(home2.join("service.mjs"), service2).unwrap();
+
+    passed(&pdd_in(
+        &shop2,
+        &["test", "price", "tax_only", "--approve-workspace"],
+    ));
+    // Edit tax prompt -> tax is now stale while pricing stays ready!
+    fs::write(repo2.join(tax), "# Tax\n\nAdd 10% tax (edited).\n").unwrap();
+
+    let _ = fs::remove_file(&check_capture2);
+    let stale_checkout = pdd_in(&shop2, &["test", "checkout"]);
+    passed(&stale_checkout);
+    assert!(
+        stderr(&stale_checkout).contains("tests/checkout.json: Interpreter"),
+        "edited stale prompt mixed with fresh local code must fall back cleanly: {}",
+        stderr(&stale_checkout)
+    );
+    let cap2: Value = serde_json::from_str(&fs::read_to_string(&check_capture2).unwrap()).unwrap();
+    assert!(
+        cap2["real_code"]["units"].get(pricing).is_some(),
+        "fresh pricing unit must stay in RealCodeHandoff: {cap2}"
+    );
+    assert!(
+        cap2["real_code"]["units"].get(tax).is_none(),
+        "stale tax unit must be excluded from RealCodeHandoff: {cap2}"
+    );
+
+    // CI must STILL block stale tax honestly!
+    let ci_stale = pdd_in(&shop2, &["test", "--ci", "checkout"]);
+    assert_eq!(ci_stale.status.code(), Some(1));
+    assert!(
+        stderr(&ci_stale).contains("ci-stale"),
+        "{}",
+        stderr(&ci_stale)
+    );
+}
+
+/// Covers Q1 (#4247) end-to-end across JS, Python, and Rust doors:
+/// Wires PDD's shared Host (`pdd __pdd-host-exec-real`) through `runtime-jit/runtime-runner.mjs`
+/// and `runtime-jit/execute-real.mjs` as `ports.executeReal` whenever `RealCodeHandoff` is passed,
+/// proving setup frames, `sql.local_query` + SQL transactions (`BEGIN`/`COMMIT`/`ROLLBACK`),
+/// nested prompt invocation via `capabilities.invokePrompt`, fail-closed opt-out omission, and
+/// disk tamper refusal (`door-hash-mismatch`).
+#[test]
+fn execute_real_uses_shared_host_across_js_python_and_rust_doors() {
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let sha =
+        |path: &std::path::Path| -> String { hex::encode(Sha256::digest(fs::read(path).unwrap())) };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    for d in [
+        "prompts",
+        "user_stories",
+        "tests",
+        "js_src",
+        "py_pkg",
+        "rs_crate/src",
+    ] {
+        fs::create_dir_all(repo.join(d)).unwrap();
+    }
+    fs::create_dir_all(&home).unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+
+    let js_door_script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime-jit/door-v2-js.mjs")
+        .canonicalize()
+        .unwrap();
+    let py_door_script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime-jit/door-v2-py.py")
+        .canonicalize()
+        .unwrap();
+    let runner_script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime-jit/runtime-runner.mjs")
+        .canonicalize()
+        .unwrap();
+
+    // Prompts (3 local doors: JS, Python, Rust + 1 prompt-only hosted prompt)
+    let js_prompt = "prompts/js_shop.prompt.md";
+    let py_prompt = "prompts/py_shop.prompt.md";
+    let rs_prompt = "prompts/rs_shop.prompt.md";
+    let hosted_prompt = "prompts/tax.prompt.md";
+    fs::write(repo.join(js_prompt), "# JS Shop\n").unwrap();
+    fs::write(repo.join(py_prompt), "# Py Shop\n").unwrap();
+    fs::write(repo.join(rs_prompt), "# Rust Shop\n").unwrap();
+    fs::write(repo.join(hosted_prompt), "# Tax (prompt only)\n").unwrap();
+
+    // 1. JS module with swapped DB (`sql.local_query` + BEGIN/COMMIT/ROLLBACK) + swapped prompt (`invoke`)
+    fs::write(
+        repo.join("js_src/db.mjs"),
+        "export async function query() { throw new Error('real db'); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("js_src/tax.mjs"),
+        "export async function add() { throw new Error('real tax'); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("js_src/shop.mjs"),
+        r#"// Prompt: prompts/js_shop.prompt.md
+import { query } from './db.mjs';
+import { add } from './tax.mjs';
+
+export async function checkout(price, qty) {
+  const subtotal = price * qty;
+  await query('BEGIN', []);
+  await query('INSERT INTO orders (amount) VALUES (?)', [subtotal]);
+  await query('COMMIT', []);
+  await query('BEGIN', []);
+  await query('INSERT INTO orders (amount) VALUES (?)', [99999]);
+  await query('ROLLBACK', []);
+  const rows = await query('SELECT amount FROM orders ORDER BY id', []);
+  const taxed = await add(subtotal);
+  return { subtotal, taxed: taxed.cents, recorded: rows.rows.map(r => r[0]) };
+}
+export async function ping() {
+  return { ok: true };
+}
+"#,
+    )
+    .unwrap();
+
+    // 2. Python module with swapped DB (`sql.local_query` + BEGIN/COMMIT/ROLLBACK) + declared error
+    fs::write(repo.join("py_pkg/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("py_pkg/errors.py"),
+        "class OutOfStock(Exception):\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("py_pkg/db.py"),
+        "def query(sql, params=None):\n    raise RuntimeError('real db')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("py_pkg/shop.py"),
+        r#"# Prompt: prompts/py_shop.prompt.md
+from py_pkg import db
+from py_pkg.errors import OutOfStock
+
+def reserve(sku, qty):
+    db.query("BEGIN", [])
+    db.query("INSERT INTO events (sku, qty) VALUES (?, ?)", [sku, qty])
+    db.query("COMMIT", [])
+    if qty > 5:
+        db.query("BEGIN", [])
+        db.query("INSERT INTO events (sku, qty) VALUES (?, ?)", ["rolled_back", qty])
+        db.query("ROLLBACK", [])
+        raise OutOfStock("too many")
+    res = db.query("SELECT sku, qty FROM events ORDER BY id", [])
+    return {"events": res["rows"]}
+
+def ping():
+    return {"ok": True}
+"#,
+    )
+    .unwrap();
+
+    // 3. Rust crate built via `pdd __pdd-door-build-rust` with swapped DB (`sql.local_query` + BEGIN/COMMIT/ROLLBACK) + `fixed_time`
+    fs::write(
+        repo.join("rs_crate/Cargo.toml"),
+        "[package]\nname = \"rs_shop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = \"1\"\n",
+    )
+    .unwrap();
+    let workspace_lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("Cargo.lock");
+    fs::copy(&workspace_lock, repo.join("rs_crate/Cargo.lock")).unwrap();
+    fs::write(
+        repo.join("rs_crate/src/lib.rs"),
+        "pub mod db;\npub mod shop;\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("rs_crate/src/db.rs"),
+        "use serde_json::Value;\npub fn local_query(_sql: &str, _params: &Value) -> Value { panic!(\"real db\") }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("rs_crate/src/shop.rs"),
+        r#"// Prompt: prompts/rs_shop.prompt.md
+use crate::db;
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn record_tx(code: &str) -> Value {
+    db::local_query("BEGIN", &json!([]));
+    db::local_query("INSERT INTO entries (code) VALUES (?)", &json!([code]));
+    db::local_query("COMMIT", &json!([]));
+    db::local_query("BEGIN", &json!([]));
+    db::local_query("INSERT INTO entries (code) VALUES (?)", &json!(["aborted"]));
+    db::local_query("ROLLBACK", &json!([]));
+    let rows = db::local_query("SELECT code FROM entries ORDER BY id", &json!([]));
+    let epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    json!({"codes": rows["rows"], "epoch": epoch})
+}
+
+pub fn ping() -> Value {
+    json!({"ok": true})
+}
+"#,
+    )
+    .unwrap();
+
+    let rs_setup = pdd_runtime::code_jit::DoorSetup {
+        modules: BTreeMap::from([
+            (
+                rs_prompt.into(),
+                pdd_runtime::code_jit::DoorModule {
+                    file: "src/shop.rs".into(),
+                    operations: BTreeMap::from([
+                        ("record_tx".into(), vec!["code".into()]),
+                        ("ping".into(), vec![]),
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "prompts/rs_db.prompt.md".into(),
+                pdd_runtime::code_jit::DoorModule {
+                    file: "src/db.rs".into(),
+                    operations: BTreeMap::from([("local_query".into(), vec![])]),
+                    swap: Some(pdd_runtime::code_jit::Substitution {
+                        kind: "database".into(),
+                        prompt: None,
+                        resource: Some("rs_db".into()),
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        file_hashes: Some(BTreeMap::from([
+            ("Cargo.toml".into(), sha(&repo.join("rs_crate/Cargo.toml"))),
+            ("Cargo.lock".into(), sha(&repo.join("rs_crate/Cargo.lock"))),
+            ("src/lib.rs".into(), sha(&repo.join("rs_crate/src/lib.rs"))),
+            ("src/db.rs".into(), sha(&repo.join("rs_crate/src/db.rs"))),
+            (
+                "src/shop.rs".into(),
+                sha(&repo.join("rs_crate/src/shop.rs")),
+            ),
+        ])),
+        fixed_time: Some("2026-06-15T10:30:00Z".into()),
+        ..Default::default()
+    };
+
+    let py_exe = if cfg!(windows) { "python" } else { "python3" };
+    let js_setup_json = json!({
+        "file": "js_src/shop.mjs",
+        "modules": {
+            (js_prompt): {
+                "file": "js_src/shop.mjs",
+                "operations": { "checkout": ["price", "qty"], "ping": [] }
+            },
+            "prompts/js_db.prompt.md": {
+                "file": "js_src/db.mjs",
+                "operations": { "query": [] },
+                "swap": { "kind": "database", "resource": "js_db" }
+            },
+            (hosted_prompt): {
+                "file": "js_src/tax.mjs",
+                "operations": { "add": ["cents"] },
+                "swap": { "kind": "prompt", "prompt": hosted_prompt }
+            }
+        },
+        "file_hashes": {
+            "js_src/db.mjs": sha(&repo.join("js_src/db.mjs")),
+            "js_src/tax.mjs": sha(&repo.join("js_src/tax.mjs")),
+            "js_src/shop.mjs": sha(&repo.join("js_src/shop.mjs"))
+        }
+    });
+    let py_setup_json = json!({
+        "modules": {
+            (py_prompt): {
+                "file": "py_pkg/shop.py",
+                "operations": { "reserve": ["sku", "qty"], "ping": [] },
+                "errors": { "OUT_OF_STOCK": "py_pkg/errors.py#OutOfStock" }
+            },
+            "prompts/py_db.prompt.md": {
+                "file": "py_pkg/db.py",
+                "operations": { "query": [] },
+                "swap": { "kind": "database", "resource": "py_db" }
+            }
+        },
+        "file_hashes": {
+            "py_pkg/__init__.py": sha(&repo.join("py_pkg/__init__.py")),
+            "py_pkg/errors.py": sha(&repo.join("py_pkg/errors.py")),
+            "py_pkg/db.py": sha(&repo.join("py_pkg/db.py")),
+            "py_pkg/shop.py": sha(&repo.join("py_pkg/shop.py"))
+        },
+        "declared_errors": ["OUT_OF_STOCK"]
+    });
+    // Rewrite Rust setup file_hashes relative to repo root for `pdd.json` / `RealCodeHandoff`,
+    // while keeping crate-relative `modules` + `cwd: "rs_crate"`? Actually `rs_crate` uses `cwd`!
+    // Use repo-relative paths inside `rs_crate` by setting `cwd: "rs_crate"`? No, `RealCodeHandoff`
+    // pins `setup.modules[*].file` relative to `worktree`, so place `rs_setup_json` on the root!
+    // Even simpler: copy `rs_crate` files as a root-level Rust crate? No, `rs_crate` already built
+    // with `src/shop.rs` — let's put `rs_bin_rel` directly with `setup: rs_setup` (no `file_hashes`
+    // mismatch because `rs_bin` checks `Cargo.toml` against cwd? Wait: Rust door checks `file_hashes`
+    // against `worktree` = `cwd`!). Let's verify using a dedicated root Rust crate in a second repo
+    // right below so every path matches `worktree` 1-to-1!
+
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (js_prompt): {
+                        "kind": "door",
+                        "start": ["node", js_door_script.to_string_lossy(), "js_src/shop.mjs"],
+                        "inputs": ["js_src/db.mjs", "js_src/tax.mjs"],
+                        "actions": ["sql.local_query"],
+                        "invokes": [[hosted_prompt, "add"]],
+                        "databases": {
+                            "js_db": {
+                                "seed": "CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, amount INTEGER NOT NULL);",
+                                "grants": {"read": true, "write": true}
+                            }
+                        },
+                        "setup": js_setup_json
+                    },
+                    (py_prompt): {
+                        "kind": "door",
+                        "start": [py_exe, py_door_script.to_string_lossy(), "."],
+                        "inputs": ["py_pkg/__init__.py", "py_pkg/errors.py", "py_pkg/db.py"],
+                        "actions": ["sql.local_query"],
+                        "errors": ["OUT_OF_STOCK"],
+                        "databases": {
+                            "py_db": {
+                                "seed": "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL, qty INTEGER NOT NULL);",
+                                "grants": {"read": true, "write": true}
+                            }
+                        },
+                        "setup": py_setup_json
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Prompt-scoped Stories to warm JS & Python doors + a hosted-only Story that invokes `runtime-runner.mjs`!
+    for (name, prompt, op) in [
+        ("js_ping", js_prompt, "ping"),
+        ("py_ping", py_prompt, "ping"),
+        ("hosted_tax", hosted_prompt, "add"),
+    ] {
+        fs::write(
+            repo.join(format!("user_stories/{name}.md")),
+            format!("# {name}\n\n## Acceptance criteria\n\n1. **ok** Passes.\n"),
+        )
+        .unwrap();
+        fs::write(
+            repo.join(format!("tests/{name}.json")),
+            json!({
+                "entry_path": prompt,
+                "steps": [{
+                    "id": "s1",
+                    "op": op,
+                    "input": {},
+                    "checks": {"ok": [["result", "/ok", "=", true]]}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    // Fake `@promptdriven/runtime-client` loaded by the REAL `runtime-jit/runtime-runner.mjs`!
+    // Inside `runCheck(input, ports)` and `runTry(input, ports)`, it asserts `ports.executeReal`
+    // is wired to PDD's shared Host and ACTUALLY invokes it against JS and Python doors!
+    let fake_client = home.join("fake-runtime-client");
+    fs::create_dir_all(fake_client.join("src/runtime")).unwrap();
+    fs::write(
+        fake_client.join("package.json"),
+        json!({"name": "@promptdriven/runtime-client", "version": "2.6.5", "type": "module"})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        fake_client.join("src/index.mjs"),
+        "export * from './runtime/index.mjs';\n",
+    )
+    .unwrap();
+    let result_file = home.join("execute-real-results.json");
+    fs::write(
+        fake_client.join("src/runtime/index.mjs"),
+        format!(
+            r#"
+import fs from 'node:fs';
+export const version = '2.6.5';
+export const runtimeClientVersion = () => '2.6.5';
+export const findTests = () => ({{ tests: [] }});
+export const selectTests = () => ({{ selected: [], unknown: [], untested: [] }});
+export const exitCodeFor = () => 0;
+export const outcomeOverall = () => 'passed';
+
+export async function runCheck(input, ports) {{
+  const out = {{
+    command: 'check',
+    hasRealCode: Boolean(input.realCode),
+    hasExecuteReal: typeof ports.executeReal === 'function',
+    hostTag: ports.executeReal?.host ?? null,
+    units: Object.keys(input.realCode?.units ?? {{}}).sort(),
+  }};
+  if (typeof ports.executeReal === 'function' && input.realCode) {{
+    const nestedCalls = [];
+    const jsRes = await ports.executeReal({{
+      call: {{
+        target: {{ path: 'prompts/js_shop.prompt.md', operation: 'checkout' }},
+        input: {{ price: 500, qty: 2 }},
+      }},
+      identity: input.realCode,
+      capabilities: {{
+        async invokePrompt(prompt, op, arg) {{
+          nestedCalls.push({{ prompt, op, arg }});
+          return {{ status: 'returned', result: {{ cents: Math.round(arg.cents * 1.1) }} }};
+        }},
+      }},
+    }});
+    const pyOk = await ports.executeReal({{
+      call: {{
+        target: {{ path: 'prompts/py_shop.prompt.md', operation: 'reserve' }},
+        input: {{ sku: 'tea', qty: 2 }},
+      }},
+      identity: input.realCode,
+      capabilities: {{}},
+    }});
+    const pyErr = await ports.executeReal({{
+      call: {{
+        target: {{ path: 'prompts/py_shop.prompt.md', operation: 'reserve' }},
+        input: {{ sku: 'tea', qty: 9 }},
+      }},
+      identity: input.realCode,
+      capabilities: {{}},
+    }});
+    out.nestedCalls = nestedCalls;
+    out.jsRes = jsRes;
+    out.pyOk = pyOk;
+    out.pyErr = pyErr;
+  }}
+  fs.writeFileSync({res_path}, JSON.stringify(out));
+  return 0;
+}}
+
+export async function runTry(input, ports) {{
+  const out = {{
+    command: 'try',
+    hasRealCode: Boolean(input.realCode),
+    hasExecuteReal: typeof ports.executeReal === 'function',
+    hostTag: ports.executeReal?.host ?? null,
+    units: Object.keys(input.realCode?.units ?? {{}}).sort(),
+  }};
+  fs.writeFileSync({res_path}, JSON.stringify(out));
+  return 0;
+}}
+"#,
+            res_path = json!(result_file.to_string_lossy()),
+        ),
+    )
+    .unwrap();
+
+    let inherited_path = std::env::var("PATH").unwrap_or_else(|_| test_path());
+    let run_pdd = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &inherited_path)
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner_script)
+            .env("PDD_RUNTIME_CLIENT_PATH", &fake_client)
+            .env("PDD_NO_BACKGROUND_REFRESH", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Approve & warm JS and Python doors locally!
+    passed(&run_pdd(&[
+        "test",
+        "js_ping",
+        "py_ping",
+        "--approve-workspace",
+    ]));
+
+    // 1. `pdd test hosted_tax` delegates to REAL `runtime-runner.mjs` -> `fake_client.runCheck` ->
+    //    `ports.executeReal` -> REAL `pdd __pdd-host-exec-real` -> JS + Python Doors!
+    let _ = fs::remove_file(&result_file);
+    passed(&run_pdd(&["test", "hosted_tax"]));
+    let res: Value = serde_json::from_str(&fs::read_to_string(&result_file).unwrap()).unwrap();
+    assert_eq!(res["hasRealCode"], true, "{res}");
+    assert_eq!(res["hasExecuteReal"], true, "{res}");
+    assert_eq!(res["hostTag"], "pdd-shared-host", "{res}");
+    assert_eq!(res["jsRes"]["status"], "returned", "{res}");
+    assert_eq!(
+        res["jsRes"]["result"],
+        json!({"subtotal": 1000, "taxed": 1100, "recorded": [1000]}),
+        "JS door must execute via shared Host with setup, SQL txn, and nested invokePrompt: {res}"
+    );
+    assert_eq!(
+        res["nestedCalls"],
+        json!([{"prompt": hosted_prompt, "op": "add", "arg": {"cents": 1000}}]),
+        "{res}"
+    );
+    assert_eq!(res["pyOk"]["status"], "returned", "{res}");
+    assert_eq!(
+        res["pyOk"]["result"],
+        json!({"events": [["tea", 2]]}),
+        "Python door must execute via shared Host with setup + SQL txn: {res}"
+    );
+    assert_eq!(res["pyErr"]["status"], "domain-error", "{res}");
+    assert_eq!(res["pyErr"]["error"]["code"], "OUT_OF_STOCK", "{res}");
+
+    // 2. `pdd prompts/tax.prompt.md --no-open --no-wait` (Try path) ALSO wires `ports.executeReal`!
+    let _ = fs::remove_file(&result_file);
+    passed(&run_pdd(&[hosted_prompt, "--no-open", "--no-wait"]));
+    let try_res: Value = serde_json::from_str(&fs::read_to_string(&result_file).unwrap()).unwrap();
+    assert_eq!(try_res["command"], "try", "{try_res}");
+    assert_eq!(try_res["hasRealCode"], true, "{try_res}");
+    assert_eq!(try_res["hasExecuteReal"], true, "{try_res}");
+    assert_eq!(try_res["hostTag"], "pdd-shared-host", "{try_res}");
+
+    // 3. `--no-jit` fails closed: omits BOTH `realCode` and `executeReal`!
+    let _ = fs::remove_file(&result_file);
+    passed(&run_pdd(&["test", "hosted_tax", "--no-jit"]));
+    let opt_out: Value = serde_json::from_str(&fs::read_to_string(&result_file).unwrap()).unwrap();
+    assert_eq!(opt_out["hasRealCode"], false, "{opt_out}");
+    assert_eq!(opt_out["hasExecuteReal"], false, "{opt_out}");
+
+    // 4. Rust door executed through `executeReal` (`pdd __pdd-host-exec-real`) + tamper refusal!
+    let rs_repo = tmp.path().join("rs_repo");
+    fs::create_dir_all(rs_repo.join("prompts")).unwrap();
+    fs::create_dir_all(rs_repo.join("src")).unwrap();
+    fs::copy(repo.join("rs_crate/Cargo.toml"), rs_repo.join("Cargo.toml")).unwrap();
+    fs::copy(repo.join("rs_crate/Cargo.lock"), rs_repo.join("Cargo.lock")).unwrap();
+    fs::copy(repo.join("rs_crate/src/lib.rs"), rs_repo.join("src/lib.rs")).unwrap();
+    fs::copy(repo.join("rs_crate/src/db.rs"), rs_repo.join("src/db.rs")).unwrap();
+    fs::copy(
+        repo.join("rs_crate/src/shop.rs"),
+        rs_repo.join("src/shop.rs"),
+    )
+    .unwrap();
+    fs::write(rs_repo.join(rs_prompt), "# Rust Shop\n").unwrap();
+    let rs_bin2 = pdd_runtime::code_jit::build_rust_door(
+        &rs_repo,
+        &rs_setup,
+        &rs_repo.join("target/pdd-door"),
+    )
+    .unwrap();
+    let canon_rs_repo = fs::canonicalize(&rs_repo).unwrap();
+    let canon_rs_bin2 = fs::canonicalize(&rs_bin2).unwrap();
+    let rs_bin2_rel = canon_rs_bin2
+        .strip_prefix(&canon_rs_repo)
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut rs_files = vec![
+        "Cargo.lock".to_owned(),
+        "Cargo.toml".to_owned(),
+        "src/db.rs".to_owned(),
+        "src/lib.rs".to_owned(),
+        "src/shop.rs".to_owned(),
+        rs_bin2_rel.clone(),
+    ];
+    rs_files.sort();
+    rs_files.dedup();
+    let rs_file_hashes: BTreeMap<String, String> = rs_files
+        .iter()
+        .map(|f| (f.clone(), sha(&canon_rs_repo.join(f))))
+        .collect();
+    let rs_handoff = json!({
+        "schema_version": "pdd.real-code-handoff.v1",
+        "commit": "0".repeat(40),
+        "worktree": canon_rs_repo.to_string_lossy(),
+        "units": {
+            (rs_prompt): {
+                "prompt": rs_prompt,
+                "state": "ready",
+                "kind": "door",
+                "program": [rs_bin2_rel],
+                "cwd": canon_rs_repo.to_string_lossy(),
+                "env": {},
+                "operations": ["ping", "record_tx"],
+                "files": rs_files,
+                "file_hashes": rs_file_hashes,
+                "setup": serde_json::to_value(&rs_setup).unwrap(),
+            }
+        }
+    });
+    let exec_real_mod = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime-jit/execute-real.mjs")
+        .canonicalize()
+        .unwrap();
+    let rs_driver = format!(
+        r#"
+import fs from 'node:fs';
+import {{ createHostExecuteReal }} from {mod_url};
+const handoff = {handoff};
+const execReal = createHostExecuteReal({{
+  realCode: handoff,
+  hostExecutable: {bin},
+  localTestMode: true,
+  databases: {{
+    rs_db: {{
+      seed: 'CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL);',
+      grants: {{ read: true, write: true }},
+    }},
+  }},
+}});
+try {{
+  const ok = await execReal({{
+    call: {{ target: {{ path: {prompt}, operation: 'record_tx' }}, input: {{ code: 'alpha' }} }},
+    identity: handoff,
+    capabilities: {{}},
+  }});
+  // Tamper a pinned file on disk and verify fail-closed refusal!
+  fs.appendFileSync({shop_rs}, '\n// tampered\n');
+  const tampered = await execReal({{
+    call: {{ target: {{ path: {prompt}, operation: 'ping' }}, input: {{}} }},
+    identity: handoff,
+    capabilities: {{}},
+  }});
+  console.log(JSON.stringify({{ ok, tampered }}));
+}} finally {{
+  await execReal.close();
+}}
+"#,
+        mod_url = json!(exec_real_mod.to_string_lossy()),
+        handoff = rs_handoff,
+        bin = json!(BIN),
+        prompt = json!(rs_prompt),
+        shop_rs = json!(canon_rs_repo.join("src/shop.rs").to_string_lossy()),
+    );
+    let node_out = Command::new("node")
+        .args(["--input-type=module", "-e", &rs_driver])
+        .env("PATH", &inherited_path)
+        .output()
+        .unwrap();
+    assert!(
+        node_out.status.success(),
+        "Rust executeReal driver failed: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    let rs_out: Value = serde_json::from_slice(&node_out.stdout).unwrap();
+    assert_eq!(rs_out["ok"]["status"], "returned", "{rs_out}");
+    assert_eq!(
+        rs_out["ok"]["result"],
+        json!({"codes": [["alpha"]], "epoch": 1781519400}),
+        "Rust door must execute via shared Host with setup, fixed_time, and SQL txns: {rs_out}"
+    );
+    assert_eq!(rs_out["tampered"]["status"], "refused", "{rs_out}");
+    assert_eq!(
+        rs_out["tampered"]["error"]["code"], "door-hash-mismatch",
+        "{rs_out}"
+    );
 }

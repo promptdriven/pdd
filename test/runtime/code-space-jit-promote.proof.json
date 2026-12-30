@@ -78,6 +78,18 @@
       "op": "admit_promoted_code",
       "input": {"revision":"w","stories":5,"passed":5,"parity":true,"new_files":["src/add.rs"],"existing_files":["src/lib.rs","pdd.json"]},
       "checks": {"review-diff":[["result","/action","=","review"],["result","/written","=",["src/add.rs"]],["result","/saved","=",["src/lib.rs","pdd.json"]],["result","/receipt","=","candidate"],["result","/cleanup","=",true]]}
+    },
+    {
+      "id": "unrelated-unbuilt-ignored",
+      "op": "admit_promoted_code",
+      "input": {"revision":"x","stories":1,"passed":1,"unrelated_stories":2,"parity":true,"new_files":["billing/a.py"],"existing_files":[]},
+      "checks": {"review-diff":[["result","/action","=","publish"],["result","/written","=",["billing/a.py"]],["result","/saved","=",[]],["result","/receipt","=","local"],["result","/cleanup","=",true]]}
+    },
+    {
+      "id": "transitive-story-failed",
+      "op": "admit_promoted_code",
+      "input": {"revision":"y","stories":1,"passed":1,"transitive_stories":1,"transitive_passed":0,"parity":true,"new_files":["billing/a.py"],"existing_files":[]},
+      "checks": {"stop-safely":[["result","/action","=","failed"],["result","/reason","=","stories"],["result","/failed_revision","=","y"],["result","/written","=",[]],["result","/saved","=",[]],["result","/receipt","=","none"],["result","/cleanup","=",true]]}
     }
   ]
 }

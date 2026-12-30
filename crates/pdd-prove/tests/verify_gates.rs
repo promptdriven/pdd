@@ -269,3 +269,143 @@ fn nested_untracked_conftest_and_runner_configs_block_base_trust_auto_discovery(
         fs::remove_file(&full).unwrap();
     }
 }
+
+#[test]
+fn repo_pdd_json_covers_every_native_only_boundary_with_real_host_tier() {
+    use pdd_core::discovery::parse_prompt_frontmatter;
+    use pdd_core::ownership::{header_entries_for_path, prompt_claims, HEAD_LIMIT};
+    use pdd_core::prompt_meta::is_native_only_prompt;
+    use pdd_core::verify_paths::{classify_recipe_tier, load_verify_config};
+    use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
+    use pdd_infra::git::{git_files, walk_workspace_files};
+    use pdd_infra::glob_regex::compile_glob_matcher;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let config = load_verify_config(repo_root, None);
+    assert!(
+        config.errors().is_empty(),
+        "repo pdd.json verify config errors: {:?}",
+        config.errors()
+    );
+    assert!(
+        config.warnings().is_empty(),
+        "repo pdd.json verify config warnings: {:?}",
+        config.warnings()
+    );
+
+    let files = git_files(repo_root)
+        .or_else(|_| walk_workspace_files(repo_root))
+        .expect("list repository files");
+
+    let mut native_only_prompts: BTreeSet<String> = BTreeSet::new();
+    let mut owned_by_native_only: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for rel in &files {
+        if !rel.starts_with("prompts/") || !rel.ends_with(".prompt.md") {
+            continue;
+        }
+        let ReadStatus::Ok(bytes) =
+            read_regular_bytes(repo_root, rel, DEFAULT_MAX_FILE_BYTES, false)
+        else {
+            continue;
+        };
+        let text = String::from_utf8(bytes).expect("valid UTF-8 prompt");
+        if !is_native_only_prompt(&text) {
+            continue;
+        }
+        native_only_prompts.insert(rel.clone());
+        for claim in prompt_claims(rel, &text) {
+            if files.iter().any(|f| f == &claim) {
+                owned_by_native_only
+                    .entry(claim)
+                    .or_default()
+                    .insert(rel.clone());
+            }
+        }
+        for entry in parse_prompt_frontmatter(&text).owns {
+            let normalized = entry.path.trim().replace('\\', "/");
+            let pat = normalized.strip_prefix("./").unwrap_or(&normalized);
+            if pat.contains('*') || pat.contains('?') || pat.contains('[') || pat.contains('{') {
+                let matcher = compile_glob_matcher(pat).expect("valid owns glob");
+                for file in &files {
+                    if matcher.matches(file) {
+                        owned_by_native_only
+                            .entry(file.clone())
+                            .or_default()
+                            .insert(rel.clone());
+                    }
+                }
+            } else {
+                let prefix = pat.trim_end_matches('/');
+                for file in &files {
+                    if file == prefix || file.starts_with(&format!("{prefix}/")) {
+                        owned_by_native_only
+                            .entry(file.clone())
+                            .or_default()
+                            .insert(rel.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        !native_only_prompts.is_empty(),
+        "expected at least one kind: native-only prompt in prompts/"
+    );
+
+    for rel in &files {
+        if rel.starts_with("prompts/")
+            || rel.starts_with("examples/")
+            || rel.starts_with("test/fixtures/")
+            || rel.starts_with(".pdd/")
+        {
+            continue;
+        }
+        let ReadStatus::Ok(head) = read_regular_bytes(repo_root, rel, HEAD_LIMIT, true) else {
+            continue;
+        };
+        for entry in header_entries_for_path(rel, &head) {
+            if native_only_prompts.contains(entry.prompt()) {
+                owned_by_native_only
+                    .entry(rel.clone())
+                    .or_default()
+                    .insert(entry.prompt().to_string());
+            }
+        }
+    }
+
+    assert!(
+        !owned_by_native_only.is_empty(),
+        "expected repository files owned by kind: native-only prompts"
+    );
+
+    let real_host_checks: Vec<_> = config
+        .checks()
+        .iter()
+        .filter(|chk| classify_recipe_tier(chk) == "real-host")
+        .collect();
+    assert!(
+        !real_host_checks.is_empty(),
+        "expected at least one tier: \"real-host\" check in pdd.json"
+    );
+
+    let uncovered: Vec<String> = owned_by_native_only
+        .iter()
+        .filter(|(file, _)| !real_host_checks.iter().any(|chk| chk.matches_file(file)))
+        .map(|(file, prompts)| {
+            let owners = prompts.iter().cloned().collect::<Vec<_>>().join(", ");
+            format!("{file} ({owners})")
+        })
+        .collect();
+
+    assert!(
+        uncovered.is_empty(),
+        "kind: native-only boundary files lack a tier: \"real-host\" check in pdd.json: {uncovered:?}"
+    );
+}

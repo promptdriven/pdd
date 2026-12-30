@@ -12,8 +12,8 @@ pub mod scenario_parity;
 pub mod scope;
 
 use crate::rules::boundary_rules::{
-    collect_plan_missing_prompt_findings, collect_product_boundary_findings,
-    is_boundary_graph_input,
+    collect_map_missing_core_story_findings, collect_plan_missing_prompt_findings,
+    collect_product_boundary_findings, is_boundary_graph_input,
 };
 use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
@@ -25,7 +25,7 @@ use crate::rules::native_artifact::{
 };
 use crate::rules::prompt_rules::{
     collect_conflict_marker_findings, collect_markdown_integrity_findings,
-    collect_prompt_dependency_findings_with_options,
+    collect_mermaid_end_node_findings, collect_prompt_dependency_findings_with_options,
 };
 use crate::rules::scope::{
     is_eligible_production_code_file, is_fixture_dir, scenario_prompt_refs, LintScope, ScopeCaches,
@@ -34,7 +34,7 @@ use crate::story::{is_candidate_scenario_json, is_lintable_story_path, lint_stor
 use crate::ui::{collect_svg_layout_findings_with_drawings, SvgLayoutRequest, SvgLayoutStats};
 use pdd_core::discovery::match_tests_for_lint;
 use pdd_core::discovery::slice_plan::plan_slices;
-use pdd_core::graph::product::PLAN_PATH;
+use pdd_core::graph::product::{ARCHITECTURE_PATH, MAP_PATH, PLAN_PATH};
 use pdd_core::ownership::header_entries;
 use pdd_core::prompt_meta::count_file_lines;
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
@@ -1062,16 +1062,41 @@ pub(crate) fn lint_repo_project_with_options(
     } else {
         req.test_paths.is_none()
     };
-    if run_product_audit && scoped_set.contains("product/plan.md") {
-        if let Some(plan_text) =
-            read_safe_utf8(&real_root, "product/plan.md", DEFAULT_MAX_FILE_BYTES)
-        {
+    let filter_plan_by_prompt = if has_explicit_scope {
+        !scope_product_plan
+    } else {
+        is_reporting_scoped
+    };
+    let existing_stories_for_product: Vec<String> = match existing_stories_override {
+        Some(stories) => stories.to_vec(),
+        None => artifact_index_files
+            .iter()
+            .filter(|p| is_lintable_story_path(p))
+            .cloned()
+            .collect(),
+    };
+    if run_product_audit && !filter_plan_by_prompt && scoped_set.contains(MAP_PATH) {
+        if let Some(map_text) = read_safe_utf8(&real_root, MAP_PATH, DEFAULT_MAX_FILE_BYTES) {
+            if !map_text.trim().is_empty() {
+                raw_findings.extend(collect_map_missing_core_story_findings(
+                    &map_text,
+                    &existing_stories_for_product,
+                ));
+            }
+        }
+    }
+    if run_product_audit && !filter_plan_by_prompt {
+        for md_path in scoped_files.iter().filter(|p| {
+            p.as_str() == ARCHITECTURE_PATH || (p.starts_with("contracts/") && p.ends_with(".md"))
+        }) {
+            if let Some(text) = caches.get_full(&real_root, md_path) {
+                raw_findings.extend(collect_mermaid_end_node_findings(&text, md_path));
+            }
+        }
+    }
+    if run_product_audit && scoped_set.contains(PLAN_PATH) {
+        if let Some(plan_text) = read_safe_utf8(&real_root, PLAN_PATH, DEFAULT_MAX_FILE_BYTES) {
             if !plan_text.trim().is_empty() {
-                let filter_plan_by_prompt = if has_explicit_scope {
-                    !scope_product_plan
-                } else {
-                    is_reporting_scoped
-                };
                 let filter_prompt_boundary_by_prompt = if has_explicit_scope {
                     is_diff_scope || !scope_product_plan
                 } else {
@@ -1083,17 +1108,9 @@ pub(crate) fn lint_repo_project_with_options(
                     .filter_map(|p| Some((p.clone(), caches.get_prompt(&real_root, p)?)))
                     .collect();
                 let read_input = |p: &str| texts.get(p).cloned();
-                let existing_stories: Vec<String> = match existing_stories_override {
-                    Some(stories) => stories.to_vec(),
-                    None => artifact_index_files
-                        .iter()
-                        .filter(|p| is_lintable_story_path(p))
-                        .cloned()
-                        .collect(),
-                };
                 raw_findings.extend(collect_contract_and_slice_findings_with_stories(
                     &scoped_files,
-                    &existing_stories,
+                    &existing_stories_for_product,
                     |p| caches.get_full(&real_root, p),
                 ));
                 for item in collect_product_boundary_findings(&scoped_files, &read_input) {

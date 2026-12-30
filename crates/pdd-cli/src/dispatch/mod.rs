@@ -7,6 +7,7 @@ mod affected_test;
 mod ai_lint;
 mod authoring;
 mod autopilot;
+mod blind_audit;
 mod check_options;
 mod code_jit;
 mod ecosystem;
@@ -93,6 +94,7 @@ const LEGACY_UPDATE_HANDOFF_ROUTES: &[&str] = &[
     "lint",
     "draw",
     "prove",
+    "audit",
     "status",
     "autopilot",
     "runtime-check",
@@ -562,7 +564,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             }
         } else if !plan.options.contains_key("--cli")
             && !plan.options.contains_key("--shell")
-            && !plan.options.contains_key("--live-local")
+            && !crate::live_local::cli_bridge::has_explicit_local_proof_flags(&plan.options)
         {
             if let Some(ui_entry) = select_root_ui_prompt_in_dir(&root) {
                 plan.operands
@@ -738,6 +740,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "draw" => dispatch_draw(&plan, opts),
         "vector-export" => dispatch_vector_export(&plan, opts),
         "prove" => dispatch_prove(&plan, opts),
+        "audit" => blind_audit::dispatch_blind_audit(&plan, opts),
         "live-local-connect" | "live-local-auto-approve" | "live-local-approvals" => {
             crate::live_local::cli_bridge::dispatch_live_local_access(&plan, opts.cwd, opts.env)
         }

@@ -29,6 +29,7 @@ import {
   watchTryClosedFromWebsite,
   withJobContextHeaders,
 } from './hosted-context.mjs';
+import { createHostExecuteReal } from './execute-real.mjs';
 import { redactHostedString, runHeadlessCall } from './headless-call.mjs';
 import { prepareManagedServeRun } from './managed-serve.mjs';
 import { maybeServePlainUiTry } from './plain-ui-serve.mjs';
@@ -3919,6 +3920,50 @@ async function main() {
     const realCode = checkRealCodeBlocked
       ? undefined
       : sanitizeRealCodeHandoff(payload.real_code, { allowUnverified: false });
+    const hostExecutable = typeof payload.host_executable === 'string' && payload.host_executable.trim()
+      ? payload.host_executable.trim()
+      : (typeof payload.snapshot_executable === 'string' && payload.snapshot_executable.trim()
+        ? payload.snapshot_executable.trim()
+        : undefined);
+    const checkExecuteReal = realCode
+      ? createHostExecuteReal({ realCode, hostExecutable, allowUnverified: false, env: runEnv })
+      : undefined;
+    const effectiveCheckPorts = checkExecuteReal
+      ? {
+        ...checkPorts,
+        executeReal: checkExecuteReal,
+        ...(checkPorts.clientJit && typeof checkPorts.clientJit === 'object'
+          ? { clientJit: { ...checkPorts.clientJit, executeReal: checkExecuteReal } }
+          : {}),
+      }
+      : checkPorts;
+    const readPriorCachedPasses = rootDir => {
+      const passes = new Set();
+      if (!rootDir) return passes;
+      try {
+        const cacheFile = join(rootDir, '.pdd', 'cache', 'test', 'stories.json');
+        const st = lstatSync(cacheFile);
+        if (!st.isFile() || st.size > 1024 * 1024) return passes;
+        const parsed = JSON.parse(origReadFileSync(cacheFile, 'utf8'));
+        if (parsed?.schema_version !== 1 || !parsed?.stories || typeof parsed.stories !== 'object') return passes;
+        for (const [storyKey, entry] of Object.entries(parsed.stories)) {
+          if (entry && typeof entry === 'object' && entry.pass && typeof entry.pass === 'object') {
+            passes.add(storyKey);
+          }
+        }
+      } catch {
+        // Cache is optional; ignore missing or unreadable files.
+      }
+      return passes;
+    };
+    const showCacheReasonLine = !options['--json']
+      && !lint
+      && !options['--files']
+      && !options['--explain-bindings']
+      && !readback
+      && !scenarioOnly
+      && !options['--step'];
+    const priorCachedPasses = showCacheReasonLine ? readPriorCachedPasses(scopeRoot) : new Set();
     let code;
     try {
       code = await mod.runCheck(
@@ -3936,15 +3981,63 @@ async function main() {
             runtimeClientVersion: located.version,
           },
         },
-        checkPorts,
+        effectiveCheckPorts,
       );
     } finally {
+      await checkExecuteReal?.close?.();
       filteredStderr?.flush();
       filteredStdout?.flush();
     }
     if (!options['--json']) {
       outcome = reconcile(outcomeRows, code, scenarioOnly || savedScenarioOnly);
       if (outcome) ports.stdout.write(`${outcome.summary}\n`);
+      if (showCacheReasonLine && Array.isArray(outcomeRows) && outcomeRows.length > 0) {
+        const byStory = new Map();
+        for (const row of outcomeRows) {
+          const key = row?.story_path ?? row?.story ?? row?.test;
+          if (!key) continue;
+          if (!byStory.has(key)) byStory.set(key, []);
+          byStory.get(key).push(row);
+        }
+        let reusedStories = 0;
+        let rerunStories = 0;
+        const reasons = new Set();
+        const forcedFresh = Boolean(options['--fresh'] || options['--cache-clear']);
+        const ciActive = Boolean(runEnv.CI && !['', '0', 'false'].includes(String(runEnv.CI).toLowerCase()));
+        for (const [storyKey, rows] of byStory) {
+          if (rows.every(r => r?.cached === true)) {
+            reusedStories += 1;
+            continue;
+          }
+          if (rows.some(r => !r?.cached && !r?.unsent)) {
+            rerunStories += 1;
+            if (forcedFresh) {
+              reasons.add('--fresh/--cache-clear');
+            } else {
+              const explicit = rows
+                .map(r => (typeof r?.cache_reason === 'string' ? r.cache_reason.trim() : ''))
+                .find(Boolean);
+              if (explicit) {
+                reasons.add(explicit.replace(/^runs again:\s*/i, ''));
+              } else if (ciActive && priorCachedPasses.has(storyKey)) {
+                reasons.add('CI mode');
+              } else if (priorCachedPasses.has(storyKey)) {
+                reasons.add('inputs changed');
+              }
+            }
+          }
+        }
+        if (reusedStories > 0 || reasons.size > 0) {
+          const storyWord = n => (n === 1 ? 'Story' : 'Stories');
+          if (reusedStories > 0 && rerunStories === 0) {
+            ports.stdout.write(`Cache: ${reusedStories} ${storyWord(reusedStories)} reused from .pdd/cache/test/ (0 AI calls).\n`);
+          } else if (reasons.size > 0) {
+            ports.stdout.write(`Cache: ${reusedStories} reused, ${rerunStories} rerun (${[...reasons].join('; ')}).\n`);
+          } else {
+            ports.stdout.write(`Cache: ${reusedStories} reused, ${rerunStories} rerun (no cached pass).\n`);
+          }
+        }
+      }
     } else if (!outcome && scenarioOnly) {
       const report = { exit_code: code, rows: [] };
       decorateReport(report);
@@ -3961,6 +4054,28 @@ async function main() {
       if (passedTests.length) {
         try { writeFileSync(payload.verification_receipt, JSON.stringify(passedTests)); }
         catch { process.stderr.write('Warning: could not collect verification evidence for this check.\n'); }
+      }
+    }
+    if (code === 1 && !scenarioOnly && !readback && !lint && typeof payload.failed_stories_receipt === 'string') {
+      const failedTests = [...new Set(
+        outcomeRows
+          .filter(row => row?.state === 'failed' && typeof row.test === 'string')
+          .map(row => row.test),
+      )];
+      const failedStories = [...new Set(
+        outcomeRows
+          .filter(row => row?.state === 'failed' && typeof row.story_path === 'string')
+          .map(row => row.story_path),
+      )];
+      if (failedTests.length || failedStories.length) {
+        try {
+          writeFileSync(
+            payload.failed_stories_receipt,
+            JSON.stringify({ tests: failedTests, stories: failedStories }),
+          );
+        } catch {
+          // Best-effort failure cache invalidation receipt.
+        }
       }
     }
     if (storyRows) process.stderr.write(`pdd: internal Story results ${JSON.stringify(storyRows)}\n`);
@@ -4051,22 +4166,44 @@ async function main() {
     const realCode = tryRealCodeBlocked
       ? undefined
       : sanitizeRealCodeHandoff(payload.real_code, { allowUnverified });
-    const code = await mod.runTry(
-      {
-        cwd: payload.cwd ?? process.cwd(),
-        words: payload.words ?? [],
-        options: forwardedTryOpts,
-        ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
-        ...(archGraphPath ? { archGraphPath } : {}),
-        ...(realCode ? { realCode } : {}),
-        client: {
-          version: effectivePorts.clientVersion,
-          pddVersion: effectivePorts.clientVersion,
-          runtimeClientVersion: located.version,
+    const hostExecutable = typeof payload.host_executable === 'string' && payload.host_executable.trim()
+      ? payload.host_executable.trim()
+      : (typeof payload.snapshot_executable === 'string' && payload.snapshot_executable.trim()
+        ? payload.snapshot_executable.trim()
+        : undefined);
+    const tryExecuteReal = realCode
+      ? createHostExecuteReal({ realCode, hostExecutable, allowUnverified, env: runEnv })
+      : undefined;
+    const effectiveTryPorts = tryExecuteReal
+      ? {
+        ...tryPorts,
+        executeReal: tryExecuteReal,
+        ...(tryPorts.clientJit && typeof tryPorts.clientJit === 'object'
+          ? { clientJit: { ...tryPorts.clientJit, executeReal: tryExecuteReal } }
+          : {}),
+      }
+      : tryPorts;
+    let code;
+    try {
+      code = await mod.runTry(
+        {
+          cwd: payload.cwd ?? process.cwd(),
+          words: payload.words ?? [],
+          options: forwardedTryOpts,
+          ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
+          ...(archGraphPath ? { archGraphPath } : {}),
+          ...(realCode ? { realCode } : {}),
+          client: {
+            version: effectivePorts.clientVersion,
+            pddVersion: effectivePorts.clientVersion,
+            runtimeClientVersion: located.version,
+          },
         },
-      },
-      tryPorts,
-    );
+        effectiveTryPorts,
+      );
+    } finally {
+      await tryExecuteReal?.close?.();
+    }
     const closed = Boolean(websiteClose && await websiteClose.closedFromWebsite());
     const result = finishTryExit(code, closed);
     if (result.message) process.stdout.write(result.message);
