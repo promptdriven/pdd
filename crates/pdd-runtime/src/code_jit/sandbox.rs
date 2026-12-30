@@ -4375,47 +4375,48 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
         let py = find_in_path_safe("python3", None).expect("python3 on Linux CI");
         let limit = resolve_door_sandbox(&worktree, &scratch, &py, &[], None);
         let script = format!(
-            "import json, os, socket, subprocess, threading\n\
-             res = {{}}\n\
-             # In-process thread must succeed (clone3 -> ENOSYS -> clone(CLONE_THREAD))\n\
-             th_ok = []\n\
-             t = threading.Thread(target=lambda: th_ok.append(1))\n\
-             t.start(); t.join()\n\
-             res['thread'] = len(th_ok) == 1\n\
-             # Scratch write must succeed\n\
-             open('scratch_ok.txt', 'w').write('ok')\n\
-             res['scratch'] = open('scratch_ok.txt').read() == 'ok'\n\
-             # Network socket must fail closed\n\
-             try:\n\
-                 socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
-                 res['net'] = 'ALLOWED'\n\
-             except OSError as e:\n\
-                 res['net'] = f'BLOCKED:{{e.errno}}'\n\
-             # Outside /tmp write must fail closed\n\
-             try:\n\
-                 open({outside:?}, 'w').write('escape')\n\
-                 res['outside'] = 'ALLOWED'\n\
-             except OSError as e:\n\
-                 res['outside'] = f'BLOCKED:{{e.errno}}'\n\
-             # Sibling write must fail closed\n\
-             try:\n\
-                 open({sib:?}, 'w').write('escape')\n\
-                 res['sibling'] = 'ALLOWED'\n\
-             except OSError as e:\n\
-                 res['sibling'] = f'BLOCKED:{{e.errno}}'\n\
-             # Project write must fail closed\n\
-             try:\n\
-                 open({proj:?}, 'w').write('escape')\n\
-                 res['proj'] = 'ALLOWED'\n\
-             except OSError as e:\n\
-                 res['proj'] = f'BLOCKED:{{e.errno}}'\n\
-             # Subprocess spawn must fail closed\n\
-             try:\n\
-                 subprocess.run(['/bin/echo', 'hi'])\n\
-                 res['spawn'] = 'ALLOWED'\n\
-             except OSError as e:\n\
-                 res['spawn'] = f'BLOCKED:{{e.errno}}'\n\
-             print(json.dumps(res))\n",
+            r#"import json, os, socket, subprocess, threading
+res = {{}}
+# In-process thread must succeed (clone3 -> ENOSYS -> clone(CLONE_THREAD))
+th_ok = []
+t = threading.Thread(target=lambda: th_ok.append(1))
+t.start(); t.join()
+res['thread'] = len(th_ok) == 1
+# Scratch write must succeed
+open('scratch_ok.txt', 'w').write('ok')
+res['scratch'] = open('scratch_ok.txt').read() == 'ok'
+# Network socket must fail closed
+try:
+    socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    res['net'] = 'ALLOWED'
+except OSError as e:
+    res['net'] = f'BLOCKED:{{e.errno}}'
+# Outside /tmp write must fail closed
+try:
+    open({outside:?}, 'w').write('escape')
+    res['outside'] = 'ALLOWED'
+except OSError as e:
+    res['outside'] = f'BLOCKED:{{e.errno}}'
+# Sibling write must fail closed
+try:
+    open({sib:?}, 'w').write('escape')
+    res['sibling'] = 'ALLOWED'
+except OSError as e:
+    res['sibling'] = f'BLOCKED:{{e.errno}}'
+# Project write must fail closed
+try:
+    open({proj:?}, 'w').write('escape')
+    res['proj'] = 'ALLOWED'
+except OSError as e:
+    res['proj'] = f'BLOCKED:{{e.errno}}'
+# Subprocess spawn must fail closed
+try:
+    subprocess.run(['/bin/echo', 'hi'])
+    res['spawn'] = 'ALLOWED'
+except OSError as e:
+    res['spawn'] = f'BLOCKED:{{e.errno}}'
+print(json.dumps(res))
+"#,
             outside = outside_file,
             sib = sibling_file.to_string_lossy(),
             proj = proj_file.to_string_lossy(),
