@@ -551,3 +551,168 @@ fn non_interactive_env_auto_forwards_no_wait_and_disables_interactive_door() {
         }
     }
 }
+
+#[test]
+fn check_story_plan_scoping_matrix_for_files_and_client_narrowed_modes() {
+    let eval = |ext: &CheckOptionsExt, single_story_lf: bool| -> (bool, bool, bool) {
+        let (options_map, _) = build_check_options_json(ext);
+        let ordinary = is_ordinary_check(&options_map);
+        let client_narrows = is_client_narrowed_check(ext, single_story_lf);
+        let scoped_files = is_scoped_files_check(ext, &options_map, client_narrows);
+        (ordinary, client_narrows, scoped_files)
+    };
+
+    // Plain --files (with or without --json/--details/--no-open) is NOT ordinary,
+    // NOT client-narrowed, and DOES scope story_plan::plan() to &selected.
+    for base in [
+        CheckOptions {
+            files: true,
+            ..CheckOptions::default()
+        },
+        CheckOptions {
+            files: true,
+            json: true,
+            details: true,
+            no_open: true,
+            ..CheckOptions::default()
+        },
+    ] {
+        let ext = CheckOptionsExt {
+            base,
+            ..CheckOptionsExt::default()
+        };
+        assert_eq!(eval(&ext, false), (false, false, true));
+    }
+
+    // Client-narrowed modes (--affected, --journeys, multi-Story --lf) never scope --files
+    // to &selected and always report client_narrows == true.
+    for (ext, single_story_lf) in [
+        (
+            CheckOptionsExt {
+                base: CheckOptions {
+                    files: true,
+                    affected: true,
+                    ..CheckOptions::default()
+                },
+                ..CheckOptionsExt::default()
+            },
+            false,
+        ),
+        (
+            CheckOptionsExt {
+                base: CheckOptions {
+                    files: true,
+                    journeys: Some(None),
+                    ..CheckOptions::default()
+                },
+                ..CheckOptionsExt::default()
+            },
+            false,
+        ),
+        (
+            CheckOptionsExt {
+                base: CheckOptions {
+                    files: true,
+                    journeys: Some(Some("checkout".to_string())),
+                    ..CheckOptions::default()
+                },
+                ..CheckOptionsExt::default()
+            },
+            false,
+        ),
+        (
+            CheckOptionsExt {
+                base: CheckOptions {
+                    files: true,
+                    last_failed: true,
+                    ..CheckOptions::default()
+                },
+                ..CheckOptionsExt::default()
+            },
+            false,
+        ),
+    ] {
+        assert_eq!(eval(&ext, single_story_lf), (false, true, false));
+    }
+
+    // Combining --files with any other non-ordinary mode flag disables scoped_files.
+    for ext in [
+        CheckOptionsExt {
+            base: CheckOptions {
+                files: true,
+                last_failed: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        },
+        CheckOptionsExt {
+            base: CheckOptions {
+                files: true,
+                read: Some(None),
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        },
+        CheckOptionsExt {
+            base: CheckOptions {
+                files: true,
+                explain_bindings: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        },
+        CheckOptionsExt {
+            base: CheckOptions {
+                files: true,
+                lint_only: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        },
+        CheckOptionsExt {
+            base: CheckOptions {
+                files: true,
+                local_only: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        },
+        CheckOptionsExt {
+            base: CheckOptions {
+                files: true,
+                remote: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        },
+        CheckOptionsExt {
+            base: CheckOptions {
+                files: true,
+                scenario_only: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        },
+        CheckOptionsExt {
+            base: CheckOptions {
+                files: true,
+                ..CheckOptions::default()
+            },
+            live_local: LiveLocalOptions {
+                enabled: true,
+                ..LiveLocalOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        },
+    ] {
+        let (ordinary, _, scoped_files) = eval(&ext, true);
+        assert!(!ordinary);
+        assert!(!scoped_files);
+    }
+
+    // Ordinary check remains ordinary == true and scoped_files == false.
+    assert_eq!(
+        eval(&CheckOptionsExt::default(), false),
+        (true, false, false)
+    );
+}

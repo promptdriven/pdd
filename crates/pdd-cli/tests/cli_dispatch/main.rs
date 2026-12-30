@@ -2064,4 +2064,5 @@ fn direct_prompt_trailing_wait_and_interactive_pass_to_program_while_prefix_and_
 mod autopilot_watch_chaos;
 #[cfg(unix)]
 mod autopilot_watch_chaos_security;
+mod files_planning_scope;
 mod indexed_fixture_refusals;

@@ -1334,6 +1334,12 @@ pub fn run_check_ext_captured(
         write_private_payload_file(&path, b"").ok()?;
         Some(PayloadTempFile(path))
     });
+    let failed_receipt = verification.as_ref().and_then(|_| {
+        let path =
+            std::env::temp_dir().join(format!("pdd-failed-stories-{}.json", uuid::Uuid::new_v4()));
+        write_private_payload_file(&path, b"").ok()?;
+        Some(PayloadTempFile(path))
+    });
     let output = ext.base.json.then(CheckOutput::default);
     let code = run_check_command(
         cwd,
@@ -1341,6 +1347,7 @@ pub fn run_check_ext_captured(
         ext,
         env,
         receipt.as_ref(),
+        failed_receipt.as_ref(),
         output.as_ref().map(|slot| (slot.clone(), None)),
     );
     let passed_tests = if code == 0 {
@@ -1352,6 +1359,11 @@ pub fn run_check_ext_captured(
     } else {
         BTreeSet::new()
     };
+    let (failed_tests, failed_stories) = if code == 1 {
+        read_failed_receipt(failed_receipt.as_ref())
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
     let stdout = output
         .and_then(Arc::into_inner)
         .and_then(|slot| slot.into_inner().ok())
@@ -1360,6 +1372,8 @@ pub fn run_check_ext_captured(
         exit_code: code,
         stdout,
         passed_tests,
+        failed_tests,
+        failed_stories,
         verification,
     }
 }
@@ -1371,7 +1385,7 @@ pub fn run_check_ext(
     env: &BTreeMap<String, String>,
 ) -> i32 {
     if ext.suppress_stdout {
-        return run_check_command(cwd, words, ext, env, None, None);
+        return run_check_command(cwd, words, ext, env, None, None, None);
     }
     let mut captured = run_check_ext_captured(cwd, words, ext, env);
     if captured.exit_code == 0 {
@@ -1381,12 +1395,87 @@ pub fn run_check_ext(
     }
     captured.exit_code
 }
+
+const NON_ORDINARY_CHECK_FLAGS: &[&str] = &[
+    "--step",
+    "--lf",
+    "--retry",
+    "--request",
+    "--read",
+    "--reconcile",
+    "--reconcile-stale",
+    "--screen",
+    "--drawing",
+    "--affected",
+    "--journeys",
+    "--files",
+    "--explain-bindings",
+    "--live-local",
+];
+
+fn is_ordinary_check(options_map: &Map<String, Value>) -> bool {
+    !NON_ORDINARY_CHECK_FLAGS
+        .iter()
+        .any(|flag| options_map.contains_key(*flag))
+}
+
+fn is_client_narrowed_check(ext: &CheckOptionsExt, single_story_lf: bool) -> bool {
+    ext.base.affected || ext.base.journeys.is_some() || (ext.base.last_failed && !single_story_lf)
+}
+
+fn is_scoped_files_check(
+    ext: &CheckOptionsExt,
+    options_map: &Map<String, Value>,
+    client_narrows: bool,
+) -> bool {
+    ext.base.files
+        && !client_narrows
+        && !ext.base.lint_only
+        && !ext.base.local_only
+        && !ext.base.remote
+        && !ext.base.scenario_only
+        && !NON_ORDINARY_CHECK_FLAGS
+            .iter()
+            .filter(|&&flag| flag != "--files")
+            .any(|flag| options_map.contains_key(*flag))
+}
+
+fn read_failed_receipt(receipt: Option<&PayloadTempFile>) -> (BTreeSet<String>, BTreeSet<String>) {
+    let Some(file) = receipt else {
+        return (BTreeSet::new(), BTreeSet::new());
+    };
+    let Some(val) = fs::read(&file.0)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+    else {
+        return (BTreeSet::new(), BTreeSet::new());
+    };
+    let tests: BTreeSet<String> = val
+        .get("tests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let stories: BTreeSet<String> = val
+        .get("stories")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    (tests, stories)
+}
+
 fn run_check_command(
     cwd: &Path,
     words: &[String],
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
     receipt: Option<&PayloadTempFile>,
+    failed_receipt: Option<&PayloadTempFile>,
     check_output: Option<(CheckOutput, Option<CheckOutput>)>,
 ) -> i32 {
     let refusal_slot = check_output.as_ref().map(|(s, _)| s.clone());
@@ -1557,52 +1646,52 @@ fn run_check_command(
             let selection = select_tests(&found, &normalized);
             let selected: Vec<_> = selection.selected().iter().collect();
             let is_step = !ext.base.steps.is_empty();
-            let ordinary = ![
-                "--step",
-                "--lf",
-                "--retry",
-                "--request",
-                "--read",
-                "--reconcile",
-                "--reconcile-stale",
-                "--screen",
-                "--drawing",
-                "--affected",
-                "--journeys",
-                "--files",
-                "--explain-bindings",
-                "--live-local",
-            ]
-            .iter()
-            .any(|flag| options_map.contains_key(*flag));
+            let ordinary = is_ordinary_check(&options_map);
             // A refused compact scenario has no compiled overlay. Delegating it
             // would diagnose the raw document as a malformed canonical scenario.
-            // Client-narrowed runs (--affected or multi-Story --lf) may drop a
-            // malformed scenario in the runtime client, so only refuse when the
-            // bridge owns the final selection. Two tests without a Story
-            // (story_path == None) are unrelated and never count as one Story.
+            // Client-narrowed runs (--affected, --journeys, or multi-Story --lf) may
+            // drop a malformed scenario in the runtime client, so only refuse or
+            // scope planning when the bridge owns the final selection. Two tests
+            // without a Story (story_path == None) are unrelated and never count as
+            // one Story.
             let single_story_lf = ext.base.last_failed
+                && !ext.base.files
+                && !ext.base.explain_bindings
+                && ext.base.read.is_none()
+                && ext.base.retry.is_none()
+                && ext.base.reconcile.is_none()
+                && !ext.base.reconcile_stale
                 && selected
                     .first()
                     .and_then(|first| first.story_path())
                     .is_some_and(|story| {
                         selected.iter().all(|test| test.story_path() == Some(story))
                     });
-            let client_narrows = ext.base.affected || (ext.base.last_failed && !single_story_lf);
+            let client_narrows = is_client_narrowed_check(ext, single_story_lf);
+            let scoped_files = is_scoped_files_check(ext, &options_map, client_narrows);
+            let live_local_direct = ext.live_local.enabled
+                && !ext.base.files
+                && !ext.base.explain_bindings
+                && ext.base.read.is_none()
+                && ext.base.retry.is_none()
+                && ext.base.reconcile.is_none()
+                && !ext.base.reconcile_stale;
             let refused_binding = !client_narrows
-                && (ext.base.files || is_step || single_story_lf || ext.live_local.enabled)
+                && (scoped_files || is_step || single_story_lf || live_local_direct)
                 && selected.iter().any(|test| {
                     test.short_refusal()
                         .is_some_and(|r| r.code() == "invalid-simulation-binding")
                 });
-            let all: Vec<_> = found.tests().iter().collect();
+            let all: Vec<_>;
+            let plan_selection = if ordinary || is_step || scoped_files || refused_binding {
+                &selected
+            } else {
+                all = found.tests().iter().collect();
+                &all
+            };
             let plan = plan(
                 &found,
-                if ordinary || is_step || refused_binding {
-                    &selected
-                } else {
-                    &all
-                },
+                plan_selection,
                 PlanOptions {
                     include_documents: true,
                     explicit_file: ordinary
@@ -1758,6 +1847,7 @@ fn run_check_command(
         "compiled_scenarios": compiled_scenarios,
         "authored_line_counts": authored_line_counts,
         "verification_receipt": receipt.map(|receipt| &receipt.0),
+        "failed_stories_receipt": failed_receipt.map(|receipt| &receipt.0),
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
         "report_measured_checks": bridge.measured_output.is_some(),

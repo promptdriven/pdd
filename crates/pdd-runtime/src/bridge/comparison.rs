@@ -64,6 +64,7 @@ pub(crate) fn run_check_for_comparison(
         ext,
         env,
         None,
+        None,
         Some((output.clone(), Some(measured.clone()))),
     );
     let take = |slot: CheckOutput| {
