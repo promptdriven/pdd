@@ -16,17 +16,29 @@ env:
 
 jobs:
   detect:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
+      available: ${{ steps.auth.outputs.available }}
       pdd: ${{ steps.paths.outputs.pdd }}
     steps:
+      - name: Check Hosted Runtime availability
+        id: auth
+        env:
+          HAS_RUNTIME_TOKEN: ${{ secrets.PDD_RUNTIME_TOKEN != '' }}
+        run: |
+          echo "available=$HAS_RUNTIME_TOKEN" >> "$GITHUB_OUTPUT"
+          if [[ $HAS_RUNTIME_TOKEN != true ]]; then
+            echo "::notice::PDD_RUNTIME_TOKEN is unavailable. Skipping Hosted Runtime with 0 AI calls."
+          fi
       - uses: actions/checkout@v7
+        if: steps.auth.outputs.available == 'true'
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - id: paths
+        if: steps.auth.outputs.available == 'true'
         name: Detect changed PDD inputs and owned code
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -58,7 +70,7 @@ jobs:
   runtime:
     name: pdd-runtime-pr
     needs: detect
-    if: github.event.pull_request.head.repo.full_name == github.repository && needs.detect.outputs.pdd == 'true'
+    if: github.event.pull_request.head.repo.full_name == github.repository && needs.detect.outputs.available == 'true' && needs.detect.outputs.pdd == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -84,6 +96,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: steps.auth.outputs.available == 'true'
         with:
+          shared-key: pdd-linux-debug
           save-if: false
       - name: Build PDD
         if: steps.auth.outputs.available == 'true'
