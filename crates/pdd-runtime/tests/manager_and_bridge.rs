@@ -271,13 +271,16 @@ exit 0
 fn background_refresh_triggers_only_on_strictly_higher_server_hint() {
     let tmp = tempdir().unwrap();
     let marker = tmp.path().join("spawned.txt");
+    let marker_tmp = tmp.path().join("spawned.txt.tmp");
     let fake_node = tmp.path().join("fake-node");
     let fake_runner = tmp.path().join("runner.mjs");
     fs::write(&fake_runner, "// stub\n").unwrap();
     write_executable(
         &fake_node,
         &format!(
-            "#!/bin/sh\nprintf '%s:%s\\n' \"$2\" \"$PDD_RUNTIME_CLIENT_HINT_VERSION\" > '{}'\n",
+            "#!/bin/sh\nprintf '%s:%s\\n' \"$2\" \"$PDD_RUNTIME_CLIENT_HINT_VERSION\" > '{}' && mv '{}' '{}'\n",
+            marker_tmp.display(),
+            marker_tmp.display(),
             marker.display()
         ),
     );
@@ -333,7 +336,7 @@ fn background_refresh_triggers_only_on_strictly_higher_server_hint() {
         &fake_runner,
         &env
     ));
-    for _ in 0..50 {
+    for _ in 0..250 {
         if marker.exists() {
             break;
         }

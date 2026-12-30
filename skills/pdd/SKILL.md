@@ -82,6 +82,6 @@ Before committing, inspect `git status` and `git diff`, stage named paths only, 
 - [Product](references/product.md): two or more parts.
 - [UI and screens](references/ui-and-screens.md): any screen.
 - [Ports and native code](references/ports-and-native.md): CLIs, outside effects, existing code.
-- [Story harnesses](references/story-harnesses.md): simulated ports, seed data, faults, `--live-local`.
+- [Story harnesses](references/story-harnesses.md): simulated ports, seed data, faults, local proof (`--mock` to skip).
 - [Verification](references/verification.md): Code Space.
 - [Review](references/review.md): reader, premise, and blind review.

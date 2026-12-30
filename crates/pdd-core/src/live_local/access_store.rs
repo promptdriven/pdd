@@ -505,7 +505,15 @@ pub fn save_approval_queue(
     write_atomic_private(&path, format!("{payload}\n").as_bytes(), 0o700, 0o600)
 }
 
-fn acquire_usage_lock(env: &BTreeMap<String, String>) -> Result<File, String> {
+struct UsageLock(File);
+
+impl Drop for UsageLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_usage_lock(env: &BTreeMap<String, String>) -> Result<UsageLock, String> {
     let lock_path = usage_lock_path(env);
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to prepare usage lock dir: {e}"))?;
@@ -520,7 +528,7 @@ fn acquire_usage_lock(env: &BTreeMap<String, String>) -> Result<File, String> {
     let deadline = Instant::now() + Duration::from_millis(USAGE_LOCK_TIMEOUT_MS);
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(UsageLock(file)),
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
             Err(e) => return Err(format!("Timed out acquiring usage lock: {e}")),
         }
