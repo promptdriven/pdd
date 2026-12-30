@@ -27,8 +27,8 @@ const EMBEDDED_PDD_FILES: &[(&str, &[u8])] = &[
         include_str!("../../../../skills/pdd/SKILL.md").as_bytes(),
     ),
     (
-        "references/ports-and-native.md",
-        include_str!("../../../../skills/pdd/references/ports-and-native.md").as_bytes(),
+        "references/code-space.md",
+        include_str!("../../../../skills/pdd/references/code-space.md").as_bytes(),
     ),
     (
         "references/product.md",
@@ -43,20 +43,57 @@ const EMBEDDED_PDD_FILES: &[(&str, &[u8])] = &[
         include_str!("../../../../skills/pdd/references/review.md").as_bytes(),
     ),
     (
+        "references/screens.md",
+        include_str!("../../../../skills/pdd/references/screens.md").as_bytes(),
+    ),
+    (
         "references/stories.md",
         include_str!("../../../../skills/pdd/references/stories.md").as_bytes(),
     ),
     (
-        "references/story-harnesses.md",
-        include_str!("../../../../skills/pdd/references/story-harnesses.md").as_bytes(),
+        "examples/cli-service/prompts/loan.prompt.md",
+        include_str!("../../../../skills/pdd/examples/cli-service/prompts/loan.prompt.md")
+            .as_bytes(),
     ),
     (
-        "references/ui-and-screens.md",
-        include_str!("../../../../skills/pdd/references/ui-and-screens.md").as_bytes(),
+        "examples/cli-service/tests/return-book.json",
+        include_str!("../../../../skills/pdd/examples/cli-service/tests/return-book.json")
+            .as_bytes(),
     ),
     (
-        "references/verification.md",
-        include_str!("../../../../skills/pdd/references/verification.md").as_bytes(),
+        "examples/cli-service/user_stories/return-book.md",
+        include_str!("../../../../skills/pdd/examples/cli-service/user_stories/return-book.md")
+            .as_bytes(),
+    ),
+    (
+        "examples/interactive-app/prompts/parking-meter.prompt.md",
+        include_str!(
+            "../../../../skills/pdd/examples/interactive-app/prompts/parking-meter.prompt.md"
+        )
+        .as_bytes(),
+    ),
+    (
+        "examples/interactive-app/prompts/views/ready__panel.ui.svg",
+        include_str!(
+            "../../../../skills/pdd/examples/interactive-app/prompts/views/ready__panel.ui.svg"
+        )
+        .as_bytes(),
+    ),
+    (
+        "examples/interactive-app/tests/add-parking-time.json",
+        include_str!("../../../../skills/pdd/examples/interactive-app/tests/add-parking-time.json")
+            .as_bytes(),
+    ),
+    (
+        "examples/interactive-app/user_stories/add-parking-time.md",
+        include_str!(
+            "../../../../skills/pdd/examples/interactive-app/user_stories/add-parking-time.md"
+        )
+        .as_bytes(),
+    ),
+    (
+        "examples/multi-part/product/map.md",
+        include_str!("../../../../skills/pdd/examples/multi-part/product/map.md").as_bytes(),
     ),
 ];
 

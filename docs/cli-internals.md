@@ -48,7 +48,7 @@ Only `pdd test`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, and `pdd mcp` c
 
 `pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]` embeds `skills/pdd/` and `skills/autopilot/` directly into `crates/pdd-setup/src/skills/bundled.rs` via `include_str!` and copies them to user-global skill folders: `~/.agents/skills` (Codex), `~/.claude/skills` (or absolute `$CLAUDE_CONFIG_DIR/skills`, skipping duplicate copies when the Claude Code plugin is detected in `installed_plugins.json`), and `~/.gemini/skills` + `~/.gemini/config/skills` when Antigravity (`agy` on `PATH`, `~/.gemini/antigravity-cli`, `~/.gemini/config/mcp_config.json`, or existing PDD skills in either Antigravity skill folder) is detected. Pass `--skills-dir PATH` to target a custom skill folder. Setup also syncs existing PDD-managed folders in `~/.codex/skills` and `$CODEX_HOME/skills`.
 
-The bundle includes the [ports and native code guide](../skills/pdd/references/ports-and-native.md) and the [Story harness guide](../skills/pdd/references/story-harnesses.md) under `pdd/references/`. CI caps `skills/pdd/SKILL.md` at 6,144 bytes, the prompting and Story guides at 8,192 bytes each, and other PDD references at 15,360 bytes each.
+The `/pdd` bundle includes `SKILL.md`, six guides under `pdd/references/` (`prompting.md`, `stories.md`, `screens.md`, `product.md`, `code-space.md`, and `review.md`), and compact examples under `pdd/examples/`. CI caps `skills/pdd/SKILL.md` at 6,144 bytes, `prompting.md` and `stories.md` at 8,192 bytes each, and other PDD references at 15,360 bytes each.
 
 Normal setup applies the machine-wide Prompt Space block for detected agents with terminal confirmation or `--yes`, at any access status. For dotfile symlinks, setup preserves the link and updates the regular file it points to when you own that file. A failure reports the affected path and its fix while setup continues with the other agents. The access status check retries connection errors up to three attempts and leaves `pdd request-access --status` under Next if it still cannot connect.
 
@@ -111,7 +111,7 @@ In text mode, sections with 20 or fewer items list every repository-relative pat
 
 `pdd owner <file...> [--json]` shows which prompt owns each file using local working files only (zero sign-in, network, or file writes). `PATH` is relative to the current folder and must stay inside the repository.
 
-A top-of-file `Prompt: PROMPT` comment assigns ownership. PDD checks the first 4 KiB and recognizes `Generated from PROMPT` comments in the same window. Use the syntax for the file’s format, such as `/* Prompt: ... */` in CSS or `# Prompt: ...` in TOML, systemd units, and Caddyfile. JSON, plain text, CSV, and binary files are unowned. See the [owner-line standard](../skills/pdd/references/prompting.md#2-100-truth-rule-top-of-file-headers-and-hybrid-brownfield-prs).
+A top-of-file `Prompt: PROMPT` comment assigns ownership. PDD checks the first 4 KiB and recognizes `Generated from PROMPT` comments in the same window. Use the syntax for the file’s format, such as `/* Prompt: ... */` in CSS or `# Prompt: ...` in TOML, systemd units, and Caddyfile. JSON, plain text, CSV, and binary files are unowned. See the [Code Space ownership guide](../skills/pdd/references/code-space.md#1-100-ownership-and-top-of-file-headers).
 
 Prose and filename matches can produce an advisory note. An unowned file has `owner: null`, `owners: []`, and `source: null`. PDD reports `certain: false` if a header names a missing prompt or the file could not be read.
 
@@ -150,7 +150,7 @@ Configure repository-specific lint rules, CLI version pin, code targets, and rea
 
 `pdd prove` and `pdd prove --trust-base` read `verify`, protected harness globs in `verify.trust_files`, and lint overrides from the merge base. Use `--trust-worktree` to try local recipes or an explicit `--focused CMD`. Changes outside Prompt Space need at least one proof command even when `verify.test_paths` excludes the full suite. A step uses the explicit `--timeout`, the configured `verify.timeout_minutes`, or 10 minutes, in that order. Both timeout settings accept `1`–`120` whole minutes. On timeout or interruption, the runner tears down the process group.
 
-See [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md) and [the CLI reference](cli.md).
+See [`skills/pdd/references/code-space.md`](../skills/pdd/references/code-space.md) and [the CLI reference](cli.md).
 
 ## Autopilot
 
