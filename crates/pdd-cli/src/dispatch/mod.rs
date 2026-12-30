@@ -13,6 +13,7 @@ mod code_jit;
 mod ecosystem;
 mod jit;
 mod promotion;
+pub use promotion::{run_jit_shell_observe_cli, JIT_SHELL_OBSERVE_ARG};
 pub mod readonly_agent;
 mod request_access;
 mod telemetry;
@@ -700,6 +701,8 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
     let pre_run = matches!(plan.local.as_str(), "runtime-try" | "runtime-check")
         .then(|| promotion::capture_pre_run(&plan, opts))
         .flatten();
+    let shell_guard = (plan.local == "runtime-try")
+        .then(|| promotion::prepare_shell_context(&plan, opts, pre_run.as_ref()));
     let code = match plan.local.as_str() {
         "help" => {
             let resolved_docs = resolve_help_doc_paths(opts).map(|(s, g)| {
@@ -756,7 +759,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
         "jit" if promotion::handles(&plan, opts) => promotion::dispatch(&plan, opts),
         "jit" => dispatch_jit(&plan, opts),
-        "runtime-try" => dispatch_try(&plan, opts),
+        "runtime-try" => dispatch_try(&plan, opts, shell_guard.as_ref().map(|g| g.context())),
         "runtime-jobs" => dispatch_jobs(opts),
         "mcp" => code_jit::dispatch(&plan, opts, None).unwrap_or_else(|| dispatch_mcp(opts)),
         "setup" => dispatch_setup(&plan, opts),
@@ -776,7 +779,13 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
-    if code == 0 && matches!(plan.local.as_str(), "runtime-try" | "runtime-check") {
+    let skip_parent_bg = shell_guard
+        .as_ref()
+        .is_some_and(promotion::ShellSessionGuard::was_cli_door_session);
+    if code == 0
+        && matches!(plan.local.as_str(), "runtime-try" | "runtime-check")
+        && !skip_parent_bg
+    {
         promotion::background(&plan, opts, pre_run.as_ref());
     }
     let call_mode = plan.local == "runtime-try" && plan.options.contains_key("--call");

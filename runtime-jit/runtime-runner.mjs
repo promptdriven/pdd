@@ -4246,6 +4246,97 @@ async function main() {
           : {}),
       }
       : tryPorts;
+    const rawJitShell = payload.jit_shell && typeof payload.jit_shell === 'object' && !Array.isArray(payload.jit_shell)
+      ? payload.jit_shell
+      : null;
+    const jitShellDoorMarker = typeof rawJitShell?.door_marker_path === 'string' && rawJitShell.door_marker_path.trim()
+      ? rawJitShell.door_marker_path.trim()
+      : null;
+    const tryEnv = { ...(effectiveTryPorts.env ?? runEnv) };
+    delete tryEnv.PDD_JIT_SHELL_CONTEXT;
+    delete tryEnv.PDD_JIT_SHELL_DISABLED;
+    let jitShellContextPath = null;
+    if (rawJitShell) {
+      const jitShellEnabled = rawJitShell.enabled === true
+        && !tryRealCodeBlocked
+        && typeof rawJitShell.host_executable === 'string'
+        && rawJitShell.host_executable.trim().length > 0
+        && typeof rawJitShell.root === 'string'
+        && rawJitShell.root.trim().length > 0
+        && rawJitShell.revisions
+        && typeof rawJitShell.revisions === 'object'
+        && !Array.isArray(rawJitShell.revisions)
+        && Object.keys(rawJitShell.revisions).length > 0;
+      if (jitShellEnabled) {
+        const ctxCandidate = join(tmpdir(), `pdd-jit-shell-ctx-${randomUUID()}.json`);
+        const ctxPayload = {
+          enabled: true,
+          host_executable: rawJitShell.host_executable.trim(),
+          root: rawJitShell.root.trim(),
+          interactive: rawJitShell.interactive === true,
+          model: typeof rawJitShell.model === 'string' && rawJitShell.model ? rawJitShell.model : null,
+          effort: typeof rawJitShell.effort === 'string' && rawJitShell.effort ? rawJitShell.effort : null,
+          revisions: rawJitShell.revisions,
+          ...(jitShellDoorMarker ? { door_marker_path: jitShellDoorMarker } : {}),
+        };
+        try {
+          const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+          const fd = openSync(ctxCandidate, flags, 0o600);
+          try {
+            writeFileSync(fd, `${JSON.stringify(ctxPayload)}\n`, 'utf8');
+          } finally {
+            closeSync(fd);
+          }
+          jitShellContextPath = ctxCandidate;
+          tryEnv.PDD_JIT_SHELL_CONTEXT = ctxCandidate;
+        } catch {
+          tryEnv.PDD_JIT_SHELL_DISABLED = '1';
+        }
+      } else {
+        tryEnv.PDD_JIT_SHELL_DISABLED = '1';
+      }
+    }
+    let markedCliDoor = false;
+    const baseStdout = effectiveTryPorts.stdout ?? process.stdout;
+    const monitoredStdout = jitShellDoorMarker
+      ? new Proxy(baseStdout, {
+        get(target, prop) {
+          if (prop === 'write') {
+            return (chunk, ...rest) => {
+              if (!markedCliDoor) {
+                const text = typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? chunk.toString('utf8') : '';
+                if (text.includes('Try is ready:')) {
+                  markedCliDoor = true;
+                  try {
+                    const lst = lstatSync(jitShellDoorMarker);
+                    if (!lst.isSymbolicLink() && lst.isFile() && lst.nlink === 1) {
+                      const flags = fsConstants.O_WRONLY | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
+                      const mfd = openSync(jitShellDoorMarker, flags);
+                      try {
+                        const fst = fstatSync(mfd);
+                        if (fst.isFile() && fst.nlink === 1) {
+                          writeFileSync(mfd, 'cli-door\n', 'utf8');
+                        }
+                      } finally {
+                        closeSync(mfd);
+                      }
+                    }
+                  } catch {}
+                }
+              }
+              return target.write(chunk, ...rest);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      })
+      : baseStdout;
+    const runTryPorts = {
+      ...effectiveTryPorts,
+      env: tryEnv,
+      stdout: monitoredStdout,
+    };
     let code;
     try {
       code = await mod.runTry(
@@ -4262,10 +4353,13 @@ async function main() {
             runtimeClientVersion: located.version,
           },
         },
-        effectiveTryPorts,
+        runTryPorts,
       );
     } finally {
       await tryExecuteReal?.close?.();
+      if (jitShellContextPath) {
+        try { unlinkSync(jitShellContextPath); } catch {}
+      }
     }
     const closed = Boolean(websiteClose && await websiteClose.closedFromWebsite());
     const result = finishTryExit(code, closed);

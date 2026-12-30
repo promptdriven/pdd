@@ -40,7 +40,13 @@ import {
   wrapLineFilteredStream,
 } from '../runtime-jit/runtime-runner.mjs';
 import { createClientJitHost } from '../runtime-jit/bridge.mjs';
-import { runShim } from '../runtime-jit/try-doors.mjs';
+import {
+  buildShellCommandObservation,
+  extractExecutedOwners,
+  readPreShimCallState,
+  reportCompletedShellCommand,
+  runShim,
+} from '../runtime-jit/try-doors.mjs';
 import { captureRepository, dependencyLinks } from '../runtime-jit/operations.mjs';
 
 function makeTmp(t) {
@@ -4018,4 +4024,382 @@ test('runtime-runner binds PDD shared Host as ports.executeReal alongside realCo
   const missingJson = JSON.parse(checkMissing.stdout.trim());
   assert.equal(missingJson.hasRealCode, false);
   assert.equal(missingJson.hasExecuteReal, false);
+});
+
+test('try-doors runShim credits distinct settled commands, excludes failed/replayed/duplicate/no-jit/cross-repo, and handles call_chain (#4449)', async t => {
+  const work = makeTmp(t);
+  const repo = join(work, 'repo');
+  const otherRepo = join(work, 'other-repo');
+  const stateDir = join(work, 'state');
+  const triesDir = join(stateDir, 'tries');
+  const callsDir = join(stateDir, 'calls');
+  const fakeClient = join(work, 'fake-client');
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(otherRepo, { recursive: true });
+  mkdirSync(triesDir, { recursive: true });
+  mkdirSync(callsDir, { recursive: true });
+  mkdirSync(join(fakeClient, 'src', 'runtime'), { recursive: true });
+
+  const realRepo = realpathSync(repo);
+  const realOtherRepo = realpathSync(otherRepo);
+  const sessionId = '11111111-1111-4111-8111-111111111111';
+  const descriptorPath = join(triesDir, `${sessionId}.door.json`);
+  const lastPath = join(triesDir, `${sessionId}.last.json`);
+  const ctxPath = join(work, 'shell-ctx.json');
+  const markerPath = join(work, 'door.marker');
+  writeFileSync(markerPath, '');
+
+  writeFileSync(descriptorPath, JSON.stringify({
+    version: 1,
+    root: realRepo,
+    sessionId,
+    prompt: 'prompts/hanoi.prompt.md',
+    stateDir,
+  }));
+  writeFileSync(ctxPath, JSON.stringify({
+    enabled: true,
+    host_executable: '/fake/bin/pdd',
+    root: realRepo,
+    interactive: true,
+    model: 'selected',
+    effort: 'high',
+    revisions: {
+      'prompts/hanoi.prompt.md': 'rev-hanoi-1',
+      'prompts/rules.prompt.md': 'rev-rules-1',
+      'prompts/ready.prompt.md': 'rev-ready-1',
+    },
+    door_marker_path: markerPath,
+  }));
+
+  const writeSettledCall = ({ callId, invocationId, actionId, exitCode = 0, state = 'passed', replayed = false, callChain = undefined, metaRoot = realRepo }) => {
+    writeFileSync(lastPath, JSON.stringify({
+      state: state === 'passed' ? 'confirmed' : 'unknown',
+      invocationId,
+      id: callId,
+    }));
+    writeFileSync(join(callsDir, `${callId}.json`), JSON.stringify({
+      id: callId,
+      command: 'call',
+      state,
+      result: {
+        program_result: { stdout: 'ok\n', stderr: '', exit_code: exitCode },
+        report: {
+          action_id: actionId,
+          replayed,
+          ...(callChain ? { call_chain: callChain } : {}),
+        },
+      },
+    }));
+    writeFileSync(join(callsDir, `${callId}.meta.json`), JSON.stringify({
+      id: callId,
+      root: metaRoot,
+      session_id: sessionId,
+    }));
+  };
+
+  const baseEnv = { ...process.env, PDD_JIT_SHELL_CONTEXT: ctxPath };
+
+  // 1. Two distinct real moves with IDENTICAL arguments produce distinct deterministic action run IDs.
+  const pre1 = readPreShimCallState(descriptorPath);
+  writeSettledCall({ callId: 'call-1', invocationId: 'inv-1', actionId: 'act-1' });
+  const obs1 = buildShellCommandObservation({
+    descriptorPath,
+    exitCode: 0,
+    env: baseEnv,
+    preState: pre1,
+    observedRequestIds: ['call-1'],
+  });
+  assert.ok(obs1, 'first settled command should produce observation');
+  assert.equal(obs1.payload.run_id, `shell:${sessionId}:action:act-1`);
+  assert.deepEqual(obs1.payload.owners, { 'prompts/hanoi.prompt.md': 'rev-hanoi-1' });
+  assert.equal(obs1.payload.model, 'selected');
+  assert.equal(obs1.payload.effort, 'high');
+  assert.equal(obs1.payload.interactive, true);
+
+  const pre2 = readPreShimCallState(descriptorPath);
+  writeSettledCall({
+    callId: 'call-2',
+    invocationId: 'inv-2',
+    actionId: 'act-2',
+    callChain: [
+      { prompt: 'prompts/rules.prompt.md', route: 'interpreter' },
+      { prompt: 'prompts/ready.prompt.md', route: 'local' },
+      { prompt: 'prompts/unpinned.prompt.md', route: 'interpreter' },
+    ],
+  });
+  const obs2 = buildShellCommandObservation({
+    descriptorPath,
+    exitCode: 0,
+    env: baseEnv,
+    preState: pre2,
+    observedRequestIds: ['call-2'],
+  });
+  assert.ok(obs2, 'second settled command with identical args must also produce observation');
+  assert.equal(obs2.payload.run_id, `shell:${sessionId}:action:act-2`);
+  assert.notEqual(obs2.payload.run_id, obs1.payload.run_id);
+  assert.deepEqual(obs2.payload.owners, {
+    'prompts/hanoi.prompt.md': 'rev-hanoi-1',
+    'prompts/rules.prompt.md': 'rev-rules-1',
+  });
+
+  // 2. Stale/duplicate invocation without a new request ID is ignored.
+  const preStale = readPreShimCallState(descriptorPath);
+  assert.equal(
+    buildShellCommandObservation({
+      descriptorPath,
+      exitCode: 0,
+      env: baseEnv,
+      preState: preStale,
+      observedRequestIds: ['call-2'],
+    }),
+    null,
+  );
+  assert.equal(
+    buildShellCommandObservation({
+      descriptorPath,
+      exitCode: 0,
+      env: baseEnv,
+      preState: pre2,
+      observedRequestIds: ['other-call'],
+    }),
+    null,
+  );
+
+  // 3. Non-zero exit, refused/non-passed state, and replayed responses are strictly excluded.
+  for (const exitCode of [1, 2, 125, 130]) {
+    assert.equal(
+      buildShellCommandObservation({ descriptorPath, exitCode, env: baseEnv, preState: pre2, observedRequestIds: ['call-2'] }),
+      null,
+    );
+  }
+  const preReplay = readPreShimCallState(descriptorPath);
+  writeSettledCall({ callId: 'call-replay', invocationId: 'inv-replay', actionId: 'act-replay', replayed: true });
+  assert.equal(
+    buildShellCommandObservation({
+      descriptorPath,
+      exitCode: 0,
+      env: baseEnv,
+      preState: preReplay,
+      observedRequestIds: ['call-replay'],
+    }),
+    null,
+  );
+  const preRefused = readPreShimCallState(descriptorPath);
+  writeSettledCall({ callId: 'call-refused', invocationId: 'inv-refused', actionId: 'act-refused', state: 'refused' });
+  assert.equal(
+    buildShellCommandObservation({
+      descriptorPath,
+      exitCode: 0,
+      env: baseEnv,
+      preState: preRefused,
+      observedRequestIds: ['call-refused'],
+    }),
+    null,
+  );
+
+  // 4. Opt-out / verify env vars and cross-repo / symlinked context files fail closed.
+  const preValid = readPreShimCallState(descriptorPath);
+  writeSettledCall({ callId: 'call-3', invocationId: 'inv-3', actionId: 'act-3' });
+  assert.equal(
+    buildShellCommandObservation({
+      descriptorPath,
+      exitCode: 0,
+      env: { ...baseEnv, PDD_JIT_SHELL_DISABLED: '1' },
+      preState: preValid,
+      observedRequestIds: ['call-3'],
+    }),
+    null,
+  );
+  assert.equal(
+    buildShellCommandObservation({
+      descriptorPath,
+      exitCode: 0,
+      env: { ...baseEnv, PDD_JIT_VERIFY: '1' },
+      preState: preValid,
+      observedRequestIds: ['call-3'],
+    }),
+    null,
+  );
+  const otherCtxPath = join(work, 'other-ctx.json');
+  writeFileSync(otherCtxPath, JSON.stringify({
+    enabled: true,
+    host_executable: '/fake/bin/pdd',
+    root: realOtherRepo,
+    revisions: { 'prompts/hanoi.prompt.md': 'rev-hanoi-1' },
+  }));
+  assert.equal(
+    buildShellCommandObservation({
+      descriptorPath,
+      exitCode: 0,
+      env: { ...process.env, PDD_JIT_SHELL_CONTEXT: otherCtxPath },
+      preState: preValid,
+      observedRequestIds: ['call-3'],
+    }),
+    null,
+  );
+
+  // 4b. Hostile path-traversal callId in tampered last.json fails closed.
+  const preTrav = readPreShimCallState(descriptorPath);
+  writeFileSync(lastPath, JSON.stringify({ state: 'confirmed', invocationId: 'inv-trav', id: '../escape' }));
+  assert.equal(
+    buildShellCommandObservation({
+      descriptorPath,
+      exitCode: 0,
+      env: baseEnv,
+      preState: preTrav,
+      observedRequestIds: ['../escape'],
+    }),
+    null,
+  );
+
+  // 5. End-to-end runShim with injected mock client + spy spawnSync verifies fail-open reporting
+  //    and verifies PDD_JIT_SHELL_* env vars are stripped before calling host pdd.
+  writeFileSync(
+    join(fakeClient, 'package.json'),
+    JSON.stringify({ name: '@promptdriven/runtime-client', version: '2.6.5', type: 'module' }),
+  );
+  writeFileSync(join(fakeClient, 'src', 'index.mjs'), 'export * from "./runtime/index.mjs";\n');
+  writeFileSync(
+    join(fakeClient, 'src', 'runtime', 'index.mjs'),
+    `import { writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+export async function runShim(descPath, argv, ports) {
+  const mode = argv[0];
+  const callId = mode === 'fail' ? 'call-fail-shim' : 'call-ok-shim';
+  ports.onDoorRequest?.(callId);
+  const triesDir = dirname(descPath);
+  const stateDir = dirname(triesDir);
+  writeFileSync(join(triesDir, '${sessionId}.last.json'), JSON.stringify({
+    state: mode === 'fail' ? 'unknown' : 'confirmed',
+    invocationId: 'inv-' + callId,
+    id: callId,
+  }));
+  writeFileSync(join(stateDir, 'calls', callId + '.json'), JSON.stringify({
+    id: callId,
+    command: 'call',
+    state: mode === 'fail' ? 'failed' : 'passed',
+    result: {
+      program_result: { stdout: 'moved\\n', stderr: '', exit_code: mode === 'fail' ? 1 : 0 },
+      report: { action_id: 'act-' + callId, replayed: false },
+    },
+  }));
+  return mode === 'fail' ? 1 : 0;
+}
+`,
+  );
+
+  const spawned = [];
+  const spySpawn = (bin, args, opts) => {
+    spawned.push({ bin, args, input: JSON.parse(opts.input), env: opts.env });
+    return { status: 0 };
+  };
+  const okCode = await runShim(descriptorPath, ['move', 'A', 'C'], {
+    env: { ...baseEnv, PDD_RUNTIME_CLIENT_PATH: fakeClient },
+    shellObserveSpawnSync: spySpawn,
+  });
+  assert.equal(okCode, 0);
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].bin, '/fake/bin/pdd');
+  assert.deepEqual(spawned[0].args, ['__pdd-jit-shell-observe']);
+  assert.equal(spawned[0].input.run_id, `shell:${sessionId}:action:act-call-ok-shim`);
+  assert.equal(spawned[0].env.PDD_JIT_SHELL_CONTEXT, undefined);
+  assert.equal(spawned[0].env.PDD_JIT_SHELL_DISABLED, undefined);
+  assert.equal(readFileSync(markerPath, 'utf8'), 'shell-command\n');
+
+  const failCode = await runShim(descriptorPath, ['fail'], {
+    env: { ...baseEnv, PDD_RUNTIME_CLIENT_PATH: fakeClient },
+    shellObserveSpawnSync: spySpawn,
+  });
+  assert.equal(failCode, 1);
+  assert.equal(spawned.length, 1, 'failed command must not invoke observer');
+
+  // Observer throwing must still fail-open and preserve exitCode 0.
+  writeSettledCall({ callId: 'call-throw-prior', invocationId: 'inv-prior', actionId: 'act-prior' });
+  const failOpenCode = await runShim(descriptorPath, ['move', 'A', 'B'], {
+    env: { ...baseEnv, PDD_RUNTIME_CLIENT_PATH: fakeClient },
+    shellObserveSpawnSync: () => { throw new Error('boom'); },
+  });
+  assert.equal(failOpenCode, 0);
+  assert.deepEqual(extractExecutedOwners({ prompt: 'prompts/hanoi.prompt.md' }, null, {}), {});
+  assert.equal(reportCompletedShellCommand(null), false);
+});
+
+test('runtime-runner try wires private PDD_JIT_SHELL_CONTEXT, enforces PDD_JIT_SHELL_DISABLED on --no-jit, and marks CLI door stdout (#4449)', async t => {
+  const workDir = makeTmp(t);
+  const clientDir = join(workDir, 'fake-client');
+  mkdirSync(join(clientDir, 'src', 'runtime'), { recursive: true });
+  writeFileSync(
+    join(clientDir, 'package.json'),
+    JSON.stringify({ name: '@promptdriven/runtime-client', version: '2.6.5', type: 'module' }),
+  );
+  writeFileSync(join(clientDir, 'src', 'index.mjs'), 'export * from "./runtime/index.mjs";\n');
+  writeFileSync(
+    join(clientDir, 'src', 'runtime', 'index.mjs'),
+    `import { readFileSync } from 'node:fs';
+export async function runTry(_req, ports) {
+  const ctxPath = ports.env?.PDD_JIT_SHELL_CONTEXT ?? null;
+  const ctx = ctxPath ? JSON.parse(readFileSync(ctxPath, 'utf8')) : null;
+  ports.stdout.write('Try is ready: hanoi\\n');
+  ports.stdout.write(JSON.stringify({
+    ctxPath,
+    disabled: ports.env?.PDD_JIT_SHELL_DISABLED ?? null,
+    ctx,
+  }) + '\\n');
+  return 0;
+}
+`,
+  );
+  const markerPath = join(workDir, 'cli-door.marker');
+  writeFileSync(markerPath, '');
+  const realWorkDir = realpathSync(workDir);
+
+  const runTryWith = (payload) => spawnSync(process.execPath, [RUNNER_PATH, 'try'], {
+    cwd: realWorkDir,
+    encoding: 'utf8',
+    timeout: 15000,
+    env: {
+      ...process.env,
+      CI: '',
+      PDD_RUNTIME_CLIENT_PATH: clientDir,
+      PDD_RUNTIME_PAYLOAD: JSON.stringify({ cwd: realWorkDir, words: ['hanoi'], options: { '--shell': true }, ...payload }),
+      PDD_NO_BACKGROUND_REFRESH: '1',
+    },
+  });
+
+  const enabled = runTryWith({
+    jit_shell: {
+      enabled: true,
+      host_executable: '/fake/pdd',
+      root: realWorkDir,
+      interactive: true,
+      model: 'selected',
+      effort: 'high',
+      revisions: { 'prompts/hanoi.prompt.md': 'rev-1' },
+      door_marker_path: markerPath,
+    },
+  });
+  assert.equal(enabled.status, 0, enabled.stderr);
+  const lines = enabled.stdout.trim().split('\n');
+  const info = JSON.parse(lines[lines.length - 1]);
+  assert.ok(info.ctxPath, 'enabled jit_shell should wire PDD_JIT_SHELL_CONTEXT');
+  assert.equal(info.disabled, null);
+  assert.equal(info.ctx.host_executable, '/fake/pdd');
+  assert.deepEqual(info.ctx.revisions, { 'prompts/hanoi.prompt.md': 'rev-1' });
+  assert.equal(existsSync(info.ctxPath), false, 'context temp file must be cleaned up on exit');
+  assert.equal(readFileSync(markerPath, 'utf8'), 'cli-door\n', 'Try is ready stdout must mark CLI door');
+
+  const noJit = runTryWith({
+    options: { '--shell': true, '--no-jit': true },
+    jit_shell: {
+      enabled: true,
+      host_executable: '/fake/pdd',
+      root: realWorkDir,
+      revisions: { 'prompts/hanoi.prompt.md': 'rev-1' },
+    },
+  });
+  assert.equal(noJit.status, 0, noJit.stderr);
+  const noJitLines = noJit.stdout.trim().split('\n');
+  const noJitInfo = JSON.parse(noJitLines[noJitLines.length - 1]);
+  assert.equal(noJitInfo.ctxPath, null, '--no-jit must omit PDD_JIT_SHELL_CONTEXT');
+  assert.equal(noJitInfo.disabled, '1', '--no-jit must set PDD_JIT_SHELL_DISABLED=1');
 });
