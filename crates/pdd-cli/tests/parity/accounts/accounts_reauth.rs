@@ -618,14 +618,14 @@ exit 0
             jwt_2 = jwt_2,
         ),
     );
-    write_exec(
-        &bin_dir.join("xclip"),
-        &format!(
-            "#!/bin/sh\ncat >> \"{}\"\nprintf '\\n' >> \"{}\"\n",
-            clip_log.display(),
-            clip_log.display()
-        ),
+    let clip_shim = format!(
+        "#!/bin/sh\ncat >> \"{}\"\nprintf '\\n' >> \"{}\"\n",
+        clip_log.display(),
+        clip_log.display()
     );
+    for clip_bin in ["pbcopy", "wl-copy", "xclip", "xsel"] {
+        write_exec(&bin_dir.join(clip_bin), &clip_shim);
+    }
 
     let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
     let base_env = env_map(&[
