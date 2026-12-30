@@ -28,13 +28,11 @@ New to PDD? Read the [README](../README.md), then the [Usage guide](USAGE.md).
 Your coding agent reads these canonical guides. They are the full rules.
 
 - [The `/pdd` skill](../skills/pdd/SKILL.md): step-by-step workflow for `product`, `bug`, `feature`, and `small-change`.
-- Module ownership, prompt layout, and approvals. [Prompting guide](../skills/pdd/references/prompting.md)
-- Stories and compact scenario JSON. [Story guide](../skills/pdd/references/stories.md)
-- External ports, CLI boundaries, native adapters, and brownfield adoption. [Ports and native code](../skills/pdd/references/ports-and-native.md)
-- Shared worlds, fault simulation, and local proof (real local execution by default; `--mock` for simulated-only). [Story harnesses](../skills/pdd/references/story-harnesses.md)
+- Prompt layout, clear rules, ports, and approvals. [Prompting guide](../skills/pdd/references/prompting.md)
+- Stories, compact scenario JSON, shared worlds, and port bindings. [Story guide](../skills/pdd/references/stories.md)
+- [Screens, mockups, and diagrams](../skills/pdd/references/screens.md): screens in prose, `.ui.svg` mockups, timers, keys, and screen checks.
 - [Product roadmaps](../skills/pdd/references/product.md): maps, plans, topic contracts, and `product/architecture.md`.
-- [UI and screens](../skills/pdd/references/ui-and-screens.md): screens in prose, `.ui.svg` mockups, timers, keys, and live runs.
-- [Verification](../skills/pdd/references/verification.md): real-path tests, property checks, Deliberate-Break Probe, and `pdd prove`.
+- [Code Space](../skills/pdd/references/code-space.md): ownership headers, `kind: native-only` adapters, brownfield adoption, and `pdd prove`.
 - [Review](../skills/pdd/references/review.md): reader checks, `pdd lint --ai`, premise challenge, and blind review.
 - [The `/autopilot` skill](../skills/autopilot/SKILL.md): autonomous GitHub issue-to-PR workflow and playbooks.
 

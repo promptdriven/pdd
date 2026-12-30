@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 210" width="360" height="210" role="img" aria-label="Parking meter">
+  <title>Parking meter</title><desc>Meter showing time, fee, status, and two buttons.</desc>
+  <rect width="360" height="210" fill="#f8fafc"/>
+  <rect x="16" y="16" width="328" height="178" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+  <g font-family="system-ui, sans-serif" fill="#0f172a">
+    <text x="32" y="46" font-size="18" font-weight="600">Parking meter</text>
+    <text id="time" x="32" y="86" font-size="26" font-weight="700">0 min</text>
+    <text id="fee" x="190" y="86" font-size="26" font-weight="700">$0.00</text>
+    <text id="notice" x="32" y="116" font-size="14" fill="#475569">Ready</text>
+  </g>
+  <g font-family="system-ui, sans-serif" font-size="15" font-weight="600">
+    <rect x="32" y="136" width="136" height="38" rx="8" fill="#0284c7"/><text x="100" y="160" text-anchor="middle" fill="#ffffff">+15 min</text>
+    <rect x="192" y="136" width="136" height="38" rx="8" fill="#e2e8f0"/><text x="260" y="160" text-anchor="middle" fill="#0f172a">Clear</text>
+  </g>
+</svg>

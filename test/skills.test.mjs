@@ -11,14 +11,22 @@ const read = rel => readFileSync(join(skills, rel), 'utf8');
 
 const RETIRED_SKILLS = ['pdd-autopilot', 'pdd-setup', 'pdd-bug', 'pdd-feature', 'pdd-graph', 'pdd-product', 'pdd-prompting', 'pdd-small-change'];
 const EXPECTED_PDD_REFERENCES = [
-  'ports-and-native.md',
+  'code-space.md',
   'product.md',
   'prompting.md',
   'review.md',
+  'screens.md',
   'stories.md',
-  'story-harnesses.md',
-  'ui-and-screens.md',
-  'verification.md',
+];
+const EXPECTED_PDD_EXAMPLES = [
+  'examples/cli-service/prompts/loan.prompt.md',
+  'examples/cli-service/tests/return-book.json',
+  'examples/cli-service/user_stories/return-book.md',
+  'examples/interactive-app/prompts/parking-meter.prompt.md',
+  'examples/interactive-app/prompts/views/ready__panel.ui.svg',
+  'examples/interactive-app/tests/add-parking-time.json',
+  'examples/interactive-app/user_stories/add-parking-time.md',
+  'examples/multi-part/product/map.md',
 ];
 const PDD_CORE_REFERENCES = new Set(['prompting.md', 'stories.md']);
 const EXPECTED_AUTOPILOT_FILES = [
@@ -78,7 +86,7 @@ test('SKILLS2: skill files stay bounded with zero dead commands or legacy terms'
   }
 
   const allPddFiles = filesUnder(join(skills, 'pdd'));
-  assert.equal(allPddFiles.length, 1 + EXPECTED_PDD_REFERENCES.length, 'skills/pdd contains only SKILL.md and references');
+  assert.equal(allPddFiles.length, 1 + EXPECTED_PDD_REFERENCES.length + EXPECTED_PDD_EXAMPLES.length, 'skills/pdd contains only SKILL.md, references, and examples');
   for (const file of allPddFiles) {
     const text = readFileSync(file, 'utf8');
     assert.doesNotMatch(text, /\bpdd (?:check|try|session|product|workflow)\b/i, `dead/retired command in ${file}`);
@@ -164,15 +172,19 @@ test('SKILLS5: pdd-setup embeds canonical skills/pdd/ and skills/autopilot/ dire
   const bundled = readFileSync(join(root, 'crates/pdd-setup/src/skills/bundled.rs'), 'utf8');
   assert.match(bundled, /pub const PDD_SKILL_NAMES:\s*&\[&str\]\s*=\s*&\["pdd",\s*"autopilot"\];/);
   assert.match(bundled, /"pdd-autopilot"/, 'old pdd-autopilot must stay in RETIRED_SKILL_NAMES');
-  for (const rel of ['SKILL.md', ...EXPECTED_PDD_REFERENCES.map(r => `references/${r}`)]) {
+  const embeds = relPath => {
+    const escaped = relPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`include_str!\\(\\s*"${escaped}"\\s*\\)`).test(bundled);
+  };
+  for (const rel of ['SKILL.md', ...EXPECTED_PDD_REFERENCES.map(r => `references/${r}`), ...EXPECTED_PDD_EXAMPLES]) {
     assert.ok(
-      bundled.includes(`include_str!("../../../../skills/pdd/${rel}")`),
+      embeds(`../../../../skills/pdd/${rel}`),
       `bundled.rs must embed canonical skills/pdd/${rel} directly`,
     );
   }
   for (const rel of EXPECTED_AUTOPILOT_FILES) {
     assert.ok(
-      bundled.includes(`include_str!("../../../../skills/autopilot/${rel}")`),
+      embeds(`../../../../skills/autopilot/${rel}`),
       `bundled.rs must embed canonical skills/autopilot/${rel} directly`,
     );
   }
@@ -192,7 +204,7 @@ test('SKILLS6: built-in pdd lint --ai review checklists stay bounded and wired',
   }
 });
 
-test('SKILLS7: public packaged autopilot files and docs contain zero internal leak tokens', () => {
+test('SKILLS7: public packaged skills and docs contain zero internal leak tokens', () => {
   const leakPatterns = [
     { label: 'personal maintainer name', re: /\bserhan\b/i },
     { label: 'internal/nonexistent model name', re: /\b(?:claude-opus-5-\d+|gpt-6\.\d+(?:-\w+)?)\b/i },
@@ -200,6 +212,7 @@ test('SKILLS7: public packaged autopilot files and docs contain zero internal le
     { label: 'local host home path', re: /(?:\/Users\/serhan|\/home\/ubuntu)\b/i },
   ];
   const targets = [
+    ...filesUnder(join(skills, 'pdd')),
     ...filesUnder(join(skills, 'autopilot')),
     ...filesUnder(join(root, 'docs')),
   ].filter(f => f.endsWith('.md'));

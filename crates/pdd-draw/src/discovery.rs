@@ -6,7 +6,7 @@ use crate::{check_relative_segments, DrawError, SkippedPath};
 use pdd_infra::git::{
     git_workspace_files, walk_workspace_files_filtered, GitWorkspaceFiles, SPARSE_PATH_GUIDANCE,
 };
-use pdd_infra::path::rel_posix;
+use pdd_infra::path::{is_bundled_skill_example_path, rel_posix};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -185,6 +185,7 @@ pub(crate) fn collect_detailed(
                     let path = root.join(relative);
                     let name = relative.rsplit('/').next().unwrap_or(relative);
                     (!bare || !relative.eq_ignore_ascii_case("examples"))
+                        && !is_bundled_skill_example_path(relative)
                         && (real_dir.starts_with(&path)
                             || (path.starts_with(&real_dir) && !dir_name_skipped(name)))
                 })
@@ -200,6 +201,7 @@ pub(crate) fn collect_detailed(
                     continue;
                 };
                 if is_hidden_or_skipped_dir(within_scope)
+                    || is_bundled_skill_example_path(relative)
                     || (bare
                         && relative
                             .split('/')
