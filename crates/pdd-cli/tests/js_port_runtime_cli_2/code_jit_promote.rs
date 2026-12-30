@@ -2910,6 +2910,7 @@ fn interactive_shell_hanoi_counts_live_triggers_build_without_exit_double_count_
                 "entry_path": HANOI_OWNER,
                 "steps": [{
                     "id": "start",
+                    "entry_path": HANOI_OWNER,
                     "op": "main",
                     "input": {"argv": ["start"]},
                     "checks": {
