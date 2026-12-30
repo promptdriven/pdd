@@ -39,6 +39,9 @@ jobs:
           node-version: '22'
       - uses: Swatinem/rust-cache@v2
         if: steps.auth.outputs.available == 'true'
+        with:
+          shared-key: pdd-linux-debug
+          save-if: false
       - name: Build PDD
         if: steps.auth.outputs.available == 'true'
         run: |
@@ -58,3 +61,4 @@ jobs:
           name: pdd-runtime-nightly-report
           path: ${{ runner.temp }}/pdd-nightly-report.json
           if-no-files-found: ignore
+          retention-days: 14
