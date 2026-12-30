@@ -1,0 +1,540 @@
+{
+  "entry_path": "prompts/cli/key-helper.prompt.md",
+  "initial_world": {
+    "clock": {
+      "now": "2026-12-30T12:00:00Z",
+      "epoch_s": 1798632000
+    },
+    "kv": {
+      "seats": [
+        {
+          "account_id": "acc-cool-personal",
+          "provider": "codex",
+          "label": "personal-cool",
+          "payer_kind": "personal_subscription",
+          "status": "cooling",
+          "five_hour_used_percent": 100,
+          "weekly_used_percent": 82,
+          "five_hour_reset_at": "2026-12-30T14:00:00Z",
+          "weekly_reset_at": "2027-01-03T00:00:00Z",
+          "awake_reset_pending": true,
+          "pinned": false,
+          "auto_switch_enabled": true,
+          "stored_locally_only": true
+        },
+        {
+          "account_id": "acc-ready-personal",
+          "provider": "codex",
+          "label": "personal-backup",
+          "payer_kind": "personal_subscription",
+          "status": "ready",
+          "five_hour_used_percent": 15,
+          "weekly_used_percent": 20,
+          "five_hour_reset_at": "2026-12-30T16:00:00Z",
+          "weekly_reset_at": "2027-01-04T00:00:00Z",
+          "awake_reset_pending": false,
+          "pinned": false,
+          "auto_switch_enabled": true,
+          "stored_locally_only": true
+        },
+        {
+          "account_id": "acc-ready-paid",
+          "provider": "codex",
+          "label": "paid-api-seat",
+          "payer_kind": "paid_api",
+          "status": "ready",
+          "five_hour_used_percent": 0,
+          "weekly_used_percent": 5,
+          "five_hour_reset_at": null,
+          "weekly_reset_at": null,
+          "awake_reset_pending": false,
+          "pinned": false,
+          "auto_switch_enabled": true,
+          "stored_locally_only": true
+        },
+        {
+          "account_id": "acc-claude-cool",
+          "provider": "claude",
+          "label": "claude-personal",
+          "payer_kind": "personal_subscription",
+          "status": "cooling",
+          "five_hour_used_percent": 100,
+          "weekly_used_percent": 65,
+          "five_hour_reset_at": "2026-12-30T15:00:00Z",
+          "weekly_reset_at": "2027-01-02T00:00:00Z",
+          "awake_reset_pending": true,
+          "pinned": false,
+          "auto_switch_enabled": true,
+          "stored_locally_only": true
+        },
+        {
+          "account_id": "acc-claude-paid",
+          "provider": "claude",
+          "label": "claude-paid-api",
+          "payer_kind": "paid_api",
+          "status": "ready",
+          "five_hour_used_percent": 0,
+          "weekly_used_percent": 10,
+          "five_hour_reset_at": null,
+          "weekly_reset_at": null,
+          "awake_reset_pending": false,
+          "pinned": false,
+          "auto_switch_enabled": true,
+          "stored_locally_only": true
+        }
+      ]
+    },
+    "pairing_kv": {
+      "consumed_sessions": {}
+    },
+    "vault_writes": [],
+    "relay_outbox": [],
+    "relay_recv_idx": 0,
+    "telemetry_events": []
+  },
+  "simulation": {
+    "keystore.put_secret": {
+      "action": "port.write",
+      "world_pointer": "/vault_writes",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "seat_store.get": "kv.get(/kv, key=/key)",
+    "seat_store.put": "kv.put(/kv, key=/key, value=/value)",
+    "pairing_store.get": "kv.get(/pairing_kv, key=/key)",
+    "pairing_store.put": "kv.put(/pairing_kv, key=/key, value=/value)",
+    "clock.now": "clock.now",
+    "telemetry.emit": {
+      "action": "port.write",
+      "world_pointer": "/telemetry_events",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "relay.send": {
+      "action": "port.write",
+      "world_pointer": "/relay_outbox",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "relay.receive": {
+      "action": "fixture.lookup",
+      "world_pointer": "/relay_recv_idx",
+      "cases": [
+        {
+          "args": {
+            "session_id": "sess-mitm-1",
+            "recipient_device_id": "dev-linux"
+          },
+          "call_index": 1,
+          "result": {
+            "session_id": "sess-mitm-1",
+            "sender_device_id": "dev-mac",
+            "recipient_device_id": "dev-linux",
+            "ephemeral_pubkey_b64": "TAMPERED_EPHEMERAL_PUBKEY_B64==",
+            "nonce_b64": "MTIzNDU2Nzg5MDEy",
+            "ciphertext_b64": "Q0lQSEVSVEVYVF9UQU1QRVJFRF9CWVRFUw==",
+            "aad_hash_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+            "sender_signature_b64": "Rk9SR0VEX1NJR05BVFVSRQ==",
+            "ttl_seconds": 300,
+            "created_at_s": 1798631950
+          }
+        },
+        {
+          "args": {
+            "session_id": "sess-sas-bad-1",
+            "recipient_device_id": "dev-linux"
+          },
+          "call_index": 2,
+          "result": {
+            "session_id": "sess-sas-bad-1",
+            "sender_device_id": "dev-mac",
+            "recipient_device_id": "dev-linux",
+            "ephemeral_pubkey_b64": "VkFMSURfRVBIRU1FUkFMX1BVQktFWQ==",
+            "nonce_b64": "MTIzNDU2Nzg5MDEy",
+            "ciphertext_b64": "Q0lQSEVSVEVYVF9PQkFVRV9WQUxJRA==",
+            "aad_hash_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+            "sender_signature_b64": "VkFMSURfU0lHTkFUVVJFX0I2NA==",
+            "ttl_seconds": 300,
+            "created_at_s": 1798631950
+          }
+        },
+        {
+          "args": {
+            "session_id": "sess-ok-1",
+            "recipient_device_id": "dev-linux"
+          },
+          "call_index": 3,
+          "result": {
+            "session_id": "sess-ok-1",
+            "sender_device_id": "dev-mac",
+            "recipient_device_id": "dev-linux",
+            "ephemeral_pubkey_b64": "VkFMSURfRVBIRU1FUkFMX1BVQktFWQ==",
+            "nonce_b64": "MTIzNDU2Nzg5MDEy",
+            "ciphertext_b64": "Q0lQSEVSVEVYVF9PQkFVRV9WQUxJRA==",
+            "aad_hash_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+            "sender_signature_b64": "VkFMSURfU0lHTkFUVVJFX0I2NA==",
+            "ttl_seconds": 300,
+            "created_at_s": 1798631950
+          }
+        }
+      ]
+    },
+    "crypto.seal_pairing": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "session_id": "sess-ok-1",
+            "sender_device_id": "dev-mac",
+            "recipient_device_id": "dev-linux",
+            "account_id": "acc-ready-personal",
+            "ttl_seconds": 300
+          },
+          "result": {
+            "sas_code": "482913",
+            "envelope": {
+              "session_id": "sess-ok-1",
+              "sender_device_id": "dev-mac",
+              "recipient_device_id": "dev-linux",
+              "ephemeral_pubkey_b64": "VkFMSURfRVBIRU1FUkFMX1BVQktFWQ==",
+              "nonce_b64": "MTIzNDU2Nzg5MDEy",
+              "ciphertext_b64": "Q0lQSEVSVEVYVF9PQkFVRV9WQUxJRA==",
+              "aad_hash_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+              "sender_signature_b64": "VkFMSURfU0lHTkFUVVJFX0I2NA==",
+              "ttl_seconds": 300
+            }
+          }
+        }
+      ]
+    },
+    "crypto.open_pairing": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "envelope": {
+              "session_id": "sess-mitm-1",
+              "sender_device_id": "dev-mac",
+              "recipient_device_id": "dev-linux",
+              "ephemeral_pubkey_b64": "TAMPERED_EPHEMERAL_PUBKEY_B64==",
+              "nonce_b64": "MTIzNDU2Nzg5MDEy",
+              "ciphertext_b64": "Q0lQSEVSVEVYVF9UQU1QRVJFRF9CWVRFUw==",
+              "aad_hash_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+              "sender_signature_b64": "Rk9SR0VEX1NJR05BVFVSRQ==",
+              "ttl_seconds": 300,
+              "created_at_s": 1798631950
+            },
+            "recipient_device_id": "dev-linux"
+          },
+          "result": {
+            "ok": false,
+            "error_code": "pairing_mitm_rejected"
+          }
+        },
+        {
+          "args": {
+            "envelope": {
+              "session_id": "sess-sas-bad-1",
+              "sender_device_id": "dev-mac",
+              "recipient_device_id": "dev-linux",
+              "ephemeral_pubkey_b64": "VkFMSURfRVBIRU1FUkFMX1BVQktFWQ==",
+              "nonce_b64": "MTIzNDU2Nzg5MDEy",
+              "ciphertext_b64": "Q0lQSEVSVEVYVF9PQkFVRV9WQUxJRA==",
+              "aad_hash_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+              "sender_signature_b64": "VkFMSURfU0lHTkFUVVJFX0I2NA==",
+              "ttl_seconds": 300,
+              "created_at_s": 1798631950
+            },
+            "recipient_device_id": "dev-linux"
+          },
+          "result": {
+            "ok": true,
+            "sas_code": "482913",
+            "account_id": "local-codex-paired",
+            "provider": "codex",
+            "label": "paired-laptop",
+            "secret": "SYNTH_PAIRED_TOKEN_NEVER_ECHO_7788"
+          }
+        },
+        {
+          "args": {
+            "envelope": {
+              "session_id": "sess-ok-1",
+              "sender_device_id": "dev-mac",
+              "recipient_device_id": "dev-linux",
+              "ephemeral_pubkey_b64": "VkFMSURfRVBIRU1FUkFMX1BVQktFWQ==",
+              "nonce_b64": "MTIzNDU2Nzg5MDEy",
+              "ciphertext_b64": "Q0lQSEVSVEVYVF9PQkFVRV9WQUxJRA==",
+              "aad_hash_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+              "sender_signature_b64": "VkFMSURfU0lHTkFUVVJFX0I2NA==",
+              "ttl_seconds": 300,
+              "created_at_s": 1798631950
+            },
+            "recipient_device_id": "dev-linux"
+          },
+          "result": {
+            "ok": true,
+            "sas_code": "482913",
+            "account_id": "local-codex-paired",
+            "provider": "codex",
+            "label": "paired-laptop",
+            "secret": "SYNTH_PAIRED_TOKEN_NEVER_ECHO_7788"
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "forbid-export-command",
+      "op": "main",
+      "input": {
+        "argv": ["export"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "linux"
+      },
+      "checks": {
+        "zero-export-refusal": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "export_forbidden: Key Helper has no export command; logins never leave local custody\n"],
+          ["calls", "keystore.put_secret", "=", 0],
+          ["calls", "relay.send", "=", 0],
+          ["calls", "telemetry.emit", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "forbid-raw-flag",
+      "op": "main",
+      "input": {
+        "argv": ["status", "--raw"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "macos"
+      },
+      "checks": {
+        "zero-export-refusal": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "export_forbidden: Key Helper has no export command; logins never leave local custody\n"],
+          ["calls", "keystore.put_secret", "=", 0],
+          ["calls", "telemetry.emit", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "macos-status-keychain-isolation",
+      "op": "main",
+      "input": {
+        "argv": ["status", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "macos"
+      },
+      "checks": {
+        "platform-isolation-and-warning": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/backend/backend_kind", "=", "macos_data_protection_keychain"],
+          ["result", "/stdout#json:/backend/access_group", "=", "KEY_HELPER_TEAM_ID.ai.promptdriven.key-helper"],
+          ["result", "/stdout#json:/backend/data_protection_keychain", "=", true],
+          ["result", "/stdout#json:/backend/accessible", "=", "after_first_unlock_this_device_only"],
+          ["result", "/stdout#json:/security_warning", "=", null],
+          ["result", "/stdout#json:/export_supported", "=", false],
+          ["calls", "telemetry.emit", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "linux-store-emits-warning-and-hides-secret",
+      "op": "main",
+      "input": {
+        "argv": ["store", "--provider", "agy", "--label", "agy-local", "--payer", "personal_subscription", "--json"],
+        "stdin": "SYNTH_SECRET_LOCAL_ONLY_9911",
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "linux"
+      },
+      "checks": {
+        "platform-isolation-and-warning": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/stored", "=", true],
+          ["result", "/stdout#json:/backend_kind", "=", "os_keystore"],
+          ["result", "/stdout#json:/stored_locally_only", "=", true],
+          ["result", "/stdout#json:/export_supported", "=", false],
+          ["result", "/stdout#json:/security_warning", "=", "Warning: On Windows and Linux, any program running as your OS user can read logins stored in the OS keystore. Use --tpm on a headless machine with TPM 2.0 sealing."],
+          ["result", "/stdout", "not_contains", "SYNTH_SECRET_LOCAL_ONLY_9911"],
+          ["result", "/stderr", "not_contains", "SYNTH_SECRET_LOCAL_ONLY_9911"],
+          ["calls", "keystore.put_secret", "=", 1],
+          ["calls", "relay.send", "=", 0],
+          ["calls", "telemetry.emit", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "tpm-missing-fails-closed",
+      "op": "main",
+      "input": {
+        "argv": ["status", "--tpm", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "linux",
+        "tpm_available": false
+      },
+      "checks": {
+        "platform-isolation-and-warning": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "contains", "tpm_unavailable"],
+          ["calls", "keystore.put_secret", "=", 0],
+          ["calls", "telemetry.emit", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "offline-quota-table",
+      "op": "main",
+      "input": {
+        "argv": ["quota", "--provider", "codex", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "linux"
+      },
+      "checks": {
+        "offline-local-optimizer-and-payer-guard": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/offline_only", "=", true],
+          ["result", "/stdout#json:/telemetry_disabled", "=", true],
+          ["result", "/stdout#json:/seats/0/awake_reset_visible", "=", true],
+          ["result", "/stdout#json:/seats/0/next_reset_at", "=", "2026-12-30T14:00:00Z"],
+          ["calls", "telemetry.emit", "=", 0],
+          ["calls", "relay.send", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "offline-select-same-payer-optimizer",
+      "op": "main",
+      "input": {
+        "argv": ["select", "--provider", "codex", "--current", "acc-cool-personal", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "linux"
+      },
+      "checks": {
+        "offline-local-optimizer-and-payer-guard": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/selected_account_id", "=", "acc-ready-personal"],
+          ["result", "/stdout#json:/label", "=", "personal-backup"],
+          ["result", "/stdout#json:/payer_kind", "=", "personal_subscription"],
+          ["result", "/stdout#json:/mode", "=", "auto_switched"],
+          ["result", "/stdout#json:/offline_only", "=", true],
+          ["calls", "telemetry.emit", "=", 0],
+          ["calls", "relay.send", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "offline-refuse-silent-payer-switch",
+      "op": "main",
+      "input": {
+        "argv": ["select", "--provider", "claude", "--current", "acc-claude-cool", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "linux"
+      },
+      "checks": {
+        "offline-local-optimizer-and-payer-guard": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "payer_switch_refused"],
+          ["calls", "telemetry.emit", "=", 0],
+          ["calls", "relay.send", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "pair-seal-ciphertext-only",
+      "op": "main",
+      "input": {
+        "argv": ["pair-seal", "--session", "sess-ok-1", "--sender", "dev-mac", "--recipient", "dev-linux", "--account", "acc-ready-personal", "--ttl", "300", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "macos"
+      },
+      "checks": {
+        "pairing-ciphertext-and-mitm-rejection": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/ok", "=", true],
+          ["result", "/stdout#json:/sas_code", "=", "482913"],
+          ["result", "/stdout#json:/ciphertext_only", "=", true],
+          ["result", "/stdout", "not_contains", "SYNTH_SECRET_LOCAL_ONLY_9911"],
+          ["calls", "relay.send", "=", 1],
+          ["calls", "telemetry.emit", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "pair-open-rejects-mitm",
+      "op": "main",
+      "input": {
+        "argv": ["pair-open", "--session", "sess-mitm-1", "--recipient", "dev-linux", "--sas", "482913", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "linux"
+      },
+      "checks": {
+        "pairing-ciphertext-and-mitm-rejection": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "contains", "pairing_mitm_rejected"],
+          ["calls", "keystore.put_secret", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "pair-open-rejects-sas-mismatch",
+      "op": "main",
+      "input": {
+        "argv": ["pair-open", "--session", "sess-sas-bad-1", "--recipient", "dev-linux", "--sas", "000000", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "linux"
+      },
+      "checks": {
+        "pairing-ciphertext-and-mitm-rejection": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "contains", "pairing_sas_mismatch"],
+          ["calls", "keystore.put_secret", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "pair-open-accepts-verified-envelope",
+      "op": "main",
+      "input": {
+        "argv": ["pair-open", "--session", "sess-ok-1", "--recipient", "dev-linux", "--sas", "482913", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "linux"
+      },
+      "checks": {
+        "pairing-ciphertext-and-mitm-rejection": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/ok", "=", true],
+          ["result", "/stdout#json:/sas_code", "=", "482913"],
+          ["result", "/stdout#json:/stored_locally", "=", true],
+          ["result", "/stdout", "not_contains", "SYNTH_PAIRED_TOKEN_NEVER_ECHO_7788"],
+          ["result", "/stderr", "not_contains", "SYNTH_PAIRED_TOKEN_NEVER_ECHO_7788"],
+          ["calls", "keystore.put_secret", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "pair-open-rejects-replay",
+      "op": "main",
+      "input": {
+        "argv": ["pair-open", "--session", "sess-ok-1", "--recipient", "dev-linux", "--sas", "482913", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "linux"
+      },
+      "checks": {
+        "pairing-ciphertext-and-mitm-rejection": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "contains", "pairing_replay_rejected"],
+          ["calls", "keystore.put_secret", "=", 0]
+        ]
+      }
+    }
+  ]
+}

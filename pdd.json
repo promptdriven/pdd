@@ -480,6 +480,25 @@
         "run": "node scripts/check-prompt-cards.mjs"
       },
       {
+        "id": "pdd-key-helper-gate-g3",
+        "name": "Path A Key Helper zero-export, offline boundary, pairing MITM, and build pinning (Gate G3)",
+        "tier": "real-host",
+        "when": [
+          "crates/pdd-key-helper/**",
+          "crates/pdd-accounts/src/cli/policy/key_helper.rs",
+          "contracts/key-helper.md",
+          "prompts/cli/key-helper.prompt.md",
+          "prompts/cli/key-helper-store.prompt.md",
+          "prompts/cli/build-pinning.prompt.md",
+          "user_stories/path-a-key-helper.md",
+          "user_stories/personal-build-pinning.md",
+          "test/runtime/path-a-key-helper.json",
+          "test/runtime/personal-build-pinning.json"
+        ],
+        "needs": ["cargo"],
+        "run": "cargo test --locked -p pdd-key-helper"
+      },
+      {
         "id": "blind-consumer-audit",
         "name": "Mechanically isolated blind-consumer oracle (pdd audit --blind)",
         "tier": "real-host",
