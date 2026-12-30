@@ -3884,3 +3884,102 @@ test('runtime-runner logs concise Cache reuse/rerun reasons and writes failed_st
     stories: ['user_stories/a.md'],
   });
 });
+
+test('runtime-runner binds PDD shared Host as ports.executeReal alongside realCode and fails closed on opt-out (#4247)', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'pdd-exec-real-runner-'));
+  const clientDir = join(tmp, 'client');
+  mkdirSync(join(clientDir, 'src', 'runtime'), { recursive: true });
+  writeFileSync(join(clientDir, 'package.json'), JSON.stringify({ name: '@promptdriven/runtime-client', version: '2.6.5', type: 'module' }));
+  writeFileSync(join(clientDir, 'src', 'index.mjs'), "export * from './runtime/index.mjs';\n");
+  const workDir = join(tmp, 'repo');
+  mkdirSync(workDir, { recursive: true });
+  const scriptPath = join(workDir, 'app.mjs');
+  writeFileSync(scriptPath, 'export const ok = true;\n');
+  const scriptHash = createHash('sha256').update('export const ok = true;\n').digest('hex');
+
+  writeFileSync(join(clientDir, 'src', 'runtime', 'index.mjs'), `
+    export const version = '2.6.5';
+    export const findTests = () => ({ tests: [] });
+    export const selectTests = () => ({ selected: [], unknown: [], untested: [] });
+    export const exitCodeFor = () => 0;
+    export const outcomeOverall = () => 'passed';
+    export async function runCheck(req, ports) {
+      ports.stdout.write(JSON.stringify({
+        cmd: 'check',
+        hasRealCode: Boolean(req.realCode),
+        hasExecuteReal: typeof ports.executeReal === 'function',
+        hostTag: ports.executeReal?.host ?? null,
+        clientJitHasExecuteReal: typeof ports.clientJit?.executeReal === 'function',
+      }) + '\\n');
+      return 0;
+    }
+    export async function runTry(req, ports) {
+      ports.stdout.write(JSON.stringify({
+        cmd: 'try',
+        hasRealCode: Boolean(req.realCode),
+        hasExecuteReal: typeof ports.executeReal === 'function',
+        hostTag: ports.executeReal?.host ?? null,
+      }) + '\\n');
+      return 0;
+    }
+  `);
+
+  const realWorkDir = realpathSync(workDir);
+  const handoff = {
+    schema_version: 'pdd.real-code-handoff.v1',
+    commit: '0'.repeat(40),
+    worktree: realWorkDir,
+    units: {
+      'prompts/app.prompt.md': {
+        prompt: 'prompts/app.prompt.md',
+        state: 'ready',
+        kind: 'door',
+        program: ['node', 'app.mjs'],
+        cwd: realWorkDir,
+        env: {},
+        operations: ['run'],
+        files: ['app.mjs'],
+        file_hashes: { 'app.mjs': scriptHash },
+      },
+    },
+  };
+
+  const run = (cmd, payload) => spawnSync(process.execPath, [RUNNER_PATH, cmd], {
+    cwd: realWorkDir,
+    encoding: 'utf8',
+    timeout: 15000,
+    env: {
+      ...process.env,
+      CI: '',
+      PDD_RUNTIME_CLIENT_PATH: clientDir,
+      PDD_RUNTIME_PAYLOAD: JSON.stringify({ cwd: realWorkDir, words: [], options: {}, ...payload }),
+      PDD_NO_BACKGROUND_REFRESH: '1',
+    },
+  });
+
+  const checkOk = run('check', { real_code: handoff, host_executable: process.execPath });
+  assert.equal(checkOk.status, 0, checkOk.stderr);
+  const checkJson = JSON.parse(checkOk.stdout.trim());
+  assert.equal(checkJson.hasRealCode, true);
+  assert.equal(checkJson.hasExecuteReal, true);
+  assert.equal(checkJson.hostTag, 'pdd-shared-host');
+
+  const tryOk = run('try', { real_code: handoff, host_executable: process.execPath });
+  assert.equal(tryOk.status, 0, tryOk.stderr);
+  const tryJson = JSON.parse(tryOk.stdout.trim());
+  assert.equal(tryJson.hasRealCode, true);
+  assert.equal(tryJson.hasExecuteReal, true);
+  assert.equal(tryJson.hostTag, 'pdd-shared-host');
+
+  const checkOptOut = run('check', { options: { '--no-jit': true }, real_code: handoff, host_executable: process.execPath });
+  assert.equal(checkOptOut.status, 0, checkOptOut.stderr);
+  const optOutJson = JSON.parse(checkOptOut.stdout.trim());
+  assert.equal(optOutJson.hasRealCode, false);
+  assert.equal(optOutJson.hasExecuteReal, false);
+
+  const checkMissing = run('check', {});
+  assert.equal(checkMissing.status, 0, checkMissing.stderr);
+  const missingJson = JSON.parse(checkMissing.stdout.trim());
+  assert.equal(missingJson.hasRealCode, false);
+  assert.equal(missingJson.hasExecuteReal, false);
+});

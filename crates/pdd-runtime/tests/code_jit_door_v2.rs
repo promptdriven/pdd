@@ -4712,3 +4712,547 @@ fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
         "DoorConfig.setups swap on built executor opened without setup must fail closed"
     );
 }
+
+#[test]
+fn host_sql_transactions_commit_rollback_savepoints_and_preserve_expected_error_writes_across_js_python_and_rust(
+) {
+    let grants = DbGrants {
+        read: true,
+        write: true,
+    };
+    let seed = "CREATE TABLE ledger (id INTEGER PRIMARY KEY, note TEXT NOT NULL);";
+
+    // Helper to assert full transaction matrix against any bound DoorPool.
+    let assert_tx_matrix = |pool: &mut DoorPool, prompt: &str| {
+        let mk = |op: &str, input: Value| Call {
+            prompt: prompt.into(),
+            op: op.into(),
+            input,
+        };
+        // 1. Committed transaction + savepoint partial rollback + rolled-back transaction +
+        //    expected error preserving committed/pre-tx writes while rolling back uncommitted tx!
+        let case = pool
+            .run_case(
+                vec![
+                    mk("tx_commit", json!({"id": 1, "note": "committed"})),
+                    mk("tx_rollback", json!({"id": 2, "note": "discarded"})),
+                    mk("tx_savepoint", json!({"keep_id": 3, "drop_id": 4})),
+                    mk("tx_expected_err", json!({"keep_id": 5, "abort_id": 6})),
+                    mk("tx_commit", json!({"id": 7, "note": "after_err"})),
+                    mk("list", json!({})),
+                ],
+                false,
+            )
+            .unwrap();
+        assert_eq!(case.steps[0].error, None);
+        assert_eq!(case.steps[1].error, None);
+        assert_eq!(case.steps[2].error, None);
+        assert_eq!(
+            case.steps[3].error.as_ref().map(|e| e.code.as_str()),
+            Some("OUT_OF_STOCK"),
+            "step 4 must report declared OUT_OF_STOCK error"
+        );
+        assert_eq!(
+            case.steps[4].error, None,
+            "step 5 must be able to BEGIN/COMMIT after step 4 aborted mid-transaction"
+        );
+        assert_eq!(
+            case.steps[5].result,
+            json!([1, 3, 5, 7]),
+            "expected rows [1 (committed), 3 (kept before savepoint rollback), 5 (written before aborted BEGIN+OUT_OF_STOCK), 7 (post-error commit)]"
+        );
+        let after = &case.steps[5].recording.as_ref().unwrap().after_tables["shop"]["ledger"];
+        let ids: Vec<i64> = after.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, vec![1, 3, 5, 7]);
+    };
+
+    // 1. JavaScript Door (`door-v2-js.mjs`)
+    {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("db.mjs"),
+            "export async function query() { throw new Error('real db'); }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("ledger.mjs"),
+            r#"
+import { query } from './db.mjs';
+export async function tx_commit(id, note) {
+  await query('BEGIN', []);
+  await query('INSERT INTO ledger (id, note) VALUES (?, ?)', [id, note]);
+  await query('COMMIT', []);
+  return { ok: true };
+}
+export async function tx_rollback(id, note) {
+  await query('BEGIN IMMEDIATE', []);
+  await query('INSERT INTO ledger (id, note) VALUES (?, ?)', [id, note]);
+  await query('ROLLBACK', []);
+  return { ok: true };
+}
+export async function tx_savepoint(keep_id, drop_id) {
+  await query('BEGIN', []);
+  await query('INSERT INTO ledger (id, note) VALUES (?, ?)', [keep_id, 'kept']);
+  await query('SAVEPOINT sp1', []);
+  await query('INSERT INTO ledger (id, note) VALUES (?, ?)', [drop_id, 'dropped']);
+  await query('ROLLBACK TO SAVEPOINT sp1', []);
+  await query('RELEASE sp1', []);
+  await query('COMMIT', []);
+  return { ok: true };
+}
+export async function tx_expected_err(keep_id, abort_id) {
+  await query('INSERT INTO ledger (id, note) VALUES (?, ?)', [keep_id, 'pre_err']);
+  await query('BEGIN', []);
+  await query('INSERT INTO ledger (id, note) VALUES (?, ?)', [abort_id, 'uncommitted']);
+  const err = new Error('out of stock');
+  err.code = 'OUT_OF_STOCK';
+  throw err;
+}
+export async function list() {
+  const res = await query('SELECT id FROM ledger ORDER BY id', []);
+  return res.rows.map(r => r[0]);
+}
+"#,
+        )
+        .unwrap();
+        let prompt = "prompts/ledger.prompt.md";
+        let setup = DoorSetup {
+            file: Some("src/ledger.mjs".into()),
+            modules: BTreeMap::from([
+                (
+                    prompt.into(),
+                    DoorModule {
+                        file: "src/ledger.mjs".into(),
+                        operations: BTreeMap::from([
+                            ("tx_commit".into(), words(&["id", "note"])),
+                            ("tx_rollback".into(), words(&["id", "note"])),
+                            ("tx_savepoint".into(), words(&["keep_id", "drop_id"])),
+                            ("tx_expected_err".into(), words(&["keep_id", "abort_id"])),
+                            ("list".into(), vec![]),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "prompts/db.prompt.md".into(),
+                    DoorModule {
+                        file: "src/db.mjs".into(),
+                        operations: BTreeMap::from([("query".into(), vec![])]),
+                        swap: Some(Substitution {
+                            kind: "database".into(),
+                            prompt: None,
+                            resource: Some("shop".into()),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            file_hashes: Some(BTreeMap::from([
+                ("src/db.mjs".into(), sha256_file(&src.join("db.mjs"))),
+                (
+                    "src/ledger.mjs".into(),
+                    sha256_file(&src.join("ledger.mjs")),
+                ),
+            ])),
+            declared_errors: words(&["OUT_OF_STOCK"]),
+            ..Default::default()
+        };
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            record: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "shop".into(),
+            DatabaseResource {
+                seed: seed.into(),
+                source_path: None,
+                grants,
+            },
+        );
+        for op in [
+            "tx_commit",
+            "tx_rollback",
+            "tx_savepoint",
+            "tx_expected_err",
+            "list",
+        ] {
+            cfg.routes.insert(
+                (prompt.into(), op.into()),
+                DoorRoute {
+                    door: "js_ledger".into(),
+                    actions: BTreeSet::from(["sql.local_query".into()]),
+                    errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
+                    db_grants: BTreeMap::from([("shop".into(), grants)]),
+                    ..Default::default()
+                },
+            );
+        }
+        let proj = js_door_tree(tmp.path(), "src/ledger.mjs");
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind_with_setup("js_ledger".into(), proj.exec(), setup.clone())
+            .unwrap();
+        assert_tx_matrix(&mut pool, prompt);
+
+        // Also verify comparison_only rolls back even a user COMMITted write!
+        pool.bind_with_setup("js_ledger".into(), proj.exec(), setup)
+            .unwrap();
+        let cmp = pool
+            .run(
+                Call {
+                    prompt: prompt.into(),
+                    op: "tx_commit".into(),
+                    input: json!({"id": 99, "note": "cmp_only"}),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(cmp.transaction, "rollback");
+        let check_list = pool
+            .run(
+                Call {
+                    prompt: prompt.into(),
+                    op: "list".into(),
+                    input: json!({}),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(check_list.result, json!([1, 3, 5, 7]));
+    }
+
+    // 2. Python Door (`door-v2-py.py`)
+    {
+        let tmp = tempdir().unwrap();
+        let pkg = tmp.path().join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("__init__.py"), "").unwrap();
+        fs::write(
+            pkg.join("errors.py"),
+            "class OutOfStock(Exception):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("db.py"),
+            "def query(sql, params=None):\n    raise RuntimeError('real db')\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("ledger.py"),
+            r#"
+from pkg import db
+from pkg.errors import OutOfStock
+
+def tx_commit(id, note):
+    db.query("BEGIN", [])
+    db.query("INSERT INTO ledger (id, note) VALUES (?, ?)", [id, note])
+    db.query("COMMIT", [])
+    return {"ok": True}
+
+def tx_rollback(id, note):
+    db.query("BEGIN IMMEDIATE", [])
+    db.query("INSERT INTO ledger (id, note) VALUES (?, ?)", [id, note])
+    db.query("ROLLBACK", [])
+    return {"ok": True}
+
+def tx_savepoint(keep_id, drop_id):
+    db.query("BEGIN", [])
+    db.query("INSERT INTO ledger (id, note) VALUES (?, ?)", [keep_id, "kept"])
+    db.query("SAVEPOINT sp1", [])
+    db.query("INSERT INTO ledger (id, note) VALUES (?, ?)", [drop_id, "dropped"])
+    db.query("ROLLBACK TO SAVEPOINT sp1", [])
+    db.query("RELEASE sp1", [])
+    db.query("COMMIT", [])
+    return {"ok": True}
+
+def tx_expected_err(keep_id, abort_id):
+    db.query("INSERT INTO ledger (id, note) VALUES (?, ?)", [keep_id, "pre_err"])
+    db.query("BEGIN", [])
+    db.query("INSERT INTO ledger (id, note) VALUES (?, ?)", [abort_id, "uncommitted"])
+    raise OutOfStock("out of stock")
+
+def list():
+    res = db.query("SELECT id FROM ledger ORDER BY id", [])
+    return [row[0] for row in res["rows"]]
+"#,
+        )
+        .unwrap();
+        let prompt = "prompts/ledger.prompt.md";
+        let py_runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../runtime-jit/door-v2-py.py")
+            .canonicalize()
+            .unwrap();
+        let py_exe = if cfg!(windows) { "python" } else { "python3" };
+        let proj = DoorProject::new(&[py_exe, py_runner.to_str().unwrap(), "."]);
+        copy_tree(tmp.path(), proj._root.path());
+
+        let setup = DoorSetup {
+            modules: BTreeMap::from([
+                (
+                    prompt.into(),
+                    DoorModule {
+                        file: "pkg/ledger.py".into(),
+                        operations: BTreeMap::from([
+                            ("tx_commit".into(), words(&["id", "note"])),
+                            ("tx_rollback".into(), words(&["id", "note"])),
+                            ("tx_savepoint".into(), words(&["keep_id", "drop_id"])),
+                            ("tx_expected_err".into(), words(&["keep_id", "abort_id"])),
+                            ("list".into(), vec![]),
+                        ]),
+                        errors: BTreeMap::from([(
+                            "OUT_OF_STOCK".into(),
+                            "pkg/errors.py#OutOfStock".into(),
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "prompts/db.prompt.md".into(),
+                    DoorModule {
+                        file: "pkg/db.py".into(),
+                        operations: BTreeMap::from([("query".into(), vec![])]),
+                        swap: Some(Substitution {
+                            kind: "database".into(),
+                            prompt: None,
+                            resource: Some("shop".into()),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            file_hashes: Some(BTreeMap::from([
+                (
+                    "pkg/__init__.py".into(),
+                    sha256_file(&pkg.join("__init__.py")),
+                ),
+                ("pkg/errors.py".into(), sha256_file(&pkg.join("errors.py"))),
+                ("pkg/db.py".into(), sha256_file(&pkg.join("db.py"))),
+                ("pkg/ledger.py".into(), sha256_file(&pkg.join("ledger.py"))),
+            ])),
+            declared_errors: words(&["OUT_OF_STOCK"]),
+            ..Default::default()
+        };
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            record: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "shop".into(),
+            DatabaseResource {
+                seed: seed.into(),
+                source_path: None,
+                grants,
+            },
+        );
+        for op in [
+            "tx_commit",
+            "tx_rollback",
+            "tx_savepoint",
+            "tx_expected_err",
+            "list",
+        ] {
+            cfg.routes.insert(
+                (prompt.into(), op.into()),
+                DoorRoute {
+                    door: "py_ledger".into(),
+                    actions: BTreeSet::from(["sql.local_query".into()]),
+                    errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
+                    db_grants: BTreeMap::from([("shop".into(), grants)]),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind_with_setup("py_ledger".into(), proj.exec(), setup)
+            .unwrap();
+        assert_tx_matrix(&mut pool, prompt);
+    }
+
+    // 3. Rust Door (built with `build_rust_door` against `sql.local_query`)
+    {
+        let proj = DoorProject::new(&["placeholder"]);
+        let root = proj._root.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"rs_ledger\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde_json = \"1\"\n",
+        )
+        .unwrap();
+        let workspace_lock = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("Cargo.lock");
+        fs::copy(&workspace_lock, root.join("Cargo.lock")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod db;\npub mod errors;\npub mod ledger;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/errors.rs"),
+            "#[derive(Debug)]\npub enum LedgerErr { OutOfStock }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/db.rs"),
+            "use serde_json::Value;\npub fn local_query(_sql: &str, _params: &Value) -> Value { panic!(\"real db\") }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/ledger.rs"),
+            r#"
+use crate::db;
+use crate::errors::LedgerErr;
+use serde_json::{json, Value};
+
+pub fn tx_commit(id: i64, note: &str) -> Value {
+    db::local_query("BEGIN", &json!([]));
+    db::local_query("INSERT INTO ledger (id, note) VALUES (?, ?)", &json!([id, note]));
+    db::local_query("COMMIT", &json!([]));
+    json!({"ok": true})
+}
+
+pub fn tx_rollback(id: i64, note: &str) -> Value {
+    db::local_query("BEGIN IMMEDIATE", &json!([]));
+    db::local_query("INSERT INTO ledger (id, note) VALUES (?, ?)", &json!([id, note]));
+    db::local_query("ROLLBACK", &json!([]));
+    json!({"ok": true})
+}
+
+pub fn tx_savepoint(keep_id: i64, drop_id: i64) -> Value {
+    db::local_query("BEGIN", &json!([]));
+    db::local_query("INSERT INTO ledger (id, note) VALUES (?, ?)", &json!([keep_id, "kept"]));
+    db::local_query("SAVEPOINT sp1", &json!([]));
+    db::local_query("INSERT INTO ledger (id, note) VALUES (?, ?)", &json!([drop_id, "dropped"]));
+    db::local_query("ROLLBACK TO SAVEPOINT sp1", &json!([]));
+    db::local_query("RELEASE sp1", &json!([]));
+    db::local_query("COMMIT", &json!([]));
+    json!({"ok": true})
+}
+
+pub fn tx_expected_err(keep_id: i64, abort_id: i64) -> Result<Value, LedgerErr> {
+    db::local_query("INSERT INTO ledger (id, note) VALUES (?, ?)", &json!([keep_id, "pre_err"]));
+    db::local_query("BEGIN", &json!([]));
+    db::local_query("INSERT INTO ledger (id, note) VALUES (?, ?)", &json!([abort_id, "uncommitted"]));
+    Err(LedgerErr::OutOfStock)
+}
+
+pub fn list() -> Value {
+    let res = db::local_query("SELECT id FROM ledger ORDER BY id", &json!([]));
+    let ids: Vec<Value> = res["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[0].clone())
+        .collect();
+    Value::Array(ids)
+}
+"#,
+        )
+        .unwrap();
+
+        let prompt = "prompts/ledger.prompt.md";
+        let setup = DoorSetup {
+            modules: BTreeMap::from([
+                (
+                    prompt.into(),
+                    DoorModule {
+                        file: "src/ledger.rs".into(),
+                        operations: BTreeMap::from([
+                            ("tx_commit".into(), words(&["id", "note"])),
+                            ("tx_rollback".into(), words(&["id", "note"])),
+                            ("tx_savepoint".into(), words(&["keep_id", "drop_id"])),
+                            ("tx_expected_err".into(), words(&["keep_id", "abort_id"])),
+                            ("list".into(), vec![]),
+                        ]),
+                        errors: BTreeMap::from([(
+                            "OUT_OF_STOCK".into(),
+                            "src/errors.rs#LedgerErr::OutOfStock".into(),
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "prompts/db.prompt.md".into(),
+                    DoorModule {
+                        file: "src/db.rs".into(),
+                        operations: BTreeMap::from([("local_query".into(), vec![])]),
+                        swap: Some(Substitution {
+                            kind: "database".into(),
+                            prompt: None,
+                            resource: Some("shop".into()),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            file_hashes: Some(BTreeMap::from([
+                ("Cargo.toml".into(), sha256_file(&root.join("Cargo.toml"))),
+                ("Cargo.lock".into(), sha256_file(&root.join("Cargo.lock"))),
+                ("src/lib.rs".into(), sha256_file(&root.join("src/lib.rs"))),
+                (
+                    "src/errors.rs".into(),
+                    sha256_file(&root.join("src/errors.rs")),
+                ),
+                ("src/db.rs".into(), sha256_file(&root.join("src/db.rs"))),
+                (
+                    "src/ledger.rs".into(),
+                    sha256_file(&root.join("src/ledger.rs")),
+                ),
+            ])),
+            declared_errors: words(&["OUT_OF_STOCK"]),
+            ..Default::default()
+        };
+        let built = build_rust_door(root, &setup, &root.join("target/pdd-door")).unwrap();
+        let canon_root = fs::canonicalize(root).unwrap();
+        let canon_built = fs::canonicalize(&built).unwrap();
+        let rel_bin = canon_built
+            .strip_prefix(&canon_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut proj = proj;
+        proj.rebind(binding("door", &[&rel_bin]));
+
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            record: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "shop".into(),
+            DatabaseResource {
+                seed: seed.into(),
+                source_path: None,
+                grants,
+            },
+        );
+        for op in [
+            "tx_commit",
+            "tx_rollback",
+            "tx_savepoint",
+            "tx_expected_err",
+            "list",
+        ] {
+            cfg.routes.insert(
+                (prompt.into(), op.into()),
+                DoorRoute {
+                    door: "rs_ledger".into(),
+                    actions: BTreeSet::from(["sql.local_query".into()]),
+                    errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
+                    db_grants: BTreeMap::from([("shop".into(), grants)]),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind_with_setup("rs_ledger".into(), proj.exec(), setup)
+            .unwrap();
+        assert_tx_matrix(&mut pool, prompt);
+    }
+}

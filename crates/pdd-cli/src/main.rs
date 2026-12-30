@@ -65,6 +65,13 @@ fn main() {
         }
         return;
     }
+    if args.first().map(String::as_str) == Some(pdd_runtime::code_jit::HOST_EXEC_REAL_ARG) {
+        if let Err(err) = pdd_runtime::code_jit::run_host_exec_real_cli() {
+            eprintln!("{err}");
+            process::exit(1);
+        }
+        return;
+    }
     let stdin_is_tty = std::io::stdin().is_terminal();
     let stdout_is_tty = std::io::stdout().is_terminal();
     let stderr_is_tty = std::io::stderr().is_terminal();

@@ -1381,9 +1381,10 @@ fn route(
             }
             cold.insert(owner.clone());
             // For non-affected runs of a directly requested owner, expand to the
-            // owner's full Story set (and pull in any bound co-owners those Stories
-            // require) so the first local receipt verifies every Story for that owner.
-            // Affected runs never pull in unrelated Stories.
+            // owner's prompt-scoped local Stories (and pull in any bound co-owners
+            // those Stories require) so warming verifies local behavior and admits
+            // the prompt to `RealCodeHandoff` without deadlocking on mixed Stories
+            // that share state with prompt-only modules.
             if !affected_scoped && directly_requested.contains(&owner) {
                 let mut found_for_owner = false;
                 for case in found
@@ -1392,10 +1393,12 @@ fn route(
                     .filter(|t| scenario_prompts(t).contains(&owner))
                 {
                     found_for_owner = true;
-                    cold_expand_cases.insert(case.path(), case);
-                    for co in scenario_prompts(case) {
-                        if targets.contains_key(&co) && seen_owners.insert(co.clone()) {
-                            queue.push_back(co);
+                    if story_is_purely_local_for_targets(case, &targets) {
+                        cold_expand_cases.insert(case.path(), case);
+                        for co in scenario_prompts(case) {
+                            if targets.contains_key(&co) && seen_owners.insert(co.clone()) {
+                                queue.push_back(co);
+                            }
                         }
                     }
                 }
@@ -1527,22 +1530,26 @@ fn route(
     }
 
     // Resolve Door callee dependencies before starting any local Door caller:
-    // 1. A declared `invokes` callee that is missing OR bound to a non-Door kind (e.g. `cli`)
-    //    must block before starting the caller (otherwise it fails at runtime and poisons
-    //    the caller's receipt).
-    // 2. If a declared Door callee is routed to the Interpreter (e.g. stale outside CI),
-    //    demote the caller rather than failing at runtime with `door-invoke-denied`.
+    // 1. A declared `invokes` callee that does not exist as a prompt file in the repo OR
+    //    is bound to a non-Door kind (e.g. `cli`) must block before starting the caller.
+    //    A callee that is an existing prompt without code is allowed: the caller can verify
+    //    its own prompt-scoped local Stories, and any Story that invokes the prompt-only
+    //    callee falls back cleanly to the Interpreter.
+    // 2. If a declared bound Door callee is routed to the Interpreter (e.g. stale outside CI
+    //    or `interpret-only`), demote the caller rather than failing with `door-invoke-denied`.
     if !hosted_selector {
         for owner in local.keys() {
             if let Some(t) = targets
                 .get(owner)
                 .filter(|t| t["kind"].as_str() == Some("door"))
             {
-                if target_invokes(t).iter().any(|(callee, _)| {
-                    targets
-                        .get(callee)
-                        .is_none_or(|c| !is_interpret_only(c) && c["kind"].as_str() != Some("door"))
-                }) {
+                if target_invokes(t)
+                    .iter()
+                    .any(|(callee, _)| match targets.get(callee) {
+                        Some(c) => !is_interpret_only(c) && c["kind"].as_str() != Some("door"),
+                        None => !is_safe_handoff_rel_path(callee) || !root.join(callee).is_file(),
+                    })
+                {
                     return Err(io::Error::other("missing-binding"));
                 }
             }
@@ -1602,7 +1609,8 @@ fn route(
         all_cases.insert(path, case);
     }
 
-    let mut run_cases: Vec<&MatchedTest> = Vec::new();
+    let mut pure_local_cases: Vec<&MatchedTest> = Vec::new();
+    let mut mixed_cases: Vec<&MatchedTest> = Vec::new();
     let mut legacy_code_tests: Vec<String> = Vec::new();
     let mut hosted_only_tests: Vec<String> = Vec::new();
     for case in all_cases.values().copied() {
@@ -1617,9 +1625,9 @@ fn route(
             if requested.is_some() || has("--offline") {
                 return Err(io::Error::other("mixed-session-unavailable"));
             }
-            run_cases.push(case);
+            mixed_cases.push(case);
         } else if has_local {
-            run_cases.push(case);
+            pure_local_cases.push(case);
         } else if requested == Some("code") && story_has_legacy_code_binding(case, &legacy_config) {
             legacy_code_tests.push(case.path().to_owned());
         } else {
@@ -1634,7 +1642,11 @@ fn route(
     if !hosted_only_tests.is_empty() && (requested.is_some() || has("--offline")) {
         return Err(io::Error::other("local code unavailable"));
     }
-    if run_cases.is_empty() && !legacy_code_tests.is_empty() && requested == Some("code") {
+    if pure_local_cases.is_empty()
+        && mixed_cases.is_empty()
+        && !legacy_code_tests.is_empty()
+        && requested == Some("code")
+    {
         return Ok(None);
     }
     if local.is_empty() {
@@ -1681,7 +1693,7 @@ fn route(
             }
         }
     }
-    if !run_cases.is_empty() {
+    if !pure_local_cases.is_empty() || !mixed_cases.is_empty() {
         let skip_verification = has("--lf")
             || has("--step")
             || has("--scenario-only")
@@ -1690,8 +1702,14 @@ fn route(
         let exclude_fixtures = extras
             .exclude_fixture_projects
             .unwrap_or(plan.operands.is_empty() && selected_paths.is_none());
+        let all_planned_cases: Vec<&MatchedTest> = pure_local_cases
+            .iter()
+            .chain(mixed_cases.iter())
+            .copied()
+            .collect();
         let local_verification = (test && !skip_verification).then(|| {
-            let owned_cases: Vec<MatchedTest> = run_cases.iter().map(|t| (*t).clone()).collect();
+            let owned_cases: Vec<MatchedTest> =
+                all_planned_cases.iter().map(|t| (*t).clone()).collect();
             pdd_core::verification_records::VerificationRun::capture(
                 &found,
                 &owned_cases,
@@ -1700,110 +1718,22 @@ fn route(
             )
         });
         let mut executed_local = BTreeSet::new();
-        let mut hosted_runner_invoked = BTreeSet::new();
+        let mut passed_local_run_paths = BTreeSet::<&str>::new();
+        let mut callee_interpreter_paths = BTreeSet::<&str>::new();
+        let mut minted = BTreeSet::new();
+        let mut passed_local_tests = BTreeSet::<String>::new();
         let max_calls = super::check_options::opt_u64(&plan.options, "--max-calls");
         let no_repo_metadata = has("--no-repo-metadata");
         let fresh_hosted = has("--fresh") || has("--cache-clear");
-        let result = run_stories_with_hosted(
-            &found,
-            &run_cases,
-            &targets,
-            |owner| local.contains_key(owner),
-            |owner| {
-                let unit = local
-                    .get(owner)
-                    .ok_or_else(|| io::Error::other("missing-binding"))?
-                    .clone();
-                let opening = open_executor_with_setup(&workspace, &targets[owner])?;
-                if cold.contains(owner) {
-                    Executor::stories(opening, unit)
-                } else if unit.policy.declared_unowned {
-                    Executor::unowned(opening, unit)
-                } else {
-                    Executor::verified(opening, vec![unit])
-                }
-            },
-            |owner| {
-                executed_local.insert(owner.to_owned());
-            },
-            |owner| {
-                executed_hosted.insert(owner.to_owned());
-            },
-            |owner| {
-                let failed = &local[owner];
-                if !failed.policy.declared_unowned {
-                    workspace.record_failure(owner, &failed.snapshot)?;
-                }
-                Ok(())
-            },
-            |_test,
-             owner,
-             op,
-             input,
-             current_world,
-             expected_rev,
-             _has_expected_error,
-             new_session| {
-                if single_request && hosted_requests_sent >= 1 {
-                    return Err(io::Error::other("single-request-exceeded"));
-                }
-                let step_input = input.to_serde();
-                if json_contains_secret(&step_input, &local_secret_values)
-                    || json_contains_secret(current_world, &local_secret_values)
-                {
-                    return Err(io::Error::other("local-secret-leak-blocked"));
-                }
-                let mut step_remaining_cap: Option<u64> = None;
-                let effective_max_calls = if let Some(total_cap) = max_total_calls {
-                    if spent_hosted_calls >= total_cap {
-                        return Err(io::Error::other(format!(
-                            "max-total-calls-exceeded ({spent_hosted_calls}/{total_cap})"
-                        )));
-                    }
-                    let remaining = total_cap - spent_hosted_calls;
-                    let granted = max_calls.map_or(remaining, |m| m.min(remaining));
-                    step_remaining_cap = Some(granted);
-                    Some(granted)
-                } else {
-                    max_calls
-                };
-                let req = CallRequest {
-                    target: owner.to_owned(),
-                    operation: op.to_owned(),
-                    input: step_input,
-                    prompt: Some(owner.to_owned()),
-                    fresh: fresh_hosted,
-                    new_session,
-                    max_calls: effective_max_calls,
-                    json: true,
-                    quiet: true,
-                    no_repo_metadata,
-                };
-                hosted_requests_sent = hosted_requests_sent.saturating_add(1);
-                hosted_runner_invoked.insert(owner.to_owned());
-                let (code, stdout) = run_call_captured_with_world(
-                    opts.cwd,
-                    &req,
-                    (!current_world.is_null()).then_some(current_world),
-                    Some(expected_rev),
-                    opts.env,
-                );
-                let outcome = parse_hosted_call_outcome(code, stdout)?;
-                // If hosted usage is unknown under an explicit `--max-total-calls` budget,
-                // charge the full allowance granted to this step conservatively so later
-                // steps cannot exceed the user's cap.
-                let charged = match (outcome.ai_calls, step_remaining_cap) {
-                    (Some(n), _) => n,
-                    (None, Some(granted)) => granted,
-                    (None, None) => 1,
-                };
-                spent_hosted_calls = spent_hosted_calls.saturating_add(charged);
-                Ok(outcome)
-            },
-        );
-        executed_hosted.extend(hosted_runner_invoked);
-        summary = match result {
-            Err(err) if !executed_local.is_empty() || !executed_hosted.is_empty() => {
+
+        let emit_failure =
+            |err: &io::Error,
+             executed_local: &BTreeSet<String>,
+             executed_hosted: &BTreeSet<String>,
+             hosted_reasons: &BTreeMap<String, &'static str>,
+             local_verification: Option<pdd_core::verification_records::VerificationRun>,
+             failed_case_path: &str|
+             -> i32 {
                 let engine = if !executed_hosted.is_empty() && !executed_local.is_empty() {
                     "mixed"
                 } else if !executed_hosted.is_empty() {
@@ -1815,7 +1745,7 @@ fn route(
                     eprintln!("{owner}: local code (0 AI calls)");
                 }
                 for owner in executed_hosted {
-                    let reason = hosted_reasons.get(&owner).copied().unwrap_or("prompt-only");
+                    let reason = hosted_reasons.get(owner).copied().unwrap_or("prompt-only");
                     eprintln!("{owner}: Interpreter ({reason})");
                 }
                 if has("--json") {
@@ -1834,22 +1764,294 @@ fn route(
                     );
                 }
                 if let Some(verification) = local_verification {
-                    let ran_set: BTreeSet<String> =
-                        run_cases.iter().map(|t| t.path().to_string()).collect();
+                    let mut ran_set: BTreeSet<String> = all_planned_cases
+                        .iter()
+                        .map(|t| t.path().to_string())
+                        .collect();
+                    ran_set.insert(failed_case_path.to_owned());
                     verification.save_failed(
                         pdd_core::verification_records::VerificationScope::Code,
                         &ran_set,
                     );
                 }
                 eprintln!("Story failed: {err}");
-                return Ok(Some(1));
+                1
+            };
+
+        // Phase A: Execute purely-local Stories first so prompt-scoped local verification
+        // completes and mints receipts before any mixed Story runs or falls back to the
+        // Interpreter with `RealCodeHandoff`.
+        for case in &pure_local_cases {
+            let mut case_local = BTreeSet::new();
+            let res = run_stories_with_hosted(
+                &found,
+                &[*case],
+                &targets,
+                |owner| local.contains_key(owner),
+                |owner| {
+                    let unit = local
+                        .get(owner)
+                        .ok_or_else(|| io::Error::other("missing-binding"))?
+                        .clone();
+                    let opening = open_executor_with_setup(&workspace, &targets[owner])?;
+                    if cold.contains(owner) {
+                        Executor::stories(opening, unit)
+                    } else if unit.policy.declared_unowned {
+                        Executor::unowned(opening, unit)
+                    } else {
+                        Executor::verified(opening, vec![unit])
+                    }
+                },
+                |owner| {
+                    case_local.insert(owner.to_owned());
+                },
+                |_owner| {},
+                |owner| {
+                    let failed = &local[owner];
+                    if !failed.policy.declared_unowned {
+                        workspace.record_failure(owner, &failed.snapshot)?;
+                    }
+                    Ok(())
+                },
+                |_, _, _, _, _, _, _, _| Err(io::Error::other("mixed-session-unavailable")),
+            );
+            match res {
+                Ok(case_summary) => {
+                    executed_local.extend(case_local);
+                    summary.local_turns += case_summary.local_turns;
+                    passed_local_run_paths.insert(case.path());
+                }
+                Err(err) if err.to_string() == "door-callee-interpreter" => {
+                    if requested.is_some() || has("--offline") {
+                        return Err(io::Error::other("callee-unavailable"));
+                    }
+                    if !test {
+                        if let Some(primary) = primary_owner.as_deref() {
+                            eprintln!("{primary}: Interpreter (callee-interpreter)");
+                        }
+                        return Ok(None);
+                    }
+                    for owner in scenario_prompts(case) {
+                        if local.contains_key(&owner) {
+                            hosted_reasons.insert(owner, "callee-interpreter");
+                        }
+                    }
+                    callee_interpreter_paths.insert(case.path());
+                    hosted_only_tests.push(case.path().to_owned());
+                }
+                Err(err) => {
+                    executed_local.extend(case_local);
+                    if !executed_local.is_empty() || !executed_hosted.is_empty() {
+                        return Ok(Some(emit_failure(
+                            &err,
+                            &executed_local,
+                            &executed_hosted,
+                            &hosted_reasons,
+                            local_verification,
+                            case.path(),
+                        )));
+                    }
+                    return Err(err);
+                }
             }
-            other => other?,
-        };
-        let ran_paths: BTreeSet<&str> = run_cases.iter().map(|t| t.path()).collect();
-        let mut minted = BTreeSet::new();
-        let mut passed_local_tests = BTreeSet::<String>::new();
+        }
+
+        // Phase B: Admit every prompt whose own prompt-scoped local Stories passed by
+        // minting its local receipt immediately (breaking the deadlock where mixed Stories
+        // sharing data with a prompt-only module could not pass locally before handoff).
         for owner in &executed_local {
+            let prompt_scoped_local_stories: Vec<&MatchedTest> = found
+                .tests()
+                .iter()
+                .filter(|t| {
+                    let owners = scenario_prompts(t);
+                    owners.contains(owner)
+                        && !callee_interpreter_paths.contains(t.path())
+                        && !story_has_prompt_only_step_for_owner(t, owner)
+                        && owners.iter().all(|o| {
+                            local.contains_key(o)
+                                && targets.get(o).is_some_and(|v| {
+                                    v.get("start").is_some() && !is_interpret_only(v)
+                                })
+                        })
+                })
+                .collect();
+            let complete_local = !prompt_scoped_local_stories.is_empty()
+                && prompt_scoped_local_stories
+                    .iter()
+                    .all(|t| passed_local_run_paths.contains(t.path()));
+            if complete_local {
+                if cold.contains(owner) {
+                    workspace.record_pass(owner, &local[owner].snapshot, Origin::LocalStoryRun)?;
+                    minted.insert(owner.clone());
+                }
+                for t in &prompt_scoped_local_stories {
+                    passed_local_tests.insert(t.path().to_string());
+                }
+            }
+        }
+
+        // Phase C: Execute mixed Stories. When hosted replies carry matching revision
+        // evidence, mixed execution completes directly; when a hosted reply omits revision
+        // completely (or local code invokes a declared prompt-only callee), fall back to
+        // running that Story wholly on the Interpreter (carrying `RealCodeHandoff` + `executeReal`).
+        for case in &mixed_cases {
+            let mut case_local = BTreeSet::new();
+            let mut case_hosted = BTreeSet::new();
+            let mut hosted_runner_invoked = BTreeSet::new();
+            let res = run_stories_with_hosted(
+                &found,
+                &[*case],
+                &targets,
+                |owner| local.contains_key(owner),
+                |owner| {
+                    let unit = local
+                        .get(owner)
+                        .ok_or_else(|| io::Error::other("missing-binding"))?
+                        .clone();
+                    let opening = open_executor_with_setup(&workspace, &targets[owner])?;
+                    if cold.contains(owner) && !minted.contains(owner) {
+                        Executor::stories(opening, unit)
+                    } else if unit.policy.declared_unowned {
+                        Executor::unowned(opening, unit)
+                    } else {
+                        Executor::verified(opening, vec![unit])
+                    }
+                },
+                |owner| {
+                    case_local.insert(owner.to_owned());
+                },
+                |owner| {
+                    case_hosted.insert(owner.to_owned());
+                },
+                |owner| {
+                    let failed = &local[owner];
+                    if !failed.policy.declared_unowned {
+                        workspace.record_failure(owner, &failed.snapshot)?;
+                    }
+                    Ok(())
+                },
+                |_test,
+                 owner,
+                 op,
+                 input,
+                 current_world,
+                 expected_rev,
+                 _has_expected_error,
+                 new_session| {
+                    if single_request && hosted_requests_sent >= 1 {
+                        return Err(io::Error::other("single-request-exceeded"));
+                    }
+                    let step_input = input.to_serde();
+                    if json_contains_secret(&step_input, &local_secret_values)
+                        || json_contains_secret(current_world, &local_secret_values)
+                    {
+                        return Err(io::Error::other("local-secret-leak-blocked"));
+                    }
+                    let mut step_remaining_cap: Option<u64> = None;
+                    let effective_max_calls = if let Some(total_cap) = max_total_calls {
+                        if spent_hosted_calls >= total_cap {
+                            return Err(io::Error::other(format!(
+                                "max-total-calls-exceeded ({spent_hosted_calls}/{total_cap})"
+                            )));
+                        }
+                        let remaining = total_cap - spent_hosted_calls;
+                        let granted = max_calls.map_or(remaining, |m| m.min(remaining));
+                        step_remaining_cap = Some(granted);
+                        Some(granted)
+                    } else {
+                        max_calls
+                    };
+                    let req = CallRequest {
+                        target: owner.to_owned(),
+                        operation: op.to_owned(),
+                        input: step_input,
+                        prompt: Some(owner.to_owned()),
+                        fresh: fresh_hosted,
+                        new_session,
+                        max_calls: effective_max_calls,
+                        json: true,
+                        quiet: true,
+                        no_repo_metadata,
+                    };
+                    hosted_requests_sent = hosted_requests_sent.saturating_add(1);
+                    hosted_runner_invoked.insert(owner.to_owned());
+                    let (code, stdout) = run_call_captured_with_world(
+                        opts.cwd,
+                        &req,
+                        (!current_world.is_null()).then_some(current_world),
+                        Some(expected_rev),
+                        opts.env,
+                    );
+                    let outcome = parse_hosted_call_outcome(code, stdout)?;
+                    // If hosted usage is unknown under an explicit `--max-total-calls` budget,
+                    // charge the full allowance granted to this step conservatively so later
+                    // steps cannot exceed the user's cap.
+                    let charged = match (outcome.ai_calls, step_remaining_cap) {
+                        (Some(n), _) => n,
+                        (None, Some(granted)) => granted,
+                        (None, None) => 1,
+                    };
+                    spent_hosted_calls = spent_hosted_calls.saturating_add(charged);
+                    Ok(outcome)
+                },
+            );
+            case_hosted.extend(hosted_runner_invoked);
+            match res {
+                Ok(case_summary) => {
+                    executed_local.extend(case_local);
+                    executed_hosted.extend(case_hosted);
+                    summary.local_turns += case_summary.local_turns;
+                    summary.hosted_turns += case_summary.hosted_turns;
+                    summary.hosted_ai_calls =
+                        match (summary.hosted_ai_calls, case_summary.hosted_ai_calls) {
+                            (Some(acc), Some(n)) => Some(acc.saturating_add(n)),
+                            _ => None,
+                        };
+                    passed_local_run_paths.insert(case.path());
+                }
+                Err(err)
+                    if matches!(
+                        err.to_string().as_str(),
+                        "hosted-revision-omitted" | "door-callee-interpreter"
+                    ) =>
+                {
+                    if single_request && hosted_requests_sent >= 1 {
+                        return Err(io::Error::other("single-request-exceeded"));
+                    }
+                    if err.to_string() == "door-callee-interpreter" {
+                        for owner in scenario_prompts(case) {
+                            if local.contains_key(&owner) {
+                                hosted_reasons.insert(owner, "callee-interpreter");
+                            }
+                        }
+                    }
+                    hosted_only_tests.push(case.path().to_owned());
+                }
+                Err(err) => {
+                    executed_local.extend(case_local);
+                    executed_hosted.extend(case_hosted);
+                    if !executed_local.is_empty() || !executed_hosted.is_empty() {
+                        return Ok(Some(emit_failure(
+                            &err,
+                            &executed_local,
+                            &executed_hosted,
+                            &hosted_reasons,
+                            local_verification,
+                            case.path(),
+                        )));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        // Phase D: For units that have no purely-local Stories at all, mint a receipt if
+        // every Story mentioning that owner completed and passed in the mixed run above.
+        for owner in &executed_local {
+            if minted.contains(owner) {
+                continue;
+            }
             let owner_stories: Vec<&MatchedTest> = found
                 .tests()
                 .iter()
@@ -1857,7 +2059,8 @@ fn route(
                 .collect();
             let complete = !owner_stories.is_empty()
                 && owner_stories.iter().all(|t| {
-                    ran_paths.contains(t.path()) && !story_has_prompt_only_step_for_owner(t, owner)
+                    passed_local_run_paths.contains(t.path())
+                        && !story_has_prompt_only_step_for_owner(t, owner)
                 });
             if complete {
                 if cold.contains(owner) {
@@ -1869,6 +2072,8 @@ fn route(
                 }
             }
         }
+        hosted_only_tests.sort();
+        hosted_only_tests.dedup();
         if let Some(verification) = local_verification {
             if !passed_local_tests.is_empty() {
                 verification.save_passed(
@@ -2056,6 +2261,15 @@ fn route(
                 };
                 let step = match pool.run_step(invocation, comparison_only) {
                     Ok(step) => step,
+                    Err(err)
+                        if err.to_string() == "door-callee-interpreter"
+                            && !comparison_only
+                            && !has("--offline")
+                            && requested.is_none() =>
+                    {
+                        eprintln!("{owner}: Interpreter (callee-interpreter)");
+                        return Ok(None);
+                    }
                     Err(err) => {
                         let safe_msg = redact_str_secrets(&err.to_string(), &local_secret_values);
                         if json_out {
