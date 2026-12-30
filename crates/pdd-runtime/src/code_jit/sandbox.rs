@@ -2122,7 +2122,7 @@ mod linux_landlock {
         use std::io;
 
         #[repr(C)]
-        struct SockFilter {
+        pub(super) struct SockFilter {
             code: u16,
             jt: u8,
             jf: u8,
