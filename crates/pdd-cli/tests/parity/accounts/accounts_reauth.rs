@@ -401,7 +401,12 @@ fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
     let full = |label: &str| {
         *lines
             .iter()
-            .find(|l| l.trim_start().starts_with(label))
+            .find(|l| {
+                let trimmed = l.trim_start();
+                trimmed.starts_with(label)
+                    && !trimmed[label.len()..].starts_with(':')
+                    && !trimmed[label.len()..].starts_with(" (")
+            })
             .unwrap()
     };
     for (label, status, checked) in [
@@ -465,4 +470,359 @@ fn accounts_list_shows_check_ages_and_known_sign_in_problems() {
     }
     assert_eq!(blank["stale"], false);
     fx.assert_only_refresh_gets(2);
+}
+
+#[cfg(unix)]
+#[test]
+fn accounts_interactive_reauth_pty_e2e_replaces_multiple_seats_and_respects_suppression() {
+    use super::{env_map, pdd, run, run_on_pty, tempdir, PtyHandle};
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    let b64url = |bytes: &[u8]| -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            }
+        }
+        out
+    };
+    let make_jwt = |email: &str| {
+        let header = b64url(br#"{"alg":"none"}"#);
+        let payload = b64url(format!(r#"{{"email":"{email}"}}"#).as_bytes());
+        format!("{header}.{payload}.sig")
+    };
+
+    let seats_two_owned = vec![
+        json!({
+            "account_id": "acc_work",
+            "label": "maya-work",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "provider_email": "maya@example.com",
+            "reauth_reason": "refresh_token_reused"
+        }),
+        json!({
+            "account_id": "acc_home",
+            "label": "maya-home",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "provider_email": "maya-home@example.com"
+        }),
+    ];
+
+    let replaced_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let replaced_paths_srv = Arc::clone(&replaced_paths);
+    let seats_for_srv = Arc::new(Mutex::new(seats_two_owned.clone()));
+    let seats_srv = Arc::clone(&seats_for_srv);
+
+    let cloud = FakeCloud::start(move |req, _| {
+        if req.method == "GET" && req.path.starts_with("/v1/accounts") {
+            let current = seats_srv.lock().unwrap().clone();
+            return (200, json!({ "accounts": current, "pending_invites": [] }));
+        }
+        if req.method == "POST" && req.path.ends_with("/credentials") {
+            replaced_paths_srv.lock().unwrap().push(req.path.clone());
+            let (acc_id, label, email) = if req.path.contains("acc_work") {
+                ("acc_work", "maya-work", "maya@example.com")
+            } else {
+                ("acc_home", "maya-home", "maya-home@example.com")
+            };
+            return (
+                200,
+                json!({
+                    "account": {
+                        "account_id": acc_id,
+                        "label": label,
+                        "provider": "codex",
+                        "state": "ready",
+                        "is_owner": true,
+                        "provider_email": email
+                    },
+                    "replaced": true
+                }),
+            );
+        }
+        if req.method == "POST" && req.path == "/v1/accounts/verify" {
+            let current = seats_srv.lock().unwrap().clone();
+            let verified: Vec<Value> = current
+                .into_iter()
+                .map(|mut s| {
+                    s["verify_status"] = json!("refused");
+                    s["verify_error_code"] = json!("codex_invalid_grant");
+                    s["stale"] = json!(false);
+                    s["quota_checked_at"] = json!("2026-12-14T11:57:00Z");
+                    s["signin_verified_at"] = json!("2026-12-14T11:57:00Z");
+                    s
+                })
+                .collect();
+            return (200, json!({ "accounts": verified }));
+        }
+        if req.method == "POST" && req.path == "/v1/accounts/lease" {
+            return (200, json!({ "ok": false, "state": "all_cooling" }));
+        }
+        (404, json!({ "error": "not_found" }))
+    });
+
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    let state = root.path().join("state");
+    let cwd = root.path().join("work");
+    let bin_dir = root.path().join("bin");
+    for d in [&home, &state, &cwd, &bin_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let codex_log = root.path().join("codex.log");
+    let clip_log = root.path().join("clipboard.log");
+    let jwt_1 = make_jwt("maya@example.com");
+    let jwt_2 = make_jwt("maya-home@example.com");
+    let count_file = root.path().join("codex-count");
+
+    write_exec(
+        &bin_dir.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+set -e
+printf '%s\n' "$*" >> "{codex_log}"
+if [ "$1" = "login" ]; then
+  n=0
+  if [ -f "{count_file}" ]; then n=$(cat "{count_file}"); fi
+  n=$((n + 1))
+  printf '%s' "$n" > "{count_file}"
+  if [ "$n" = "1" ]; then jwt="{jwt_1}"; else jwt="{jwt_2}"; fi
+  mkdir -p "$CODEX_HOME"
+  cat > "$CODEX_HOME/auth.json" <<EOF
+{{"tokens":{{"access_token":"tok-access-$n","refresh_token":"tok-refresh-$n","id_token":"$jwt","account_id":"subj-$n"}}}}
+EOF
+  exit 0
+fi
+exit 0
+"#,
+            codex_log = codex_log.display(),
+            count_file = count_file.display(),
+            jwt_1 = jwt_1,
+            jwt_2 = jwt_2,
+        ),
+    );
+    let clip_shim = format!(
+        "#!/bin/sh\ncat >> \"{}\"\nprintf '\\n' >> \"{}\"\n",
+        clip_log.display(),
+        clip_log.display()
+    );
+    for clip_bin in ["pbcopy", "wl-copy", "xclip", "xsel"] {
+        write_exec(&bin_dir.join(clip_bin), &clip_shim);
+    }
+
+    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let base_env = env_map(&[
+        ("HOME", home.to_str().unwrap().to_string()),
+        ("PATH", path_env),
+        ("PDD_STATE_DIR", state.to_str().unwrap().to_string()),
+        ("PDD_ACCOUNTS_URL", cloud.origin.clone()),
+        ("GH_TOKEN", "gho_fixture_token".to_string()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+        ("NO_COLOR", "1".to_string()),
+        ("TZ", "UTC".to_string()),
+    ]);
+
+    // 1. Non-TTY, --json, and CI=true on PTY: exact commands, never prompt, never invoke codex.
+    let non_tty = run(&["accounts"], &cwd, &base_env);
+    assert_eq!(non_tty.code, 0, "stderr: {}", non_tty.stderr);
+    assert!(
+        non_tty
+            .stdout
+            .contains("pdd accounts add --provider codex --label maya-work --replace")
+            && non_tty
+                .stdout
+                .contains("pdd accounts add --provider codex --label maya-home --replace")
+            && !non_tty.stdout.contains("[y/N]")
+            && !non_tty.stdout.contains("select an unambiguous seat"),
+        "{}",
+        non_tty.stdout
+    );
+    let json_out = run(&["accounts", "--json"], &cwd, &base_env);
+    assert_eq!(json_out.code, 0);
+    assert!(!json_out.stdout.contains("[y/N]"));
+    let mut ci_env = base_env.clone();
+    ci_env.insert("CI".into(), "true".into());
+    let ci_pty = run_on_pty(&["accounts"], &cwd, &ci_env);
+    assert!(
+        ci_pty.contains("pdd accounts add --provider codex --label maya-work --replace")
+            && !ci_pty.contains("[y/N]"),
+        "{ci_pty}"
+    );
+    assert!(!codex_log.exists());
+
+    // Helper: run on a real PTY, wait for prompt (if expected), write reply, return (exit_code, output).
+    let run_pty_with_reply =
+        |reply: Option<&str>, env: &BTreeMap<String, String>| -> (i32, String) {
+            let args = vec!["accounts".to_string()];
+            let mut pty = PtyHandle::spawn(pdd(), &args, &cwd, env, 50, 200).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut acc = Vec::new();
+            let mut sent = reply.is_none();
+            loop {
+                let chunk = pty.read_available(100).unwrap_or_default();
+                acc.extend_from_slice(&chunk);
+                if !sent {
+                    let text = String::from_utf8_lossy(&acc);
+                    if text.contains("[y/N]") {
+                        pty.write_all(reply.unwrap().as_bytes()).unwrap();
+                        sent = true;
+                    }
+                }
+                if chunk.is_empty() && pty.try_wait().unwrap().is_some() {
+                    loop {
+                        let rest = pty.read_available(50).unwrap_or_default();
+                        if rest.is_empty() {
+                            break;
+                        }
+                        acc.extend_from_slice(&rest);
+                    }
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "pdd on PTY timed out:\n{}",
+                    String::from_utf8_lossy(&acc)
+                );
+            }
+            let code = pty.wait_exit().unwrap();
+            (code, String::from_utf8_lossy(&acc).replace("\r\n", "\n"))
+        };
+
+    // 2. Interactive PTY decline ("n\n" and Enter "\n"): prompts cleanly, exits 0, zero codex calls.
+    for reply in ["n\n", "\n"] {
+        let (code, out) = run_pty_with_reply(Some(reply), &base_env);
+        assert_eq!(code, 0, "reply={reply:?} out:\n{out}");
+        assert!(
+            out.contains("Re-sign in 2 seats now (maya-work, maya-home)? [y/N]")
+                && out.contains("pdd accounts add --provider codex --label maya-work --replace")
+                && out.contains("pdd accounts add --provider codex --label maya-home --replace"),
+            "reply={reply:?} out:\n{out}"
+        );
+        assert!(!codex_log.exists(), "decline must not launch codex");
+        assert!(!clip_log.exists(), "decline must not copy clipboard");
+    }
+
+    // 3. Interactive PTY accept ("y\n"): replaces Seat 1 then Seat 2, copying each email before login.
+    let (code, out) = run_pty_with_reply(Some("y\n"), &base_env);
+    assert_eq!(code, 0, "accept out:\n{out}");
+    assert!(
+        out.contains("[1/2] Re-signing in maya-work (codex)...")
+            && out.contains("Replacing maya-work (maya@example.com) — copied email to clipboard.")
+            && out.contains("[2/2] Re-signing in maya-home (codex)...")
+            && out.contains(
+                "Replacing maya-home (maya-home@example.com) — copied email to clipboard."
+            ),
+        "accept out:\n{out}"
+    );
+    let paths = replaced_paths.lock().unwrap().clone();
+    assert_eq!(
+        paths,
+        vec![
+            "/v1/accounts/acc_work/credentials".to_string(),
+            "/v1/accounts/acc_home/credentials".to_string(),
+        ]
+    );
+    let clips = fs::read_to_string(&clip_log).unwrap();
+    assert_eq!(
+        clips.lines().collect::<Vec<_>>(),
+        vec!["maya@example.com", "maya-home@example.com"]
+    );
+    let codex_calls = fs::read_to_string(&codex_log).unwrap();
+    assert_eq!(
+        codex_calls
+            .lines()
+            .filter(|l| l.split_whitespace().next() == Some("login"))
+            .count(),
+        2,
+        "codex calls:\n{codex_calls}"
+    );
+
+    // 4. `pdd accounts --verify` on PTY never prompts, whereas `pdd accounts --fresh` DOES prompt.
+    let verify_pty = run_on_pty(&["accounts", "--verify"], &cwd, &base_env);
+    assert!(
+        verify_pty.contains("Live quota and sign-in check") && !verify_pty.contains("[y/N]"),
+        "verify must never prompt:\n{verify_pty}"
+    );
+    let mut fresh_pty = PtyHandle::spawn(
+        pdd(),
+        &["accounts".to_string(), "--fresh".to_string()],
+        &cwd,
+        &base_env,
+        50,
+        200,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut fresh_acc = Vec::new();
+    let mut fresh_sent = false;
+    loop {
+        let chunk = fresh_pty.read_available(100).unwrap_or_default();
+        fresh_acc.extend_from_slice(&chunk);
+        if !fresh_sent && String::from_utf8_lossy(&fresh_acc).contains("[y/N]") {
+            fresh_pty.write_all(b"n\n").unwrap();
+            fresh_sent = true;
+        }
+        if chunk.is_empty() && fresh_pty.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "fresh PTY timed out");
+    }
+    assert_eq!(fresh_pty.wait_exit().unwrap(), 0);
+    let fresh_out = String::from_utf8_lossy(&fresh_acc).replace("\r\n", "\n");
+    assert!(
+        fresh_out.contains("Live quota and sign-in check")
+            && fresh_out.contains("Re-sign in 2 seats now (maya-work, maya-home)? [y/N]"),
+        "fresh PTY out:\n{fresh_out}"
+    );
+
+    // 5. Borrowed-only + ambiguous duplicate-label seats: never emit --replace and never prompt.
+    *seats_for_srv.lock().unwrap() = vec![
+        json!({
+            "account_id": "acc_borrowed",
+            "label": "team-seat",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": false,
+            "owner_login": "owner-b"
+        }),
+        json!({
+            "account_id": "acc_dup_1",
+            "label": "dup-seat",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true
+        }),
+        json!({
+            "account_id": "acc_dup_2",
+            "label": "dup-seat",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true
+        }),
+    ];
+    let (code, out) = run_pty_with_reply(None, &base_env);
+    assert_eq!(code, 0, "ambiguous/borrowed out:\n{out}");
+    assert!(
+        !out.contains("[y/N]")
+            && !out.contains("--replace")
+            && out.contains("select an unambiguous seat in pdd accounts status before replacing"),
+        "ambiguous/borrowed out:\n{out}"
+    );
 }

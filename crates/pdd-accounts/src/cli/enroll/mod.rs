@@ -1897,13 +1897,28 @@ fn enroll_single_iteration(
     })
 }
 
-pub fn enroll_or_import_account(
-    input: &EnrollCommandInput<'_>,
-) -> Result<(i32, String), CloudAccountsError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollRunOutcome {
+    pub exit_code: i32,
+    pub aborted: bool,
+    pub message: String,
+}
+
+enum PreparedEnroll<'a> {
+    Ready {
+        provider: &'a str,
+        share_payloads: Vec<SharePayload>,
+    },
+    EarlyExit(EnrollRunOutcome),
+}
+
+fn prepare_enroll_command<'a>(
+    input: &EnrollCommandInput<'a>,
+) -> Result<PreparedEnroll<'a>, CloudAccountsError> {
     if input.mode == "add" {
         sweep_agy_login_directories(input.env);
     }
-    let provider: &str = match input.provider.filter(|s| !s.trim().is_empty()) {
+    let provider: &'a str = match input.provider.filter(|s| !s.trim().is_empty()) {
         Some(p) => p,
         None => {
             if input.mode == "import" {
@@ -1914,52 +1929,104 @@ pub fn enroll_or_import_account(
         }
     };
     if input.device_auth && provider != "codex" {
-        return Ok((
-            2,
-            "--device-auth is only supported for Codex accounts.".to_string(),
-        ));
+        return Ok(PreparedEnroll::EarlyExit(EnrollRunOutcome {
+            exit_code: 2,
+            aborted: false,
+            message: "--device-auth is only supported for Codex accounts.".to_string(),
+        }));
     }
     if input.no_interpreter && provider != "codex" {
-        return Ok((
-            2,
-            "--no-interpreter is only supported for Codex accounts.".to_string(),
-        ));
+        return Ok(PreparedEnroll::EarlyExit(EnrollRunOutcome {
+            exit_code: 2,
+            aborted: false,
+            message: "--no-interpreter is only supported for Codex accounts.".to_string(),
+        }));
     }
 
     let mut share_payloads = Vec::new();
     if let Some(raw_with) = input.with_targets.filter(|s| !s.trim().is_empty()) {
         let targets = match parse_with_targets(raw_with) {
             Ok(t) => t,
-            Err(msg) => return Ok((2, msg)),
+            Err(msg) => {
+                return Ok(PreparedEnroll::EarlyExit(EnrollRunOutcome {
+                    exit_code: 2,
+                    aborted: false,
+                    message: msg,
+                }))
+            }
         };
         if targets.is_empty() {
-            return Ok((
-                2,
-                "Pass at least one target to --with USER|ORG/TEAM[,...].".to_string(),
-            ));
+            return Ok(PreparedEnroll::EarlyExit(EnrollRunOutcome {
+                exit_code: 2,
+                aborted: false,
+                message: "Pass at least one target to --with USER|ORG/TEAM[,...].".to_string(),
+            }));
         }
         share_payloads = resolve_share_payloads(&targets, input.cwd, input.env)?;
     }
 
-    if !input.loop_mode {
-        let single = enroll_single_iteration(
-            input.mode,
-            provider,
-            input.label,
-            input.replace,
-            input.from_option,
-            input.device_auth,
-            input.no_interpreter,
-            &share_payloads,
-            None,
-            input.cwd,
-            input.env,
-            input.stdin_is_tty,
-            input.stdout_is_tty,
-            input.piped_stdin,
-        )?;
-        return Ok((single.exit_code, single.message));
+    Ok(PreparedEnroll::Ready {
+        provider,
+        share_payloads,
+    })
+}
+
+pub fn enroll_or_import_account_detailed(
+    input: &EnrollCommandInput<'_>,
+) -> Result<EnrollRunOutcome, CloudAccountsError> {
+    if input.loop_mode {
+        let (exit_code, message) = enroll_or_import_account(input)?;
+        return Ok(EnrollRunOutcome {
+            exit_code,
+            aborted: false,
+            message,
+        });
     }
+    let (provider, share_payloads) = match prepare_enroll_command(input)? {
+        PreparedEnroll::Ready {
+            provider,
+            share_payloads,
+        } => (provider, share_payloads),
+        PreparedEnroll::EarlyExit(outcome) => return Ok(outcome),
+    };
+
+    let single = enroll_single_iteration(
+        input.mode,
+        provider,
+        input.label,
+        input.replace,
+        input.from_option,
+        input.device_auth,
+        input.no_interpreter,
+        &share_payloads,
+        None,
+        input.cwd,
+        input.env,
+        input.stdin_is_tty,
+        input.stdout_is_tty,
+        input.piped_stdin,
+    )?;
+    Ok(EnrollRunOutcome {
+        exit_code: single.exit_code,
+        aborted: single.aborted,
+        message: single.message,
+    })
+}
+
+pub fn enroll_or_import_account(
+    input: &EnrollCommandInput<'_>,
+) -> Result<(i32, String), CloudAccountsError> {
+    if !input.loop_mode {
+        let outcome = enroll_or_import_account_detailed(input)?;
+        return Ok((outcome.exit_code, outcome.message));
+    }
+    let (provider, share_payloads) = match prepare_enroll_command(input)? {
+        PreparedEnroll::Ready {
+            provider,
+            share_payloads,
+        } => (provider, share_payloads),
+        PreparedEnroll::EarlyExit(outcome) => return Ok((outcome.exit_code, outcome.message)),
+    };
 
     if !(input.stdin_is_tty && input.stdout_is_tty) {
         return Ok((
