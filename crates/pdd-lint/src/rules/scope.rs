@@ -9,9 +9,8 @@ use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_safe_head_utf8, read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::git_show;
 use pdd_infra::path::{
-    ends_with_ascii_ci, is_bundled_skill_example_path, is_canonical_repo_path, is_secret_path,
-    join_posix, normalize_posix_path, posix_basename, posix_dirname, rel_posix,
-    strip_suffix_ascii_ci,
+    ends_with_ascii_ci, is_canonical_repo_path, is_secret_path, join_posix, normalize_posix_path,
+    posix_basename, posix_dirname, rel_posix, strip_suffix_ascii_ci,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -600,12 +599,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         .files
         .iter()
         .filter(|f| !deleted_paths.contains(f.as_str()))
-        .filter(|p| {
-            is_canonical_repo_path(p)
-                && !is_secret_path(p)
-                && !is_bundled_skill_example_path(p)
-                && policy.allows(p)
-        })
+        .filter(|p| is_canonical_repo_path(p) && !is_secret_path(p) && policy.allows(p))
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -679,11 +673,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         }
     } else {
         for p in diff_direct_candidates {
-            if !is_canonical_repo_path(&p)
-                || is_secret_path(&p)
-                || is_bundled_skill_example_path(&p)
-                || !policy.allows(&p)
-            {
+            if !is_canonical_repo_path(&p) || is_secret_path(&p) || !policy.allows(&p) {
                 continue;
             }
             if !allowed_set.contains(&p) {

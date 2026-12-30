@@ -254,7 +254,7 @@ A UI screen follows the same fixed top and plain body with two screen-specific r
 
 Give every action a button whose `value` matches its action name, and read button actions from `event.value` (falling back to `event.target` when `value` is null). Keys may repeat actions (name them by browser key name such as `ArrowUp`, `Enter`, `Escape`, or `p`). State what a tap never does when that is the point of the screen (`"Opening a card never sends a reply"`). When a screen spawns or orders varying items, state the exact deterministic rule or accept a seed.
 
-Screens are **responsive by default** across phone, tablet/iPad, and desktop: paint the page canvas (`body`) full-bleed across the viewport, keep the inner layout fluid (centered `~480–600px` max-width for focused single-column tools, or responsive multi-column layouts for dashboards and boards), and treat `.ui.svg` mockups as design references rather than frozen pixel boxes (draw separate `__phone`, `__tablet`, or `__desktop` views when desktop and mobile genuinely diverge; in Try preview, `__phone` opts into a phone frame automatically while other layouts render full-width responsive). Style error states and banners in clear red/danger styling (never green or neutral success styling — reserve green for success/online and amber for warnings/pending) and map internal port, mock, fixture, or runtime failures to short, plain, actionable user-facing copy. See [Screens, mockups, and diagrams](../skills/pdd/references/screens.md) for the screen layout and mockup rules.
+Screens are **responsive by default** across phone, tablet/iPad, and desktop: paint the page canvas (`body`) full-bleed across the viewport, keep the inner layout fluid (centered `~480–600px` max-width for focused single-column tools, or responsive multi-column layouts for dashboards and boards), and treat `.ui.svg` mockups as design references rather than frozen pixel boxes (draw separate `__phone`, `__tablet`, or `__desktop` views when desktop and mobile genuinely diverge; in Try preview, `__phone` opts into a phone frame automatically while other layouts render full-width responsive). Style error states and banners in clear red/danger styling (never green or neutral success styling — reserve green for success/online and amber for warnings/pending) and map internal port, mock, fixture, or runtime failures to short, plain, actionable user-facing copy. See [UI and screens](../skills/pdd/references/ui-and-screens.md) for the full layout and error-UX rules.
 
 ### Worked UI screen example
 
@@ -344,7 +344,7 @@ An adapter must be complete enough for an engineer to build from it alone, yet w
 
 Under `## Dependencies` at the end of `<details>`, link each required shared contract section by exact heading anchor — for example `[Order](../../contracts/orders.md#order)` for `### Order`. A link without a `#section` anchor loads the entire file, even when another link names a specific section. Every contract link anywhere in the prompt counts toward the **64 KiB per-prompt contract cap** (`referenced-contract-cap-exceeded`).
 
-Group 3–8 related entities in each `contracts/<topic>.md` with a compact Mermaid `erDiagram` under `## Entity map`, saved records (with one `Writer:`) under `## Records`, and unsaved messages under `## Messages` using the four-column table (`Field | Type | Req | Rules`). Index writers and topic sections in `contracts/world.md`. See [Build a whole product](build-a-whole-product.md) and the [product reference](../skills/pdd/references/product.md#1-stage-0-map-plan-contracts-and-architecture).
+Group 3–8 related entities in each `contracts/<topic>.md` with a compact Mermaid `erDiagram` under `## Entity map`, saved records (with one `Writer:`) under `## Records`, and unsaved messages under `## Messages` using the four-column table (`Field | Type | Req | Rules`). Index writers and topic sections in `contracts/world.md`. See [Build a whole product](build-a-whole-product.md) and the [product reference](../skills/pdd/references/product.md#4-topic-contracts).
 
 ## What a test looks like
 
@@ -439,12 +439,11 @@ A question or change request is never treated as approval. Your agent updates th
 
 Your coding agent follows the canonical references bundled inside `/pdd`:
 
-- Prompt layout, clear rules, ports, and approvals. [Prompting guide for agents](../skills/pdd/references/prompting.md)
-- Stories, compact JSON scenarios, worlds, and simulation bindings. [Story guide](../skills/pdd/references/stories.md)
-- [Screens, mockups, and diagrams](../skills/pdd/references/screens.md) — Screens in prose, `.ui.svg` mockups, `Fidelity:`, timers, keys, and screen checks.
-- [Multi-part products and contracts](../skills/pdd/references/product.md) — Maps, plans, topic contracts, and `product/architecture.md`.
-- [Code Space](../skills/pdd/references/code-space.md) — `// Prompt:` ownership headers, `kind: native-only` adapters, brownfield adoption, and `pdd prove`.
-- [Review checklist](../skills/pdd/references/review.md) — Reader checks, `pdd lint --ai`, premise checks, and blind review.
+- Module ownership, `// Prompt:` headers, 100% Truth, and approvals. [Prompting guide for agents](../skills/pdd/references/prompting.md)
+- Stories, compact JSON scenarios, and check operators. [Story guide](../skills/pdd/references/stories.md)
+- CLI contracts, native adapters, external effects, and brownfield adoption. [Ports and native code](../skills/pdd/references/ports-and-native.md)
+- Shared worlds, simulation bindings, and owner-local runs. [Story harnesses](../skills/pdd/references/story-harnesses.md)
+- [UI and screens](../skills/pdd/references/ui-and-screens.md) — Screens in prose, `.ui.svg` mockups, responsive multi-device layout, error UX, `Fidelity:`, timers, keys, and live runs.
 - [The `/pdd` skill](../skills/pdd/SKILL.md) — Step-by-step workflow your agent follows.
 
 In your terminal, `pdd help prompting` prints a short reminder and the paths to the installed guides.
