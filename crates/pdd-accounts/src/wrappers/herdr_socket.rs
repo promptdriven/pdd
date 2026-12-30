@@ -271,6 +271,13 @@ fn claim_owner_latch(path: &std::path::Path, caller_pid: u32) -> bool {
     if dir_lock.lock().is_err() {
         return false;
     }
+    struct DirLockGuard(std::fs::File);
+    impl Drop for DirLockGuard {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
+    let _dir_lock = DirLockGuard(dir_lock);
     let tmp = parent.join(format!(
         ".herdr-owner-{caller_pid}-{}.tmp",
         uuid::Uuid::new_v4().simple()

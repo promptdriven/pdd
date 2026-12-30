@@ -57,6 +57,9 @@ struct FailureCache {
 
 const FAILURE_CACHE_PATH: &str = ".pdd/cache/verification-failures.json";
 const FAILURE_LOCK_PATH: &str = ".pdd/cache/verification-failures.lock";
+const TEST_CACHE_STORIES_PATH: &str = ".pdd/cache/test/stories.json";
+const TEST_CACHE_LASTFAILED_PATH: &str = ".pdd/cache/test/lastfailed.json";
+const MAX_TEST_CACHE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Snapshot {
@@ -200,6 +203,7 @@ struct ScenarioInputs {
 pub struct VerificationRun {
     root: PathBuf,
     scenarios: BTreeMap<String, ScenarioInputs>,
+    scenario_stories: BTreeMap<String, BTreeSet<String>>,
     prompts: BTreeMap<String, FileHashes>,
     required_scenarios: BTreeMap<String, BTreeSet<String>>,
     tracks_code: bool,
@@ -531,6 +535,15 @@ impl VerificationRun {
                     .then(|| (test.path().to_string(), ScenarioInputs { prompts, sha256 }))
             })
             .collect();
+        let scenario_stories: BTreeMap<String, BTreeSet<String>> = selected
+            .iter()
+            .map(|test| {
+                (
+                    test.path().to_string(),
+                    test.story_paths().iter().cloned().collect(),
+                )
+            })
+            .collect();
         let paths: BTreeSet<String> = scenarios
             .values()
             .flat_map(|entry| entry.prompts.iter().cloned())
@@ -566,6 +579,7 @@ impl VerificationRun {
         Self {
             root: found.root().to_path_buf(),
             scenarios,
+            scenario_stories,
             prompts,
             required_scenarios,
             tracks_code,
@@ -587,9 +601,39 @@ impl VerificationRun {
     }
 
     /// Record a failed verification run under gitignored `.pdd/cache/verification-failures.json`
-    /// without mutating committed `.pdd/records/` snapshots, so `pdd test --stale` never treats
-    /// an unchanged-input failure as still proved.
+    /// without mutating committed `.pdd/records/` snapshots, and invalidate any stale passing
+    /// cache entry for the failed Stories under `.pdd/cache/test/stories.json` so neither
+    /// `pdd test` nor `pdd test --stale` can replay an outdated pass after a fresh failure.
     pub fn save_failed(self, scope: VerificationScope, failed_tests: &BTreeSet<String>) {
+        self.save_failed_with_stories(scope, failed_tests, &BTreeSet::new());
+    }
+
+    /// Same as [`Self::save_failed`], accepting explicit failed Story paths (e.g. from the
+    /// runtime runner) to ensure `.pdd/cache/test/stories.json` invalidation targets the exact
+    /// failed Stories.
+    pub fn save_failed_with_stories(
+        self,
+        scope: VerificationScope,
+        failed_tests: &BTreeSet<String>,
+        explicit_failed_stories: &BTreeSet<String>,
+    ) {
+        let mut failed_stories = explicit_failed_stories.clone();
+        if failed_stories.is_empty() {
+            if failed_tests.is_empty() {
+                for stories in self.scenario_stories.values() {
+                    failed_stories.extend(stories.iter().cloned());
+                }
+            } else {
+                for test in failed_tests {
+                    if let Some(stories) = self.scenario_stories.get(test) {
+                        failed_stories.extend(stories.iter().cloned());
+                    }
+                }
+            }
+        }
+        if !failed_stories.is_empty() {
+            let _ = invalidate_failed_story_test_cache(&self.root, &failed_stories);
+        }
         if self.prompts.is_empty() {
             return;
         }
@@ -804,6 +848,128 @@ fn lock_file_at(root: &Path, rel: &str) -> io::Result<File> {
 
 fn lock_metadata(root: &Path) -> io::Result<File> {
     lock_file_at(root, ".pdd/cache/verification-records.lock")
+}
+
+/// Invalidate stale passing cache entries for failed Stories in `.pdd/cache/test/stories.json`
+/// and keep `.pdd/cache/test/lastfailed.json` synchronized (same `epoch` and bumped `generation`).
+/// Returns the number of invalidated Story entries. Never creates `.pdd/cache/test/` if absent,
+/// never follows symlinks, and ignores oversized or malformed cache files.
+pub fn invalidate_failed_story_test_cache(
+    root: &Path,
+    failed_stories: &BTreeSet<String>,
+) -> io::Result<usize> {
+    if failed_stories.is_empty() {
+        return Ok(0);
+    }
+    let root = fs::canonicalize(root)?;
+    let Ok(stories_path) = metadata_path(&root, TEST_CACHE_STORIES_PATH, false) else {
+        return Ok(0);
+    };
+    let Ok(meta) = fs::symlink_metadata(&stories_path) else {
+        return Ok(0);
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_TEST_CACHE_BYTES {
+        return Ok(0);
+    }
+    let raw = fs::read_to_string(&stories_path)?;
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(0);
+    };
+    if doc
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+    {
+        return Ok(0);
+    }
+    let Some(epoch) = doc
+        .get("epoch")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+    else {
+        return Ok(0);
+    };
+    let Some(generation) = doc.get("generation").and_then(serde_json::Value::as_u64) else {
+        return Ok(0);
+    };
+    let next_generation = generation.saturating_add(1);
+
+    let mut invalidated = 0usize;
+    {
+        let Some(stories_map) = doc
+            .get_mut("stories")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return Ok(0);
+        };
+        for story in failed_stories {
+            let Some(entry) = stories_map
+                .get_mut(story)
+                .and_then(serde_json::Value::as_object_mut)
+            else {
+                continue;
+            };
+            let had_pass = entry.contains_key("pass")
+                || entry.get("outcome").and_then(serde_json::Value::as_str) == Some("passed");
+            if had_pass {
+                entry.remove("pass");
+                entry.insert(
+                    "outcome".to_string(),
+                    serde_json::Value::String("failed".to_string()),
+                );
+                entry.insert(
+                    "generation".to_string(),
+                    serde_json::Value::from(next_generation),
+                );
+                invalidated += 1;
+            }
+        }
+    }
+    if invalidated == 0 {
+        return Ok(0);
+    }
+
+    doc["generation"] = serde_json::Value::from(next_generation);
+    let failed_map: serde_json::Map<String, serde_json::Value> = doc
+        .get("stories")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, row)| row.get("outcome").and_then(serde_json::Value::as_str) == Some("failed"))
+        .map(|(k, _)| (k.clone(), serde_json::Value::Bool(true)))
+        .collect();
+    let lastfailed_doc = serde_json::json!({
+        "schema_version": 1,
+        "epoch": epoch,
+        "generation": next_generation,
+        "stories": failed_map,
+    });
+
+    let Some(cache_dir) = stories_path.parent() else {
+        return Ok(0);
+    };
+    let lastfailed_path = metadata_path(&root, TEST_CACHE_LASTFAILED_PATH, false)?;
+    if let Ok(lf_meta) = fs::symlink_metadata(&lastfailed_path) {
+        if lf_meta.file_type().is_symlink() || !lf_meta.file_type().is_file() {
+            return Ok(0);
+        }
+    }
+
+    let write_atomic = |dest: &Path, val: &serde_json::Value| -> io::Result<()> {
+        let mut temp = NamedTempFile::new_in(cache_dir)?;
+        let mut json = serde_json::to_string(val)?;
+        json.push('\n');
+        if json.len() as u64 > MAX_TEST_CACHE_BYTES {
+            return Err(io::Error::other("oversized test cache"));
+        }
+        temp.write_all(json.as_bytes())?;
+        temp.flush()?;
+        temp.persist(dest).map_err(|e| e.error)?;
+        Ok(())
+    };
+    write_atomic(&lastfailed_path, &lastfailed_doc)?;
+    write_atomic(&stories_path, &doc)?;
+    Ok(invalidated)
 }
 
 fn read_failure_cache(root: &Path) -> FailureCache {
@@ -1707,5 +1873,119 @@ mod tests {
             .reasons
             .iter()
             .any(|r| r.contains("legacy verification record lacks scenario hashes")));
+    }
+
+    #[test]
+    fn invalidate_failed_story_test_cache_clears_stale_pass_and_syncs_lastfailed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cache_dir = root.join(".pdd/cache/test");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let initial = serde_json::json!({
+            "schema_version": 1,
+            "epoch": "epoch-abc",
+            "generation": 3,
+            "stories": {
+                "user_stories/snake.md": {
+                    "generation": 2,
+                    "outcome": "passed",
+                    "pass": {
+                        "fingerprint": "fp-snake",
+                        "engine_sha": "sha-1",
+                        "requested_model": "m1",
+                        "passed_at": "2026-12-29T00:00:00.000Z",
+                        "tests": ["tests/snake.json"],
+                        "rows": {}
+                    }
+                },
+                "user_stories/2048.md": {
+                    "generation": 3,
+                    "outcome": "passed",
+                    "pass": {
+                        "fingerprint": "fp-2048",
+                        "engine_sha": "sha-1",
+                        "requested_model": "m1",
+                        "passed_at": "2026-12-29T00:00:00.000Z",
+                        "tests": ["tests/2048.json"],
+                        "rows": {}
+                    }
+                }
+            }
+        });
+        fs::write(cache_dir.join("stories.json"), format!("{initial}\n")).unwrap();
+
+        let failed: BTreeSet<String> = ["user_stories/snake.md".to_string()].into_iter().collect();
+        let count = invalidate_failed_story_test_cache(root, &failed).unwrap();
+        assert_eq!(count, 1);
+
+        let updated: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(cache_dir.join("stories.json")).unwrap())
+                .unwrap();
+        assert_eq!(updated["generation"], 4);
+        assert_eq!(updated["epoch"], "epoch-abc");
+        assert_eq!(
+            updated["stories"]["user_stories/snake.md"]["outcome"],
+            "failed"
+        );
+        assert!(
+            updated["stories"]["user_stories/snake.md"]
+                .get("pass")
+                .is_none(),
+            "stale pass must be removed for failed Story: {updated}"
+        );
+        assert_eq!(
+            updated["stories"]["user_stories/2048.md"]["outcome"],
+            "passed"
+        );
+        assert!(
+            updated["stories"]["user_stories/2048.md"]
+                .get("pass")
+                .is_some(),
+            "unrelated passing Story must stay intact: {updated}"
+        );
+
+        let lastfailed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(cache_dir.join("lastfailed.json")).unwrap())
+                .unwrap();
+        assert_eq!(lastfailed["schema_version"], 1);
+        assert_eq!(lastfailed["epoch"], "epoch-abc");
+        assert_eq!(lastfailed["generation"], 4);
+        assert_eq!(lastfailed["stories"]["user_stories/snake.md"], true);
+        assert!(lastfailed["stories"].get("user_stories/2048.md").is_none());
+    }
+
+    #[test]
+    fn invalidate_failed_story_test_cache_is_noop_when_absent_or_symlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let failed: BTreeSet<String> = ["user_stories/snake.md".to_string()].into_iter().collect();
+        assert_eq!(
+            invalidate_failed_story_test_cache(root, &failed).unwrap(),
+            0
+        );
+        assert!(
+            !root.join(".pdd/cache/test").exists(),
+            "invalidation must never create .pdd/cache/test/ when absent"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let outside_file = outside.path().join("stories.json");
+            fs::write(&outside_file, r#"{"schema_version":1,"epoch":"e","generation":1,"stories":{"user_stories/snake.md":{"outcome":"passed","pass":{}}}}"#).unwrap();
+            fs::create_dir_all(root.join(".pdd/cache/test")).unwrap();
+            std::os::unix::fs::symlink(&outside_file, root.join(".pdd/cache/test/stories.json"))
+                .unwrap();
+            assert_eq!(
+                invalidate_failed_story_test_cache(root, &failed).unwrap(),
+                0
+            );
+            assert!(
+                fs::read_to_string(&outside_file)
+                    .unwrap()
+                    .contains("\"passed\""),
+                "symlinked cache target must never be mutated"
+            );
+        }
     }
 }

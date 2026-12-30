@@ -30,6 +30,12 @@
           ],
           [
             "result",
+            "/apps_disabled_notice",
+            "=",
+            null
+          ],
+          [
+            "result",
             "/shell_snapshot",
             "=",
             true
@@ -86,7 +92,7 @@
       }
     },
     {
-      "id": "shared-cloud-env-launch",
+      "id": "owner-auto-rotate-keeps-apps-enabled",
       "op": "resolve_codex_launch_policy",
       "input": {
         "argv": [
@@ -94,54 +100,6 @@
           "--env",
           "prod"
         ],
-        "is_owner": false,
-        "auto_rotate": true,
-        "lease_id": "lse_cx_shared_2",
-        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_shared_2",
-        "is_tty": true,
-        "has_user_color_flag": false,
-        "is_json_output": false
-      },
-      "checks": {
-        "auto-rotate-native-features": [
-          [
-            "result",
-            "/route",
-            "=",
-            "leased_interactive"
-          ],
-          [
-            "result",
-            "/features_apps",
-            "=",
-            true
-          ],
-          [
-            "result",
-            "/shell_snapshot",
-            "=",
-            true
-          ],
-          [
-            "result",
-            "/refresh_token_url_override",
-            "=",
-            "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_shared_2/oauth/token"
-          ],
-          [
-            "result",
-            "/suppress_seat_notice",
-            "=",
-            false
-          ]
-        ]
-      }
-    },
-    {
-      "id": "owner-auto-rotate-keeps-apps-enabled",
-      "op": "resolve_codex_launch_policy",
-      "input": {
-        "argv": [],
         "is_owner": true,
         "auto_rotate": true,
         "lease_id": "lse_cx_rot_3",
@@ -163,6 +121,178 @@
             "/features_apps",
             "=",
             true
+          ],
+          [
+            "result",
+            "/apps_disabled_notice",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/shell_snapshot",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/refresh_token_url_override",
+            "=",
+            "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_rot_3/oauth/token"
+          ],
+          [
+            "result",
+            "/suppress_seat_notice",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "borrowed-auto-rotate-disables-apps",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [
+          "--cloud",
+          "--env",
+          "prod"
+        ],
+        "is_owner": false,
+        "auto_rotate": true,
+        "lease_id": "lse_cx_shared_2",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_shared_2",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "borrowed-seat-disables-apps": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased_interactive"
+          ],
+          [
+            "result",
+            "/features_apps",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/apps_disabled_notice",
+            "=",
+            "pdd-codex: connected apps are off on this borrowed seat (they stay private to the seat owner)."
+          ],
+          [
+            "result",
+            "/shell_snapshot",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/preserve_user_openai_api_key",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/refresh_token_url_override",
+            "=",
+            "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_shared_2/oauth/token"
+          ],
+          [
+            "result",
+            "/suppress_seat_notice",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "borrowed-pinned-disables-apps",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [],
+        "is_owner": false,
+        "auto_rotate": false,
+        "lease_id": "lse_cx_shared_pin_2b",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_shared_pin_2b",
+        "is_tty": true,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "borrowed-seat-disables-apps": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased_interactive"
+          ],
+          [
+            "result",
+            "/features_apps",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/apps_disabled_notice",
+            "=",
+            "pdd-codex: connected apps are off on this borrowed seat (they stay private to the seat owner)."
+          ],
+          [
+            "result",
+            "/suppress_seat_notice",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "borrowed-non-tty-silent-apps-guard",
+      "op": "resolve_codex_launch_policy",
+      "input": {
+        "argv": [],
+        "is_owner": false,
+        "auto_rotate": true,
+        "lease_id": "lse_cx_shared_nontty",
+        "gateway_base_url": "https://codex-gateway.promptdriven.ai/v1/codex-gateway/lse_cx_shared_nontty",
+        "is_tty": false,
+        "has_user_color_flag": false,
+        "is_json_output": false
+      },
+      "checks": {
+        "borrowed-seat-disables-apps": [
+          [
+            "result",
+            "/route",
+            "=",
+            "leased_interactive"
+          ],
+          [
+            "result",
+            "/features_apps",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/suppress_seat_notice",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/apps_disabled_notice",
+            "=",
+            null
           ]
         ]
       }
@@ -191,6 +321,18 @@
             "/route",
             "=",
             "leased_exec"
+          ],
+          [
+            "result",
+            "/features_apps",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/apps_disabled_notice",
+            "=",
+            null
           ],
           [
             "result",
@@ -241,6 +383,12 @@
             "/features_apps",
             "=",
             false
+          ],
+          [
+            "result",
+            "/apps_disabled_notice",
+            "=",
+            null
           ],
           [
             "result",
@@ -385,6 +533,12 @@
             "/suppress_seat_notice",
             "=",
             true
+          ],
+          [
+            "result",
+            "/apps_disabled_notice",
+            "=",
+            null
           ]
         ]
       }
@@ -415,9 +569,21 @@
           ],
           [
             "result",
+            "/features_apps",
+            "=",
+            false
+          ],
+          [
+            "result",
             "/suppress_seat_notice",
             "=",
             true
+          ],
+          [
+            "result",
+            "/apps_disabled_notice",
+            "=",
+            null
           ]
         ]
       }

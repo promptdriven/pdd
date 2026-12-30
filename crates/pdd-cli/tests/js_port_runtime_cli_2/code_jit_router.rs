@@ -1927,20 +1927,33 @@ fn live_local_bypasses_jit_interception_with_matching_binding() {
         .env("HOME", home.path())
         .env("PATH", test_path())
         .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
-        .args(["test", "--live-local"])
+        .args(["test", "--sandbox", "os"])
         .output()
         .unwrap();
     let log = stderr(&out);
     assert!(
         !log.contains("unsupported local options") && !log.contains("blocked:"),
-        "pdd test --live-local must bypass JIT interception: {log}"
+        "pdd test --sandbox os must bypass JIT interception: {log}"
+    );
+    let out_mock = Command::new(BIN)
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", test_path())
+        .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+        .args(["test", "--mock"])
+        .output()
+        .unwrap();
+    let mock_log = stderr(&out_mock);
+    assert!(
+        !mock_log.contains("unsupported local options") && !mock_log.contains("blocked:"),
+        "pdd test --mock must bypass JIT interception: {mock_log}"
     );
 }
 
 #[test]
 fn page_opens_browser_with_opt_outs_and_bare_serve_defaults_to_8080() {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -1996,8 +2009,7 @@ HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
     let launcher = format!("#!/bin/sh\necho \"$1\" >> '{}'\n", browser_log.display());
     for name in ["xdg-open", "open"] {
         let p = fake_bin.join(name);
-        fs::write(&p, &launcher).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&p, &launcher, 0o755);
     }
     let path_with_fake = format!("{}:{}", fake_bin.display(), test_path());
 
@@ -3097,20 +3109,36 @@ fn live_local_enforces_ci_stale_guard_while_non_ci_bypasses_jit() {
     passed(&run(&["test", "--approve-workspace"]));
     fs::write(repo.join(owner), "# Inc v2 stale\n").unwrap();
 
-    let ci_ll = run(&["test", "--ci", "--live-local"]);
+    let ci_ll = run(&["test", "--ci", "--sandbox", "os"]);
     assert_eq!(ci_ll.status.code(), Some(1), "{}", stderr(&ci_ll));
     assert!(
         stderr(&ci_ll).contains("ci-stale"),
-        "CI --live-local must block stale code: {}",
+        "CI --sandbox os must block stale code: {}",
         stderr(&ci_ll)
     );
 
-    let non_ci_ll = run(&["test", "--live-local"]);
+    let non_ci_ll = run(&["test", "--sandbox", "os"]);
     assert!(
         !stderr(&non_ci_ll).contains("ci-stale")
             && !stderr(&non_ci_ll).contains("unsupported local options"),
-        "non-CI --live-local must bypass JIT: {}",
+        "non-CI --sandbox os must bypass JIT: {}",
         stderr(&non_ci_ll)
+    );
+
+    let ci_mock = run(&["test", "--ci", "--mock"]);
+    assert_eq!(ci_mock.status.code(), Some(1), "{}", stderr(&ci_mock));
+    assert!(
+        stderr(&ci_mock).contains("ci-stale"),
+        "CI --mock must block stale code: {}",
+        stderr(&ci_mock)
+    );
+
+    let non_ci_mock = run(&["test", "--mock"]);
+    assert!(
+        !stderr(&non_ci_mock).contains("ci-stale")
+            && !stderr(&non_ci_mock).contains("unsupported local options"),
+        "non-CI --mock must bypass JIT: {}",
+        stderr(&non_ci_mock)
     );
 }
 

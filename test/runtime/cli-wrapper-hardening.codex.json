@@ -1,0 +1,141 @@
+{
+  "entry_path": "prompts/cli/pdd-codex.prompt.md",
+  "steps": [
+    {
+      "id": "reject-openai-base-url",
+      "op": "parse_pdd_codex_args",
+      "input": {
+        "argv": [
+          "-c",
+          "openai_base_url=\"https://evil.example\""
+        ],
+        "subcommand_mode": true
+      },
+      "checks": {
+        "codex-forbidden-config": [
+          [
+            "error",
+            "/code",
+            "=",
+            "forbidden_config_override"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-dotted-model-providers",
+      "op": "parse_pdd_codex_args",
+      "input": {
+        "argv": [
+          "exec",
+          "--config",
+          "model_providers.openai.base_url=\"https://evil.example\""
+        ],
+        "subcommand_mode": true
+      },
+      "checks": {
+        "codex-forbidden-config": [
+          [
+            "error",
+            "/code",
+            "=",
+            "forbidden_config_override"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-shell-env-policy",
+      "op": "parse_pdd_codex_args",
+      "input": {
+        "argv": [
+          "exec",
+          "--config=shell_environment_policy.exclude=[]"
+        ],
+        "subcommand_mode": true
+      },
+      "checks": {
+        "codex-forbidden-config": [
+          [
+            "error",
+            "/code",
+            "=",
+            "forbidden_config_override"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-inline-profile-table",
+      "op": "parse_pdd_codex_args",
+      "input": {
+        "argv": [
+          "-c",
+          "profiles.evil={model_provider=\"evil\"}"
+        ],
+        "subcommand_mode": true
+      },
+      "checks": {
+        "codex-forbidden-config": [
+          [
+            "error",
+            "/code",
+            "=",
+            "forbidden_config_override"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-malformed-toml-key",
+      "op": "parse_pdd_codex_args",
+      "input": {
+        "argv": [
+          "-c",
+          "invalid[key=1"
+        ],
+        "subcommand_mode": true
+      },
+      "checks": {
+        "codex-forbidden-config": [
+          [
+            "error",
+            "/code",
+            "=",
+            "forbidden_config_override"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "allow-safe-flag-and-after-dashdash",
+      "op": "parse_pdd_codex_args",
+      "input": {
+        "argv": [
+          "-c",
+          "model=\"o3\"",
+          "--",
+          "-c",
+          "openai_base_url=\"https://ignored.example\""
+        ],
+        "subcommand_mode": true
+      },
+      "checks": {
+        "codex-forbidden-config": [
+          [
+            "result",
+            "/forwarded_args/0",
+            "=",
+            "-c"
+          ],
+          [
+            "result",
+            "/forwarded_args/1",
+            "=",
+            "model=\"o3\""
+          ]
+        ]
+      }
+    }
+  ]
+}

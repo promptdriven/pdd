@@ -108,6 +108,12 @@ pub struct ProveOptions {
     pub explicit_timeout_minutes: Option<i32>,
     /// Optional sub-minute timeout override (for tests).
     pub timeout_ms_override: Option<u64>,
+    /// Skip the local sandboxed proof stage (`--mock`), leaving required live clauses Not proved.
+    pub mock: bool,
+    /// True when the caller passed an explicit local-proof option (`--sandbox`, `--real`,
+    /// `--dangerously-skip-permissions`, or `--agent-sandbox`), requiring exit `3` if no live
+    /// clauses are mapped rather than silently succeeding.
+    pub explicit_local_proof: bool,
     /// Optional sandboxed live-local proof stage hook supplied by `pdd-cli`.
     pub live_local_hook: Option<LiveLocalProveHook>,
 }

@@ -92,6 +92,7 @@ fn scripted_server(script: Script) -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 fn env_for(origin: &str, home: &Path) -> BTreeMap<String, String> {
+    crate::warm_shared_cloud_client();
     BTreeMap::from([
         ("HOME".to_string(), home.display().to_string()),
         ("PDD_STATE_DIR".to_string(), home.display().to_string()),
@@ -356,7 +357,7 @@ fn authenticated_cloud_requests_stop_at_a_redirect() {
             cwd: home.path(),
             env: &env_for(&origin, home.path()),
             body: None,
-            timeout_ms: 1000,
+            timeout_ms: 5_000,
             max_retries: Some(1),
             deadline_ms: None,
         },

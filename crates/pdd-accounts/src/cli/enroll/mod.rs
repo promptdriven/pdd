@@ -41,7 +41,7 @@ use crate::leases::{lease_cloud_account, LeaseRequest};
 use pdd_infra::fs_safe::{
     create_private_dir_atomic, resolve_absolute, resolve_pdd_state_base, write_atomic_private,
 };
-use pdd_infra::redact::redact_secrets;
+use pdd_infra::redact::{redact_secrets, remember_secret};
 use pdd_infra::subprocess::run_direct_command;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +54,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
 fn exit_status_is_sigint(status: &std::process::ExitStatus) -> bool {
     #[cfg(unix)]
@@ -127,8 +128,170 @@ pub fn has_local_materialized_file(provider: &str, env: &BTreeMap<String, String
 struct LoginRunResult {
     code: i32,
     aborted: bool,
-    stdout: String,
-    stderr: String,
+    stdout: Zeroizing<String>,
+    stderr: Zeroizing<String>,
+}
+
+fn strip_ansi_csi(text: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(text.len()));
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ('@'..='~').contains(&ch) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn emit_redacted_relay_lines<W: Write>(
+    segment: &str,
+    in_wrapped_token: &mut bool,
+    prev_ended_cr: &mut bool,
+    writer: &mut W,
+) {
+    let mut rest = segment;
+    if *prev_ended_cr && !rest.is_empty() {
+        *prev_ended_cr = false;
+        if let Some(after_lf) = rest.strip_prefix('\n') {
+            let _ = writer.write_all(b"\n");
+            rest = after_lf;
+        }
+    }
+    let bytes = rest.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+            pos += 1;
+        }
+        let body = &rest[start..pos];
+        let eol_start = pos;
+        if pos < bytes.len() {
+            if bytes[pos] == b'\r' {
+                pos += 1;
+                if pos < bytes.len() && bytes[pos] == b'\n' {
+                    pos += 1;
+                } else if pos == bytes.len() {
+                    *prev_ended_cr = true;
+                }
+            } else {
+                pos += 1;
+            }
+        }
+        let eol = &rest[eol_start..pos];
+        let plain = strip_ansi_csi(body);
+        let trimmed = plain.trim();
+        let redacted = if plain.contains("sk-ant-oat") || plain.contains("sk-ant-") {
+            *in_wrapped_token = true;
+            redact_secrets(&plain, &[])
+        } else if *in_wrapped_token
+            && !trimmed.is_empty()
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            "[redacted]".to_string()
+        } else {
+            *in_wrapped_token = false;
+            let redacted_plain = redact_secrets(&plain, &[]);
+            if redacted_plain != *plain {
+                redacted_plain
+            } else {
+                redact_secrets(body, &[])
+            }
+        };
+        let _ = writer.write_all(redacted.as_bytes());
+        let _ = writer.write_all(eol.as_bytes());
+    }
+    let _ = writer.flush();
+}
+
+/// Relay a child stream line-by-line with secret redaction so partial chunks never
+/// split a token across terminal writes, while returning the full raw output inside
+/// a `Zeroizing<String>` for internal token extraction and immediate scrubbing.
+pub(crate) fn relay_and_collect_redacted_stream<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Zeroizing<String> {
+    let mut collected = Zeroizing::new(String::new());
+    let mut pending_line = Zeroizing::new(String::new());
+    let mut utf8_carry = Zeroizing::new(Vec::<u8>::new());
+    let mut in_wrapped_token = false;
+    let mut prev_ended_cr = false;
+    let mut buf = Zeroizing::new([0u8; 4096]);
+
+    while let Ok(n) = reader.read(&mut *buf) {
+        if n == 0 {
+            break;
+        }
+        utf8_carry.extend_from_slice(&buf[..n]);
+        let decoded = Zeroizing::new(match std::str::from_utf8(&utf8_carry) {
+            Ok(valid) => {
+                let s = valid.to_string();
+                utf8_carry.zeroize();
+                utf8_carry.clear();
+                s
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                let mut s = std::str::from_utf8(&utf8_carry[..valid_len])
+                    .unwrap_or_default()
+                    .to_string();
+                let consume = if let Some(invalid_len) = err.error_len() {
+                    s.push('\u{FFFD}');
+                    valid_len + invalid_len
+                } else {
+                    valid_len
+                };
+                let rest = Zeroizing::new(utf8_carry[consume..].to_vec());
+                utf8_carry.zeroize();
+                utf8_carry = rest;
+                s
+            }
+        });
+        if !decoded.is_empty() {
+            collected.push_str(&decoded);
+            pending_line.push_str(&decoded);
+            if let Some(last_break) = pending_line.rfind(['\n', '\r']) {
+                emit_redacted_relay_lines(
+                    &pending_line[..=last_break],
+                    &mut in_wrapped_token,
+                    &mut prev_ended_cr,
+                    writer,
+                );
+                let tail = Zeroizing::new(pending_line[last_break + 1..].to_string());
+                pending_line.zeroize();
+                pending_line.push_str(&tail);
+            }
+        }
+    }
+    buf.zeroize();
+
+    if !utf8_carry.is_empty() {
+        let trailing = Zeroizing::new(String::from_utf8_lossy(&utf8_carry).into_owned());
+        utf8_carry.zeroize();
+        utf8_carry.clear();
+        collected.push_str(&trailing);
+        pending_line.push_str(&trailing);
+    }
+    if !pending_line.is_empty() {
+        emit_redacted_relay_lines(
+            &pending_line,
+            &mut in_wrapped_token,
+            &mut prev_ended_cr,
+            writer,
+        );
+        pending_line.zeroize();
+    }
+
+    collected
 }
 
 fn run_interactive_claude_setup_token(
@@ -167,36 +330,20 @@ fn run_interactive_claude_setup_token(
     let mut err_pipe = child.stderr.take();
 
     let out_handle = thread::spawn(move || {
-        let mut collected = String::new();
         if let Some(ref mut r) = out_pipe {
-            let mut buf = [0u8; 4096];
             let mut stdout = io::stdout();
-            while let Ok(n) = r.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let _ = stdout.write_all(&buf[..n]);
-                let _ = stdout.flush();
-                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
-            }
+            relay_and_collect_redacted_stream(r, &mut stdout)
+        } else {
+            Zeroizing::new(String::new())
         }
-        collected
     });
     let err_handle = thread::spawn(move || {
-        let mut collected = String::new();
         if let Some(ref mut r) = err_pipe {
-            let mut buf = [0u8; 4096];
             let mut stderr = io::stderr();
-            while let Ok(n) = r.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let _ = stderr.write_all(&buf[..n]);
-                let _ = stderr.flush();
-                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
-            }
+            relay_and_collect_redacted_stream(r, &mut stderr)
+        } else {
+            Zeroizing::new(String::new())
         }
-        collected
     });
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -225,8 +372,12 @@ fn run_interactive_claude_setup_token(
         }
     };
 
-    let stdout_str = out_handle.join().unwrap_or_default();
-    let stderr_str = err_handle.join().unwrap_or_default();
+    let stdout_str = out_handle
+        .join()
+        .unwrap_or_else(|_| Zeroizing::new(String::new()));
+    let stderr_str = err_handle
+        .join()
+        .unwrap_or_else(|_| Zeroizing::new(String::new()));
 
     if timed_out {
         return Err(CloudAccountsError::new(
@@ -306,24 +457,24 @@ fn run_provider_login(
                     Ok(LoginRunResult {
                         code: 130,
                         aborted: true,
-                        stdout: String::new(),
-                        stderr: String::new(),
+                        stdout: Zeroizing::new(String::new()),
+                        stderr: Zeroizing::new(String::new()),
                     })
                 } else {
                     let c = st.code().unwrap_or(1);
                     Ok(LoginRunResult {
                         code: c,
                         aborted: c == 130,
-                        stdout: String::new(),
-                        stderr: String::new(),
+                        stdout: Zeroizing::new(String::new()),
+                        stderr: Zeroizing::new(String::new()),
                     })
                 }
             }
             Err(_) => Ok(LoginRunResult {
                 code: 1,
                 aborted: false,
-                stdout: String::new(),
-                stderr: String::new(),
+                stdout: Zeroizing::new(String::new()),
+                stderr: Zeroizing::new(String::new()),
             }),
         };
     }
@@ -337,8 +488,8 @@ fn run_provider_login(
     Ok(LoginRunResult {
         code,
         aborted: code == 130 || res.signal() == Some("SIGINT"),
-        stdout: res.stdout().to_string(),
-        stderr: res.stderr().to_string(),
+        stdout: Zeroizing::new(res.stdout().to_string()),
+        stderr: Zeroizing::new(res.stderr().to_string()),
     })
 }
 
@@ -1407,11 +1558,12 @@ fn enroll_single_iteration(
         }
         if mode == "add" {
             if loop_state.is_none() && !piped_stdin.trim().is_empty() {
-                return Ok(Some(extract_isolated_claude_setup_bundle(
-                    None,
-                    piped_stdin,
-                    now_ms,
-                )?));
+                let cred = extract_isolated_claude_setup_bundle(None, piped_stdin, now_ms)?;
+                remember_secret(&cred.oauth_token);
+                if let Some(ref rt) = cred.refresh_token {
+                    remember_secret(rt);
+                }
+                return Ok(Some(cred));
             }
             if stdin_is_tty && stdout_is_tty {
                 if let Some(ref target) = pre_login_target_label {
@@ -1442,7 +1594,7 @@ fn enroll_single_iteration(
                 .entry("COLUMNS".to_string())
                 .or_insert_with(|| "500".to_string());
             claude_env.remove("CLAUDE_CODE_OAUTH_TOKEN");
-            let login_res = run_provider_login(
+            let mut login_res = run_provider_login(
                 "claude",
                 cwd,
                 &claude_env,
@@ -1451,17 +1603,37 @@ fn enroll_single_iteration(
                 stdout_is_tty,
             )?;
             if login_res.code != 0 {
+                login_res.stdout.zeroize();
+                login_res.stderr.zeroize();
                 return Ok(None);
             }
-            let combined = format!("{}\n{}", login_res.stdout, login_res.stderr);
+            let mut combined =
+                Zeroizing::new(format!("{}\n{}", *login_res.stdout, *login_res.stderr));
+            login_res.stdout.zeroize();
+            login_res.stderr.zeroize();
             let cred = extract_isolated_claude_setup_bundle(Some(&dir), &combined, now_ms)?;
+            combined.zeroize();
+            remember_secret(&cred.oauth_token);
+            if let Some(ref rt) = cred.refresh_token {
+                remember_secret(rt);
+            }
             remove_temp_private_dir(temp_claude_dir.as_deref());
             temp_claude_dir = None;
             Ok(Some(cred))
         } else if let Some(from_str) = from_option.map(str::trim).filter(|s| !s.is_empty()) {
             let path = resolve_absolute(&cwd.join(from_str));
+            if fs::symlink_metadata(&path).is_ok_and(|st| st.file_type().is_symlink()) {
+                return Err(CloudAccountsError::new(
+                    format!(
+                        "Refusing to import symlinked Claude credential path: {}",
+                        path.display()
+                    ),
+                    "symlink_refused",
+                ));
+            }
+            let checked = assert_non_symlink_import_file(&path, env)?;
             Ok(Some(read_claude_credential_bundle_from_path(
-                &path,
+                &checked,
                 Some(now_ms),
             )?))
         } else {
@@ -1920,4 +2092,82 @@ pub fn enroll_or_import_account(
         format!("Loop summary: {}{share_summary}.", parts.join("; "))
     };
     Ok((0, redact_secrets(&summary, &[])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relay_and_collect_redacted_stream;
+    use std::io::{self, Read};
+
+    struct ChunkedReader<'a>(&'a [&'a [u8]], usize);
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(chunk) = self.0.get(self.1) else {
+                return Ok(0);
+            };
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            self.1 += 1;
+            Ok(n)
+        }
+    }
+
+    fn relay_chunks(chunks: &[&[u8]]) -> (String, String) {
+        let mut reader = ChunkedReader(chunks, 0);
+        let mut terminal = Vec::new();
+        let collected = relay_and_collect_redacted_stream(&mut reader, &mut terminal);
+        (String::from_utf8(terminal).unwrap(), (*collected).clone())
+    }
+
+    #[test]
+    fn relay_redacts_chunks_crlf_and_embedded_ansi_tokens() {
+        let (printed, collected) = relay_chunks(&[
+            b"Signing in...\n  \x1b[1msk-ant-",
+            b"oat01-ChunkSplitSecretToken1234567890\x1b[0m\n  \x1b[1mWrappedContinuationHalfZz9988\x1b[0m\nStore this token safely.\n",
+            b"Trailing sk-ant-oat01-EofSecret98765",
+        ]);
+        assert!(printed.contains("Signing in...") && printed.contains("Store this token safely."));
+        assert!(printed.contains("[redacted]"), "{printed}");
+        for secret in [
+            "ChunkSplitSecretToken1234567890",
+            "WrappedContinuationHalfZz9988",
+            "EofSecret98765",
+            "sk-ant-oat01",
+        ] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+        assert!(collected.contains("sk-ant-oat01-ChunkSplitSecretToken1234567890"));
+        assert!(collected.contains("WrappedContinuationHalfZz9988"));
+        assert!(collected.contains("sk-ant-oat01-EofSecret98765"));
+
+        // Same-chunk CRLF wrapped token.
+        let (same_crlf, _) =
+            relay_chunks(&[b"sk-ant-oat01-FirstHalf\r\nSecondHalfSecret\r\nStore safely.\r\n"]);
+        assert!(
+            !same_crlf.contains("FirstHalf") && !same_crlf.contains("SecondHalfSecret"),
+            "{same_crlf}"
+        );
+        assert!(same_crlf.contains("Store safely."), "{same_crlf}");
+
+        // Cross-chunk CRLF split (`\r` at end of chunk 1, `\n` at start of chunk 2).
+        let (split_crlf, _) = relay_chunks(&[
+            b"sk-ant-oat01-FirstHalf\r",
+            b"\nSecondHalfSecret\r\nStore safely.\r\n",
+        ]);
+        assert!(
+            !split_crlf.contains("FirstHalf") && !split_crlf.contains("SecondHalfSecret"),
+            "{split_crlf}"
+        );
+        assert!(split_crlf.contains("Store safely."), "{split_crlf}");
+
+        // Embedded ANSI escapes inside tokens (including split prefix & Bearer).
+        let (ansi_mid, _) = relay_chunks(&[
+            b"sk-ant-oat01-\x1b[1mSecretTail\x1b[0m\n",
+            b"sk-\x1b[0mant-oat01-SecretTail\n",
+            b"Authorization: Bearer ghp_\x1b[1mAnsiEmbeddedToken1234567890\x1b[0m\n",
+        ]);
+        for secret in ["SecretTail", "sk-ant-oat", "AnsiEmbeddedToken1234567890"] {
+            assert!(!ansi_mid.contains(secret), "{ansi_mid}");
+        }
+    }
 }

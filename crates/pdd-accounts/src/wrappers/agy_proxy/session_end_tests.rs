@@ -6394,9 +6394,13 @@ fn live_proxy_detached_drain_deadline_anchored_at_disconnect_during_slow_failed_
                     let stream_dropped = Arc::clone(&stream_dropped);
                     tokio::spawn(async move {
                         let io = TokioIo::new(stream);
-                        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                             let stream_dropped = Arc::clone(&stream_dropped);
                             async move {
+                                // Drain the request body so hyper's HTTP/1.1 connection enters
+                                // keep-alive read watching instead of closing read-side early on a
+                                // split TCP packet, ensuring peer FIN drops `body_stream` reliably.
+                                let _ = req.into_body().collect().await;
                                 let guard = DropNotifier(stream_dropped);
                                 let body_stream = futures_util::stream::unfold(
                                     (0u8, guard),
@@ -6547,6 +6551,10 @@ fn live_proxy_detached_drain_drops_upstream_at_deadline_even_when_reacquire_outl
                             let stream_dropped = Arc::clone(&stream_dropped);
                             let path = req.uri().path().to_string();
                             async move {
+                                // Drain the request body so hyper's HTTP/1.1 connection stays in
+                                // read-watch mode even when TCP headers and body arrive in separate
+                                // segments, ensuring peer FIN reliably drops `body_stream`.
+                                let _ = req.into_body().collect().await;
                                 if path.contains("/ls-outlive-2/") {
                                     let body = Full::new(Bytes::from(format!(
                                         r#"{{"rotated_path":"{path}"}}"#
@@ -6741,11 +6749,12 @@ fn live_proxy_detached_completed_revocation_body_survives_failed_reacquire_excee
                     let stream_dropped = Arc::clone(&stream_dropped);
                     tokio::spawn(async move {
                         let io = TokioIo::new(stream);
-                        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                             let gw_hits = Arc::clone(&gw_hits);
                             let release_body = Arc::clone(&release_body);
                             let stream_dropped = Arc::clone(&stream_dropped);
                             async move {
+                                let _ = req.into_body().collect().await;
                                 gw_hits.fetch_add(1, Ordering::SeqCst);
                                 let guard = DropNotifier(stream_dropped);
                                 let body_stream = futures_util::stream::unfold(
@@ -7260,6 +7269,7 @@ fn live_proxy_completed_body_commits_before_unlock_blocking_queued_rotation() {
                             let req1_stream_dropped = Arc::clone(&req1_stream_dropped);
                             let path = req.uri().path().to_string();
                             async move {
+                                let _ = req.into_body().collect().await;
                                 gw_hits.fetch_add(1, Ordering::SeqCst);
                                 if path.contains("slowFirst") {
                                     let guard = DropNotifier(req1_stream_dropped);
