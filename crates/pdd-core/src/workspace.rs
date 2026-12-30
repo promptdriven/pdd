@@ -2,7 +2,7 @@
 
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus};
 use pdd_infra::git::{git_exec, git_files};
-use pdd_infra::path::is_secret_path;
+use pdd_infra::path::{is_bundled_skill_example_path, is_secret_path};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
@@ -338,7 +338,7 @@ pub fn discovery_visible_files_with_excluded(
     };
     let discovery_visible: Vec<String> = visible
         .iter()
-        .filter(|p| policy.allows(p))
+        .filter(|p| policy.allows(p) && !is_bundled_skill_example_path(p))
         .filter(|p| {
             !excluded.iter().any(|proj| {
                 p.starts_with(proj.as_str()) && p.as_bytes().get(proj.len()) == Some(&b'/')

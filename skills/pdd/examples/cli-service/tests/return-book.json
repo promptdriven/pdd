@@ -1,0 +1,11 @@
+{
+  "entry_path": "prompts/loan.prompt.md",
+  "initial_world": {"kv": {"loans": [{"id": 1, "title": "Beloved", "returned": false}, {"id": 4, "title": "Dune", "returned": false}]}},
+  "simulation": {"loans.get": "kv.get(/kv, key=/key)", "loans.put": "kv.put(/kv, key=/key, value=/value)"},
+  "steps": [
+    {"id": "return-4", "op": "main", "input": {"argv": ["return", "4"]},
+     "checks": {"return-loan": [["result", "/stdout", "=", "Returned #4: Dune\n"], ["result", "/exit_code", "=", 0], ["world", "/kv/loans/1/returned", "=", true]], "other-loan": [["world", "/kv/loans/0/returned", "=", false]]}},
+    {"id": "missing-9", "op": "main", "input": {"argv": ["return", "9"]},
+     "checks": {"missing-loan": [["result", "/stderr", "=", "loan: no loan #9\n"], ["result", "/exit_code", "=", 1], ["calls", "loans.put", "=", 0]]}}
+  ]
+}
