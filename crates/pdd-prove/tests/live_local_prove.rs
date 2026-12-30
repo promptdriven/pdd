@@ -208,10 +208,13 @@ fn prove_explicit_local_proof_without_clauses_exits_3_and_invalid_decl_under_moc
     git(root, &["config", "user.name", "Tester"]);
     git(root, &["config", "user.email", "tester@example.com"]);
 
+    // Repo with `needs` AND explicit Simulated-only `proof_clauses` (zero Live-local clauses).
     fs::write(
         root.join("pdd.json"),
         r#"{
   "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {"unit": {"parts": ["app"], "level": "Simulated", "needs": []}},
   "verify": {"checks": [{"id": "unit", "when": ["**"], "run": "true"}]}
 }"#,
     )
@@ -234,18 +237,21 @@ fn prove_explicit_local_proof_without_clauses_exits_3_and_invalid_decl_under_moc
         env: &env,
     };
 
-    // 1. Plain prove with `needs` and zero `Live-local` clauses -> ordinary Proved (exit 0).
+    // 1. Plain prove with explicit Simulated-only clauses (zero Live-local) -> ordinary Proved (exit 0).
     let out_plain = run_prove_with_options(
         &req,
         &ProveOptions {
             trust_base: true,
             focused: true,
+            live_local_hook: Some(LiveLocalProveHook::new(|_, _, _| {
+                panic!("live_local_hook must not run when explicit proof_clauses has zero Live-local clauses")
+            })),
             ..Default::default()
         },
     );
     assert_eq!(out_plain.exit_code, 0, "{:?}", out_plain.receipt);
 
-    // 2. Explicit local-proof intent with zero `Live-local` clauses -> invokes hook -> exit 3 (Not proved).
+    // 2. Explicit local-proof intent with zero Live-local clauses -> invokes hook -> exit 3 (Not proved).
     let out_explicit = run_prove_with_options(
         &req,
         &ProveOptions {
@@ -283,4 +289,116 @@ fn prove_explicit_local_proof_without_clauses_exits_3_and_invalid_decl_under_moc
         },
     );
     assert_eq!(out_bad_mock.exit_code, 2, "{:?}", out_bad_mock.receipt);
+}
+
+#[test]
+fn prove_needs_only_runs_live_by_default_and_fails_closed_under_mock() {
+    let dir = tempdir().unwrap();
+    let needs_only_json = r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "verify": {"checks": [{"id": "unit", "when": ["app.sh"], "run": "test -f app.sh"}]}
+}"#;
+    setup_two_commit_repo(dir.path(), needs_only_json, None);
+
+    let env = BTreeMap::new();
+    let req = ProveRequest {
+        cwd: dir.path(),
+        base: Some("HEAD^"),
+        test: None,
+        expect: None,
+        overlay: None,
+        setup: None,
+        timeout_minutes: 1,
+        json: true,
+        env: &env,
+    };
+
+    // 1. Default `pdd prove` on `needs`-only `pdd.json` activates live_local_hook automatically!
+    let pass_json = needs_only_json.to_string();
+    let out_live = run_prove_with_options(
+        &req,
+        &ProveOptions {
+            trust_base: true,
+            focused: true,
+            live_local_hook: Some(LiveLocalProveHook::new(move |_, _, _| {
+                let decl =
+                    parse_live_local_declarations(&pass_json).with_default_live_clause_if_needed();
+                let (report, exit_code) = build_live_report(
+                    &decl,
+                    &[],
+                    &[EvidenceItem::passed("live-local", "app")],
+                    &BTreeSet::new(),
+                    true,
+                );
+                LiveLocalProveOutcome { exit_code, report }
+            })),
+            ..Default::default()
+        },
+    );
+    assert_eq!(out_live.exit_code, 0, "{:?}", out_live.receipt);
+    let rec_live = out_live.receipt.unwrap();
+    assert_eq!(rec_live["outcome"], "Proved");
+    assert_eq!(rec_live["live_local"]["outcome"], "Proved");
+    assert_eq!(
+        rec_live["live_local"]["coverage"]["live-local"]["status"],
+        "Live-local"
+    );
+
+    // 2. `pdd prove --mock` on `needs`-only `pdd.json` skips hook and fails closed (`exit 3`, `[mock-mode]`).
+    let out_mock = run_prove_with_options(
+        &req,
+        &ProveOptions {
+            trust_base: true,
+            focused: true,
+            mock: true,
+            live_local_hook: Some(LiveLocalProveHook::new(|_, _, _| {
+                panic!("live_local_hook must not run when ProveOptions::mock is true")
+            })),
+            ..Default::default()
+        },
+    );
+    assert_eq!(out_mock.exit_code, 3, "{:?}", out_mock.receipt);
+    assert_eq!(out_mock.outcome, "Not proved");
+    let rec_mock = out_mock.receipt.unwrap();
+    assert_eq!(rec_mock["live_local"]["outcome"], "Not proved");
+    assert_eq!(
+        rec_mock["live_local"]["reasons"]["live-local"],
+        "Skipped local proof (--mock)."
+    );
+    assert!(rec_mock["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r.as_str().unwrap_or("").contains("[mock-mode]")));
+
+    // 3. Plain repo with neither `needs` nor `proof_clauses` stays ordinary (exit 0),
+    //    and explicit `--sandbox` still exits 3.
+    let plain_dir = tempdir().unwrap();
+    let plain_json = r#"{
+  "verify": {"checks": [{"id": "unit", "when": ["app.sh"], "run": "test -f app.sh"}]}
+}"#;
+    setup_two_commit_repo(plain_dir.path(), plain_json, None);
+    let plain_req = ProveRequest {
+        cwd: plain_dir.path(),
+        base: Some("HEAD^"),
+        test: None,
+        expect: None,
+        overlay: None,
+        setup: None,
+        timeout_minutes: 1,
+        json: true,
+        env: &env,
+    };
+    let out_plain = run_prove_with_options(
+        &plain_req,
+        &ProveOptions {
+            trust_base: true,
+            focused: true,
+            live_local_hook: Some(LiveLocalProveHook::new(|_, _, _| {
+                panic!("plain repo without needs/proof_clauses must not invoke live_local_hook")
+            })),
+            ..Default::default()
+        },
+    );
+    assert_eq!(out_plain.exit_code, 0, "{:?}", out_plain.receipt);
 }

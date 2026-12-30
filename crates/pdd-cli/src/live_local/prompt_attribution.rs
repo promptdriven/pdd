@@ -16,6 +16,7 @@ pub(super) fn resolve_check_command_for_cell(
     verify_cfg: &pdd_core::verify_paths::VerifyConfig,
     clause_id: &str,
     part_id: &str,
+    clause_needs: &[String],
 ) -> Option<String> {
     let checks = verify_cfg.paths();
     let exact_colon = format!("{clause_id}:{part_id}");
@@ -42,7 +43,22 @@ pub(super) fn resolve_check_command_for_cell(
     if let Some(c) = checks.iter().find(|r| r.tier() == Some("local-live")) {
         return Some(c.run().to_string());
     }
-    verify_cfg.test_cmd().map(String::from)
+    if !clause_needs.is_empty() {
+        if let Some(c) = checks.iter().find(|r| {
+            r.needs()
+                .iter()
+                .any(|n| clause_needs.iter().any(|cn| cn == n))
+        }) {
+            return Some(c.run().to_string());
+        }
+    }
+    if let Some(cmd) = verify_cfg.test_cmd() {
+        return Some(cmd.to_string());
+    }
+    if clause_id == "live-local" && checks.len() == 1 {
+        return Some(checks[0].run().to_string());
+    }
+    None
 }
 
 pub(super) fn synthesize_prompt_runtime_manifest_declarations(
@@ -71,6 +87,7 @@ pub(super) fn synthesize_prompt_runtime_manifest_declarations(
 pub(super) fn synthesize_default_clause_for_declared_needs(
     decl: &LiveLocalDeclarations,
     narrowing_manifest: Option<&super::manifest::ValidatedCommandManifest>,
+    real_needs: &[String],
 ) -> LiveLocalDeclarations {
     let parts = if decl.runtime_parts().is_empty() {
         vec!["app".to_string()]
@@ -80,12 +97,14 @@ pub(super) fn synthesize_default_clause_for_declared_needs(
     let manifest_exes: Option<BTreeSet<String>> = narrowing_manifest
         .filter(|m| m.is_prompt_runtime_manifest())
         .map(|m| m.prompt_runtime_executables().iter().cloned().collect());
-    // Exclude manual opt-in `real` needs from the automatic default clause, and intersect
-    // with an explicit narrowing `--command-manifest` when supplied.
-    let mut need_ids: Vec<String> = decl
+    // Exclude manual opt-in `real` needs unless explicitly requested via `--real <need>`,
+    // and intersect with an explicit narrowing prompt-runtime `--command-manifest` when supplied.
+    let need_ids: Vec<String> = decl
         .needs()
         .iter()
-        .filter(|(_, spec)| !matches!(spec, NeedSpec::Real { .. }))
+        .filter(|(nid, spec)| {
+            !matches!(spec, NeedSpec::Real { .. }) || real_needs.iter().any(|r| r == *nid)
+        })
         .filter(|(nid, spec)| match &manifest_exes {
             None => true,
             Some(exes) => {
@@ -109,13 +128,8 @@ pub(super) fn synthesize_default_clause_for_declared_needs(
         })
         .map(|(nid, _)| nid.clone())
         .collect();
-    if need_ids.is_empty() && manifest_exes.is_none() {
-        need_ids = decl
-            .needs()
-            .iter()
-            .filter(|(_, spec)| !matches!(spec, NeedSpec::Real { .. }))
-            .map(|(nid, _)| nid.clone())
-            .collect();
+    if need_ids.is_empty() {
+        return decl.clone();
     }
     let mut clauses = BTreeMap::new();
     clauses.insert(
@@ -308,7 +322,9 @@ pub(super) fn attribute_prompt_space_live_evidence(
 
         let multi_part = clause.parts().len() > 1;
         for part_id in clause.parts() {
-            if resolve_check_command_for_cell(verify_cfg, clause_id, part_id).is_some() {
+            if resolve_check_command_for_cell(verify_cfg, clause_id, part_id, clause.needs())
+                .is_some()
+            {
                 continue;
             }
             if any_clause_matches_selection

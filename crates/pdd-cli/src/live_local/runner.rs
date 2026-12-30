@@ -25,13 +25,11 @@ use super::prompt_attribution::{
     synthesize_default_clause_for_declared_needs, synthesize_legacy_manifest_declarations,
     synthesize_prompt_runtime_manifest_declarations,
 };
-use super::prompt_bridge::{
-    discover_prompt_external_ports, PromptSpaceBridgeConfig, PromptSpaceLiveKind,
-};
 #[cfg(unix)]
 use super::prompt_bridge::{
     discover_story_test_targets, synthesize_prompt_runtime_manifest, SandboxExecBridge,
 };
+use super::prompt_bridge::{PromptSpaceBridgeConfig, PromptSpaceLiveKind};
 use super::sandbox::{
     PrepareFailure, ProxyApproval, SandboxAttempt, SandboxMode, SandboxRunner, TestApiProxyRoute,
     UntrustedReportArtifact,
@@ -443,24 +441,26 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
         decl = synthesize_legacy_manifest_declarations(&legacy_commands);
         snapshot = probe_host_readiness_readonly(req.repo_root, &decl, req.env, 1_000);
     } else if decl.proof_clauses().is_empty() {
-        if let Some(ref bridge_cfg) = req.prompt_space_bridge {
-            if let Some(ref m) = manifest {
-                if m.is_prompt_runtime_manifest() {
-                    if decl.needs().is_empty() {
+        if let Some(ref m) = manifest {
+            if m.is_prompt_runtime_manifest() {
+                if decl.needs().is_empty() {
+                    if req.prompt_space_bridge.is_some() {
                         decl = synthesize_prompt_runtime_manifest_declarations(m);
                         snapshot =
                             probe_host_readiness_readonly(req.repo_root, &decl, req.env, 1_000);
-                    } else {
-                        decl =
-                            synthesize_default_clause_for_declared_needs(&decl, manifest.as_ref());
                     }
+                } else {
+                    decl = synthesize_default_clause_for_declared_needs(
+                        &decl,
+                        Some(m),
+                        req.real_needs,
+                    );
                 }
             } else if !decl.needs().is_empty() {
-                let ports = discover_prompt_external_ports(req.repo_root, bridge_cfg.operands);
-                if !ports.is_empty() {
-                    decl = synthesize_default_clause_for_declared_needs(&decl, manifest.as_ref());
-                }
+                decl = synthesize_default_clause_for_declared_needs(&decl, Some(m), req.real_needs);
             }
+        } else if !decl.needs().is_empty() {
+            decl = synthesize_default_clause_for_declared_needs(&decl, None, req.real_needs);
         }
     }
 
@@ -1333,7 +1333,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
             runner.enter_clause_scope(vec![clause_id.clone()], Some(BTreeSet::new()), Vec::new());
             for part_id in clause.parts() {
                 let Some(check_cmd) =
-                    resolve_check_command_for_cell(&verify_cfg, clause_id, part_id)
+                    resolve_check_command_for_cell(&verify_cfg, clause_id, part_id, clause.needs())
                 else {
                     continue;
                 };
@@ -1759,7 +1759,8 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
         }
 
         for part_id in clause.parts() {
-            let Some(check_cmd) = resolve_check_command_for_cell(&verify_cfg, clause_id, part_id)
+            let Some(check_cmd) =
+                resolve_check_command_for_cell(&verify_cfg, clause_id, part_id, clause.needs())
             else {
                 continue;
             };
