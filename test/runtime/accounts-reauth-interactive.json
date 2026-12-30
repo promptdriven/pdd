@@ -1,0 +1,325 @@
+{
+  "entry_path": "prompts/cli/accounts-overview.prompt.md",
+  "initial_world": {},
+  "steps": [
+    {
+      "id": "two-unambiguous-owned-seats-get-exact-commands",
+      "op": "render_accounts_overview",
+      "input": {
+        "now_ms": 1797249600000,
+        "stale": false,
+        "accounts": [
+          {
+            "account_id": "acc_work",
+            "label": "maya-work",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "provider_email": "maya@example.com",
+            "reauth_reason": "refresh_token_reused",
+            "quota_checked_at": "2026-12-14T11:57:00Z"
+          },
+          {
+            "account_id": "acc_home",
+            "label": "maya-home",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "provider_email": "maya-home@example.com",
+            "quota_checked_at": "2026-12-14T11:57:00Z"
+          }
+        ],
+        "pending_invites": [],
+        "active_by_provider": {},
+        "live_usage": {}
+      },
+      "checks": {
+        "multi-seat-replace-commands": [
+          ["result", "/text", "contains", "Re-sign in your seats:"],
+          ["result", "/text", "contains", "pdd accounts add --provider codex --label maya-work --replace"],
+          ["result", "/text", "contains", "pdd accounts add --provider codex --label maya-home --replace"],
+          ["result", "/text", "contains", "Check for older pdd versions or stock codex logins on machines sharing this seat."],
+          ["result", "/text", "not_contains", "select an unambiguous seat"],
+          ["result", "/visible_labels", "count", 2]
+        ]
+      }
+    },
+    {
+      "id": "six-owned-seats-cap-at-five-with-plus-one-more",
+      "op": "render_accounts_overview",
+      "input": {
+        "now_ms": 1797249600000,
+        "stale": false,
+        "accounts": [
+          {"account_id": "a1", "label": "cx1", "provider": "codex", "state": "reauth_required", "is_owner": true},
+          {"account_id": "a2", "label": "cx2", "provider": "codex", "state": "reauth_required", "is_owner": true},
+          {"account_id": "a3", "label": "cx3", "provider": "codex", "state": "reauth_required", "is_owner": true},
+          {"account_id": "a4", "label": "cx4", "provider": "codex", "state": "reauth_required", "is_owner": true},
+          {"account_id": "a5", "label": "cx5", "provider": "codex", "state": "reauth_required", "is_owner": true},
+          {"account_id": "a6", "label": "cx6", "provider": "codex", "state": "reauth_required", "is_owner": true}
+        ],
+        "pending_invites": [],
+        "active_by_provider": {},
+        "live_usage": {}
+      },
+      "checks": {
+        "multi-seat-replace-commands": [
+          ["result", "/text", "contains", "pdd accounts add --provider codex --label cx1 --replace"],
+          ["result", "/text", "contains", "pdd accounts add --provider codex --label cx5 --replace"],
+          ["result", "/text", "contains", "+1 more"],
+          ["result", "/text", "not_contains", "--label cx6 --replace"],
+          ["result", "/visible_labels", "count", 6]
+        ]
+      }
+    },
+    {
+      "id": "mixed-unambiguous-and-duplicate-label-only-falls-back-for-ambiguous",
+      "op": "render_accounts_overview",
+      "input": {
+        "now_ms": 1797249600000,
+        "stale": false,
+        "accounts": [
+          {
+            "account_id": "acc_work",
+            "label": "maya-work",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "reauth_reason": "refresh_token_reused"
+          },
+          {
+            "account_id": "acc_dup_1",
+            "label": "dup-seat",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true
+          },
+          {
+            "account_id": "acc_dup_2",
+            "label": "dup-seat",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true
+          }
+        ],
+        "pending_invites": [],
+        "active_by_provider": {},
+        "live_usage": {}
+      },
+      "checks": {
+        "ambiguous-unsafe-and-borrowed-safe": [
+          ["result", "/text", "contains", "pdd accounts add --provider codex --label maya-work --replace"],
+          ["result", "/text", "contains", "select an unambiguous seat in pdd accounts status before replacing"],
+          ["result", "/text", "contains", "Check for older pdd versions or stock codex logins on machines sharing this seat."],
+          ["result", "/text", "not_contains", "--label dup-seat --replace"],
+          ["result", "/visible_labels", "count", 3]
+        ]
+      }
+    },
+    {
+      "id": "borrowed-only-reauth-emits-zero-owner-actions",
+      "op": "render_accounts_overview",
+      "input": {
+        "now_ms": 1797249600000,
+        "stale": false,
+        "accounts": [
+          {
+            "account_id": "acc_borrowed",
+            "label": "team-seat",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": false,
+            "owner_login": "owner-b"
+          }
+        ],
+        "pending_invites": [],
+        "active_by_provider": {},
+        "live_usage": {}
+      },
+      "checks": {
+        "ambiguous-unsafe-and-borrowed-safe": [
+          ["result", "/text", "not_contains", "Re-sign in"],
+          ["result", "/text", "not_contains", "--replace"],
+          ["result", "/visible_labels", "count", 1]
+        ]
+      }
+    },
+    {
+      "id": "interactive-decline-with-n",
+      "op": "plan_interactive_reauth",
+      "input": {
+        "accounts": [
+          {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "reauth_required", "is_owner": true},
+          {"account_id": "acc_home", "label": "maya-home", "provider": "codex", "state": "reauth_required", "is_owner": true}
+        ],
+        "stdin_is_tty": true,
+        "stdout_is_tty": true,
+        "env": {},
+        "answer": "n\n"
+      },
+      "checks": {
+        "interactive-prompt-decline-exits-clean": [
+          ["result", "/should_prompt", "=", true],
+          ["result", "/prompt_text", "=", "Re-sign in 2 seats now (maya-work, maya-home)? [y/N] "],
+          ["result", "/accepted", "=", false],
+          ["result", "/progress_lines", "count", 0],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "interactive-decline-with-enter",
+      "op": "plan_interactive_reauth",
+      "input": {
+        "accounts": [
+          {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "reauth_required", "is_owner": true},
+          {"account_id": "acc_home", "label": "maya-home", "provider": "codex", "state": "reauth_required", "is_owner": true}
+        ],
+        "stdin_is_tty": true,
+        "stdout_is_tty": true,
+        "env": {},
+        "answer": "\n"
+      },
+      "checks": {
+        "interactive-prompt-decline-exits-clean": [
+          ["result", "/should_prompt", "=", true],
+          ["result", "/accepted", "=", false],
+          ["result", "/progress_lines", "count", 0],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "interactive-accept-replaces-in-order",
+      "op": "plan_interactive_reauth",
+      "input": {
+        "accounts": [
+          {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "reauth_required", "is_owner": true},
+          {"account_id": "acc_home", "label": "maya-home", "provider": "codex", "state": "reauth_required", "is_owner": true}
+        ],
+        "stdin_is_tty": true,
+        "stdout_is_tty": true,
+        "env": {},
+        "answer": "y\n"
+      },
+      "checks": {
+        "interactive-prompt-accept-replaces-in-order": [
+          ["result", "/should_prompt", "=", true],
+          ["result", "/accepted", "=", true],
+          ["result", "/eligible_seats", "count", 2],
+          ["result", "/eligible_seats/0/label", "=", "maya-work"],
+          ["result", "/eligible_seats/1/label", "=", "maya-home"],
+          ["result", "/progress_lines/0", "=", "[1/2] Re-signing in maya-work (codex)..."],
+          ["result", "/progress_lines/1", "=", "[2/2] Re-signing in maya-home (codex)..."],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "non-tty-suppresses-prompt",
+      "op": "plan_interactive_reauth",
+      "input": {
+        "accounts": [
+          {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "reauth_required", "is_owner": true}
+        ],
+        "stdin_is_tty": false,
+        "stdout_is_tty": false,
+        "env": {},
+        "answer": "y\n"
+      },
+      "checks": {
+        "non-interactive-and-borrowed-suppress-prompt": [
+          ["result", "/should_prompt", "=", false],
+          ["result", "/prompt_text", "=", null],
+          ["result", "/accepted", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "ci-and-flags-suppress-prompt",
+      "op": "plan_interactive_reauth",
+      "input": {
+        "accounts": [
+          {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "reauth_required", "is_owner": true}
+        ],
+        "stdin_is_tty": true,
+        "stdout_is_tty": true,
+        "env": {"CI": "true"},
+        "answer": "y\n"
+      },
+      "checks": {
+        "non-interactive-and-borrowed-suppress-prompt": [
+          ["result", "/should_prompt", "=", false],
+          ["result", "/prompt_text", "=", null],
+          ["result", "/accepted", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "verify-suppresses-prompt",
+      "op": "plan_interactive_reauth",
+      "input": {
+        "accounts": [
+          {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "reauth_required", "is_owner": true}
+        ],
+        "stdin_is_tty": true,
+        "stdout_is_tty": true,
+        "verify": true,
+        "env": {},
+        "answer": "y\n"
+      },
+      "checks": {
+        "non-interactive-and-borrowed-suppress-prompt": [
+          ["result", "/should_prompt", "=", false],
+          ["result", "/prompt_text", "=", null],
+          ["result", "/accepted", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "json-and-quiet-suppress-prompt",
+      "op": "plan_interactive_reauth",
+      "input": {
+        "accounts": [
+          {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "reauth_required", "is_owner": true}
+        ],
+        "stdin_is_tty": true,
+        "stdout_is_tty": true,
+        "json": true,
+        "quiet": true,
+        "env": {},
+        "answer": "y\n"
+      },
+      "checks": {
+        "non-interactive-and-borrowed-suppress-prompt": [
+          ["result", "/should_prompt", "=", false],
+          ["result", "/prompt_text", "=", null],
+          ["result", "/accepted", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "borrowed-and-ambiguous-suppress-prompt",
+      "op": "plan_interactive_reauth",
+      "input": {
+        "accounts": [
+          {"account_id": "acc_borrowed", "label": "team-seat", "provider": "codex", "state": "reauth_required", "is_owner": false},
+          {"account_id": "acc_dup_1", "label": "dup-seat", "provider": "codex", "state": "reauth_required", "is_owner": true},
+          {"account_id": "acc_dup_2", "label": "dup-seat", "provider": "codex", "state": "ready", "is_owner": true}
+        ],
+        "stdin_is_tty": true,
+        "stdout_is_tty": true,
+        "env": {},
+        "answer": "y\n"
+      },
+      "checks": {
+        "non-interactive-and-borrowed-suppress-prompt": [
+          ["result", "/should_prompt", "=", false],
+          ["result", "/prompt_text", "=", null],
+          ["result", "/accepted", "=", false],
+          ["result", "/eligible_seats", "count", 0]
+        ]
+      }
+    }
+  ]
+}

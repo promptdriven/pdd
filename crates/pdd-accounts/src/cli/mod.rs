@@ -32,7 +32,7 @@ use listing::sessions::{
     collect_live_local_sessions, run_whoami_command, selection_state_for_seat,
     summarize_live_seats, LiveLocalSession,
 };
-use listing::{render_accounts_overview, OverviewRenderOptions};
+use listing::{render_accounts_overview_with_reauth, OverviewRenderOptions};
 use policy::{run_policy_command, PolicyCommandInput};
 use reset::{run_reset_command, ResetCommandInput};
 use share::{
@@ -1450,6 +1450,7 @@ fn dispatch_accounts_inner(
                     ));
                 }
             }
+            let mut eligible_reauth = Vec::new();
             let mut msg = if json_output {
                 if stale {
                     eprintln!("{STALE_LIST_NOTE}");
@@ -1552,7 +1553,7 @@ fn dispatch_accounts_inner(
                     .unwrap_or_else(|_| "{}".to_string())
             } else {
                 let tz_ctx = format::resolve_local_tz_context(&normalized_accounts, now_ms);
-                render_accounts_overview(
+                let (rendered, eligible) = render_accounts_overview_with_reauth(
                     &normalized_accounts,
                     &pending_invites,
                     updated.active(),
@@ -1567,12 +1568,22 @@ fn dispatch_accounts_inner(
                         tz_overrides_ms: Some(&tz_ctx.offsets_by_ms),
                         now_offset_override: Some(tz_ctx.now_offset_secs),
                     },
-                )
+                );
+                eligible_reauth = eligible;
+                rendered
             };
             if stale && !json_output {
                 msg = format!("{msg}\n\n{STALE_LIST_NOTE}");
             }
-            Ok(AccountsCliResult::new(0, msg))
+            if json_output {
+                Ok(AccountsCliResult::new(0, msg))
+            } else {
+                Ok(listing::reauth::maybe_run_interactive_reauth(
+                    msg,
+                    &eligible_reauth,
+                    input,
+                ))
+            }
         }
         "show" | "info" => show_account(input),
         "status" => {
