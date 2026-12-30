@@ -2067,7 +2067,6 @@ print(json.dumps(out))
 #[cfg(unix)]
 #[test]
 fn a_prompt_can_be_built_while_another_prompt_has_no_code() {
-    use std::os::unix::fs::PermissionsExt;
     let (origin, _) = super::fake_runtime(|_| {
         let check = json!({"criterion_id": "ok", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true});
         (
@@ -2116,8 +2115,7 @@ fn a_prompt_can_be_built_while_another_prompt_has_no_code() {
         "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint({})\n",
         json!(answer.to_string())
     );
-    fs::write(&builder, script).unwrap();
-    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(&builder, script, 0o755);
     let path = format!("{}:{}", sb.bin.display(), std::env::var("PATH").unwrap());
     let out = Command::new(BIN)
         .args(["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"])
@@ -2231,7 +2229,6 @@ fn a_prompt_can_be_built_while_another_prompt_has_no_code() {
 #[cfg(unix)]
 #[test]
 fn transitive_story_reaching_selected_prompt_still_gates_jit_compile() {
-    use std::os::unix::fs::PermissionsExt;
     let (origin, _) = super::fake_runtime(|_doc| {
         let check = json!({"criterion_id": "ok", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true});
         (
@@ -2333,15 +2330,14 @@ fn transitive_story_reaching_selected_prompt_still_gates_jit_compile() {
         "needs_package": false
     });
     let bad_builder = tmp.path().join("bad-builder.py");
-    fs::write(
+    crate::test_executable::write_executable(
         &bad_builder,
         format!(
             "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint({})\n",
             json!(bad_answer.to_string())
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&bad_builder, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let path = format!("{}:{}", sb.bin.display(), std::env::var("PATH").unwrap());
     let bad_out = Command::new(BIN)
@@ -2380,15 +2376,14 @@ fn transitive_story_reaching_selected_prompt_still_gates_jit_compile() {
         "needs_package": false
     });
     let good_builder = tmp.path().join("good-builder.py");
-    fs::write(
+    crate::test_executable::write_executable(
         &good_builder,
         format!(
             "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint({})\n",
             json!(good_answer.to_string())
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&good_builder, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let good_out = Command::new(BIN)
         .args(["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"])
@@ -2420,7 +2415,6 @@ fn transitive_story_reaching_selected_prompt_still_gates_jit_compile() {
 #[cfg(target_os = "linux")]
 #[test]
 fn jit_compile_runs_builder_next_to_empty_src_while_blocking_sibling_project() {
-    use std::os::unix::fs::PermissionsExt;
     let (origin, _) = super::fake_runtime(|_| {
         let check = json!({"criterion_id": "ok", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true});
         (
@@ -2483,7 +2477,7 @@ fn jit_compile_runs_builder_next_to_empty_src_while_blocking_sibling_project() {
         "needs_package": false
     });
     let builder = fake_bin.join("builder-tool");
-    fs::write(
+    crate::test_executable::write_executable(
         &builder,
         format!(
             "#!/usr/bin/env python3\nimport os, pathlib, sys\nsys.stdin.read()\n\
@@ -2496,9 +2490,8 @@ fn jit_compile_runs_builder_next_to_empty_src_while_blocking_sibling_project() {
             secret = sibling_secret.to_string_lossy(),
             answer = json!(answer.to_string()),
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let path = format!(
         "{}:{}:{}",

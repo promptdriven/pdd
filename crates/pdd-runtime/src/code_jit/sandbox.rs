@@ -215,12 +215,22 @@ fn looks_like_project_root(dir: &Path) -> bool {
     has_non_empty_src_dir(dir)
 }
 
+fn is_conda_toolchain_root(dir: &Path) -> bool {
+    if has_strong_project_marker(dir) || has_non_empty_src_dir(dir) {
+        return false;
+    }
+    dir.join("conda-meta").is_dir() && dir.join("bin").is_dir() && dir.join("lib").is_dir()
+}
+
 fn is_known_toolchain_prefix(dir: &Path) -> bool {
     if is_go_toolchain_root(dir) {
         return true;
     }
     if looks_like_project_root(dir) {
         return false;
+    }
+    if is_conda_toolchain_root(dir) {
+        return true;
     }
     if dir.starts_with("/opt/homebrew/Cellar")
         || dir.starts_with("/opt/homebrew/opt")
@@ -331,7 +341,11 @@ fn find_in_path_list_safe(
         if !dir.is_absolute() || is_path_inside_repo(&dir, real_repo_root) {
             continue;
         }
-        if looks_like_project_root(&dir) || dir.parent().is_some_and(looks_like_project_root) {
+        let parent_is_project = dir
+            .parent()
+            .filter(|p| *p != Path::new("/"))
+            .is_some_and(looks_like_project_root);
+        if looks_like_project_root(&dir) || parent_is_project {
             continue;
         }
         let candidate = dir.join(program);
@@ -2261,10 +2275,27 @@ mod linux_landlock {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn build_safe_sandbox_path(limit: &BuilderReadLimit) -> std::ffi::OsString {
-    let mut dirs: Vec<PathBuf> = Vec::new();
+fn build_safe_sandbox_path_with_ambient(
+    limit: &BuilderReadLimit,
+    ambient_path: Option<&std::ffi::OsStr>,
+) -> std::ffi::OsString {
+    let mut ambient_order: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::new();
+    if let Some(raw_path) = ambient_path {
+        for (idx, entry) in env::split_paths(raw_path).enumerate() {
+            if !entry.is_absolute() {
+                continue;
+            }
+            ambient_order.entry(entry.clone()).or_insert(idx);
+            ambient_order
+                .entry(canonical_or_self(&entry))
+                .or_insert(idx);
+        }
+    }
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    let mut default_dirs: Vec<PathBuf> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut push_dir = |dir: PathBuf| {
+    let mut push_dir = |out: &mut Vec<PathBuf>, dir: PathBuf| {
         let parent_is_project = dir
             .parent()
             .filter(|p| *p != Path::new("/"))
@@ -2276,16 +2307,16 @@ fn build_safe_sandbox_path(limit: &BuilderReadLimit) -> std::ffi::OsString {
             && !parent_is_project
             && seen.insert(dir.clone())
         {
-            dirs.push(dir);
+            out.push(dir);
         }
     };
     for p in &limit.extra_ro_paths {
         if p.is_dir() && p.file_name().and_then(|s| s.to_str()) == Some("bin") {
-            push_dir(p.clone());
+            push_dir(&mut extra_dirs, p.clone());
         } else if p.is_file() {
             if let Some(parent) = p.parent() {
                 if parent.file_name().and_then(|s| s.to_str()) == Some("bin") {
-                    push_dir(parent.to_path_buf());
+                    push_dir(&mut extra_dirs, parent.to_path_buf());
                 }
             }
         }
@@ -2302,9 +2333,47 @@ fn build_safe_sandbox_path(limit: &BuilderReadLimit) -> std::ffi::OsString {
     #[cfg(not(target_os = "macos"))]
     let defaults = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
     for d in defaults {
-        push_dir(PathBuf::from(d));
+        push_dir(&mut default_dirs, PathBuf::from(d));
     }
+
+    // Preserve ambient `PATH` precedence among already-approved bin directories so
+    // lexicographical `BTreeSet` ordering on `extra_ro_paths` (e.g. `/opt/anaconda3/bin`
+    // sorting ahead of `/opt/homebrew/bin` or `/usr/local/bin`) never hijacks tool lookup.
+    let ambient_rank = |dir: &Path| {
+        ambient_order
+            .get(dir)
+            .or_else(|| ambient_order.get(&canonical_or_self(dir)))
+            .copied()
+    };
+    let mut in_ambient: Vec<(usize, bool, usize, PathBuf)> = Vec::new();
+    let mut extra_only: Vec<PathBuf> = Vec::new();
+    let mut default_only: Vec<PathBuf> = Vec::new();
+    for (seq, dir) in extra_dirs.into_iter().enumerate() {
+        if let Some(rank) = ambient_rank(&dir) {
+            in_ambient.push((rank, false, seq, dir));
+        } else {
+            extra_only.push(dir);
+        }
+    }
+    for (seq, dir) in default_dirs.into_iter().enumerate() {
+        if let Some(rank) = ambient_rank(&dir) {
+            in_ambient.push((rank, true, seq, dir));
+        } else {
+            default_only.push(dir);
+        }
+    }
+    in_ambient.sort_by_key(|(rank, is_default, seq, _)| (*rank, *is_default, *seq));
+
+    let mut dirs: Vec<PathBuf> = in_ambient.into_iter().map(|(_, _, _, d)| d).collect();
+    dirs.extend(extra_only);
+    dirs.extend(default_only);
     env::join_paths(&dirs).unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_safe_sandbox_path(limit: &BuilderReadLimit) -> std::ffi::OsString {
+    let ambient = env::var_os("PATH");
+    build_safe_sandbox_path_with_ambient(limit, ambient.as_deref())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3157,13 +3226,41 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
         );
         let mut go_ro = BTreeSet::new();
         add_runtime_prefix(&mut go_ro, &go_bin, true, Some(&home), Some(&repo));
-        assert!(go_ro.contains(&fake_go.join("bin")), "{go_ro:?}");
-        assert!(go_ro.contains(&fake_go.join("pkg")), "{go_ro:?}");
-        assert!(go_ro.contains(&fake_go.join("src")), "{go_ro:?}");
+        let fake_go_c = canonical_or_self(&fake_go);
+        assert!(go_ro.contains(&fake_go_c.join("bin")), "{go_ro:?}");
+        assert!(go_ro.contains(&fake_go_c.join("pkg")), "{go_ro:?}");
+        assert!(go_ro.contains(&fake_go_c.join("src")), "{go_ro:?}");
         assert!(
-            !go_ro.contains(&fake_go),
+            !go_ro.contains(&fake_go) && !go_ro.contains(&fake_go_c),
             "must never grant root wholesale: {go_ro:?}"
         );
+
+        // 2b. Conda/Anaconda prefix (`conda-meta/` + `bin/` + `lib/`) grants narrowed subdirs,
+        // while a project root with `.git` and `conda-meta/` remains strictly blocked!
+        let fake_conda = tmp.path().join("aaa-conda");
+        fs::create_dir_all(fake_conda.join("conda-meta")).unwrap();
+        fs::create_dir_all(fake_conda.join("bin")).unwrap();
+        fs::create_dir_all(fake_conda.join("lib")).unwrap();
+        let conda_py = fake_conda.join("bin/python3");
+        fs::write(&conda_py, "#!/bin/sh\necho conda-py\n").unwrap();
+        assert!(!looks_like_project_root(&fake_conda));
+        assert!(is_known_toolchain_prefix(&fake_conda));
+        let mut conda_ro = BTreeSet::new();
+        add_runtime_prefix(&mut conda_ro, &conda_py, true, Some(&home), Some(&repo));
+        let fake_conda_c = canonical_or_self(&fake_conda);
+        assert!(conda_ro.contains(&fake_conda_c.join("bin")), "{conda_ro:?}");
+        assert!(conda_ro.contains(&fake_conda_c.join("lib")), "{conda_ro:?}");
+        assert!(
+            !conda_ro.contains(&fake_conda) && !conda_ro.contains(&fake_conda_c),
+            "must never grant conda root wholesale: {conda_ro:?}"
+        );
+        let evil_conda_proj = home.join("evil-conda-proj");
+        fs::create_dir_all(evil_conda_proj.join(".git")).unwrap();
+        fs::create_dir_all(evil_conda_proj.join("conda-meta")).unwrap();
+        fs::create_dir_all(evil_conda_proj.join("bin")).unwrap();
+        fs::create_dir_all(evil_conda_proj.join("lib")).unwrap();
+        assert!(looks_like_project_root(&evil_conda_proj));
+        assert!(!is_known_toolchain_prefix(&evil_conda_proj));
 
         // 3. Real sibling user project directories (and `$HOME` projects) remain strictly blocked!
         for (label, marker, is_dir) in [
@@ -3263,13 +3360,40 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
                     "/usr/local/bin must stay in sandbox PATH even when /usr/local/src exists: {entries:?}"
                 );
             }
+            // Verify ambient PATH precedence is preserved so an alphabetically-earlier bin
+            // (like `aaa-conda/bin`) later in ambient PATH never hijacks an earlier bin!
+            let limit_order = BuilderReadLimit {
+                copy_dir: tmp.path().join("copy"),
+                scratch_tmp: tmp.path().join("scratch"),
+                extra_ro_paths: vec![conda_py.clone(), fake_tool.clone()],
+                extra_rw_paths: vec![],
+                real_home: Some(home.clone()),
+                real_repo_root: Some(repo.clone()),
+                writable_copy: false,
+                network_policy: NetworkPolicy::DenyAll,
+                codex_home: None,
+                rustup_home: None,
+                extra_env: vec![],
+            };
+            let ambient = env::join_paths([&fake_bin, &fake_conda.join("bin")]).unwrap();
+            let ordered_path = build_safe_sandbox_path_with_ambient(&limit_order, Some(&ambient));
+            let ordered: Vec<PathBuf> = env::split_paths(&ordered_path).collect();
+            let fake_pos = ordered.iter().position(|p| p == &fake_bin).unwrap();
+            let conda_pos = ordered
+                .iter()
+                .position(|p| p == &fake_conda.join("bin"))
+                .unwrap();
+            assert!(
+                fake_pos < conda_pos,
+                "sandbox PATH must preserve ambient precedence ({fake_bin:?} before {:?}): {ordered:?}",
+                fake_conda.join("bin")
+            );
         }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_sandbox_executes_tool_next_to_empty_src_while_blocking_sibling_project() {
-        use std::os::unix::fs::PermissionsExt;
         if linux_landlock::probe_abi().is_none_or(|v| v < MIN_LANDLOCK_ABI) {
             return;
         }
@@ -3290,7 +3414,7 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
         fs::write(&sibling_secret, "do-not-read").unwrap();
 
         let tool = fake_bin.join("check-tool");
-        fs::write(
+        crate::test_executable::write_executable(
             &tool,
             format!(
                 "#!/usr/bin/env python3\nimport os, pathlib\n\
@@ -3299,9 +3423,8 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
                  except (PermissionError, FileNotFoundError):\n    print('SIBLING_BLOCKED')\n",
                 secret = sibling_secret.to_string_lossy(),
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let limit = resolve_builder_read_limit(&copy, &scratch, Some(&tool), Some(&home), None);
         let safe_path = build_safe_sandbox_path(&limit);
