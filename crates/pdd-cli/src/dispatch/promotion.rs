@@ -5,26 +5,37 @@ use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::{
     code_jit::*,
     discovery::{discover_project, DiscoveredProject},
+    prompt_meta::extract_relative_markdown_links,
 };
-use pdd_runtime::code_jit::{
-    builder::{build_trust, effective_revision, promote, verify_local_with_options},
-    frequency::{advisory_for_workspace, consumer, status, Options},
-    language::{detect_project_languages, verification_toolchain_fingerprint},
-    patch_store::{accept_pending_patch, patch_dir, pending_review_id},
-    process::{interpret_only, parse_binding, run_bounded_status, targets, ProcessAdapter},
-    sandbox::{safe_git_command, trusted_git_bin},
+use pdd_runtime::{
+    bridge::JitShellContext,
+    code_jit::{
+        builder::{
+            build_trust, effective_revision, observe_shell_command, promote,
+            verify_local_with_options,
+        },
+        frequency::{advisory_for_workspace, consumer, status, Options},
+        language::{detect_project_languages, verification_toolchain_fingerprint},
+        patch_store::{accept_pending_patch, patch_dir, pending_review_id},
+        process::{interpret_only, parse_binding, run_bounded_status, targets, ProcessAdapter},
+        sandbox::{safe_git_command, trusted_git_bin},
+    },
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs, io,
-    path::Path,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const GIT_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSUMER_BOOKKEEPING_TOTAL_BUDGET: Duration = Duration::from_secs(5);
+const MAX_SHELL_OBSERVE_BYTES: u64 = 1024 * 1024;
+pub const JIT_SHELL_OBSERVE_ARG: &str = "__pdd-jit-shell-observe";
 
 pub(super) fn handles(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
     match plan.command_id.as_str() {
@@ -657,6 +668,63 @@ fn primary_direct_prompt(plan: &ParsedPlan, root: &Path) -> Option<String> {
     entry.ends_with(".prompt.md").then(|| entry.to_owned())
 }
 
+fn expand_linked_prompt_closure(
+    root: &Path,
+    found: &DiscoveredProject,
+    seeds: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let visible: BTreeSet<&str> = found.visible().iter().map(String::as_str).collect();
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for seed in seeds {
+        if seed.ends_with(".prompt.md")
+            && visible.contains(seed.as_str())
+            && visited.insert(seed.clone())
+        {
+            queue.push_back(seed);
+        }
+    }
+    while let Some(prompt_rel) = queue.pop_front() {
+        let Ok(text) = fs::read_to_string(root.join(&prompt_rel)) else {
+            continue;
+        };
+        let parent = Path::new(&prompt_rel)
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        for link in extract_relative_markdown_links(&text, &prompt_rel) {
+            if link.is_image() {
+                continue;
+            }
+            let raw = link.raw_target().split('#').next().unwrap_or("").trim();
+            if !raw.ends_with(".prompt.md") {
+                continue;
+            }
+            let mut normalized = PathBuf::new();
+            for comp in parent.join(raw).components() {
+                match comp {
+                    std::path::Component::Normal(seg) => normalized.push(seg),
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        if !normalized.pop() {
+                            normalized.clear();
+                            break;
+                        }
+                    }
+                    std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                        normalized.clear();
+                        break;
+                    }
+                }
+            }
+            let rel = normalized.to_string_lossy().replace('\\', "/");
+            if !rel.is_empty() && visible.contains(rel.as_str()) && visited.insert(rel.clone()) {
+                queue.push_back(rel);
+            }
+        }
+    }
+    visited.into_iter().collect()
+}
+
 /// Snapshot pre-execution batch ID and non-Ready prompt effective revisions BEFORE running
 /// `runtime-check` / `runtime-try` so edits during or after execution can NEVER be credited to
 /// the wrong revision (P1-1), while warm already-Ready prompts skip `discover_project` and full
@@ -678,7 +746,14 @@ pub(super) fn capture_pre_run(
     if plan.local == "runtime-try" {
         if let Some(owner) = primary_direct_prompt(plan, &root) {
             let target = target_map.get(&owner).unwrap_or(&Value::Null);
-            if try_warm_ready_reuse(&root, &ws, target, &owner, pdd_bin.as_deref()).unwrap_or(false)
+            let is_direct_shell = plan.options.contains_key("--shell")
+                || plan.options.contains_key("--cli")
+                || (plan.operands.len() <= 1
+                    && !plan.options.contains_key("--call")
+                    && !plan.options.contains_key("--show-data"));
+            if !is_direct_shell
+                && try_warm_ready_reuse(&root, &ws, target, &owner, pdd_bin.as_deref())
+                    .unwrap_or(false)
             {
                 return Some(PreRunSnapshot {
                     prev_batch: None,
@@ -687,11 +762,24 @@ pub(super) fn capture_pre_run(
             }
             let mut revisions = BTreeMap::new();
             if let Ok(found) = discover_project(&root, true) {
-                if let Ok(pin) =
-                    build_owner_pin(&root, &found, &ws, target, &owner, pdd_bin.as_deref())
-                {
-                    if let Ok(rev) = effective_revision(&ws, &pin) {
-                        revisions.insert(owner, rev);
+                let owners = if is_direct_shell {
+                    expand_linked_prompt_closure(&root, &found, [owner])
+                } else {
+                    vec![owner]
+                };
+                for cand in owners {
+                    let cand_target = target_map.get(&cand).unwrap_or(&Value::Null);
+                    if try_warm_ready_reuse(&root, &ws, cand_target, &cand, pdd_bin.as_deref())
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if let Ok(pin) =
+                        build_owner_pin(&root, &found, &ws, cand_target, &cand, pdd_bin.as_deref())
+                    {
+                        if let Ok(rev) = effective_revision(&ws, &pin) {
+                            revisions.insert(cand, rev);
+                        }
                     }
                 }
             }
@@ -726,7 +814,7 @@ pub(super) fn capture_pre_run(
             for case in selection.selected() {
                 set.extend(pdd_core::verification_records::scenario_prompts(case));
             }
-            set.into_iter().collect()
+            expand_linked_prompt_closure(&root, &found, set)
         } else {
             found
                 .visible()
@@ -845,12 +933,291 @@ fn resolve_executed_owners_and_run_id(
     Some((pinned, run_id))
 }
 
+fn configure_detached_process(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+}
+
+fn create_private_marker_file(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let tmp_dir = env
+        .get("TMPDIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = tmp_dir.join(format!(
+        "pdd-jit-shell-marker-{}.flag",
+        pdd_runtime::code_jit::frequency::run_id()
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).ok()?;
+    let _ = file.flush();
+    Some(path)
+}
+
+pub(super) struct ShellSessionGuard {
+    context: JitShellContext,
+    marker_file: Option<PathBuf>,
+    explicit_cli_door: bool,
+}
+
+impl ShellSessionGuard {
+    pub(super) fn context(&self) -> &JitShellContext {
+        &self.context
+    }
+
+    pub(super) fn was_cli_door_session(&self) -> bool {
+        self.explicit_cli_door
+            || self
+                .marker_file
+                .as_ref()
+                .is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.len() > 0))
+    }
+}
+
+impl Drop for ShellSessionGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.marker_file {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub(super) fn prepare_shell_context(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    pre_run: Option<&PreRunSnapshot>,
+) -> ShellSessionGuard {
+    let explicit_cli_door =
+        plan.options.contains_key("--shell") || plan.options.contains_key("--cli");
+    let marker_file = create_private_marker_file(opts.env);
+    let door_marker_path = marker_file
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let disabled = background_disabled(plan, opts);
+    let root = (!disabled)
+        .then(|| find_local_project_root(opts.cwd))
+        .flatten()
+        .map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let host_executable = (!disabled)
+        .then(|| {
+            opts.current_bin
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_exe().ok())
+        })
+        .flatten();
+    let revisions = pre_run.map(|p| p.revisions.clone()).unwrap_or_default();
+    let enabled = !disabled && root.is_some() && host_executable.is_some() && !revisions.is_empty();
+    let context = JitShellContext {
+        enabled,
+        host_executable: host_executable.map(|p| p.to_string_lossy().into_owned()),
+        root: root.map(|p| p.to_string_lossy().into_owned()),
+        interactive: opts.stdin_is_tty || opts.env.contains_key("PDD_JIT_INTERACTIVE"),
+        model: plan
+            .options
+            .get("--model")
+            .and_then(OptionValue::as_str)
+            .map(String::from),
+        effort: plan
+            .options
+            .get("--effort")
+            .and_then(OptionValue::as_str)
+            .map(String::from),
+        revisions,
+        door_marker_path,
+    };
+    ShellSessionGuard {
+        context,
+        marker_file,
+        explicit_cli_door,
+    }
+}
+
+#[derive(Deserialize)]
+struct ShellObserveRequest {
+    root: String,
+    run_id: String,
+    owners: BTreeMap<String, String>,
+    #[serde(default)]
+    interactive: bool,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+/// Internal synchronous observer called by `runtime-jit/try-doors.mjs` after each distinct,
+/// successful, settled command inside an interactive `--shell` session. Updates `frequency.json`
+/// atomically before returning so `pdd jit status` reflects live counts immediately, and spawns at
+/// most one detached background `pdd jit compile` worker when both thresholds are met.
+pub fn run_jit_shell_observe_cli(
+    _cwd: &Path,
+    env: &BTreeMap<String, String>,
+    current_bin: Option<&Path>,
+) -> io::Result<()> {
+    if env.contains_key("PDD_JIT_VERIFY")
+        || env.get("PDD_JIT_SHELL_DISABLED").map(String::as_str) == Some("1")
+    {
+        return Ok(());
+    }
+    let mut raw = Vec::new();
+    io::stdin()
+        .take(MAX_SHELL_OBSERVE_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.is_empty() || raw.len() as u64 > MAX_SHELL_OBSERVE_BYTES {
+        return Ok(());
+    }
+    let req: ShellObserveRequest = serde_json::from_slice(&raw)?;
+    if req.run_id.is_empty()
+        || req.run_id.len() > 256
+        || req.run_id.chars().any(|c| c.is_control())
+        || req.owners.is_empty()
+        || req.owners.len() > 256
+    {
+        return Ok(());
+    }
+    let root_path = PathBuf::from(&req.root);
+    let root = fs::canonicalize(&root_path).unwrap_or(root_path);
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let config = if root.join("pdd.json").exists() {
+        serde_json::from_slice::<Value>(&fs::read(root.join("pdd.json"))?)?
+    } else {
+        Value::Null
+    };
+    let jit = &config["jit"];
+    let is_interactive = req.interactive || env.contains_key("PDD_JIT_INTERACTIVE");
+    let base_options = Options {
+        explicit: false,
+        packages_approved: false,
+        run_id: Some(req.run_id.clone()),
+        consumer: consumer(env, is_interactive),
+        disabled: jit["auto_generate"] == false,
+        cap: jit["spend_cap"].as_u64(),
+        model: req.model.clone(),
+        effort: req.effort.clone(),
+        fresh: false,
+        ..Default::default()
+    };
+    let pdd_bin = current_bin
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok());
+    let (target_map, ws) = open_workspace_for_root(&root)?;
+    let found =
+        discover_project(&root, true).map_err(|e| io::Error::other(e.message().to_owned()))?;
+    let visible: BTreeSet<&str> = found.visible().iter().map(String::as_str).collect();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+
+    let mut build_candidates: Vec<(String, String)> = Vec::new();
+    for (owner, expected_rev) in &req.owners {
+        if !owner.ends_with(".prompt.md")
+            || !visible.contains(owner.as_str())
+            || expected_rev.is_empty()
+        {
+            continue;
+        }
+        let target = target_map.get(owner).unwrap_or(&Value::Null);
+        let unbound = target.is_null();
+        let Ok(pin) = build_owner_pin(&root, &found, &ws, target, owner, pdd_bin.as_deref()) else {
+            continue;
+        };
+        let mut iter_opts = base_options.clone();
+        iter_opts.expected_revision = Some(expected_rev.clone());
+        iter_opts.excluded = interpret_only(target)
+            || target["unowned"] == true
+            || (!unbound && pin.unit().owned().is_empty())
+            || fs::read_to_string(root.join(owner))
+                .map(|text| {
+                    text.lines().any(|line| {
+                        matches!(
+                            line.trim(),
+                            "interpret-only" | "jit: interpret-only" | "<!-- interpret-only -->"
+                        )
+                    })
+                })
+                .unwrap_or(true);
+        if iter_opts.excluded {
+            continue;
+        }
+        iter_opts.compile_hints = advisory_for_workspace(&ws, env, &pin);
+        match observe_shell_command(&ws, &pin, &iter_opts, now) {
+            Ok(obs) if obs.action == "build" && !obs.flight_active => {
+                build_candidates.push((owner.clone(), obs.revision));
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    if !build_candidates.is_empty() {
+        if let Some(bin) = pdd_bin.as_deref() {
+            if build_candidates.len() > 1 {
+                let offset = req.run_id.bytes().fold(0usize, |acc, b| {
+                    acc.wrapping_mul(31).wrapping_add(b as usize)
+                }) % build_candidates.len();
+                build_candidates.rotate_left(offset);
+            }
+            let (owner, rev) = build_candidates.remove(0);
+            let mut single = BTreeMap::new();
+            single.insert(owner, rev);
+            if let Ok(owners_json) = serde_json::to_string(&single) {
+                let mut cmd = Command::new(bin);
+                cmd.current_dir(&root).args(["jit", "compile"]);
+                if let Some(ref m) = req.model {
+                    cmd.args(["--model", m]);
+                }
+                if let Some(ref e) = req.effort {
+                    cmd.args(["--effort", e]);
+                }
+                cmd.env("PDD_JIT_RUN_ID", &req.run_id)
+                    .env("PDD_JIT_BG_OWNERS", owners_json)
+                    .env_remove("PDD_JIT_SHELL_CONTEXT")
+                    .env_remove("PDD_JIT_SHELL_DISABLED")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if is_interactive {
+                    cmd.env("PDD_JIT_INTERACTIVE", "1");
+                }
+                configure_detached_process(&mut cmd);
+                let _ = cmd.spawn();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn background(
     plan: &ParsedPlan,
     opts: &RunCliOptions<'_>,
     pre_run: Option<&PreRunSnapshot>,
 ) {
     if background_disabled(plan, opts) {
+        return;
+    }
+    if plan.local == "runtime-try"
+        && (plan.options.contains_key("--shell") || plan.options.contains_key("--cli"))
+    {
         return;
     }
     let Some(bin) = opts.current_bin else { return };
@@ -880,6 +1247,8 @@ pub(super) fn background(
     }
     cmd.env("PDD_JIT_RUN_ID", run_id)
         .env("PDD_JIT_BG_OWNERS", owners_json)
+        .env_remove("PDD_JIT_SHELL_CONTEXT")
+        .env_remove("PDD_JIT_SHELL_DISABLED")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -890,6 +1259,7 @@ pub(super) fn background(
         cmd.env("PDD_JIT_CONSUMER_BOOKKEEPING", "1");
         let _ = run_bounded_status(&mut cmd, CONSUMER_BOOKKEEPING_TOTAL_BUDGET);
     } else {
+        configure_detached_process(&mut cmd);
         let _ = cmd.spawn();
     }
 }
@@ -1059,5 +1429,82 @@ mod tests {
                 "expected background_disabled=true for {flag}"
             );
         }
+    }
+
+    #[test]
+    fn shell_session_guard_marks_explicit_and_implicit_cli_doors_and_honors_opt_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::write(root.join("prompts/hanoi.prompt.md"), "# hanoi\n").unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        let env = BTreeMap::from([(
+            "TMPDIR".to_owned(),
+            tmp.path().to_string_lossy().into_owned(),
+        )]);
+        let exe = std::env::current_exe().unwrap();
+        let opts = RunCliOptions {
+            cwd: &root,
+            env: &env,
+            package_root: None,
+            current_bin: Some(&exe),
+            stdin_is_tty: true,
+            stdout_is_tty: true,
+            stderr_is_tty: true,
+        };
+        let pre = PreRunSnapshot {
+            prev_batch: None,
+            revisions: BTreeMap::from([("prompts/hanoi.prompt.md".into(), "rev-1".into())]),
+        };
+
+        // 1. Explicit `--shell` enables shell context and always reports `was_cli_door_session == true`.
+        let shell_plan = ParsedPlan {
+            command_id: "try".into(),
+            local: "runtime-try".into(),
+            operands: vec!["hanoi".into()],
+            options: BTreeMap::from([("--shell".into(), OptionValue::Flag)]),
+            help_prefix: vec![],
+            topic: None,
+            show_all: false,
+        };
+        let guard = prepare_shell_context(&shell_plan, &opts, Some(&pre));
+        assert!(guard.context().enabled);
+        assert!(guard.context().interactive);
+        assert!(guard.was_cli_door_session());
+        let marker_path = PathBuf::from(guard.context().door_marker_path.as_deref().unwrap());
+        assert!(marker_path.is_file());
+        drop(guard);
+        assert!(!marker_path.exists(), "RAII drop must clean up marker file");
+
+        // 2. Explicit `--shell --no-jit` disables shell observation while still preventing exit credit.
+        let no_jit_plan = ParsedPlan {
+            options: BTreeMap::from([
+                ("--shell".into(), OptionValue::Flag),
+                ("--no-jit".into(), OptionValue::Flag),
+            ]),
+            ..shell_plan.clone()
+        };
+        let no_jit_guard = prepare_shell_context(&no_jit_plan, &opts, Some(&pre));
+        assert!(!no_jit_guard.context().enabled);
+        assert!(no_jit_guard.was_cli_door_session());
+
+        // 3. Implicit Try (no `--shell` flag) reports false until marker is written by runtime-runner.
+        let plain_plan = ParsedPlan {
+            options: BTreeMap::new(),
+            ..shell_plan
+        };
+        let plain_guard = prepare_shell_context(&plain_plan, &opts, Some(&pre));
+        assert!(!plain_guard.was_cli_door_session());
+        fs::write(
+            plain_guard.context().door_marker_path.as_deref().unwrap(),
+            "cli-door\n",
+        )
+        .unwrap();
+        assert!(plain_guard.was_cli_door_session());
     }
 }

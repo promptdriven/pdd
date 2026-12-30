@@ -1,0 +1,23 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-promote.prompt.md",
+  "steps": [
+    {
+      "id": "shell-dedup-and-wait",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"h1","quiet_seconds":60,"runs":[{"revision":"h1","id":"shell:s1:action:a1"},{"revision":"h1","id":"shell:s1:action:a2"},{"revision":"h1","id":"shell:s1:action:a2"}]},
+      "checks": {"build-on-use":[["result","/count","=",2],["result","/action","=","wait"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "shell-third-command-triggers-build",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"h1","quiet_seconds":30,"runs":[{"revision":"h1","id":"shell:s1:action:a1"},{"revision":"h1","id":"shell:s1:action:a2"},{"revision":"h1","id":"shell:s1:action:a3"}]},
+      "checks": {"build-on-use":[["result","/count","=",3],["result","/action","=","build"],["result","/builds","=",1]]}
+    },
+    {
+      "id": "shell-no-jit-skips",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"h1","quiet_seconds":60,"mode":"--no-jit","runs":[{"revision":"h1","id":"shell:s1:action:a1"},{"revision":"h1","id":"shell:s1:action:a2"},{"revision":"h1","id":"shell:s1:action:a3"}]},
+      "checks": {"protect-work":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    }
+  ]
+}

@@ -2103,7 +2103,11 @@ const CALL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--auto-rollover",
 ];
 
-pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+pub(crate) fn dispatch_try(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    jit_shell: Option<&pdd_runtime::JitShellContext>,
+) -> i32 {
     if (plan.command_id == "door.check" || plan.options.contains_key("--door-check"))
         && !plan.options.contains_key("--call")
     {
@@ -2255,6 +2259,7 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
                 live_local: LiveLocalOptions::default(),
                 real_code: None,
                 allow_unverified_real_code: false,
+                jit_shell: jit_shell.cloned(),
             };
             let exit_code = run_try_ext(opts.cwd, &plan.operands, &ext, opts.env);
             if exit_code == 0
@@ -2289,6 +2294,11 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
                 live_local: ll,
                 real_code: None,
                 allow_unverified_real_code: false,
+                jit_shell: jit_shell.map(|c| pdd_runtime::JitShellContext {
+                    enabled: false,
+                    door_marker_path: c.door_marker_path.clone(),
+                    ..Default::default()
+                }),
             };
             PromptBridgeRunOutput::from_exit(run_try_ext(
                 opts.cwd,
@@ -2333,6 +2343,7 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         live_local,
         real_code: super::code_jit::real_code_handoff(plan, opts, false),
         allow_unverified_real_code: false,
+        jit_shell: jit_shell.cloned(),
     };
     let exit_code = run_try_ext(opts.cwd, &plan.operands, &ext, opts.env);
     if exit_code == 0 && !quiet_try && !is_standalone_prompt {

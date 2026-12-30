@@ -3295,3 +3295,235 @@ fn newly_declared_top_level_build_json_edited_during_generation_triggers_conflic
     let res = promote(&ws, &pin2, &explicit(), &calc_ok).unwrap();
     assert_eq!(res.action, "review");
 }
+
+#[test]
+fn shell_command_observation_fake_clock_counting_builder_and_guards() {
+    use pdd_runtime::code_jit::cache::Flight;
+
+    let (tmp, ws, unit) = project();
+    let pin = unit.capture(ws.root()).unwrap();
+    let eff_rev = effective_revision(&ws, &pin).unwrap();
+    // Anchor file mtime deterministically so fake clock `now` tests exact 29s vs 30s boundaries.
+    let base_edit_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(120);
+    let edit_time = std::time::UNIX_EPOCH + Duration::from_secs(base_edit_secs);
+    for rel in [OWNER, "contract", "helper", "pdd.json"] {
+        fs::File::options()
+            .write(true)
+            .open(ws.root().join(rel))
+            .unwrap()
+            .set_modified(edit_time)
+            .unwrap();
+    }
+
+    let calc = Calculator::default();
+    let make_opts = |run_id: &str| Options {
+        run_id: Some(run_id.to_owned()),
+        expected_revision: Some(eff_rev.clone()),
+        ..Default::default()
+    };
+
+    // 1. Moves 1 and 2 (distinct IDs, even if identical user arguments) wait with 0 builds.
+    let obs1 = observe_shell_command(
+        &ws,
+        &pin,
+        &make_opts("shell:s1:action:a1"),
+        base_edit_secs + 5,
+    )
+    .unwrap();
+    assert_eq!(obs1.count, 1);
+    assert_eq!(obs1.action, "wait");
+    assert!(!obs1.flight_active);
+
+    let obs2 = observe_shell_command(
+        &ws,
+        &pin,
+        &make_opts("shell:s1:action:a2"),
+        base_edit_secs + 10,
+    )
+    .unwrap();
+    assert_eq!(obs2.count, 2);
+    assert_eq!(obs2.action, "wait");
+
+    // 2. Duplicate receipt delivery for action a2 must be idempotent (count stays 2).
+    let dup = observe_shell_command(
+        &ws,
+        &pin,
+        &make_opts("shell:s1:action:a2"),
+        base_edit_secs + 15,
+    )
+    .unwrap();
+    assert_eq!(dup.count, 2);
+    assert_eq!(dup.action, "wait");
+
+    // 3. Move 3 at 29 quiet seconds (< 30s): count reaches 3, STILL waits with 0 builds!
+    let obs3_early = observe_shell_command(
+        &ws,
+        &pin,
+        &make_opts("shell:s1:action:a3"),
+        base_edit_secs + 29,
+    )
+    .unwrap();
+    assert_eq!(obs3_early.count, 3);
+    assert_eq!(obs3_early.action, "wait");
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 0);
+
+    // 4. Opt-outs (jit.auto_generate=false, consumer/CI, excluded, cap=0) skip building even at >=30s.
+    for mut blocked_opts in [
+        Options {
+            disabled: true,
+            ..make_opts("shell:s1:action:a3")
+        },
+        Options {
+            consumer: true,
+            ..make_opts("shell:s1:action:a3")
+        },
+        Options {
+            cap: Some(0),
+            ..make_opts("shell:s1:action:a3")
+        },
+    ] {
+        blocked_opts.expected_revision = Some(eff_rev.clone());
+        let g = observe_shell_command(&ws, &pin, &blocked_opts, base_edit_secs + 30).unwrap();
+        assert_eq!(g.action, "skip");
+        assert_eq!(g.count, 3);
+    }
+    let excl = observe_shell_command(
+        &ws,
+        &pin,
+        &Options {
+            excluded: true,
+            ..make_opts("shell:s1:action:a-excl")
+        },
+        base_edit_secs + 30,
+    )
+    .unwrap();
+    assert_eq!(excl.action, "skip");
+    assert_eq!(status(&ws, &pin).unwrap()["count"], 3);
+
+    // 5. Move 4 at 30 quiet seconds (>= 30s) with spend cap 1: triggers "build" once!
+    let mut build_opts = make_opts("shell:s1:action:a4");
+    build_opts.cap = Some(1);
+    let obs4 = observe_shell_command(&ws, &pin, &build_opts, base_edit_secs + 30).unwrap();
+    assert_eq!(obs4.count, 4);
+    assert_eq!(obs4.action, "build");
+    assert!(!obs4.flight_active);
+
+    // 6. While an active flight lock is held, Move 5 updates frequency synchronously without blocking
+    //    and reports `flight_active == true` so no duplicate build is spawned!
+    let langs = pdd_runtime::code_jit::language::detect_project_languages(
+        ws.root(),
+        Some(OWNER),
+        pin.unit().owned(),
+    )
+    .unwrap();
+    let lkey: Vec<&str> = langs.iter().map(|l| l.label()).collect();
+    let bound = ws.binding(OWNER).ok();
+    let flight_key = hex::encode(sha2::Digest::finalize({
+        let mut h = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(
+            &mut h,
+            serde_json::to_vec(&(
+                &eff_rev,
+                false,
+                &Option::<String>::None,
+                &Option::<String>::None,
+                bound,
+                &lkey,
+            ))
+            .unwrap(),
+        );
+        h
+    }));
+    let held_flight = Flight::acquire(&ws, &flight_key).unwrap();
+    let obs5 = observe_shell_command(
+        &ws,
+        &pin,
+        &make_opts("shell:s1:action:a5"),
+        base_edit_secs + 31,
+    )
+    .unwrap();
+    assert_eq!(obs5.count, 5);
+    assert_eq!(obs5.action, "build");
+    assert!(
+        obs5.flight_active,
+        "must detect in-flight lock without blocking and suppress duplicate spawn"
+    );
+    drop(held_flight);
+
+    // 7. Execute the actual background promote_at at t = base_edit_secs + 30 with the same run_id:
+    //    runs builder ONCE, reserves spend cap 1, does not double-count, and lands TARGET!
+    let promoted = promote_at(&ws, &pin, &build_opts, &calc, base_edit_secs + 30).unwrap();
+    assert_eq!(promoted.action, "publish");
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(status(&ws, &pin).unwrap()["count"], 5);
+
+    // 8. Editing the prompt resets frequency count for the new revision; stale expected_revision
+    //    from the old shell is rejected without crediting the edited revision.
+    let mut unit2 = unit.clone();
+    unit2.add_owned(TARGET.into());
+    fs::write(ws.root().join(OWNER), "2\n").unwrap();
+    let pin_edited = unit2.capture(ws.root()).unwrap();
+    let edited_rev = effective_revision(&ws, &pin_edited).unwrap();
+    assert_ne!(edited_rev, eff_rev);
+    assert_eq!(status(&ws, &pin_edited).unwrap()["count"], 0);
+
+    // Stale expected_revision (`eff_rev`) must skip and leave edited revision at 0.
+    let stale_obs = observe_shell_command(
+        &ws,
+        &pin_edited,
+        &Options {
+            run_id: Some("shell:s1:action:late-from-old-rev".into()),
+            expected_revision: Some(eff_rev.clone()),
+            ..Default::default()
+        },
+        base_edit_secs + 200,
+    )
+    .unwrap();
+    assert_eq!(stale_obs.action, "skip");
+    assert_eq!(status(&ws, &pin_edited).unwrap()["count"], 0);
+
+    // Fresh shell command on the new revision starts at count 1 and waits (spend cap 1 also holds!).
+    let fresh_obs = observe_shell_command(
+        &ws,
+        &pin_edited,
+        &Options {
+            run_id: Some("shell:s2:action:b1".into()),
+            expected_revision: Some(edited_rev.clone()),
+            cap: Some(1),
+            ..Default::default()
+        },
+        base_edit_secs + 200,
+    )
+    .unwrap();
+    assert_eq!(fresh_obs.count, 1);
+    assert_eq!(fresh_obs.action, "skip", "reserved spend cap 1 must hold");
+
+    // 9. Unapproved workspace on an eligible prompt-only repo refuses observation & never builds.
+    let (_tmp_unapp, ws_unapp, unit_unapp) = project();
+    let unapproved = Workspace::at(
+        ws_unapp.root(),
+        &tmp.path().join("unapproved-home"),
+        Default::default(),
+    )
+    .unwrap();
+    let pin_unapp = unit_unapp.capture(ws_unapp.root()).unwrap();
+    let rev_unapp = effective_revision(&unapproved, &pin_unapp).unwrap();
+    let err = observe_shell_command(
+        &unapproved,
+        &pin_unapp,
+        &Options {
+            run_id: Some("shell:s3:action:c1".into()),
+            expected_revision: Some(rev_unapp),
+            ..Default::default()
+        },
+        base_edit_secs + 200,
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "workspace approval required");
+    assert_eq!(status(&unapproved, &pin_unapp).unwrap()["count"], 0);
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+}
