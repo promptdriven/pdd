@@ -381,7 +381,12 @@ fn before_checked(line: &str) -> &str {
 fn row<'a>(lines: &[&'a str], label: &str) -> &'a str {
     lines
         .iter()
-        .find(|l| l.trim_start().starts_with(label))
+        .find(|l| {
+            let trimmed = l.trim_start();
+            trimmed.starts_with(label)
+                && !trimmed[label.len()..].starts_with(':')
+                && !trimmed[label.len()..].starts_with(" (")
+        })
         .map(|l| before_checked(l))
         .unwrap_or_else(|| panic!("no row for {label}"))
 }
@@ -460,18 +465,22 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
     assert!(!Regex::new(r"(?m)^(?:Codex|Claude|Antigravity): ")
         .unwrap()
         .is_match(&output));
-    let hint = lines
-        .iter()
-        .find(|l| l.contains("Re-sign in your "))
-        .expect("owned re-sign-in hint");
     assert!(
-        hint.contains(
-            "Re-sign in your seats (codex: sign-in-cx; agy: legacy+label, missing-label): select an unambiguous seat in pdd accounts status before replacing"
-        ) && !hint.contains("<provider>")
-            && !hint.contains("<label>"),
-        "{hint}"
+        output.contains("Re-sign in your seats:")
+            && output.contains(
+                "sign-in-cx: pdd accounts add --provider codex --label sign-in-cx --replace"
+            )
+            && output.contains(
+                "legacy+label: select an unambiguous seat in pdd accounts status before replacing"
+            )
+            && output.contains(
+                "missing-label: select an unambiguous seat in pdd accounts status before replacing"
+            )
+            && !output.contains("<provider>")
+            && !output.contains("<label>"),
+        "{output}"
     );
-    assert!(!hint.contains("agy-sign-in"));
+    assert!(!output.contains("agy-sign-in: pdd accounts add"));
     assert!(!Regex::new(r"--label (?:legacy[-+]label|missing-label)")
         .unwrap()
         .is_match(&output));
@@ -801,7 +810,9 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
         serde_json::from_str(&fx.invoke(&["accounts", "list", "--json"], &[])).unwrap();
     assert_eq!(payload, without_check_ages(again));
 
-    let colored = run_on_pty(&["accounts"], &fx.cwd, &fx.env);
+    let mut pty_env = fx.env.clone();
+    pty_env.insert("PDD_NON_INTERACTIVE".into(), "1".into());
+    let colored = run_on_pty(&["accounts"], &fx.cwd, &pty_env);
     for (value, color) in [
         ("50%", 32),
         ("49%", 33),
@@ -816,7 +827,7 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
             "expected color {color} for {value}:\n{colored}"
         );
     }
-    let mut no_color_env = fx.env.clone();
+    let mut no_color_env = pty_env.clone();
     no_color_env.insert("NO_COLOR".into(), "1".into());
     let plain = run_on_pty(&["accounts"], &fx.cwd, &no_color_env);
     assert!(!ansi_re().is_match(&plain));
