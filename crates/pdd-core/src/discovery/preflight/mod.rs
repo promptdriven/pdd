@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/test-selection.prompt.md
 
 pub mod calls;
-mod ports;
+pub mod ports;
 pub mod schema;
 pub mod test_check;
 pub(crate) use test_check::exact_check;

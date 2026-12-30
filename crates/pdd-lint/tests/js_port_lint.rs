@@ -263,7 +263,7 @@ fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
     let d = svg_setup(&fixture_prose, None);
     assert_eq!(svg_warnings(d.path(), GAME), Vec::<String>::new());
 
-    // Malformed, unknown entity, script and zero viewBox -> exactly one warning each.
+    // Malformed, unknown entity, script and zero viewBox -> every error in each SVG is reported.
     // (JS also warned on extreme/hairline viewBox ratios; Rust does not: recorded as a gap.)
     for svg in [
         "<svg><text>broken</svg>",
@@ -273,10 +273,11 @@ fn svg_layout_links_viewbox_unsafe_content_comments_and_css() {
     ] {
         let d = svg_setup("![drawing](game.ui.svg)", Some(svg));
         let w = svg_warnings(d.path(), GAME);
-        assert_eq!(w.len(), 1, "{svg}: {w:?}");
+        assert!(!w.is_empty(), "{svg}: expected SVG findings");
         assert!(
-            w[0].contains("drawing:") || w[0].contains("viewBox:"),
-            "{w:?}"
+            w.iter()
+                .all(|item| item.contains("drawing:") || item.contains("viewBox:")),
+            "{svg}: {w:?}"
         );
     }
 

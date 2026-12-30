@@ -15,6 +15,8 @@ pub struct CapturedCheckRun {
     pub exit_code: i32,
     pub stdout: Option<String>,
     pub passed_tests: BTreeSet<String>,
+    pub failed_tests: BTreeSet<String>,
+    pub failed_stories: BTreeSet<String>,
     pub verification: Option<VerificationRun>,
 }
 
@@ -27,7 +29,11 @@ impl CapturedCheckRun {
 
     pub fn save_prompt_failure(&mut self) {
         if let Some(verification) = self.verification.take() {
-            verification.save_failed(VerificationScope::Prompt, &BTreeSet::new());
+            verification.save_failed_with_stories(
+                VerificationScope::Prompt,
+                &self.failed_tests,
+                &self.failed_stories,
+            );
         }
     }
 }

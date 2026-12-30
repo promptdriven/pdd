@@ -5,7 +5,7 @@ pub mod screen_snapshot_js;
 mod svg_appearance;
 pub mod svg_xml;
 
-use crate::ui::svg_xml::{classify_svg_error_code, safe_read, validate_svg_xml_with_location};
+use crate::ui::svg_xml::{classify_svg_error_code, safe_read, validate_svg_xml_all};
 use pdd_core::discovery::markdown_refs::{
     appearance_path_candidates, appearance_references, mask_markdown_prose,
 };
@@ -95,31 +95,38 @@ pub struct SvgLayoutRequest<'a> {
 }
 
 #[derive(Debug, Clone)]
+struct DrawingError {
+    missing_or_case: bool,
+    code: &'static str,
+    line: usize,
+    part: String,
+    message: String,
+}
+
+#[derive(Debug, Clone)]
 enum DrawingCheck {
     Ok,
-    Err {
-        missing_or_case: bool,
-        code: &'static str,
-        line: usize,
-        part: String,
-        message: String,
-    },
+    Err(Vec<DrawingError>),
 }
 
 impl DrawingCheck {
     fn from_source(source: Result<String, String>) -> Self {
         match source {
-            Ok(raw) => match validate_svg_xml_with_location(&raw) {
+            Ok(raw) => match validate_svg_xml_all(&raw) {
                 Ok(_) => Self::Ok,
-                Err((part, message, line)) => Self::Err {
-                    missing_or_case: false,
-                    code: classify_svg_error_code(part, &message),
-                    line,
-                    part: part.to_string(),
-                    message,
-                },
+                Err(errs) => Self::Err(
+                    errs.into_iter()
+                        .map(|(part, message, line)| DrawingError {
+                            missing_or_case: false,
+                            code: classify_svg_error_code(part, &message),
+                            line,
+                            part: part.to_string(),
+                            message,
+                        })
+                        .collect(),
+                ),
             },
-            Err(message) => Self::Err {
+            Err(message) => Self::Err(vec![DrawingError {
                 missing_or_case: ["No such file", "not found", "os error 2", "ENOENT"]
                     .iter()
                     .any(|needle| message.contains(needle)),
@@ -127,7 +134,7 @@ impl DrawingCheck {
                 line: 1,
                 part: "drawing".to_string(),
                 message,
-            },
+            }]),
         }
     }
 }
@@ -244,7 +251,7 @@ pub(crate) fn collect_svg_layout_findings_with_drawings(
                 let res = if !allowed_set.is_empty() && !allowed_set.contains(&drawing) {
                     if let Some(ci) = lower_allowed.get(&drawing.to_ascii_lowercase()) {
                         if ci != &drawing {
-                            DrawingCheck::Err {
+                            DrawingCheck::Err(vec![DrawingError {
                                 missing_or_case: true,
                                 code: "svg-invalid-xml",
                                 line: 1,
@@ -252,7 +259,7 @@ pub(crate) fn collect_svg_layout_findings_with_drawings(
                                 message: format!(
                                     "case mismatch: linked as \"{drawing}\" but Git-visible file is \"{ci}\" (fails on case-sensitive Linux CI)"
                                 ),
-                            }
+                            }])
                         } else {
                             DrawingCheck::Ok
                         }
@@ -266,37 +273,39 @@ pub(crate) fn collect_svg_layout_findings_with_drawings(
                 res
             };
 
-            if let DrawingCheck::Err {
-                missing_or_case,
-                code,
-                line,
-                part,
-                message,
-            } = checked
-            {
-                if req.skip_missing_drawing && missing_or_case {
-                    continue;
+            if let DrawingCheck::Err(errors) = checked {
+                let mut drawing_already_reported = false;
+                for err in errors {
+                    if req.skip_missing_drawing && err.missing_or_case {
+                        continue;
+                    }
+                    let target_path = if in_repo && !err.missing_or_case {
+                        drawing.as_str()
+                    } else {
+                        prompt.as_str()
+                    };
+                    if target_path == drawing && !drawing_already_reported {
+                        if !reported_drawings.insert(drawing.clone()) {
+                            break;
+                        }
+                        drawing_already_reported = true;
+                    }
+                    let target_line = if target_path == prompt.as_str() {
+                        line_no
+                    } else {
+                        err.line
+                    };
+                    findings.push(drawing_finding(
+                        target_path,
+                        target_line,
+                        err.code,
+                        &drawing,
+                        format!(
+                            "SVG layout {prompt} -> {drawing}: {}: {}",
+                            err.part, err.message
+                        ),
+                    ));
                 }
-                let target_path = if in_repo && !missing_or_case {
-                    drawing.as_str()
-                } else {
-                    prompt.as_str()
-                };
-                if target_path == drawing && !reported_drawings.insert(drawing.clone()) {
-                    continue;
-                }
-                let target_line = if target_path == prompt.as_str() {
-                    line_no
-                } else {
-                    line
-                };
-                findings.push(drawing_finding(
-                    target_path,
-                    target_line,
-                    code,
-                    &drawing,
-                    format!("SVG layout {prompt} -> {drawing}: {part}: {message}"),
-                ));
             }
         }
         if has_design_doc && !excluded(prompt) {
@@ -313,21 +322,18 @@ pub(crate) fn collect_svg_layout_findings_with_drawings(
         {
             continue;
         }
-        if let DrawingCheck::Err {
-            code,
-            line,
-            part,
-            message,
-            ..
-        } = DrawingCheck::from_source(read_repo_file(drawing, &policy))
+        if let DrawingCheck::Err(errors) =
+            DrawingCheck::from_source(read_repo_file(drawing, &policy))
         {
-            findings.push(drawing_finding(
-                drawing,
-                line,
-                code,
-                drawing,
-                format!("SVG layout {drawing}: {part}: {message}"),
-            ));
+            for err in errors {
+                findings.push(drawing_finding(
+                    drawing,
+                    err.line,
+                    err.code,
+                    drawing,
+                    format!("SVG layout {drawing}: {}: {}", err.part, err.message),
+                ));
+            }
         }
     }
 
