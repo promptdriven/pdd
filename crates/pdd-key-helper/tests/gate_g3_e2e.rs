@@ -185,7 +185,10 @@ fn g3_platform_backends_isolation_warning_tpm_and_symlink_refusal() {
     // 1. macOS Data Protection Keychain descriptor uses compile-time Team ID only
     let mac = MacOsDataProtectionKeychain::new(home.join("mac")).unwrap();
     let mac_cfg = mac.backend_config();
-    assert_eq!(mac_cfg.backend_kind, BackendKind::MacosDataProtectionKeychain);
+    assert_eq!(
+        mac_cfg.backend_kind,
+        BackendKind::MacosDataProtectionKeychain
+    );
     assert_eq!(mac_cfg.team_id.as_deref(), Some(DEFAULT_KEY_HELPER_TEAM_ID));
     assert_eq!(
         mac_cfg.access_group.as_deref(),
@@ -241,9 +244,14 @@ fn g3_platform_backends_isolation_warning_tpm_and_symlink_refusal() {
         );
     }
     let missing_tpm = tmp.path().join("nonexistent-tpmrm0");
-    let err = TpmSealedBackend::new(home.join("tpm-fail"), Platform::Linux, Some(&missing_tpm), None)
-        .err()
-        .expect("missing TPM device must fail closed");
+    let err = TpmSealedBackend::new(
+        home.join("tpm-fail"),
+        Platform::Linux,
+        Some(&missing_tpm),
+        None,
+    )
+    .err()
+    .expect("missing TPM device must fail closed");
     assert_eq!(err.code(), "tpm_unavailable");
 
     // 4. TPM 2.0 sealed container works when TPM availability is confirmed (test override)
@@ -254,7 +262,10 @@ fn g3_platform_backends_isolation_warning_tpm_and_symlink_refusal() {
         Some(true),
     )
     .unwrap();
-    assert_eq!(tpm_store.backend_config().backend_kind, BackendKind::TpmSealed);
+    assert_eq!(
+        tpm_store.backend_config().backend_kind,
+        BackendKind::TpmSealed
+    );
     assert!(tpm_store.backend_config().security_warning.is_none());
     let receipt = tpm_store
         .store_secret(
@@ -265,8 +276,7 @@ fn g3_platform_backends_isolation_warning_tpm_and_symlink_refusal() {
         .unwrap();
     assert!(receipt.stored);
     assert!(tpm_store.has_secret("acc-tpm").unwrap());
-    let tpm_disk =
-        fs::read_to_string(home.join("tpm-ok").join("tpm-sealed.vault.json")).unwrap();
+    let tpm_disk = fs::read_to_string(home.join("tpm-ok").join("tpm-sealed.vault.json")).unwrap();
     assert!(tpm_disk.contains("pdd.tpm-sealed.v1"));
     assert!(!tpm_disk.contains("SYNTH_TPM_SECRET_7799"));
 
@@ -275,9 +285,15 @@ fn g3_platform_backends_isolation_warning_tpm_and_symlink_refusal() {
         let (code, stdout, stderr) = run_bin(
             &["status", "--tpm", "--json"],
             None,
-            &[("PDD_KEY_HELPER_HOME", home.join("tpm-cli").to_str().unwrap())],
+            &[(
+                "PDD_KEY_HELPER_HOME",
+                home.join("tpm-cli").to_str().unwrap(),
+            )],
         );
-        assert_eq!(code, 1, "real binary --tpm must fail closed without /dev/tpmrm0");
+        assert_eq!(
+            code, 1,
+            "real binary --tpm must fail closed without /dev/tpmrm0"
+        );
         assert!(stdout.is_empty());
         assert!(stderr.contains("tpm_unavailable"), "stderr={stderr}");
     }
@@ -298,8 +314,8 @@ fn g3_platform_backends_isolation_warning_tpm_and_symlink_refusal() {
         assert_eq!(sym_err.code(), "symlink_refused");
 
         // Ancestor symlink test: `sym-home/nested-vault` has a user-owned symlink ancestor!
-        let nested_via_sym = OsKeystoreBackend::new(sym_dir.join("nested-vault"), Platform::Linux)
-            .unwrap();
+        let nested_via_sym =
+            OsKeystoreBackend::new(sym_dir.join("nested-vault"), Platform::Linux).unwrap();
         let anc_err = nested_via_sym
             .store_secret("acc-anc", "codex", Zeroizing::new("secret".to_string()))
             .expect_err("ancestor symlink under user dir must be refused");
@@ -319,7 +335,10 @@ fn g3_platform_backends_isolation_warning_tpm_and_symlink_refusal() {
     );
     assert_eq!(code, 0);
     let parsed: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(parsed["backend"]["backend_kind"], "macos_data_protection_keychain");
+    assert_eq!(
+        parsed["backend"]["backend_kind"],
+        "macos_data_protection_keychain"
+    );
     assert_eq!(
         parsed["backend"]["access_group"],
         "KEY_HELPER_TEAM_ID.ai.promptdriven.key-helper"
@@ -476,7 +495,14 @@ fn g3_offline_local_work_runs_with_pdd_blocked_and_zero_telemetry() {
 
     // 2. Optimizer auto-switches within same payer_kind (picks personal-backup 25% over paid-api 2%!)
     let (code, stdout, stderr) = run_bin(
-        &["select", "--provider", "codex", "--current", "acc-cool", "--json"],
+        &[
+            "select",
+            "--provider",
+            "codex",
+            "--current",
+            "acc-cool",
+            "--json",
+        ],
         None,
         &[("PDD_KEY_HELPER_HOME", home.to_str().unwrap())],
     );
@@ -502,7 +528,14 @@ fn g3_offline_local_work_runs_with_pdd_blocked_and_zero_telemetry() {
 
     // 4. Manual --override explicitly crosses payer boundary when user commands it
     let (code, stdout, stderr) = run_bin(
-        &["select", "--provider", "claude", "--override", "claude-paid", "--json"],
+        &[
+            "select",
+            "--provider",
+            "claude",
+            "--override",
+            "claude-paid",
+            "--json",
+        ],
         None,
         &[("PDD_KEY_HELPER_HOME", home.to_str().unwrap())],
     );
@@ -513,7 +546,14 @@ fn g3_offline_local_work_runs_with_pdd_blocked_and_zero_telemetry() {
 
     // 5. Manual --pin locks cooling seat and subsequent select retains it without auto-switching
     let (code, stdout, _) = run_bin(
-        &["select", "--provider", "codex", "--pin", "personal-cool", "--json"],
+        &[
+            "select",
+            "--provider",
+            "codex",
+            "--pin",
+            "personal-cool",
+            "--json",
+        ],
         None,
         &[("PDD_KEY_HELPER_HOME", home.to_str().unwrap())],
     );
@@ -539,35 +579,31 @@ fn g3_offline_local_work_runs_with_pdd_blocked_and_zero_telemetry() {
 
 #[test]
 fn g3_x25519_rfc7748_vectors_and_ring_interop() {
-    let scalar1: [u8; 32] = hex::decode(
-        "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
-    let u1: [u8; 32] = hex::decode(
-        "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
+    let scalar1: [u8; 32] =
+        hex::decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let u1: [u8; 32] =
+        hex::decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+            .unwrap()
+            .try_into()
+            .unwrap();
     assert_eq!(
         hex::encode(x25519_scalar_mult(&scalar1, &u1).as_slice()),
         "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
     );
 
-    let scalar2: [u8; 32] = hex::decode(
-        "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
-    let u2: [u8; 32] = hex::decode(
-        "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
+    let scalar2: [u8; 32] =
+        hex::decode("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let u2: [u8; 32] =
+        hex::decode("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+            .unwrap()
+            .try_into()
+            .unwrap();
     assert_eq!(
         hex::encode(x25519_scalar_mult(&scalar2, &u2).as_slice()),
         "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"
@@ -593,18 +629,16 @@ fn g3_x25519_rfc7748_vectors_and_ring_interop() {
         "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"
     );
 
-    let alice_priv: [u8; 32] = hex::decode(
-        "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
-    let bob_priv: [u8; 32] = hex::decode(
-        "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
+    let alice_priv: [u8; 32] =
+        hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let bob_priv: [u8; 32] =
+        hex::decode("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+            .unwrap()
+            .try_into()
+            .unwrap();
     let alice_pub = x25519_public_from_private(&alice_priv);
     let bob_pub = x25519_public_from_private(&bob_priv);
     assert_eq!(
@@ -750,7 +784,8 @@ fn g3_pairing_ciphertext_only_and_all_mitm_vectors_rejected() {
 
     // MITM 3: Forged sender_signing_pubkey
     {
-        let forged_sender = DeviceIdentity::generate("dev-mac-1", "Forged", Platform::Linux).unwrap();
+        let forged_sender =
+            DeviceIdentity::generate("dev-mac-1", "Forged", Platform::Linux).unwrap();
         let forged = seal_account_for_pairing(
             &sender_store,
             &SealAccountRequest {
@@ -949,7 +984,13 @@ fn g3_pairing_ciphertext_only_and_all_mitm_vectors_rejected() {
 
     // Path traversal via real CLI binary fails with exit 2 and writes ZERO escaped files!
     let (c, _, e) = run_bin(
-        &["pair-enroll", "--device-id", "x/../../escaped", "--label", "Evil"],
+        &[
+            "pair-enroll",
+            "--device-id",
+            "x/../../escaped",
+            "--label",
+            "Evil",
+        ],
         None,
         &[("PDD_KEY_HELPER_HOME", dev_a_home.to_str().unwrap())],
     );
@@ -1252,7 +1293,10 @@ fn g3_personal_build_pinning_and_fresh_nitro_attestation() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&pin_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&pin_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     let pinned_policy = store.load().unwrap();
@@ -1298,7 +1342,10 @@ fn g3_personal_build_pinning_and_fresh_nitro_attestation() {
             },
         );
         assert!(!overflow_res.approved);
-        assert_eq!(overflow_res.error_code.as_deref(), Some("attestation_stale"));
+        assert_eq!(
+            overflow_res.error_code.as_deref(),
+            Some("attestation_stale")
+        );
     }
 
     // 3. Reject tampered Nitro document signature, wrong nonce, stale, future, node key, PCR0
@@ -1459,20 +1506,22 @@ fn g3_personal_build_pinning_and_fresh_nitro_attestation() {
         .as_deref(),
         Some("reviewer_attestation_invalid")
     );
-    assert!(verify_signed_nitro_document(
-        &team_policy,
-        Component::Gateway,
-        &fresh_doc,
-        &nitro_root_pub_hex,
-        "nonce-1",
-        &node_pub,
-        now_s,
-        Some(&reviewer_pk_hex),
-        Some(&valid_rev_sig),
-        Some(HoldState::Clear),
-        false,
-    )
-    .approved);
+    assert!(
+        verify_signed_nitro_document(
+            &team_policy,
+            Component::Gateway,
+            &fresh_doc,
+            &nitro_root_pub_hex,
+            "nonce-1",
+            &node_pub,
+            now_s,
+            Some(&reviewer_pk_hex),
+            Some(&valid_rev_sig),
+            Some(HoldState::Clear),
+            false,
+        )
+        .approved
+    );
     for hold in [HoldState::ActiveHold, HoldState::MissingLog] {
         let res = verify_signed_nitro_document(
             &team_policy,
@@ -1487,7 +1536,10 @@ fn g3_personal_build_pinning_and_fresh_nitro_attestation() {
             Some(hold),
             true,
         );
-        assert_eq!(res.error_code.as_deref(), Some("active_hold_or_missing_log"));
+        assert_eq!(
+            res.error_code.as_deref(),
+            Some("active_hold_or_missing_log")
+        );
     }
 
     // 5. Fix 2: Real cryptographic CLI `verify-attestation` (NO self-reported booleans!)
@@ -1569,7 +1621,10 @@ fn g3_personal_build_pinning_and_fresh_nitro_attestation() {
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0
     }
     fn next_usize(&mut self, max: usize) -> usize {
@@ -1655,7 +1710,10 @@ fn g3_formal_property_fuzz_250_worlds() {
             1_798_632_010,
             &mut guard,
         );
-        assert!(res.is_err(), "fuzz iter {i}: single-bit tamper MUST be rejected");
+        assert!(
+            res.is_err(),
+            "fuzz iter {i}: single-bit tamper MUST be rejected"
+        );
     }
 
     let payers = [
@@ -1713,7 +1771,10 @@ fn g3_formal_property_fuzz_250_worlds() {
         };
         match select_local_seat(&mut seats, &req, &env_map, &tel) {
             Ok(sel) => {
-                assert_eq!(sel.payer_kind, origin_payer, "fuzz iter {i}: silent payer switch violated!");
+                assert_eq!(
+                    sel.payer_kind, origin_payer,
+                    "fuzz iter {i}: silent payer switch violated!"
+                );
                 assert_eq!(sel.mode, SelectionMode::AutoSwitched);
             }
             Err(OfflineError::PayerSwitchRefused { from, to, .. }) => {
@@ -1730,7 +1791,13 @@ fn g3_formal_property_fuzz_250_worlds() {
     let mut policy = BuildPinPolicy::default();
     let _ = build_quota_table(&[], None, "2026-12-30T12:00:00Z".into(), &env_map, &tel);
     let _ = resolve_backend(Platform::Linux, false, None, None).unwrap();
-    let _ = run_cli(&["--version".into()], None, &env_map, Some(Platform::Linux), None);
+    let _ = run_cli(
+        &["--version".into()],
+        None,
+        &env_map,
+        Some(Platform::Linux),
+        None,
+    );
 
     for i in 0..250 {
         let is_pinned = (i % 4) != 0;
@@ -1792,5 +1859,8 @@ fn g3_formal_property_fuzz_250_worlds() {
             "fuzz iter {i}: pinning verdict mismatch (verdict={verdict:?})"
         );
     }
-    assert_eq!(PairingError::PairingMitmRejected(String::new()).code(), "pairing_mitm_rejected");
+    assert_eq!(
+        PairingError::PairingMitmRejected(String::new()).code(),
+        "pairing_mitm_rejected"
+    );
 }
