@@ -28,7 +28,7 @@ jobs:
         include: >-
           ${{ fromJSON(format('[{0}{1}]',
             '{"platform_key":"darwin-arm64","target":"aarch64-apple-darwin","runner":"macos-latest","ext":"","static_musl":false,"can_run_native":true},{"platform_key":"linux-x64-musl","target":"x86_64-unknown-linux-musl","runner":"ubuntu-24.04","ext":"","static_musl":true,"can_run_native":true},{"platform_key":"linux-arm64-musl","target":"aarch64-unknown-linux-musl","runner":"ubuntu-24.04-arm","ext":"","static_musl":true,"can_run_native":true},{"platform_key":"win32-x64","target":"x86_64-pc-windows-msvc","runner":"windows-latest","ext":".exe","static_musl":false,"can_run_native":true}',
-            (github.event_name != 'workflow_call' || inputs.full_matrix) && ',{"platform_key":"darwin-x64","target":"x86_64-apple-darwin","runner":"macos-latest","ext":"","static_musl":false,"can_run_native":false}' || ''
+            (github.event_name == 'workflow_dispatch' || inputs.full_matrix) && ',{"platform_key":"darwin-x64","target":"x86_64-apple-darwin","runner":"macos-latest","ext":"","static_musl":false,"can_run_native":false}' || ''
           )) }}
 
     steps:
