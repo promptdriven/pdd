@@ -11,10 +11,13 @@ use super::share::{
     extract_share_payloads_from_account, fetch_accounts_list, is_owned_account,
     merge_share_payloads, SharePayload,
 };
-use crate::cloud::client::{cloud_accounts_request, encode_path_segment, CloudRequestOptions};
+use crate::cloud::client::{
+    cloud_accounts_request, encode_path_segment, remember_agy_bundle_secrets, CloudRequestOptions,
+};
 use crate::cloud::state::record_account_sign_in;
 use crate::config::wrapper_native_parity::{classify_claude_enrollment, ClaudeEnrollmentInput};
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
+use pdd_infra::redact::remember_secrets_from_json;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -274,6 +277,11 @@ pub(super) fn upload_account_with_conflict_and_retry(
     mut p: UploadParams<'_>,
 ) -> Result<UploadOutcome, CloudAccountsError> {
     assert_valid_upload_bundle(p.provider, p.bundle)?;
+    if p.provider == "agy" {
+        remember_agy_bundle_secrets(p.bundle);
+    } else {
+        remember_secrets_from_json(p.bundle);
+    }
     let mut candidate_label = p.initial_label.to_string();
     let mut inherited_shares: Vec<SharePayload> = Vec::new();
     let mut deleted_backup: Option<DeletedBackup> = None;

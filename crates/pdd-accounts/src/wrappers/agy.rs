@@ -1418,6 +1418,20 @@ fn agy_heartbeat_interval_ms(env: &BTreeMap<String, String>) -> u64 {
     DEFAULT_HEARTBEAT_INTERVAL_MS
 }
 
+pub(crate) fn apply_agy_heartbeat_invalidation(
+    root: &Path,
+    group: Uuid,
+    lease_path: &Path,
+    id: &str,
+) -> bool {
+    if read_json::<Lease>(lease_path).is_some_and(|lease| lease.id.trim() == id.trim()) {
+        clear_shared_group(root, group);
+        let _ = Lease::invalidate_file(lease_path);
+        return true;
+    }
+    false
+}
+
 fn heartbeat(
     root: &Path,
     member: &Membership,
@@ -1432,7 +1446,7 @@ fn heartbeat(
     let invalid_root = root.to_path_buf();
     let refresh_dedupe = Arc::clone(&dedupe);
     let invalid_dedupe = dedupe;
-    HeartbeatHandle::start(
+    HeartbeatHandle::start_for_current_lease(
         HeartbeatConfig {
             initial_lease_id: member.lease_id.clone(),
             lease_path,
@@ -1455,10 +1469,8 @@ fn heartbeat(
             }
         },
         move |id| {
-            if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id.trim() == id.trim()) {
+            if apply_agy_heartbeat_invalidation(&invalid_root, group, &invalid_path, id) {
                 invalid_dedupe.purge(PurgeReason::LeaseInvalidated);
-                unlink_quiet(&invalid_path);
-                clear_shared_group(&invalid_root, group);
             }
         },
     )

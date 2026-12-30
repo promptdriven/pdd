@@ -25,6 +25,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 fn make_enrolled_home(home: &Path) {
     fs::create_dir_all(home.join(".local/state/pdd")).unwrap();
     fs::write(
@@ -80,22 +83,21 @@ impl ManagedTcpServer {
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
         let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let hits_c = Arc::clone(&hits);
         let stop_c = Arc::clone(&stop);
         let handle = thread::spawn(move || {
-            while !stop_c.load(Ordering::Relaxed) {
+            while !stop_c.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if stop_c.load(Ordering::Acquire) {
+                            break;
+                        }
                         hits_c.fetch_add(1, Ordering::SeqCst);
-                        let _ = stream.set_nonblocking(false);
                         handler(stream, &stop_c);
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -115,7 +117,8 @@ impl ManagedTcpServer {
 
 impl Drop for ManagedTcpServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -123,6 +126,7 @@ impl Drop for ManagedTcpServer {
 }
 
 struct ManagedTlsServer {
+    addr: SocketAddr,
     origin: String,
     hits: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -147,33 +151,33 @@ impl ManagedTlsServer {
         );
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls");
         let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let hits_c = Arc::clone(&hits);
         let stop_c = Arc::clone(&stop);
         let handle = thread::spawn(move || {
-            while !stop_c.load(Ordering::Relaxed) {
+            while !stop_c.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if stop_c.load(Ordering::Acquire) {
+                            break;
+                        }
                         hits_c.fetch_add(1, Ordering::SeqCst);
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(2_000)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(2_000)));
                         if let Ok(mut conn) = rustls::ServerConnection::new(Arc::clone(&tls_cfg)) {
                             let mut tls = rustls::Stream::new(&mut conn, &mut stream);
                             let mut buf = [0u8; 256];
                             let _ = tls.read(&mut buf);
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
         });
         Self {
+            addr,
             origin: format!("https://{addr}"),
             hits,
             stop,
@@ -188,7 +192,8 @@ impl ManagedTlsServer {
 
 impl Drop for ManagedTlsServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -196,7 +201,7 @@ impl Drop for ManagedTlsServer {
 }
 
 fn read_full_http_headers(stream: &mut TcpStream) -> String {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2_000)));
     let mut data = Vec::new();
     let mut buf = [0u8; 512];
     while !data.windows(4).any(|w| w == b"\r\n\r\n") && data.len() < 16_384 {
@@ -442,12 +447,7 @@ fn doctor_clean_hosts_dns_advisory_preserves_gh_unauthenticated_advisory_and_exi
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let fake_pdd = bin_dir.join("pdd");
-    fs::write(&fake_pdd, "#!/bin/sh\necho 0.2.11\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_pdd, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_executable::write_executable(&fake_pdd, "#!/bin/sh\necho 0.2.11\n", 0o755);
 
     // Install current bundled skills into the test home so skills check is ok and only
     // advisories remain (proving advisory-only doctor exits 0 end-to-end).

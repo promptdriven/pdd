@@ -24,6 +24,11 @@ pub const MODERN_CLAUDE_STRIPPED_ENV_VARS: [&str; 11] = [
     "CLAUDE_CODE_API_BASE_URL",
 ];
 
+/// Single-line interactive stderr notice explaining why Codex connected apps are
+/// disabled on borrowed seats (`is_owner == false`).
+pub const CODEX_BORROWED_APPS_DISABLED_NOTICE: &str =
+    "pdd-codex: connected apps are off on this borrowed seat (they stay private to the seat owner).";
+
 pub const CODEX_POLICY_GLOBAL_VALUE_FLAGS: &[&str] = &[
     "-c",
     "--config",
@@ -250,6 +255,7 @@ pub struct CodexMirrorPolicy {
 pub struct CodexLaunchPolicy {
     pub route: String,
     pub features_apps: bool,
+    pub apps_disabled_notice: Option<String>,
     pub shell_snapshot: bool,
     pub preserve_user_openai_api_key: bool,
     pub refresh_token_url_override: Option<String>,
@@ -331,10 +337,12 @@ pub fn resolve_codex_launch_policy(input: &CodexLaunchPolicyInput) -> CodexLaunc
     };
 
     let is_leased = matches!(route, "leased_interactive" | "leased_exec");
-    // Zero-Bucket-B parity policy: keep native apps/connectors enabled on every leased seat
-    // regardless of is_owner or auto_rotate; disable only on non-leased routes.
-    let _ = (input.is_owner, input.auto_rotate);
-    let features_apps = is_leased;
+    // Borrowed-seat privacy guard (#4771): enable Codex connected apps (`features.apps`)
+    // only when the caller owns the leased seat (both pinned and auto-rotating). Borrowed
+    // seats (`is_owner == false`) disable `features.apps` so Codex does not call the
+    // owner's blocked `/ps/mcp` connected apps and spam gateway 403s.
+    let _ = input.auto_rotate;
+    let features_apps = is_leased && input.is_owner;
     let refresh_token_url_override = if is_leased {
         let trimmed = input.gateway_base_url.trim().trim_end_matches('/');
         if trimmed.is_empty() {
@@ -352,6 +360,13 @@ pub fn resolve_codex_launch_policy(input: &CodexLaunchPolicyInput) -> CodexLaunc
         || first_pos.is_some_and(|s| CODEX_QUIET_NOTICE_SUBCOMMANDS.contains(&s))
         || has_json_flag;
 
+    let apps_disabled_notice =
+        if route == "leased_interactive" && !input.is_owner && !suppress_seat_notice {
+            Some(CODEX_BORROWED_APPS_DISABLED_NOTICE.to_string())
+        } else {
+            None
+        };
+
     let color_mode = if input.has_user_color_flag {
         "user_override"
     } else if route == "leased_exec" && input.is_tty {
@@ -363,6 +378,7 @@ pub fn resolve_codex_launch_policy(input: &CodexLaunchPolicyInput) -> CodexLaunc
     CodexLaunchPolicy {
         route: route.to_string(),
         features_apps,
+        apps_disabled_notice,
         shell_snapshot: true,
         preserve_user_openai_api_key: true,
         refresh_token_url_override,

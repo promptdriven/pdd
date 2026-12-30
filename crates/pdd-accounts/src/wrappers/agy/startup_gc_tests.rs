@@ -420,3 +420,58 @@ fn formal_property_grid_fast_path_and_orphan_sweep_never_violate_safety_invarian
         }
     }
 }
+
+#[test]
+fn agy_heartbeat_refreshes_48h_plus_and_invalidates_shared_on_revoke() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tmp.path().join("agy-runtime");
+    let group = Uuid::new_v4();
+    let dir = group_dir(&runtime, group);
+    create_private_dir_atomic(&dir, true).unwrap();
+    let lease_path = dir.join("lease.json");
+    let shared_path = runtime.join("shared.json");
+
+    let lease = Lease {
+        id: "lse_agy_48h".into(),
+        route: Url::parse("http://127.0.0.1:9999/v1/agy-gateway/lse_agy_48h").unwrap(),
+        grant: "pddg_lse_agy_fixture".into(),
+        email: "maya@example.test".into(),
+        account_id: "acc_agy_1".into(),
+        label: "maya-agy".into(),
+        is_owner: Some(false),
+        owner_login: Some("maya".into()),
+        invalidated: false,
+        auto_rotate: Some(true),
+        expires_at: "2026-12-16T00:00:00Z".into(),
+        last_heartbeat_at: "2026-12-15T00:00:00Z".into(),
+        cached_pool_state: None,
+    };
+    write_json(&lease_path, &lease).unwrap();
+    write_json(&shared_path, &SharedGroup { group }).unwrap();
+
+    for next_exp in [
+        "2026-12-17T00:00:00Z",
+        "2026-12-18T00:00:00Z",
+        "2026-12-19T00:00:00Z",
+    ] {
+        apply_agy_heartbeat_refresh(
+            &lease_path,
+            "lse_agy_48h",
+            &json!({ "expires_at": next_exp }),
+        );
+        let updated: Lease = read_json(&lease_path).unwrap();
+        assert_eq!(updated.expires_at, next_exp);
+        assert!(!updated.invalidated);
+        assert!(shared_path.exists());
+    }
+
+    assert!(apply_agy_heartbeat_invalidation(
+        &runtime,
+        group,
+        &lease_path,
+        "lse_agy_48h"
+    ));
+    assert!(!shared_path.exists());
+    let invalidated: Lease = read_json(&lease_path).unwrap();
+    assert!(invalidated.invalidated);
+}

@@ -74,6 +74,20 @@ impl ProofTiersSummary {
         &self.adversarial
     }
 
+    /// Promotes the `adversarial` tier to `adversarial (blind-consumer)=Proved` when a verified
+    /// non-dry-run `pdd audit --blind` receipt matches the current HEAD and surface manifest SHA-256.
+    pub fn with_blind_consumer_adversarial(mut self, manifest_sha256: &str) -> Self {
+        let short = &manifest_sha256[..manifest_sha256.len().min(12)];
+        self.adversarial.label = "adversarial (blind-consumer)".to_string();
+        self.adversarial
+            .runs
+            .push(format!("pdd audit --blind (sha256:{short})"));
+        if self.adversarial.status != "Failed" {
+            self.adversarial.status = "Proved".to_string();
+        }
+        self
+    }
+
     pub fn status_for(&self, tier: &str) -> &str {
         match tier {
             "simulated" => self.simulated.status(),

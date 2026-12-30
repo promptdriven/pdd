@@ -26,7 +26,7 @@ fn route_group(route: &RouteSpec) -> &'static str {
         "setup" | "uninstall" | "request-access" | "telemetry" | "init" | "status" | "owner"
         | "update" | "install" | "doctor" => "setup",
         _ if id.starts_with("telemetry.") => "setup",
-        "check" | "lint" | "draw" | "prove" | "prove.contrast" | "try" => "interpreter",
+        "check" | "lint" | "draw" | "prove" | "prove.contrast" | "audit" | "try" => "interpreter",
         "autopilot" | "metrics" => "autopilot",
         "mcp" => "mcp",
         _ if id.starts_with("autopilot.") => "autopilot",
@@ -204,4 +204,55 @@ fn history_words_pattern_matches_cousins_and_skips_ordinary_words() {
     ] {
         assert!(!history.is_match(miss), "{miss}");
     }
+}
+
+fn collect_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_markdown_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn public_autopilot_and_docs_contain_no_internal_leak_tokens() {
+    let root = repo_root();
+    let leak_re = Regex::new(
+        r"(?i:\bserhan\b|\bclaude-opus-5-\d+\b|\bgpt-6\.\d+(?:-\w+)?\b|\brobolectric\b|/Users/serhan\b|/home/ubuntu\b)",
+    )
+    .unwrap();
+    let mut files = Vec::new();
+    collect_markdown_files(&root.join("skills/autopilot"), &mut files);
+    collect_markdown_files(&root.join("docs"), &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected docs and autopilot markdown files"
+    );
+
+    let mut found = Vec::new();
+    for abs in &files {
+        let rel = abs
+            .strip_prefix(&root)
+            .unwrap_or(abs)
+            .to_string_lossy()
+            .replace(char::from(92), "/");
+        let text = fs::read_to_string(abs).unwrap();
+        for (idx, line) in text.lines().enumerate() {
+            for hit in leak_re.find_iter(line) {
+                found.push(format!("{rel}:{}: \"{}\"", idx + 1, hit.as_str()));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "Internal leak token(s) found in public packaged files:\n{}",
+        found.join("\n")
+    );
 }

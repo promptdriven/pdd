@@ -60,6 +60,7 @@ fn run_pdd_stdin(
         cmd.env("PDD_ACCOUNTS_URL", &cloud.origin);
     }
     cmd.env("NO_COLOR", "1")
+        .env_remove("CI")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {
@@ -151,21 +152,15 @@ fn p2_real_needs_fail_closed_reject_stdin_yes_enforce_24h_grant_cap_and_show_in_
         &repo,
         &home,
         &state,
-        &["test", "xr", "--live-local", "--real", "sh"],
+        &["test", "xr", "--real", "sh"],
         &[],
         None,
     );
     assert_eq!(c_bad, 2, "{e_bad}");
 
     // 3. Without `--real android-xr` -> skipped cleanly (exit 3), exact reasons!
-    let (c_skip, o_skip, e_skip) = run_pdd_stdin(
-        &repo,
-        &home,
-        &state,
-        &["test", "xr", "--live-local", "--json"],
-        &[],
-        None,
-    );
+    let (c_skip, o_skip, e_skip) =
+        run_pdd_stdin(&repo, &home, &state, &["test", "xr", "--json"], &[], None);
     assert_eq!(c_skip, 3, "{o_skip}{e_skip}");
     assert!(
         e_skip.contains(
@@ -182,14 +177,7 @@ fn p2_real_needs_fail_closed_reject_stdin_yes_enforce_24h_grant_cap_and_show_in_
         &repo,
         &home,
         &state,
-        &[
-            "test",
-            "xr",
-            "--live-local",
-            "--real",
-            "android-xr",
-            "--json",
-        ],
+        &["test", "xr", "--real", "android-xr", "--json"],
         &[("PDD_LIVE_LOCAL_INTERACTIVE", "1")],
         Some(b"yes\ny\n"),
     );
@@ -225,7 +213,6 @@ fn p2_real_needs_fail_closed_reject_stdin_yes_enforce_24h_grant_cap_and_show_in_
         &[
             "test",
             "xr",
-            "--live-local",
             "--real",
             "android-xr",
             "--real",
@@ -247,7 +234,6 @@ fn p2_real_needs_fail_closed_reject_stdin_yes_enforce_24h_grant_cap_and_show_in_
         &[
             "test",
             "xr",
-            "--live-local",
             "--real",
             "android-xr",
             "--real",
@@ -296,7 +282,7 @@ fn p2_vm_isolation_forbids_os_on_untrusted_and_never_silently_downgrades() {
         &repo,
         &home,
         &state,
-        &["test", "app", "--live-local", "--sandbox", "os"],
+        &["test", "app", "--sandbox", "os"],
         &[("PDD_LIVE_LOCAL_REPO_TRUST", "untrusted")],
         None,
     );
@@ -312,7 +298,7 @@ fn p2_vm_isolation_forbids_os_on_untrusted_and_never_silently_downgrades() {
         &repo,
         &home,
         &state,
-        &["test", "app", "--live-local", "--sandbox", "vm", "--json"],
+        &["test", "app", "--sandbox", "vm", "--json"],
         &[("PDD_TEST_VM_SANDBOX_UNAVAILABLE", "1")],
         None,
     );
@@ -328,7 +314,7 @@ fn p2_vm_isolation_forbids_os_on_untrusted_and_never_silently_downgrades() {
         &repo,
         &home,
         &state,
-        &["test", "app", "--live-local", "--json"],
+        &["test", "app", "--json"],
         &[
             ("PDD_LIVE_LOCAL_REPO_TRUST", "untrusted"),
             ("PDD_TEST_VM_SANDBOX_UNAVAILABLE", "1"),

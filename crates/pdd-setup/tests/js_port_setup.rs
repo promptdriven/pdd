@@ -67,7 +67,7 @@ fn write(path: &Path, text: &str) {
 mod test_executable;
 
 fn make_exec(path: &Path, body: &str) {
-    test_executable::write_executable(path, body, 0o755);
+    with_update_lock(|| test_executable::write_executable(path, body, 0o755));
 }
 
 fn read(path: &Path) -> String {
@@ -153,22 +153,44 @@ fn update_opts<'a>(
     }
 }
 
-/// Serializes `run_update` calls in this test binary (the only tests in
-/// `js_port_setup.rs` that spawn subprocesses via `sh(...)`) so sibling threads
-/// calling `fork()+exec` cannot transiently inherit `.pdd-update.lock`'s
-/// `flock` FD across consecutive `run_update` phases.
+/// Serializes `run_update` and `make_exec` (which spawns `cp` via `test_executable`)
+/// across test threads so no sibling thread can `fork()+exec` while `.pdd-update.lock`'s
+/// `flock` FD is open. Re-entrant per thread so `spawn_override` callbacks that call
+/// `write_platform_package`/`make_exec` inside `run_update` never deadlock.
 static UPDATE_LOCK: Mutex<()> = Mutex::new(());
+thread_local! {
+    static UPDATE_LOCK_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+fn with_update_lock<T>(f: impl FnOnce() -> T) -> T {
+    struct DepthGuard;
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            UPDATE_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let already_held = UPDATE_LOCK_DEPTH.with(|d| d.get() > 0);
+    let _guard = if already_held {
+        None
+    } else {
+        Some(UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+    };
+    UPDATE_LOCK_DEPTH.with(|d| d.set(d.get() + 1));
+    let _depth = DepthGuard;
+    f()
+}
 
 fn run_update(opts: &CliUpdateOptions<'_>) -> (CliUpdateResult, String, String) {
-    let _guard = UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let res = run_cli_update(opts, &mut out, &mut err);
-    (
-        res,
-        String::from_utf8(out).unwrap(),
-        String::from_utf8(err).unwrap(),
-    )
+    with_update_lock(|| {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = run_cli_update(opts, &mut out, &mut err);
+        (
+            res,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    })
 }
 
 const VOLTA_DIRTY_KEYS: [&str; 4] = [
@@ -695,9 +717,15 @@ fn npm_update_delegates_setup_falls_back_to_upgrade_and_reports_failures() {
     assert!(!cache.exists(), "pdd update clears the release check cache");
 
     // A failing delegated setup makes the update fail and shows its error.
+    // Use an isolated prefix so `<prefix>/.pdd-update.lock` is never reused across phases.
+    let pkg_fail = root.join("global-fail/lib/node_modules/@promptdriven/pdd");
+    make_exec(&pkg_fail.join("bin/pdd"), "#!/bin/sh\nexit 0\n");
+    write_pkg_json(&pkg_fail, "@promptdriven/pdd", "0.1.50", "bin/pdd");
+    write_platform_package(&pkg_fail, "0.1.50");
+    let opts_fail = update_opts(&env, &pkg_fail, &root, &state, &fetch, &spawn, false);
     *setup_replies.borrow_mut() =
         ["echo 'skills folder is read-only' >&2; exit 1".to_string()].into();
-    let (res, _, err) = run_update(&opts);
+    let (res, _, err) = run_update(&opts_fail);
     assert_eq!(res.exit_code, 1);
     assert!(err.contains("skills folder is read-only"), "{err}");
     assert_eq!(flags.take(), ["--update"]);

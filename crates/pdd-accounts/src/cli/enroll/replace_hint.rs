@@ -455,7 +455,6 @@ mod tests {
     #[test]
     fn clipboard_copy_uses_path_shim_fallback_and_timeout() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let out_file = dir.path().join("copied.txt");
@@ -463,8 +462,7 @@ mod tests {
 
         let write_shim = |name: &str, body: &str| {
             let p = dir.path().join(name);
-            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_executable::write_executable(&p, format!("#!/bin/sh\n{body}\n"), 0o755);
         };
 
         let env_with_path = |extra: &[(&str, &str)]| {

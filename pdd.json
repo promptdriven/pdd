@@ -5,6 +5,7 @@
       {
         "id": "code-space-jit-promote",
         "name": "Live-copy code promotion, frequency, concurrency and patch review",
+        "tier": "real-host",
         "when": [
           "pdd.json",
           "crates/pdd-cli/src/catalog/**",
@@ -19,19 +20,27 @@
           "test/runtime/code-space-jit-promote*.json",
           "docs/cli.md"
         ],
-        "needs": ["cargo", "python3"],
+        "needs": [
+          "cargo",
+          "python3"
+        ],
         "run": "cargo test --locked -p pdd-runtime --test code_jit_promote && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 code_jit_promote"
       },
       {
         "id": "code-space-jit-router",
         "name": "Session policy, local Stories and interactive Hanoi",
+        "tier": "real-host",
         "when": [
           "AGENTS.md",
           "docs/**",
           "product/**",
           "python/README.md",
           "crates/pdd-cli/src/catalog/**",
-          "crates/pdd-cli/src/dispatch/**",
+          "crates/pdd-cli/src/dispatch/authoring.rs",
+          "crates/pdd-cli/src/dispatch/check_options.rs",
+          "crates/pdd-cli/src/dispatch/code_jit.rs",
+          "crates/pdd-cli/src/dispatch/jit.rs",
+          "crates/pdd-cli/src/dispatch/mod.rs",
           "crates/pdd-cli/src/parser.rs",
           "crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_router.rs",
           "crates/pdd-core/src/verification_records.rs",
@@ -39,17 +48,26 @@
           "crates/pdd-runtime/src/code_jit/**",
           "crates/pdd-runtime/src/compiled_test.rs",
           "crates/pdd-runtime/tests/code_jit_router.rs",
-          "runtime-jit/**",
+          "runtime-jit/door-v2-js.mjs",
+          "runtime-jit/door-v2-py.py",
+          "runtime-jit/headless-call.mjs",
+          "runtime-jit/runtime-runner.mjs",
+          "runtime-jit/try-doors.mjs",
           "prompts/cli/code-space-jit-router.prompt.md",
           "user_stories/code-space-jit-routing.md",
           "test/runtime/code-space-jit-routing*.json"
         ],
-        "needs": ["cargo", "git", "python3"],
+        "needs": [
+          "cargo",
+          "git",
+          "python3"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 code_jit_router && cargo test --locked -p pdd-runtime --test code_jit_router && cargo test --locked -p pdd-cli --test docs"
       },
       {
         "id": "code-space-jit",
         "name": "Local execution, freshness and reverse sync",
+        "tier": "real-host",
         "when": [
           "Cargo.lock",
           "crates/pdd-core/src/lib.rs",
@@ -72,12 +90,17 @@
           "prompts/cli/code-space-jit.prompt.md",
           "test/runtime/code-space-jit-*.json"
         ],
-        "needs": ["cargo", "node", "python3"],
+        "needs": [
+          "cargo",
+          "node",
+          "python3"
+        ],
         "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && cargo test --locked -p pdd-runtime --test code_jit_door_v2 --test code_jit_door_v2_adapters --test code_jit_door_v2_go --test code_jit_door_v2_cpp && node --test test/door-v2-js.test.mjs test/door-v2-py.test.mjs"
       },
       {
         "id": "code-space-jit-java",
         "name": "Java pdd.door.v2 adapter build, runtime and CLI integration",
+        "tier": "real-host",
         "when": [
           "crates/pdd-runtime/src/code_jit/door_java.rs",
           "crates/pdd-runtime/src/code_jit/executor.rs",
@@ -88,12 +111,18 @@
           "prompts/cli/code-space-jit.prompt.md",
           "test/runtime/code-space-jit-freshness.java-adapter.json"
         ],
-        "needs": ["cargo", "git", "javac", "java"],
+        "needs": [
+          "cargo",
+          "git",
+          "javac",
+          "java"
+        ],
         "run": "cargo test --locked -p pdd-runtime --test code_jit_door_v2_java && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 code_jit_java_door_cli"
       },
       {
         "id": "code-space-jit-csharp",
         "name": "C# (.NET) mixed-mode door adapter on shared pdd.door.v2 Host",
+        "tier": "real-host",
         "when": [
           "crates/pdd-cli/src/main.rs",
           "crates/pdd-cli/tests/code_jit_csharp_cli.rs",
@@ -107,12 +136,16 @@
           "prompts/cli/code-space-jit.prompt.md",
           "test/runtime/code-space-jit-freshness.csharp-adapter.json"
         ],
-        "needs": ["cargo", "dotnet"],
+        "needs": [
+          "cargo",
+          "dotnet"
+        ],
         "run": "cargo test --locked -p pdd-runtime --test code_jit_door_v2_csharp && cargo test --locked -p pdd-cli --test code_jit_csharp_cli"
       },
       {
         "id": "sparse-checkout-cli",
         "name": "Lint, draw, and status in a Git sparse checkout",
+        "tier": "real-host",
         "when": [
           "crates/pdd-infra/src/git.rs",
           "crates/pdd-core/src/discovery/mod.rs",
@@ -124,12 +157,16 @@
           "crates/pdd-cli/tests/js_port_lint_cli/main.rs",
           "crates/pdd-cli/tests/js_port_lint_cli/sparse_checkout.rs"
         ],
-        "needs": ["cargo", "git"],
+        "needs": [
+          "cargo",
+          "git"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli sparse_checkout::"
       },
       {
         "id": "cli-auto-update",
         "name": "Background CLI updates and safe activation",
+        "tier": "real-host",
         "when": [
           "crates/pdd-setup/Cargo.toml",
           "crates/pdd-setup/src/install/**",
@@ -142,12 +179,16 @@
           "user_stories/cli-auto-update.md",
           "test/runtime/cli-auto-update*.json"
         ],
-        "needs": ["cargo", "python3"],
+        "needs": [
+          "cargo",
+          "python3"
+        ],
         "run": "cargo test --locked -p pdd-setup --lib -- --test-threads=1 && cargo test --locked -p pdd-cli --test auto_update"
       },
       {
         "id": "cli-update-preview",
         "name": "Read-only CLI and managed runtime-client update preview",
+        "tier": "real-host",
         "when": [
           "Cargo.lock",
           "crates/pdd-cli/src/catalog/**",
@@ -165,12 +206,15 @@
           "user_stories/update-dry-run-runtime-client.md",
           "test/runtime/update-dry-run-runtime-client.json"
         ],
-        "needs": ["cargo"],
+        "needs": [
+          "cargo"
+        ],
         "run": "cargo test --locked -p pdd-runtime --test manager_and_bridge && cargo test --locked -p pdd-setup --lib install::update::preview && cargo test --locked -p pdd-cli --test docs --test cli_dispatch --test auto_update"
       },
       {
         "id": "verification-records",
         "name": "Verification records and status CLI flow",
+        "tier": "real-host",
         "when": [
           ".pdd/.gitignore",
           "crates/pdd-core/src/verification_records.rs",
@@ -193,12 +237,17 @@
           "test/runtime/verification-records.json",
           "user_stories/verification-records.md"
         ],
-        "needs": ["cargo", "node", "python3"],
+        "needs": [
+          "cargo",
+          "node",
+          "python3"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli verification_records && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 pd_lf_reruns_only_the_last_failed_story_and_refuses_fresh"
       },
       {
         "id": "affected-story-cli",
         "name": "Affected Story CLI selection and runtime dispatch",
+        "tier": "real-host",
         "when": [
           "crates/pdd-cli/src/catalog/**",
           "crates/pdd-cli/src/dispatch/authoring.rs",
@@ -210,12 +259,18 @@
           "runtime-jit/runtime-runner.mjs",
           "test/affected-checks/**"
         ],
-        "needs": ["cargo", "git", "node", "npm"],
+        "needs": [
+          "cargo",
+          "git",
+          "node",
+          "npm"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli affected"
       },
       {
         "id": "scenario-only-cli",
         "name": "Scenario-only hosted CLI validation and split Story results",
+        "tier": "real-host",
         "when": [
           "crates/pdd-cli/src/catalog/**",
           "crates/pdd-cli/src/dispatch/authoring.rs",
@@ -230,51 +285,146 @@
           "test/runtime-runner.test.mjs",
           "user_stories/scenario-only-split-story.md"
         ],
-        "needs": ["cargo", "node", "npm"],
+        "needs": [
+          "cargo",
+          "node",
+          "npm"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 scenario_only:: && node --test --test-name-pattern=scenario-only test/runtime-runner.test.mjs"
       },
       {
         "id": "pdd-accounts-wrappers",
         "name": "pdd-accounts wrapper and formal integration tests",
-        "when": ["crates/pdd-accounts/**", "crates/pdd-infra/**"],
+        "tier": "real-host",
+        "when": [
+          "crates/pdd-accounts/**",
+          "crates/pdd-infra/**",
+          "prompts/cli/herdr-resume-socket.prompt.md",
+          "prompts/cli/pdd-agy.prompt.md"
+        ],
         "needs": ["cargo"],
         "run": "cargo test --locked -p pdd-accounts --test agy_wrapper --test agy_formal --test wrappers_and_pty_harness --test codex_limits_and_lifecycle"
       },
       {
+        "id": "pdd-infra-host",
+        "name": "pdd-infra Git, safe filesystem, and subprocess host tests",
+        "tier": "real-host",
+        "when": [
+          "crates/pdd-infra/**",
+          "prompts/cli/infra-git.prompt.md",
+          "prompts/cli/infra-fs-safe.prompt.md",
+          "prompts/cli/infra-subprocess.prompt.md"
+        ],
+        "needs": ["cargo", "git"],
+        "run": "cargo test --locked -p pdd-infra"
+      },
+      {
+        "id": "pdd-prove-gates",
+        "name": "pdd prove trust, proof-tier, and native-only boundary gates",
+        "tier": "real-host",
+        "when": [
+          "crates/pdd-prove/**",
+          "crates/pdd-core/src/verify_paths/**",
+          "prompts/cli/prove.prompt.md",
+          "user_stories/prove-*.md",
+          "test/runtime/prove-*.json"
+        ],
+        "needs": ["cargo", "git"],
+        "run": "cargo test --locked -p pdd-prove"
+      },
+      {
+        "id": "autopilot-host",
+        "name": "Autopilot worker preflight and 24/7 watch host integration tests",
+        "tier": "real-host",
+        "when": [
+          "crates/pdd-cli/src/dispatch/autopilot/**",
+          "crates/pdd-cli/tests/cli_dispatch/autopilot_watch_chaos*.rs",
+          "crates/pdd-cli/tests/parity/install_herdr_cli.rs",
+          "prompts/cli/autopilot-worker-host.prompt.md",
+          "prompts/cli/autopilot-watch-host.prompt.md"
+        ],
+        "needs": ["cargo", "git", "python3"],
+        "run": "cargo test --locked -p pdd-cli --test cli_dispatch autopilot_watch_chaos && cargo test --locked -p pdd-cli --test parity install_herdr_cli::autopilot_gates_tests::"
+      },
+      {
+        "id": "live-local-sandbox",
+        "name": "Disposable sandbox, proxy key-swap, and live-local CLI host tests",
+        "tier": "real-host",
+        "when": [
+          "crates/pdd-cli/src/live_local/**",
+          "crates/pdd-core/src/live_local/**",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2/live_local/**",
+          "prompts/cli/live-local-sandbox.prompt.md"
+        ],
+        "needs": ["cargo", "git"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 live_local::"
+      },
+      {
+        "id": "hosted-embed",
+        "name": "Hosted Interpreter browser handoff, Git origin, and job-context tests",
+        "tier": "real-host",
+        "when": [
+          "runtime-jit/hosted-context.mjs",
+          "runtime-jit/hosted-context.test.mjs",
+          "prompts/cli/hosted-embed.prompt.md"
+        ],
+        "needs": ["node", "git"],
+        "run": "node --test runtime-jit/hosted-context.test.mjs"
+      },
+      {
         "id": "client-jit-host",
         "name": "Client JIT host: SQLite inventory, sim-ast sandbox and bridge",
+        "tier": "real-host",
         "when": [
-          "runtime-jit/**",
+          "runtime-jit/bridge.mjs",
+          "runtime-jit/cache.mjs",
+          "runtime-jit/module-host.mjs",
+          "runtime-jit/operations.mjs",
+          "runtime-jit/sim-ast-vm.py",
+          "runtime-jit/child-env-pattern.txt",
+          "runtime-jit/CONTRACT.md",
           "test/client-jit-host.test.mjs",
           "test/client-jit-host.formal.test.mjs",
           "test/helpers/client-jit-repo.mjs",
           "test/fixtures/client-jit-host.json",
-          "scripts/prove-client-jit.mjs"
+          "scripts/prove-client-jit.mjs",
+          "prompts/cli/client-jit-host.prompt.md"
         ],
         "needs": ["node", "python3"],
-        "tier": "local-live",
         "run": "node --test test/client-jit-host.test.mjs test/client-jit-host.formal.test.mjs"
       },
       {
         "id": "launchers-and-tooling",
         "name": "npm and PyPI launchers, release tooling, and skill checks",
+        "tier": "real-host",
         "when": [
           "bin/**",
           "python/**",
           "scripts/**",
           "skills/**",
           ".github/workflows/**",
+          "runtime-jit/headless-call.mjs",
+          "runtime-jit/managed-serve.mjs",
+          "runtime-jit/plain-ui-serve.mjs",
+          "runtime-jit/runtime-runner.mjs",
+          "runtime-jit/runtime-scope.mjs",
+          "runtime-jit/try-doors.mjs",
+          "prompts/cli/python-launcher.prompt.md",
           "test/**/*.test.mjs",
           "test/helpers/*.mjs",
           "test/fixtures/**",
           "package*.json"
         ],
-        "needs": ["node", "npm"],
+        "needs": [
+          "node",
+          "npm"
+        ],
         "run": "npm run test:tooling"
       },
       {
         "id": "ui-lint",
         "name": "UI navigation, fresh-open and product boundary lint",
+        "tier": "real-host",
         "when": [
           "crates/pdd-lint/src/rules/**",
           "crates/pdd-core/src/discovery/**",
@@ -282,12 +432,31 @@
           "prompts/cli/ui-screen-connectivity.prompt.md",
           "prompts/cli/repo-hygiene-lint.prompt.md"
         ],
-        "needs": ["cargo", "git"],
+        "needs": [
+          "cargo",
+          "git"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli ui_"
+      },
+      {
+        "id": "migration-batch",
+        "name": "Staged prompt migration batch generation and atomic swaps",
+        "tier": "real-host",
+        "when": [
+          "runtime-jit/migration-batch.mjs",
+          "prompts/cli/migration-batch.prompt.md",
+          "test/migration-batch.test.mjs",
+          "test/migration-batch-named-input.test.mjs",
+          "test/review-4254.test.mjs",
+          "test/review-4254-b.test.mjs"
+        ],
+        "needs": ["node"],
+        "run": "node --test test/migration-batch.test.mjs test/migration-batch-named-input.test.mjs test/review-4254.test.mjs test/review-4254-b.test.mjs"
       },
       {
         "id": "prompt-cards-and-lint",
         "name": "Prompt SVG cards and offline PDD lint",
+        "tier": "real-host",
         "when": [
           ".pdd/cards/**",
           ".gitattributes",
@@ -302,8 +471,33 @@
           "scripts/check-prompt-cards.mjs",
           "pdd.json"
         ],
-        "needs": ["cargo", "node"],
+        "needs": [
+          "cargo",
+          "node"
+        ],
         "run": "node scripts/check-prompt-cards.mjs"
+      },
+      {
+        "id": "blind-consumer-audit",
+        "name": "Mechanically isolated blind-consumer oracle (pdd audit --blind)",
+        "tier": "real-host",
+        "when": [
+          "crates/pdd-infra/src/blind_http.rs",
+          "crates/pdd-core/src/verify_paths/tiers.rs",
+          "crates/pdd-prove/src/blind_audit/**",
+          "crates/pdd-prove/src/runner.rs",
+          "crates/pdd-prove/tests/blind_audit.rs",
+          "crates/pdd-cli/src/dispatch/blind_audit.rs",
+          "crates/pdd-cli/tests/blind_audit_cli.rs",
+          "prompts/cli/blind-audit.prompt.md",
+          "user_stories/blind-consumer-audit.md",
+          "test/runtime/blind-consumer-audit.json"
+        ],
+        "needs": [
+          "cargo",
+          "git"
+        ],
+        "run": "cargo test --locked -p pdd-prove --test blind_audit && cargo test --locked -p pdd-cli --test blind_audit_cli"
       }
     ]
   }

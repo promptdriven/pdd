@@ -29,12 +29,12 @@ The blind auditor loads this file from `base_sha`, never from the PR under revie
 
 - Trace each new module from a real production caller. A module exercised solely by tests needs production wiring or removal.
 - Follow optional dependencies through the production constructor. Check that defaults such as `None` and fallback paths leave the feature reachable.
-- Follow the native adapter on a real host. An emulator stub or Robolectric bypass cannot supply evidence for an OS boundary.
+- Follow the native adapter on a real host. An emulator stub or unit-test framework mock cannot supply evidence for an OS boundary.
 - Trace telemetry fields back to runtime measurements or events. A hardcoded value cannot demonstrate that the feature ran.
 
 ## Stage 1 Prompt Space PRs
 
-A person reviews prompts before code exists. Report open product/UX choices as questions, not P1s. Block on contradictions between `product/{map,plan,architecture}.md`, prompts, and Stories, missing acceptance criteria, broken lint/links, code files in the diff, `Closes #<N>` / `Fixes #<N>` instead of `Refs #<N>`, or skipping `pdd test` / live Prompt Interpreter run (`pdd <PROMPT.md|STORY>` with `--page` for UI, `--cli` for CLI, `--serve` for HTTP) when `pdd` and GitHub sign-in are available.
+A person reviews prompts before code exists. Report open product/UX choices as questions, not P1s. Block on contradictions between `product/{map,plan,architecture}.md`, prompts, and Stories, missing acceptance criteria, broken lint/links, code files in the diff, `Closes #<N>` / `Fixes #<N>` instead of `Refs #<N>`, or skipping `pdd test --no-open` when `pdd` and GitHub sign-in are available. In headless or CI runs, passing `pdd test --no-open` Stories finish Prompt Space — do not require an interactive live Prompt Interpreter session (`--page`, `--cli`, `--serve`) unless a person is present or explicitly asks.
 
 ## Round 3 and later & pre-existing findings
 

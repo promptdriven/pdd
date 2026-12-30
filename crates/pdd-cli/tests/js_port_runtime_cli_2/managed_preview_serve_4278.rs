@@ -8,7 +8,6 @@ use pdd_cli::{run_cli, RunCliOptions};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::tempdir;
@@ -359,12 +358,7 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
     assert!(git_ok);
 
     let gh = bin.join("gh");
-    fs::write(
-        &gh,
-        "#!/bin/sh\nif [ \"$1\" = auth ] && [ \"$2\" = token ]; then echo ghp_fake_4278_token; exit 0; fi\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(&gh, "#!/bin/sh\nif [ \"$1\" = auth ] && [ \"$2\" = token ]; then echo ghp_fake_4278_token; exit 0; fi\nexit 0\n", 0o755);
 
     let runner_path = repo_root().join("runtime-jit/runtime-runner.mjs");
     let capture_path = tmp.path().join("captured-run-try.json");

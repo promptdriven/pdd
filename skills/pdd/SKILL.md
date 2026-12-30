@@ -2,7 +2,7 @@
 name: pdd
 description: Prompt-driven development workflow. Use when planning a product, fixing a bug, adding a feature, or making a small non-product change in a repository that uses PDD.
 metadata:
-  pdd-skills: 0.2.13
+  pdd-skills: 0.2.14
 ---
 
 # PDD
@@ -82,6 +82,6 @@ Before committing, inspect `git status` and `git diff`, stage named paths only, 
 - [Product](references/product.md): two or more parts.
 - [UI and screens](references/ui-and-screens.md): any screen.
 - [Ports and native code](references/ports-and-native.md): CLIs, outside effects, existing code.
-- [Story harnesses](references/story-harnesses.md): simulated ports, seed data, faults, `--live-local`.
+- [Story harnesses](references/story-harnesses.md): simulated ports, seed data, faults, local proof (`--mock` to skip).
 - [Verification](references/verification.md): Code Space.
 - [Review](references/review.md): reader, premise, and blind review.
