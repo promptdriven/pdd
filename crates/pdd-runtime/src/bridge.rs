@@ -389,6 +389,25 @@ pub struct ServeOptions {
     pub surfaces: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JitShellContext {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub interactive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub revisions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door_marker_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TryOptionsExt {
     pub base: TryOptions,
@@ -396,6 +415,7 @@ pub struct TryOptionsExt {
     pub live_local: LiveLocalOptions,
     pub real_code: Option<RealCodeHandoff>,
     pub allow_unverified_real_code: bool,
+    pub jit_shell: Option<JitShellContext>,
 }
 
 #[derive(Debug, Clone)]
@@ -1106,6 +1126,10 @@ fn spawn_runner(
         "PDD_RUNTIME_PAYLOAD",
     ] {
         cmd.env_remove(key);
+    }
+    if subcommand == "try" {
+        cmd.env_remove("PDD_JIT_SHELL_CONTEXT");
+        cmd.env_remove("PDD_JIT_SHELL_DISABLED");
     }
     #[cfg(unix)]
     let (payload_reader, payload_writer) = if subcommand == "check"
@@ -2038,6 +2062,11 @@ pub fn run_try_ext(
                     );
                 }
             }
+        }
+    }
+    if let (Some(map), Some(ctx)) = (payload.as_object_mut(), ext.jit_shell.as_ref()) {
+        if let Ok(val) = serde_json::to_value(ctx) {
+            map.insert("jit_shell".to_string(), val);
         }
     }
     let interactive_door =

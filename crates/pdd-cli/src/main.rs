@@ -72,6 +72,14 @@ fn main() {
         }
         return;
     }
+    if args.first().map(String::as_str) == Some(pdd_cli::JIT_SHELL_OBSERVE_ARG) {
+        if let Err(err) = pdd_cli::run_jit_shell_observe_cli(&cwd, &env_map, current_bin.as_deref())
+        {
+            eprintln!("{err}");
+            process::exit(1);
+        }
+        return;
+    }
     let stdin_is_tty = std::io::stdin().is_terminal();
     let stdout_is_tty = std::io::stdout().is_terminal();
     let stderr_is_tty = std::io::stderr().is_terminal();

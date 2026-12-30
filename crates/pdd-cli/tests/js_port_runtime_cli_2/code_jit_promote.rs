@@ -2521,3 +2521,928 @@ fn jit_compile_runs_builder_next_to_empty_src_while_blocking_sibling_project() {
     );
     assert!(root.join("a.py").exists());
 }
+
+/// Full end-to-end real-PTY + real-binary + real-runtime-client verification of #4449:
+/// 1. Live 8-command Tower of Hanoi play inside one `pdd hanoi --shell --new` session updates
+///    `frequency.count` synchronously during play (`1..=8`, including identical `hanoi move A C`
+///    args), excludes setup, failed (`exit_code: 1`), refused, and replayed calls, and gives ZERO
+///    extra credit on `exit 0`.
+/// 2. In an approved auto-generate workspace, Move 3 triggers ONE background JIT build (via a
+///    counting builder) without replaying moves or altering live board state; applying the review
+///    makes a subsequent `pdd hanoi --shell` run local code with ZERO provider HTTP calls.
+/// 3. `--no-jit`, setup-only `--shell` (`exit 0`) / `--cli`, prompt edit resets, and 3 separate
+///    non-shell launches (`pdd hanoi --call`) all behave strictly per policy.
+#[cfg(unix)]
+#[test]
+fn interactive_shell_hanoi_counts_live_triggers_build_without_exit_double_count_and_runs_warm_with_zero_provider_calls(
+) {
+    use std::collections::HashMap;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    const HANOI_OWNER: &str = "prompts/hanoi.prompt.md";
+
+    #[derive(Clone)]
+    struct HanoiState {
+        pegs: [Vec<u8>; 3],
+        moves: usize,
+    }
+    impl HanoiState {
+        fn new() -> Self {
+            Self {
+                pegs: [vec![3, 2, 1], vec![], vec![]],
+                moves: 0,
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let origin_bg = origin.clone();
+    let sessions: Arc<Mutex<HashMap<String, HanoiState>>> = Arc::new(Mutex::new(HashMap::new()));
+    let sessions_bg = Arc::clone(&sessions);
+    let action_seq = Arc::new(AtomicUsize::new(0));
+    let action_seq_bg = Arc::clone(&action_seq);
+    let provider_requests = Arc::new(AtomicUsize::new(0));
+    let provider_requests_bg = Arc::clone(&provider_requests);
+    let check_requests = Arc::new(AtomicUsize::new(0));
+    let check_requests_bg = Arc::clone(&check_requests);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let origin = origin_bg.clone();
+            let sessions = Arc::clone(&sessions_bg);
+            let action_seq = Arc::clone(&action_seq_bg);
+            let provider_requests = Arc::clone(&provider_requests_bg);
+            let check_requests = Arc::clone(&check_requests_bg);
+            std::thread::spawn(move || {
+                let Some((method, path, body)) = super::read_request(&mut stream) else {
+                    return;
+                };
+                provider_requests.fetch_add(1, Ordering::SeqCst);
+                let doc = super::request_json(&body);
+                let rid = doc
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+                    .to_string();
+
+                let (status, reply) = if method == "GET" && path == "/v1/capacity" {
+                    ("200 OK", json!({"ok": true, "features": []}))
+                } else if method == "POST" && path == "/v1/lint" {
+                    (
+                        "200 OK",
+                        super::mock_lint::passing_lint_job_from_body(&rid, &body),
+                    )
+                } else if method == "POST" && path == "/v1/try" {
+                    sessions
+                        .lock()
+                        .unwrap()
+                        .insert(rid.clone(), HanoiState::new());
+                    (
+                        "200 OK",
+                        json!({
+                            "id": rid,
+                            "requestId": rid,
+                            "command": "try",
+                            "state": "passed",
+                            "engine_sha": super::mock_lint::MOCK_ENGINE_SHA,
+                            "result": {
+                                "id": rid,
+                                "url": format!("{origin}/s/{rid}/"),
+                                "session": { "id": rid, "state": "running" }
+                            },
+                            "usage": {"calls": 0, "accounting_complete": true}
+                        }),
+                    )
+                } else if method == "GET"
+                    && path.starts_with("/v1/try/")
+                    && path.ends_with("/model")
+                {
+                    (
+                        "200 OK",
+                        json!({
+                            "entries": [{
+                                "entry_path": HANOI_OWNER,
+                                "operation": "main",
+                                "cli": true,
+                                "input_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "argv": { "type": "array", "items": { "type": "string" } }
+                                    },
+                                    "required": ["argv"],
+                                    "additionalProperties": false
+                                },
+                                "errors": []
+                            }],
+                            "usage": {"calls": 0, "cap": 100, "remaining": 100}
+                        }),
+                    )
+                } else if method == "POST"
+                    && path.starts_with("/v1/try/")
+                    && path.ends_with("/call")
+                {
+                    let sid = path
+                        .trim_start_matches("/v1/try/")
+                        .trim_end_matches("/call")
+                        .to_string();
+                    let argv: Vec<String> = doc
+                        .pointer("/input/argv")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut map = sessions.lock().unwrap();
+                    let st = map.entry(sid.clone()).or_insert_with(HanoiState::new);
+                    let before_world = json!({"pegs": st.pegs, "moves": st.moves});
+                    let act = format!("act-{}", action_seq.fetch_add(1, Ordering::SeqCst) + 1);
+                    match argv.first().map(String::as_str) {
+                        Some("refuse") => (
+                            "200 OK",
+                            json!({
+                                "id": rid,
+                                "requestId": rid,
+                                "command": "call",
+                                "session_id": sid,
+                                "state": "refused",
+                                "result": {
+                                    "refusals": [{"code": "policy_refused", "message": "Refused by policy"}],
+                                    "report": {"action_id": act, "verdict": "refused", "replayed": false}
+                                },
+                                "usage": {"calls": 0, "accounting_complete": true}
+                            }),
+                        ),
+                        Some("replay") => {
+                            let after_world = json!({"pegs": st.pegs, "moves": st.moves});
+                            (
+                                "200 OK",
+                                json!({
+                                    "id": rid,
+                                    "requestId": rid,
+                                    "command": "call",
+                                    "session_id": sid,
+                                    "state": "passed",
+                                    "result": {
+                                        "program_result": {"stdout": "Replayed move\n", "stderr": "", "exit_code": 0},
+                                        "input_world": before_world,
+                                        "world": after_world,
+                                        "report": {"action_id": "act-replayed", "verdict": "passed", "replayed": true}
+                                    },
+                                    "usage": {"calls": 0, "accounting_complete": true}
+                                }),
+                            )
+                        }
+                        Some("start") => {
+                            *st = HanoiState::new();
+                            let after_world = json!({"pegs": st.pegs, "moves": st.moves});
+                            (
+                                "200 OK",
+                                json!({
+                                    "id": rid,
+                                    "requestId": rid,
+                                    "command": "call",
+                                    "session_id": sid,
+                                    "state": "passed",
+                                    "result": {
+                                        "program_result": {"stdout": "Started Hanoi\nMoves: 0\n", "stderr": "", "exit_code": 0},
+                                        "input_world": before_world,
+                                        "world": after_world,
+                                        "report": {"action_id": act, "verdict": "passed", "replayed": false}
+                                    },
+                                    "usage": {"calls": 1, "accounting_complete": true}
+                                }),
+                            )
+                        }
+                        Some("move") if argv.len() == 3 => {
+                            let peg_idx = |name: &str| match name {
+                                "A" => Some(0usize),
+                                "B" => Some(1usize),
+                                "C" => Some(2usize),
+                                _ => None,
+                            };
+                            let (exit_code, stdout, stderr) =
+                                match (peg_idx(&argv[1]), peg_idx(&argv[2])) {
+                                    (Some(f), Some(t)) if f != t => {
+                                        let legal = match (st.pegs[f].last(), st.pegs[t].last()) {
+                                            (Some(&disk), None) => Some(disk),
+                                            (Some(&disk), Some(&top)) if disk < top => Some(disk),
+                                            _ => None,
+                                        };
+                                        if let Some(disk) = legal {
+                                            st.pegs[f].pop();
+                                            st.pegs[t].push(disk);
+                                            st.moves += 1;
+                                            let won = if st.pegs[2] == vec![3, 2, 1] {
+                                                "You won!\n"
+                                            } else {
+                                                ""
+                                            };
+                                            (
+                                                0,
+                                                format!(
+                                                    "Moved {}->{}\nMoves: {}\n{won}",
+                                                    argv[1], argv[2], st.moves
+                                                ),
+                                                String::new(),
+                                            )
+                                        } else {
+                                            (1, String::new(), "Illegal move\n".to_string())
+                                        }
+                                    }
+                                    _ => (1, String::new(), "Bad peg\n".to_string()),
+                                };
+                            let after_world = json!({"pegs": st.pegs, "moves": st.moves});
+                            (
+                                "200 OK",
+                                json!({
+                                    "id": rid,
+                                    "requestId": rid,
+                                    "command": "call",
+                                    "session_id": sid,
+                                    "state": "passed",
+                                    "result": {
+                                        "program_result": {"stdout": stdout, "stderr": stderr, "exit_code": exit_code},
+                                        "input_world": before_world,
+                                        "world": after_world,
+                                        "report": {"action_id": act, "verdict": "passed", "replayed": false}
+                                    },
+                                    "usage": {"calls": 1, "accounting_complete": true}
+                                }),
+                            )
+                        }
+                        _ => (
+                            "200 OK",
+                            json!({
+                                "id": rid,
+                                "requestId": rid,
+                                "command": "call",
+                                "session_id": sid,
+                                "state": "passed",
+                                "result": {
+                                    "program_result": {"stdout": "", "stderr": "Unknown command\n", "exit_code": 1},
+                                    "input_world": before_world,
+                                    "world": before_world,
+                                    "report": {"action_id": act, "verdict": "passed", "replayed": false}
+                                },
+                                "usage": {"calls": 1, "accounting_complete": true}
+                            }),
+                        ),
+                    }
+                } else if method == "POST" && path == "/v1/check" {
+                    check_requests.fetch_add(1, Ordering::SeqCst);
+                    let check_ok = json!({
+                        "criterion_id": "start-game",
+                        "target": "result",
+                        "path": "/stdout",
+                        "op": "equals",
+                        "expected": "Started Hanoi\nMoves: 0\n",
+                        "actual": "Started Hanoi\nMoves: 0\n",
+                        "passed": true
+                    });
+                    let exit_ok = json!({
+                        "criterion_id": "start-game",
+                        "target": "result",
+                        "path": "/exit_code",
+                        "op": "equals",
+                        "expected": 0,
+                        "actual": 0,
+                        "passed": true
+                    });
+                    (
+                        "200 OK",
+                        json!({
+                            "id": rid,
+                            "requestId": rid,
+                            "command": "check",
+                            "state": "passed",
+                            "engine_sha": super::mock_lint::MOCK_ENGINE_SHA,
+                            "result": {
+                                "passed": true,
+                                "checks": [check_ok, exit_ok],
+                                "failed_checks": [],
+                                "report": {"samples": [{"steps": [{"step_id": "start", "checks": [check_ok, exit_ok]}]}]}
+                            },
+                            "usage": {"calls": 1, "accounting_complete": true}
+                        }),
+                    )
+                } else if method == "GET" && path.starts_with("/v1/runs/") {
+                    let run_id = path
+                        .trim_start_matches("/v1/runs/")
+                        .split('?')
+                        .next()
+                        .unwrap_or(&rid);
+                    (
+                        "200 OK",
+                        json!({
+                            "id": run_id,
+                            "requestId": run_id,
+                            "command": "try",
+                            "state": "passed",
+                            "engine_sha": super::mock_lint::MOCK_ENGINE_SHA,
+                            "result": {
+                                "id": run_id,
+                                "url": format!("{origin}/s/{run_id}/"),
+                                "session": { "id": run_id, "state": "running" }
+                            }
+                        }),
+                    )
+                } else if method == "POST"
+                    && path.starts_with("/v1/try/")
+                    && path.ends_with("/stop")
+                {
+                    let sid = path
+                        .trim_start_matches("/v1/try/")
+                        .trim_end_matches("/stop");
+                    (
+                        "200 OK",
+                        json!({
+                            "id": rid,
+                            "requestId": rid,
+                            "command": "stop",
+                            "state": "passed",
+                            "result": {"session": {"id": sid, "state": "stopped"}}
+                        }),
+                    )
+                } else if method == "DELETE" && path.starts_with("/v1/try/") {
+                    ("404 Not Found", json!({}))
+                } else {
+                    ("200 OK", json!({"ok": true}))
+                };
+                let body_s = reply.to_string();
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_s.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body_s.as_bytes());
+            });
+        }
+    });
+
+    let setup_hanoi_repo = |root: &std::path::Path, pdd_json: Value, backdate_secs: u64| {
+        for dir in ["prompts", "user_stories", "tests"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        super::init_git(root);
+        fs::write(
+            root.join(HANOI_OWNER),
+            "# hanoi\n\nCommand-line Tower of Hanoi game.\n\n## Commands\n\n| Command | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `main` | `{ argv: text[] }` | `{ stdout: text, stderr: text, exit_code: int }` | — | — |\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("user_stories/hanoi.md"),
+            "# Hanoi\n\nAs a player, I want to play Tower of Hanoi in the terminal, so that I can solve the puzzle.\n\n## Acceptance criteria\n\n1. **start-game** `hanoi start` prints Started Hanoi and Moves: 0 and exits 0.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/hanoi.json"),
+            json!({
+                "entry_path": HANOI_OWNER,
+                "steps": [{
+                    "id": "start",
+                    "entry_path": HANOI_OWNER,
+                    "op": "main",
+                    "input": {"argv": ["start"]},
+                    "checks": {
+                        "start-game": [
+                            ["result", "/stdout", "=", "Started Hanoi\nMoves: 0\n"],
+                            ["result", "/exit_code", "=", 0]
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(root.join("pdd.json"), format!("{pdd_json}\n")).unwrap();
+        if backdate_secs > 0 {
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(backdate_secs);
+            for rel in [
+                HANOI_OWNER,
+                "user_stories/hanoi.md",
+                "tests/hanoi.json",
+                "pdd.json",
+            ] {
+                fs::File::options()
+                    .write(true)
+                    .open(root.join(rel))
+                    .unwrap()
+                    .set_modified(past)
+                    .unwrap();
+            }
+        }
+    };
+
+    let read_status = |root: &std::path::Path, sb: &super::Sandbox| -> Value {
+        let out = Command::new(BIN)
+            .args(["jit", "status", HANOI_OWNER, "--json"])
+            .current_dir(root)
+            .envs(super::mock_lint::HOSTED_TEST_ENV)
+            .env("HOME", &sb.home)
+            .env("XDG_STATE_HOME", &sb.state)
+            .env("PDD_STATE_DIR", &sb.state)
+            .env("PDD_RUNTIME_URL", &origin)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "jit status failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        rows[0].clone()
+    };
+
+    let run_pty_shell = |root: &std::path::Path,
+                         sb: &super::Sandbox,
+                         pdd_args: &[&str],
+                         builder: Option<&std::path::Path>,
+                         shell_commands: &[(&str, Option<u64>)]|
+     -> (i32, String) {
+        let path = format!(
+            "{}:{}",
+            sb.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let cmds_json = serde_json::to_string(
+            &shell_commands
+                .iter()
+                .map(|(cmd, expected_count)| json!({"cmd": cmd, "expect_count": expected_count}))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let args_json = serde_json::to_string(pdd_args).unwrap();
+        let mut py = Command::new("python3");
+        py.args([
+            "-c",
+            r#"
+import json, os, pty, select, subprocess, sys, time
+
+pdd_bin = sys.argv[1]
+pdd_args = json.loads(sys.argv[2])
+steps = json.loads(sys.argv[3])
+owner = sys.argv[4]
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(pdd_bin, [pdd_bin] + pdd_args)
+
+transcript = bytearray()
+def read_until(needle, timeout=25.0):
+    deadline = time.time() + timeout
+    while needle not in transcript:
+        rem = deadline - time.time()
+        assert rem > 0, f"timeout waiting for {needle!r}; transcript={transcript.decode('utf-8','replace')!r}"
+        r, _, _ = select.select([fd], [], [], min(0.25, rem))
+        if not r:
+            continue
+        try:
+            chunk = os.read(fd, 8192)
+        except OSError:
+            break
+        if not chunk:
+            break
+        transcript.extend(chunk)
+    assert needle in transcript, f"EOF waiting for {needle!r}; transcript={transcript.decode('utf-8','replace')!r}"
+
+def jit_count():
+    res = subprocess.run(
+        [pdd_bin, "jit", "status", owner, "--json"],
+        capture_output=True, text=True, check=True,
+    )
+    rows = json.loads(res.stdout)
+    return rows[0]["frequency"]["count"]
+
+read_until(b"Try is ready: hanoi")
+# Immediately after setup (0 user commands), count must be 0 if first step checks setup.
+for idx, step in enumerate(steps):
+    cmd = step["cmd"]
+    expect_count = step["expect_count"]
+    if cmd == "__CHECK_SETUP__":
+        got = jit_count()
+        assert got == expect_count, f"setup count expected {expect_count}, got {got}"
+        continue
+    marker = f"__PDD_STEP_DONE_{idx}__"
+    os.write(fd, f"{cmd}; printf '__PDD_STEP_''DONE_{idx}__\\n'\n".encode())
+    read_until(marker.encode())
+    if expect_count is not None:
+        got = jit_count()
+        assert got == expect_count, f"after step {idx} ({cmd!r}) expected live count {expect_count}, got {got}\ntranscript={transcript.decode('utf-8','replace')}"
+
+os.write(fd, b"exit 0\n")
+deadline = time.time() + 15.0
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            transcript.extend(chunk)
+        except OSError:
+            break
+    done_pid, status = os.waitpid(pid, os.WNOHANG)
+    if done_pid == pid:
+        code = os.waitstatus_to_exitcode(status)
+        sys.stdout.write(transcript.decode("utf-8", "replace"))
+        sys.exit(code)
+_, status = os.waitpid(pid, 0)
+sys.stdout.write(transcript.decode("utf-8", "replace"))
+sys.exit(os.waitstatus_to_exitcode(status))
+"#,
+            BIN,
+            &args_json,
+            &cmds_json,
+            HANOI_OWNER,
+        ])
+        .current_dir(root)
+        .envs(super::mock_lint::HOSTED_TEST_ENV)
+        .env("HOME", &sb.home)
+        .env("XDG_STATE_HOME", &sb.state)
+        .env("XDG_CONFIG_HOME", sb.home.join("config"))
+        .env("PDD_STATE_DIR", &sb.state)
+        .env("PDD_RUNTIME_URL", &origin)
+        .env("PATH", path)
+        .env("SHELL", "/bin/sh")
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env_remove("CI")
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("CLAUDECODE")
+        .env_remove("ANTIGRAVITY_AGENT")
+        .env_remove("PDD_NO_OPEN")
+        .env_remove("PDD_NONINTERACTIVE")
+        .env_remove("PDD_AGENT_ROLE")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN");
+        if let Some(b) = builder {
+            py.env("PDD_JIT_BUILDER", b);
+        }
+        let out = py.output().unwrap();
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code().unwrap_or(1), combined)
+    };
+
+    // -------------------------------------------------------------------------
+    // PART A: Live 8-command Hanoi session with auto_generate=false so we verify
+    // exact live counts 0 -> 1..8 while the shell stays open, exclusion of setup,
+    // failed, refused, and replayed calls, identical args (`hanoi move A C` x3),
+    // and ZERO extra credit after clean `exit 0`.
+    // -------------------------------------------------------------------------
+    {
+        let sb = super::sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("hanoi-live-count");
+        setup_hanoi_repo(&root, json!({"jit": {"auto_generate": false}}), 60);
+        Workspace::at(&root, &sb.state, Default::default())
+            .unwrap()
+            .approve()
+            .unwrap();
+
+        let pre = read_status(&root, &sb);
+        assert_eq!(pre["frequency"]["count"], 0);
+        assert_eq!(pre["decision"]["state"], "prompt-only");
+
+        let (code, log) = run_pty_shell(
+            &root,
+            &sb,
+            &["hanoi", "--shell", "--new"],
+            None,
+            &[
+                ("__CHECK_SETUP__", Some(0)),
+                ("hanoi move C A", Some(0)), // illegal move -> exit_code 1 -> NOT counted
+                ("hanoi refuse", Some(0)),   // server refusal -> NOT counted
+                ("hanoi replay", Some(0)),   // server replayed=true -> NOT counted
+                ("hanoi start", Some(1)),    // command 1
+                ("hanoi move A C", Some(2)), // command 2
+                ("hanoi move A B", Some(3)), // command 3
+                ("hanoi move C B", Some(4)), // command 4
+                ("hanoi move A C", Some(5)), // command 5 (same args as command 2!)
+                ("hanoi move B A", Some(6)), // command 6
+                ("hanoi move B C", Some(7)), // command 7
+                ("hanoi move A C", Some(8)), // command 8 (same args -> Moves: 7, You won!)
+            ],
+        );
+        assert_eq!(code, 0, "Part A PTY shell failed:\n{log}");
+        assert!(log.contains("Moves: 7"), "expected Moves: 7 in log:\n{log}");
+        assert!(log.contains("You won!"), "expected You won! in log:\n{log}");
+
+        // Wait briefly to ensure any async hooks settle, then verify NO extra credit on exit 0!
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let post = read_status(&root, &sb);
+        assert_eq!(
+            post["frequency"]["count"], 8,
+            "clean shell exit MUST NOT double-count (must stay 8, not 9): {post}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // PART B: Live interactive `--shell` triggers ONE real background JIT build
+    // at Move 3 (counting builder) without replaying moves or corrupting board
+    // state; applying the saved review makes a subsequent warm `pdd hanoi --shell`
+    // run local code with ZERO provider HTTP calls!
+    // -------------------------------------------------------------------------
+    {
+        let sb = super::sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("hanoi-live-build");
+        setup_hanoi_repo(&root, json!({}), 60);
+        Workspace::at(&root, &sb.state, Default::default())
+            .unwrap()
+            .approve()
+            .unwrap();
+
+        let builder = tmp.path().join("hanoi-builder.py");
+        let hanoi_py = format!(
+            "# Prompt: {HANOI_OWNER}\nimport sys\nif len(sys.argv) > 1 and sys.argv[1] == 'start':\n    print('Started Hanoi')\n    print('Moves: 0')\nelse:\n    print('hanoi-local-ready')\n"
+        );
+        let builder_script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+_ = json.load(sys.stdin)
+out = {{
+  "files": {{
+    "hanoi.py": {hanoi_py:?},
+    "pdd.json": json.dumps({{"code": {{"targets": {{"{HANOI_OWNER}": {{"kind": "cli", "build": [], "command": ["python3", "hanoi.py"]}}}}}}}}) + "\n"
+  }},
+  "binding": {{"kind": "cli", "build": [], "start": ["python3", "hanoi.py"], "env": []}},
+  "needs_package": False
+}}
+print(json.dumps(out))
+"#,
+            hanoi_py = hanoi_py,
+        );
+        crate::test_executable::write_executable(&builder, builder_script, 0o755);
+
+        let checks_before_part_b = check_requests.load(Ordering::SeqCst);
+        let (code, log) = run_pty_shell(
+            &root,
+            &sb,
+            &["hanoi", "--shell", "--new"],
+            Some(&builder),
+            &[
+                ("hanoi start", Some(1)),
+                ("hanoi move A C", Some(2)),
+                ("hanoi move A B", None), // Move 3 triggers background build!
+                ("hanoi move C B", None), // Move 4 continues smoothly on live board!
+                ("hanoi move A C", None), // Move 5 continues smoothly -> Moves: 4!
+            ],
+        );
+        assert_eq!(code, 0, "Part B PTY shell failed:\n{log}");
+        assert!(
+            log.contains("Moves: 4"),
+            "live board state must advance cleanly to Moves: 4 during background compilation:\n{log}"
+        );
+
+        // Wait for detached background JIT build to finish publishing hanoi.py + pending review.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut review_id = None;
+        while std::time::Instant::now() < deadline {
+            if root.join("hanoi.py").is_file() {
+                let st = read_status(&root, &sb);
+                if let Some(rid) = st["review_id"].as_str().filter(|s| !s.is_empty()) {
+                    review_id = Some(rid.to_owned());
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let review_id = review_id.unwrap_or_else(|| {
+            panic!(
+                "background build did not publish hanoi.py + pending review within 30s; status={}",
+                read_status(&root, &sb)
+            )
+        });
+        assert_eq!(
+            check_requests.load(Ordering::SeqCst) - checks_before_part_b,
+            1,
+            "background JIT MUST run parity verification/build EXACTLY ONCE (no early or duplicate builds)"
+        );
+
+        // Apply pending pdd.json review and confirm prompt becomes `ready`.
+        let apply = Command::new(BIN)
+            .args(["jit", "apply", HANOI_OWNER, "--review-id", &review_id])
+            .current_dir(&root)
+            .envs(super::mock_lint::HOSTED_TEST_ENV)
+            .env("HOME", &sb.home)
+            .env("XDG_STATE_HOME", &sb.state)
+            .env("PDD_STATE_DIR", &sb.state)
+            .env("PDD_RUNTIME_URL", &origin)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            apply.status.success(),
+            "jit apply failed: {}",
+            String::from_utf8_lossy(&apply.stderr)
+        );
+        let ready_status = read_status(&root, &sb);
+        assert_eq!(ready_status["decision"]["state"], "ready");
+
+        // Subsequent warm reuse & local Story execution MUST use ZERO provider HTTP calls!
+        let calls_before = provider_requests.load(Ordering::SeqCst);
+        let warm_reuse = Command::new(BIN)
+            .args(["jit", "compile", HANOI_OWNER])
+            .current_dir(&root)
+            .envs(super::mock_lint::HOSTED_TEST_ENV)
+            .env("HOME", &sb.home)
+            .env("XDG_STATE_HOME", &sb.state)
+            .env("PDD_STATE_DIR", &sb.state)
+            .env("PDD_RUNTIME_URL", &origin)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            warm_reuse.status.success(),
+            "warm reuse failed: stderr={}",
+            String::from_utf8_lossy(&warm_reuse.stderr)
+        );
+        let reuse_rows: Value = serde_json::from_slice(&warm_reuse.stdout).unwrap();
+        assert_eq!(reuse_rows[0]["result"]["action"], "reuse");
+
+        let local_code_test = Command::new(BIN)
+            .args(["test", "--target", "code", "hanoi"])
+            .current_dir(&root)
+            .envs(super::mock_lint::HOSTED_TEST_ENV)
+            .env("HOME", &sb.home)
+            .env("XDG_STATE_HOME", &sb.state)
+            .env("PDD_STATE_DIR", &sb.state)
+            .env("PDD_RUNTIME_URL", &origin)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            local_code_test.status.success(),
+            "local compiled test after apply failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&local_code_test.stdout),
+            String::from_utf8_lossy(&local_code_test.stderr)
+        );
+        assert_eq!(
+            provider_requests.load(Ordering::SeqCst),
+            calls_before,
+            "ready session MUST use ZERO provider calls"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // PART C: `--no-jit` opt-out, setup-only shell exit (0 commands), prompt edit
+    // reset, and 3 separate non-shell launches (`pdd hanoi --call`) equivalence.
+    // -------------------------------------------------------------------------
+    {
+        let sb = super::sandbox();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // C1. `--no-jit` shell session: 4 successful commands -> count stays 0.
+        let no_jit_root = tmp.path().join("hanoi-no-jit");
+        setup_hanoi_repo(&no_jit_root, json!({}), 60);
+        Workspace::at(&no_jit_root, &sb.state, Default::default())
+            .unwrap()
+            .approve()
+            .unwrap();
+        let (code, log) = run_pty_shell(
+            &no_jit_root,
+            &sb,
+            &["hanoi", "--shell", "--new", "--no-jit"],
+            None,
+            &[
+                ("hanoi start", Some(0)),
+                ("hanoi move A C", Some(0)),
+                ("hanoi move A B", Some(0)),
+                ("hanoi move C B", Some(0)),
+            ],
+        );
+        assert_eq!(code, 0, "--no-jit PTY shell failed:\n{log}");
+        assert_eq!(read_status(&no_jit_root, &sb)["frequency"]["count"], 0);
+
+        // C2. Setup-only shell (`exit 0` immediately with 0 commands): count stays 0.
+        let setup_only_root = tmp.path().join("hanoi-setup-only");
+        setup_hanoi_repo(
+            &setup_only_root,
+            json!({"jit": {"auto_generate": false}}),
+            60,
+        );
+        Workspace::at(&setup_only_root, &sb.state, Default::default())
+            .unwrap()
+            .approve()
+            .unwrap();
+        let (code, log) = run_pty_shell(
+            &setup_only_root,
+            &sb,
+            &["hanoi", "--shell", "--new"],
+            None,
+            &[("__CHECK_SETUP__", Some(0))],
+        );
+        assert_eq!(code, 0, "setup-only PTY shell failed:\n{log}");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(read_status(&setup_only_root, &sb)["frequency"]["count"], 0);
+
+        // C3. Editing a prompt after 2 shell commands resets its count to 0, and a new shell
+        //     counts fresh from 1 for the edited revision.
+        let edit_root = tmp.path().join("hanoi-edit-reset");
+        setup_hanoi_repo(&edit_root, json!({"jit": {"auto_generate": false}}), 60);
+        Workspace::at(&edit_root, &sb.state, Default::default())
+            .unwrap()
+            .approve()
+            .unwrap();
+        let (code, log) = run_pty_shell(
+            &edit_root,
+            &sb,
+            &["hanoi", "--shell", "--new"],
+            None,
+            &[("hanoi start", Some(1)), ("hanoi move A C", Some(2))],
+        );
+        assert_eq!(code, 0, "pre-edit PTY shell failed:\n{log}");
+        assert_eq!(read_status(&edit_root, &sb)["frequency"]["count"], 2);
+        let edited_text = format!(
+            "{}\n<!-- edited -->\n",
+            fs::read_to_string(edit_root.join(HANOI_OWNER)).unwrap()
+        );
+        fs::write(edit_root.join(HANOI_OWNER), edited_text).unwrap();
+        assert_eq!(
+            read_status(&edit_root, &sb)["frequency"]["count"],
+            0,
+            "editing the prompt MUST reset its frequency count to 0"
+        );
+        let (code, log) = run_pty_shell(
+            &edit_root,
+            &sb,
+            &["hanoi", "--shell", "--new"],
+            None,
+            &[("hanoi start", Some(1))],
+        );
+        assert_eq!(code, 0, "post-edit PTY shell failed:\n{log}");
+        assert_eq!(read_status(&edit_root, &sb)["frequency"]["count"], 1);
+
+        // C4. 3 separate non-shell launches (`pdd hanoi --call main ...`) on a clean workspace
+        //     still credit 1, 2, 3 cleanly via parent bookkeeping!
+        let sep_root = tmp.path().join("hanoi-three-launches");
+        setup_hanoi_repo(&sep_root, json!({"jit": {"auto_generate": false}}), 60);
+        Workspace::at(&sep_root, &sb.state, Default::default())
+            .unwrap()
+            .approve()
+            .unwrap();
+        let path = format!(
+            "{}:{}",
+            sb.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        for launch in 1..=3 {
+            let out = Command::new(BIN)
+                .args([
+                    "hanoi",
+                    "--call",
+                    "main",
+                    "--input",
+                    r#"{"argv":["start"]}"#,
+                ])
+                .current_dir(&sep_root)
+                .envs(super::mock_lint::HOSTED_TEST_ENV)
+                .env("HOME", &sb.home)
+                .env("XDG_STATE_HOME", &sb.state)
+                .env("XDG_CONFIG_HOME", sb.home.join("config"))
+                .env("PDD_STATE_DIR", &sb.state)
+                .env("PDD_RUNTIME_URL", &origin)
+                .env("PATH", &path)
+                .env("PDD_NO_UPDATE_CHECK", "1")
+                .env("PDD_JIT_INTERACTIVE", "1")
+                .env_remove("CI")
+                .env_remove("PDD_AGENT_ROLE")
+                .env_remove("GH_TOKEN")
+                .env_remove("GITHUB_TOKEN")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "separate launch {launch} failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // Poll briefly for background bookkeeping to settle.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if read_status(&sep_root, &sb)["frequency"]["count"] == launch {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_eq!(
+                read_status(&sep_root, &sb)["frequency"]["count"],
+                launch,
+                "3 separate launches must still reach count {launch}"
+            );
+        }
+    }
+}

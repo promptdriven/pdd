@@ -94,6 +94,29 @@ impl Flight {
         self.waited
     }
 
+    /// Non-blocking probe indicating whether another process currently holds this flight's lock.
+    /// Does not create any cache directories when the flight has not been started.
+    pub fn is_active(ws: &Workspace, key: &str) -> io::Result<bool> {
+        let lock_path = ws
+            .state_dir()
+            .join("cache")
+            .join(hash(key))
+            .join("flight.lock");
+        let file = match File::options().read(true).write(true).open(&lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                Ok(false)
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     pub fn acquire(ws: &Workspace, key: &str) -> io::Result<Self> {
         let dir = directory(ws.state_dir().join("cache").join(hash(key)))?;
         let file = File::options()
