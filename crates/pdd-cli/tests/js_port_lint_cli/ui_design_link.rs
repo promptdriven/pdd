@@ -70,7 +70,10 @@ fn ui_design_link_passes_for_relative_nested_non_ui_and_absent_design_doc() {
         ),
     );
     // 2. Nested prompt with [Design](../../product/design.md#design-tokens) -> 0 warnings.
-    s.write("prompts/phone/views/inbox.ui.svg", VALID_SVG);
+    s.write(
+        "prompts/phone/views/inbox.ui.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\">\n  <rect width=\"390\" height=\"844\" fill=\"#F9FAFB\"/>\n  <text x=\"16\" y=\"40\">Inbox</text>\n</svg>\n",
+    );
     s.write(
         "prompts/phone/inbox.prompt.md",
         &screen_prompt(

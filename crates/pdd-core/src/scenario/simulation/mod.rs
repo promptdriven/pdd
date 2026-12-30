@@ -14,8 +14,8 @@ pub(crate) use normalize::{
 };
 pub(crate) use validate::check_simulation_resource_kind_conflicts_exact;
 pub use validate::{
-    validate_scenario_simulation, validate_scenario_simulation_with_context,
-    validate_scenario_simulation_with_files,
+    is_valid_clock_instant, validate_scenario_simulation,
+    validate_scenario_simulation_with_context, validate_scenario_simulation_with_files,
 };
 
 use crate::scenario::checks::ScenarioRefusal;
