@@ -1631,36 +1631,29 @@ fn wedged_stdin_writer_and_grandchild_holding_stdout_timeout_and_teardown_cleanl
         started.elapsed()
     );
 
-    // P1 #6: Child spawns a sleeping grandchild that inherits stdout and then hangs.
-    // Teardown MUST kill the entire process group so the grandchild does not survive or hang reader join.
-    // Synchronize grandchild creation via a fast first step ("spawn") that atomically writes the PID
-    // file and acknowledges over the door protocol before the second step ("hang") triggers `door-timeout`,
-    // eliminating any startup race under parallel CI load.
-    let tmp = tempdir().unwrap();
-    let gc_pid_file = tmp.path().join("grandchild.pid");
-    let gc_pid_tmp = tmp.path().join("grandchild.pid.tmp");
-    let script = format!(
-        r#"
-import json, os, subprocess, sys, time
-p = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"])
-with open({:?}, "w") as f:
-    f.write(str(p.pid))
-    f.flush()
-os.replace({:?}, {:?})
+    // P1 #6 / #4452: Under OS-enforced DoorPool sandboxing, child Doors cannot spawn
+    // grandchildren at all (Process pgid teardown for spawn-capable CLI processes is covered
+    // in `round3_late_clock_guard_relative_js_target_bounded_cli_and_nested_sql_timeout` and
+    // `round4_blob_nul_fixed_clock_single_dirty_db_ordering_escaped_door_target_and_cli_bg_cleanup`).
+    // Verify a Door attempting to spawn a subprocess fails closed immediately without creating
+    // any child process, and a hanging Door still times out cleanly with `door-timeout`.
+    let script = r#"
+import json, subprocess, sys, time
 for line in sys.stdin:
     req = json.loads(line)
-    if req.get("op") == "spawn":
-        print(json.dumps({{"id": req["id"], "result": p.pid}}), flush=True)
+    op = req["call"]["op"]
+    if op == "spawn":
+        try:
+            subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"])
+            print(json.dumps({"id": req["id"], "result": {"spawned": True}}), flush=True)
+        except OSError as e:
+            print(json.dumps({"id": req["id"], "result": {"spawned": False, "errno": e.errno}}), flush=True)
     else:
         time.sleep(30)
-"#,
-        gc_pid_tmp.to_str().unwrap(),
-        gc_pid_tmp.to_str().unwrap(),
-        gc_pid_file.to_str().unwrap()
-    );
-    let grandchild_door = DoorProject::new(&["python3", "-u", "-c", &script]);
+"#;
+    let grandchild_door = DoorProject::new(&["python3", "-u", "-c", script]);
     let mut gcfg = DoorConfig {
-        timeout: Some(Duration::from_millis(1_000)),
+        timeout: Some(Duration::from_millis(600)),
         ..Default::default()
     };
     gcfg.routes.insert(
@@ -1679,21 +1672,29 @@ for line in sys.stdin:
     );
     let mut gpool = DoorPool::new(gcfg, "").unwrap();
     gpool.bind("gc".into(), grandchild_door.exec()).unwrap();
+    let spawn_check = gpool
+        .run(
+            Call {
+                prompt: "gc.prompt.md".into(),
+                op: "spawn".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        spawn_check.result["spawned"], false,
+        "DoorPool OS sandbox must block subprocess spawning: {:?}",
+        spawn_check.result
+    );
     let gstart = std::time::Instant::now();
     let gerr = gpool
         .run_case(
-            vec![
-                Call {
-                    prompt: "gc.prompt.md".into(),
-                    op: "spawn".into(),
-                    input: Value::Null,
-                },
-                Call {
-                    prompt: "gc.prompt.md".into(),
-                    op: "hang".into(),
-                    input: Value::Null,
-                },
-            ],
+            vec![Call {
+                prompt: "gc.prompt.md".into(),
+                op: "hang".into(),
+                input: Value::Null,
+            }],
             false,
         )
         .unwrap_err()
@@ -1701,30 +1702,10 @@ for line in sys.stdin:
     assert_eq!(gerr, "door-timeout");
     assert!(
         gstart.elapsed() < Duration::from_secs(5),
-        "grandchild holding stdout must not block teardown, took {:?}",
+        "hanging door must time out promptly, took {:?}",
         gstart.elapsed()
     );
     assert!(gpool.door_pid("gc").is_none());
-
-    #[cfg(unix)]
-    {
-        let raw = fs::read_to_string(&gc_pid_file).expect("grandchild pid recorded");
-        let gc_pid: libc::pid_t = raw.trim().parse().expect("valid pid");
-        // Give the OS kernel a brief moment to finish tearing down the SIGKILLed grandchild.
-        let mut alive = true;
-        for _ in 0..40 {
-            let rc = unsafe { libc::kill(gc_pid, 0) };
-            if rc != 0 {
-                alive = false;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(
-            !alive,
-            "grandchild pid {gc_pid} must be killed by process-group teardown"
-        );
-    }
 }
 
 #[test]
@@ -3746,17 +3727,19 @@ fn round6_setup_only_fixed_time_seeds_lazily_and_public_contract_fields_populate
         json!({"caught": "OUT_OF_STOCK", "declared": true})
     );
 
-    // 3. Cross-platform Node.js grandchild pipe-holder teardown test (exercises Unix pgid and
-    //    Windows CREATE_SUSPENDED + Job Object cleanup cleanly without hanging).
+    // 3. Cross-platform Node.js Door subprocess-spawn refusal AND timeout teardown verification (#4452).
     let gc_script = dir.path().join("grandchild_door.mjs");
     fs::write(
         &gc_script,
         r#"
         import { spawn } from 'node:child_process';
-        export function hangWithGrandchild() {
+        export function trySpawn() {
           spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
             stdio: ['ignore', 'inherit', 'inherit'],
           });
+          return 'spawned';
+        }
+        export function hangForever() {
           return new Promise(() => {});
         }
         "#,
@@ -3767,21 +3750,51 @@ fn round6_setup_only_fixed_time_seeds_lazily_and_public_contract_fields_populate
         timeout: Some(Duration::from_millis(600)),
         ..Default::default()
     };
-    gcfg.routes.insert(
-        ("gc.prompt.md".into(), "hangWithGrandchild".into()),
+    for op in ["trySpawn", "hangForever"] {
+        gcfg.routes.insert(
+            ("gc.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "gc".into(),
+                ..Default::default()
+            },
+        );
+    }
+    let mut gpool = DoorPool::new(gcfg, "").unwrap();
+    gpool.bind("gc".into(), gc_proj.exec()).unwrap();
+    let spawn_err = gpool
+        .run_case(
+            vec![Call {
+                prompt: "gc.prompt.md".into(),
+                op: "trySpawn".into(),
+                input: json!({}),
+            }],
+            true,
+        )
+        .unwrap_err();
+    assert_eq!(
+        spawn_err.to_string(),
+        "door-application-error",
+        "Node.js Door child_process.spawn must fail closed inside sandbox"
+    );
+    let mut gcfg2 = DoorConfig {
+        timeout: Some(Duration::from_millis(600)),
+        ..Default::default()
+    };
+    gcfg2.routes.insert(
+        ("gc.prompt.md".into(), "hangForever".into()),
         DoorRoute {
             door: "gc".into(),
             ..Default::default()
         },
     );
-    let mut gpool = DoorPool::new(gcfg, "").unwrap();
-    gpool.bind("gc".into(), gc_proj.exec()).unwrap();
+    let mut gpool2 = DoorPool::new(gcfg2, "").unwrap();
+    gpool2.bind("gc".into(), gc_proj.exec()).unwrap();
     let start = std::time::Instant::now();
-    let err = gpool
+    let err = gpool2
         .run_case(
             vec![Call {
                 prompt: "gc.prompt.md".into(),
-                op: "hangWithGrandchild".into(),
+                op: "hangForever".into(),
                 input: json!({}),
             }],
             true,
@@ -3790,7 +3803,7 @@ fn round6_setup_only_fixed_time_seeds_lazily_and_public_contract_fields_populate
     assert_eq!(err.to_string(), "door-timeout");
     assert!(
         start.elapsed() < Duration::from_secs(5),
-        "grandchild holding stdout must be killed promptly, took {:?}",
+        "hanging Node door must be killed promptly, took {:?}",
         start.elapsed()
     );
 
@@ -5267,6 +5280,863 @@ pub fn list() -> Value {
             .unwrap();
         assert_tx_matrix(&mut pool, prompt);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn door_pool_os_sandbox_enforces_all_four_gaps_across_js_python_and_rust() {
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    // Start a REAL local TCP listener in the Host process so even a loopback TCP connect
+    // attempt proves real kernel-level network isolation (zero external-internet flakiness).
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let tcp_port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let accept_thread = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((_stream, _addr)) => {
+                    accepted_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let outer = tempdir().unwrap();
+    let sibling_dir = outer.path().join("sibling");
+    fs::create_dir_all(&sibling_dir).unwrap();
+    let sibling_escape = sibling_dir.join("outside-sibling.txt");
+    let tmp_escape = std::env::temp_dir().join(format!(
+        "pdd-4452-outside-escape-{}-{}",
+        std::process::id(),
+        tcp_port
+    ));
+    let _ = fs::remove_file(&tmp_escape);
+    let grants = DbGrants {
+        read: true,
+        write: true,
+    };
+    let seed = "CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, lang TEXT NOT NULL);";
+
+    // =========================================================================
+    // 1. JavaScript Door (door-v2-js.mjs + Node --permission + OS sandbox + npm)
+    // =========================================================================
+    {
+        // Plant an ancestor ../node_modules package outside project root (must NEVER load!)
+        let parent_nm = outer.path().join("node_modules/parent-leak");
+        fs::create_dir_all(&parent_nm).unwrap();
+        fs::write(
+            parent_nm.join("package.json"),
+            r#"{"name":"parent-leak","type":"module","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            parent_nm.join("index.js"),
+            "export const leaked = 'parent';\n",
+        )
+        .unwrap();
+
+        let outside_js = outer.path().join("outside-mod.mjs");
+        fs::write(&outside_js, "export const evil = 1;\n").unwrap();
+
+        let js_runner =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-js.mjs");
+        let proj = DoorProject::new(&["node", js_runner.to_str().unwrap(), "src/app.mjs"]);
+        let root = proj._root.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("node_modules/cjs-math")).unwrap();
+        fs::create_dir_all(root.join("node_modules/@acme/greet/node_modules/inner-dep")).unwrap();
+        fs::create_dir_all(root.join("node_modules/escape-link")).unwrap();
+        fs::create_dir_all(root.join("node_modules/sneaky-link")).unwrap();
+
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"door-sandbox-js","type":"module"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/cjs-math/package.json"),
+            r#"{"name":"cjs-math","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/cjs-math/index.js"),
+            "exports.triple = n => n * 3;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/@acme/greet/node_modules/inner-dep/package.json"),
+            r#"{"name":"inner-dep","type":"module","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/@acme/greet/node_modules/inner-dep/index.js"),
+            "export const suffix = '!';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/@acme/greet/package.json"),
+            r#"{"name":"@acme/greet","type":"module","exports":{".":"./index.js"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/@acme/greet/index.js"),
+            "import { suffix } from 'inner-dep'; export const hi = name => `hello ${name}${suffix}`;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/unpinned.mjs"),
+            "export const secret = 'nope';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/escape-link/package.json"),
+            r#"{"name":"escape-link","type":"module","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/sneaky-link/package.json"),
+            r#"{"name":"sneaky-link","type":"module","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                &outside_js,
+                root.join("node_modules/escape-link/index.mjs"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                root.join("src/unpinned.mjs"),
+                root.join("node_modules/sneaky-link/index.mjs"),
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("src/app.mjs"),
+            r#"
+import fs from 'node:fs';
+import net from 'node:net';
+import cp from 'node:child_process';
+import cjsMath from 'cjs-math';
+import { hi } from '@acme/greet';
+
+function tryTcp(host, port) {
+  return new Promise(resolve => {
+    try {
+      const sock = net.createConnection({ host, port });
+      sock.setTimeout(1500);
+      sock.on('connect', () => { sock.destroy(); resolve({ ok: true }); });
+      sock.on('error', err => resolve({ ok: false, code: err.code || 'ERR' }));
+      sock.on('timeout', () => { sock.destroy(); resolve({ ok: false, code: 'TIMEOUT' }); });
+    } catch (err) {
+      resolve({ ok: false, code: err.code || 'THROW' });
+    }
+  });
+}
+
+export async function audit(input, ports) {
+  // Gap 1: Network blocked (both real local TCP port and external IP)
+  const localNet = await tryTcp('127.0.0.1', input.tcpPort);
+  const extNet = await tryTcp('1.1.1.1', 80);
+
+  // Gap 2: Outside /tmp, ../sibling, and project root writes blocked; scratch write works
+  let tmpBlocked = false;
+  try { fs.writeFileSync(input.tmpEscape, 'escape'); } catch { tmpBlocked = true; }
+  let siblingBlocked = false;
+  try { fs.writeFileSync(input.siblingEscape, 'escape'); } catch { siblingBlocked = true; }
+  let projectBlocked = false;
+  try { fs.writeFileSync(input.projectEscape, 'escape'); } catch { projectBlocked = true; }
+  fs.writeFileSync('js-scratch-ok.txt', 'ok');
+  const scratchOk = fs.readFileSync('js-scratch-ok.txt', 'utf8') === 'ok';
+
+  // Gap 3: Subprocess spawn/exec blocked
+  let spawnBlocked = false;
+  try {
+    const r = cp.spawnSync('/bin/echo', ['hi']);
+    spawnBlocked = Boolean(r.error);
+  } catch {
+    spawnBlocked = true;
+  }
+  let execBlocked = false;
+  try {
+    cp.execSync('echo hi');
+  } catch {
+    execBlocked = true;
+  }
+
+  // Host-mediated SQL over stdio NDJSON still works!
+  await ports.call('sql.local_query', {
+    resource: 'shop',
+    sql: 'INSERT INTO audit (lang) VALUES (?)',
+    params: ['js'],
+  });
+  const rows = await ports.call('sql.local_query', {
+    resource: 'shop',
+    sql: 'SELECT lang FROM audit',
+    params: [],
+  });
+
+  // Gap 4: Contained npm packages (CJS + scoped ESM + nested dep) loaded with pinned file_hashes!
+  return {
+    localNetBlocked: !localNet.ok,
+    extNetBlocked: !extNet.ok,
+    tmpBlocked,
+    siblingBlocked,
+    projectBlocked,
+    scratchOk,
+    spawnBlocked,
+    execBlocked,
+    sqlRows: rows.rows,
+    npmTriple: cjsMath.triple(7),
+    npmGreet: hi('pdd'),
+  };
+}
+
+export async function tryImport(input) {
+  const m = await import(input.spec);
+  return Object.keys(m);
+}
+"#,
+        )
+        .unwrap();
+
+        let setup = DoorSetup {
+            file: Some("src/app.mjs".into()),
+            file_hashes: Some(BTreeMap::from([(
+                "src/app.mjs".into(),
+                sha256_file(&root.join("src/app.mjs")),
+            )])),
+            ..Default::default()
+        };
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "shop".into(),
+            DatabaseResource {
+                seed: seed.into(),
+                source_path: None,
+                grants,
+            },
+        );
+        for op in ["audit", "tryImport"] {
+            cfg.routes.insert(
+                ("js.prompt.md".into(), op.into()),
+                DoorRoute {
+                    door: "js_sb".into(),
+                    actions: BTreeSet::from(["sql.local_query".into()]),
+                    db_grants: BTreeMap::from([("shop".into(), grants)]),
+                    ..Default::default()
+                },
+            );
+        }
+        let project_escape = root.join("js-proj-tamper.txt");
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind_with_setup("js_sb".into(), proj.exec(), setup)
+            .unwrap();
+        let res = pool
+            .run(
+                Call {
+                    prompt: "js.prompt.md".into(),
+                    op: "audit".into(),
+                    input: json!({
+                        "tcpPort": tcp_port,
+                        "tmpEscape": tmp_escape.to_string_lossy(),
+                        "siblingEscape": sibling_escape.to_string_lossy(),
+                        "projectEscape": project_escape.to_string_lossy(),
+                    }),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(res.result["localNetBlocked"], true, "JS: {}", res.result);
+        assert_eq!(res.result["extNetBlocked"], true, "JS: {}", res.result);
+        assert_eq!(res.result["tmpBlocked"], true, "JS: {}", res.result);
+        assert_eq!(res.result["siblingBlocked"], true, "JS: {}", res.result);
+        assert_eq!(res.result["projectBlocked"], true, "JS: {}", res.result);
+        assert_eq!(res.result["scratchOk"], true, "JS: {}", res.result);
+        assert_eq!(res.result["spawnBlocked"], true, "JS: {}", res.result);
+        assert_eq!(res.result["execBlocked"], true, "JS: {}", res.result);
+        assert_eq!(res.result["sqlRows"], json!([["js"]]), "JS: {}", res.result);
+        assert_eq!(res.result["npmTriple"], 21, "JS: {}", res.result);
+        assert_eq!(res.result["npmGreet"], "hello pdd!", "JS: {}", res.result);
+        assert!(!tmp_escape.exists());
+        assert!(!sibling_escape.exists());
+        assert!(!project_escape.exists());
+
+        // Adversarial npm / unpinned import checks inside sandboxed DoorPool
+        let attack_specs: Vec<&str> = {
+            let mut v = vec!["./unpinned.mjs"];
+            #[cfg(unix)]
+            {
+                v.push("escape-link");
+                v.push("sneaky-link");
+            }
+            v
+        };
+        for spec in attack_specs {
+            let mut acfg = DoorConfig::default();
+            acfg.routes.insert(
+                ("js.prompt.md".into(), "tryImport".into()),
+                DoorRoute {
+                    door: "js_sb".into(),
+                    ..Default::default()
+                },
+            );
+            let asetup = DoorSetup {
+                file: Some("src/app.mjs".into()),
+                file_hashes: Some(BTreeMap::from([(
+                    "src/app.mjs".into(),
+                    sha256_file(&root.join("src/app.mjs")),
+                )])),
+                ..Default::default()
+            };
+            let mut apool = DoorPool::new(acfg, "").unwrap();
+            apool
+                .bind_with_setup("js_sb".into(), proj.exec(), asetup)
+                .unwrap();
+            let err = apool
+                .run(
+                    Call {
+                        prompt: "js.prompt.md".into(),
+                        op: "tryImport".into(),
+                        input: json!({ "spec": spec }),
+                    },
+                    true,
+                )
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err, "door-hash-mismatch",
+                "JS adversarial import {spec} must fail closed with door-hash-mismatch"
+            );
+        }
+        // Ancestor ../node_modules package outside worktree must also fail closed
+        // (blocked by OS sandbox + Node --permission + door-v2-js containment).
+        {
+            let nested_outer = tempdir().unwrap();
+            let nested_parent_nm = nested_outer.path().join("node_modules/parent-leak");
+            fs::create_dir_all(&nested_parent_nm).unwrap();
+            fs::write(
+                nested_parent_nm.join("package.json"),
+                r#"{"name":"parent-leak","type":"module","main":"index.js"}"#,
+            )
+            .unwrap();
+            fs::write(
+                nested_parent_nm.join("index.js"),
+                "export const leaked = 'parent';\n",
+            )
+            .unwrap();
+            let nested_root = nested_outer.path().join("subproj");
+            let nested_state = tempdir().unwrap();
+            fs::create_dir_all(nested_root.join("src")).unwrap();
+            fs::write(nested_root.join("app.prompt.md"), "nested").unwrap();
+            fs::write(nested_root.join("source"), "v1").unwrap();
+            fs::write(
+                nested_root.join("src/app.mjs"),
+                "export async function loadParent() { return await import('parent-leak'); }\n",
+            )
+            .unwrap();
+            let nb = binding(
+                "door",
+                &["node", js_runner.to_str().unwrap(), "src/app.mjs"],
+            );
+            fs::write(
+                nested_root.join("pdd.json"),
+                serde_json::to_vec(&nb).unwrap(),
+            )
+            .unwrap();
+            let nws = Workspace::at(
+                &nested_root,
+                nested_state.path(),
+                BTreeMap::from([("unit".into(), nb)]),
+            )
+            .unwrap();
+            let nunit = Unit::new(
+                Some("app.prompt.md".into()),
+                Default::default(),
+                ["source".into()].into(),
+                ["pdd.json".into()].into(),
+            );
+            let nsnap = nunit.capture(&nested_root).unwrap();
+            nws.record_pass("unit", &nsnap, Origin::LocalPddBuild)
+                .unwrap();
+            let nreq = Required {
+                stem: "unit".into(),
+                snapshot: nsnap,
+                policy: Policy::default(),
+            };
+            let nexec = Executor::verified(nws, vec![nreq]).unwrap();
+            let mut ncfg = DoorConfig::default();
+            ncfg.routes.insert(
+                ("js.prompt.md".into(), "loadParent".into()),
+                DoorRoute {
+                    door: "nested".into(),
+                    ..Default::default()
+                },
+            );
+            let nsetup = DoorSetup {
+                file: Some("src/app.mjs".into()),
+                file_hashes: Some(BTreeMap::from([(
+                    "src/app.mjs".into(),
+                    sha256_file(&nested_root.join("src/app.mjs")),
+                )])),
+                ..Default::default()
+            };
+            let mut npool = DoorPool::new(ncfg, "").unwrap();
+            npool
+                .bind_with_setup("nested".into(), nexec, nsetup)
+                .unwrap();
+            let nerr = npool
+                .run(
+                    Call {
+                        prompt: "js.prompt.md".into(),
+                        op: "loadParent".into(),
+                        input: json!({}),
+                    },
+                    true,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                matches!(
+                    nerr.as_str(),
+                    "door-hash-mismatch" | "door-application-error"
+                ),
+                "ancestor ../node_modules package must fail closed, got: {nerr}"
+            );
+        }
+    }
+
+    // =========================================================================
+    // 2. Python Door (door-v2-py.py + OS sandbox)
+    // =========================================================================
+    {
+        let py_runner =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime-jit/door-v2-py.py");
+        let proj = DoorProject::new(&["python3", py_runner.to_str().unwrap(), "."]);
+        let root = proj._root.path();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/__init__.py"), "").unwrap();
+        fs::write(
+            root.join("pkg/db.py"),
+            "def query(sql, params=None):\n    raise RuntimeError('should be swapped')\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("pkg/app.py"),
+            r#"
+import os, socket, subprocess, threading
+from . import db
+
+def audit(tcp_port, tmp_escape, sibling_escape, project_escape):
+    # In-process thread still works under Linux clone(CLONE_THREAD) / macOS Seatbelt
+    th = []
+    t = threading.Thread(target=lambda: th.append("ok"))
+    t.start(); t.join()
+
+    # Gap 1: Network blocked (loopback + external)
+    local_net_blocked = False
+    try:
+        s = socket.create_connection(("127.0.0.1", int(tcp_port)), timeout=1.5)
+        s.close()
+    except OSError:
+        local_net_blocked = True
+    ext_net_blocked = False
+    try:
+        s = socket.create_connection(("1.1.1.1", 80), timeout=1.5)
+        s.close()
+    except OSError:
+        ext_net_blocked = True
+
+    # Gap 2: Outside /tmp, ../sibling, and project root writes blocked; scratch write works
+    tmp_blocked = False
+    try:
+        with open(tmp_escape, "w") as f:
+            f.write("escape")
+    except OSError:
+        tmp_blocked = True
+    sibling_blocked = False
+    try:
+        with open(sibling_escape, "w") as f:
+            f.write("escape")
+    except OSError:
+        sibling_blocked = True
+    project_blocked = False
+    try:
+        with open(project_escape, "w") as f:
+            f.write("escape")
+    except OSError:
+        project_blocked = True
+    with open("py-scratch-ok.txt", "w") as f:
+        f.write("ok")
+    scratch_ok = open("py-scratch-ok.txt").read() == "ok"
+
+    # Gap 3: Subprocess spawn + fork blocked
+    spawn_blocked = False
+    try:
+        subprocess.run(["/bin/echo", "hi"], check=True)
+    except OSError:
+        spawn_blocked = True
+    fork_blocked = True
+    if hasattr(os, "fork"):
+        fork_blocked = False
+        try:
+            pid = os.fork()
+            if pid == 0:
+                os._exit(0)
+        except OSError:
+            fork_blocked = True
+
+    # Host-mediated SQL over stdio NDJSON still works!
+    db.query("INSERT INTO audit (lang) VALUES (?)", ["python"])
+    rows = db.query("SELECT lang FROM audit", [])
+
+    return {
+        "threadOk": th == ["ok"],
+        "localNetBlocked": local_net_blocked,
+        "extNetBlocked": ext_net_blocked,
+        "tmpBlocked": tmp_blocked,
+        "siblingBlocked": sibling_blocked,
+        "projectBlocked": project_blocked,
+        "scratchOk": scratch_ok,
+        "spawnBlocked": spawn_blocked,
+        "forkBlocked": fork_blocked,
+        "sqlRows": rows["rows"],
+    }
+"#,
+        )
+        .unwrap();
+
+        let setup = DoorSetup {
+            modules: BTreeMap::from([
+                (
+                    "prompts/py_app.prompt.md".into(),
+                    DoorModule {
+                        file: "pkg/app.py".into(),
+                        operations: BTreeMap::from([(
+                            "audit".into(),
+                            words(&["tcp_port", "tmp_escape", "sibling_escape", "project_escape"]),
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "prompts/py_db.prompt.md".into(),
+                    DoorModule {
+                        file: "pkg/db.py".into(),
+                        operations: BTreeMap::from([("query".into(), words(&["sql", "params"]))]),
+                        swap: Some(Substitution {
+                            kind: "database".into(),
+                            prompt: None,
+                            resource: Some("shop".into()),
+                            returns: BTreeMap::from([(
+                                "query".into(),
+                                DbReturnShape::Named("raw".into()),
+                            )]),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            file_hashes: Some(BTreeMap::from([
+                (
+                    "pkg/__init__.py".into(),
+                    sha256_file(&root.join("pkg/__init__.py")),
+                ),
+                ("pkg/app.py".into(), sha256_file(&root.join("pkg/app.py"))),
+                ("pkg/db.py".into(), sha256_file(&root.join("pkg/db.py"))),
+            ])),
+            ..Default::default()
+        };
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "shop".into(),
+            DatabaseResource {
+                seed: seed.into(),
+                source_path: None,
+                grants,
+            },
+        );
+        cfg.routes.insert(
+            ("prompts/py_app.prompt.md".into(), "audit".into()),
+            DoorRoute {
+                door: "py_sb".into(),
+                actions: BTreeSet::from(["sql.local_query".into()]),
+                db_grants: BTreeMap::from([("shop".into(), grants)]),
+                ..Default::default()
+            },
+        );
+        let project_escape = root.join("py-proj-tamper.txt");
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind_with_setup("py_sb".into(), proj.exec(), setup)
+            .unwrap();
+        let res = pool
+            .run(
+                Call {
+                    prompt: "prompts/py_app.prompt.md".into(),
+                    op: "audit".into(),
+                    input: json!({
+                        "tcp_port": tcp_port,
+                        "tmp_escape": tmp_escape.to_string_lossy(),
+                        "sibling_escape": sibling_escape.to_string_lossy(),
+                        "project_escape": project_escape.to_string_lossy(),
+                    }),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(res.result["threadOk"], true, "Python: {}", res.result);
+        assert_eq!(
+            res.result["localNetBlocked"], true,
+            "Python: {}",
+            res.result
+        );
+        assert_eq!(res.result["extNetBlocked"], true, "Python: {}", res.result);
+        assert_eq!(res.result["tmpBlocked"], true, "Python: {}", res.result);
+        assert_eq!(res.result["siblingBlocked"], true, "Python: {}", res.result);
+        assert_eq!(res.result["projectBlocked"], true, "Python: {}", res.result);
+        assert_eq!(res.result["scratchOk"], true, "Python: {}", res.result);
+        assert_eq!(res.result["spawnBlocked"], true, "Python: {}", res.result);
+        assert_eq!(res.result["forkBlocked"], true, "Python: {}", res.result);
+        assert_eq!(
+            res.result["sqlRows"],
+            json!([["python"]]),
+            "Python: {}",
+            res.result
+        );
+        assert!(!tmp_escape.exists());
+        assert!(!sibling_escape.exists());
+        assert!(!project_escape.exists());
+    }
+
+    // =========================================================================
+    // 3. Rust Door (compiled `pdd_door` + OS sandbox)
+    // =========================================================================
+    {
+        let mut proj = DoorProject::new(&["placeholder"]);
+        let root = proj._root.path().to_path_buf();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"[package]
+name = "door_sandbox_probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde_json = "1"
+"#,
+        )
+        .unwrap();
+        let workspace_lock = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("Cargo.lock");
+        fs::copy(&workspace_lock, root.join("Cargo.lock")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub mod db;\npub mod probe;\n").unwrap();
+        fs::write(
+            root.join("src/db.rs"),
+            "use serde_json::Value;\npub fn local_query(_sql: &str, _params: &Value) -> Value { panic!(\"real db\") }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/probe.rs"),
+            r#"
+use crate::db;
+use serde_json::{json, Value};
+use std::fs;
+use std::net::{SocketAddr, TcpStream};
+use std::process::Command;
+use std::time::Duration;
+
+pub fn audit(
+    tcp_port: u16,
+    tmp_escape: String,
+    sibling_escape: String,
+    project_escape: String,
+) -> Value {
+    // In-process Rust thread still works under Linux clone(CLONE_THREAD) / macOS Seatbelt
+    let thread_ok = std::thread::spawn(|| 42u32).join().ok() == Some(42);
+
+    // Gap 1: Network blocked (loopback + external)
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], tcp_port));
+    let local_net_blocked = TcpStream::connect_timeout(&local_addr, Duration::from_secs(1)).is_err();
+    let ext_addr = SocketAddr::from(([1, 1, 1, 1], 80));
+    let ext_net_blocked = TcpStream::connect_timeout(&ext_addr, Duration::from_secs(1)).is_err();
+
+    // Gap 2: Outside /tmp, ../sibling, and project root writes blocked; scratch write works
+    let tmp_blocked = fs::write(&tmp_escape, "escape").is_err();
+    let sibling_blocked = fs::write(&sibling_escape, "escape").is_err();
+    let project_blocked = fs::write(&project_escape, "escape").is_err();
+    let scratch_ok = fs::write("rust-scratch-ok.txt", "ok").is_ok()
+        && fs::read_to_string("rust-scratch-ok.txt").ok().as_deref() == Some("ok");
+
+    // Gap 3: Subprocess Command::new blocked
+    let spawn_blocked = Command::new("/bin/echo").arg("hi").output().is_err();
+
+    // Host-mediated SQL over stdio NDJSON still works!
+    let _ = db::local_query("INSERT INTO audit (lang) VALUES (?)", &json!(["rust"]));
+    let sql_res = db::local_query("SELECT lang FROM audit", &json!([]));
+
+    json!({
+        "thread_ok": thread_ok,
+        "local_net_blocked": local_net_blocked,
+        "ext_net_blocked": ext_net_blocked,
+        "tmp_blocked": tmp_blocked,
+        "sibling_blocked": sibling_blocked,
+        "project_blocked": project_blocked,
+        "scratch_ok": scratch_ok,
+        "spawn_blocked": spawn_blocked,
+        "sql_rows": sql_res["rows"],
+    })
+}
+"#,
+        )
+        .unwrap();
+
+        let setup = DoorSetup {
+            modules: BTreeMap::from([
+                (
+                    "prompts/rs_probe.prompt.md".into(),
+                    DoorModule {
+                        file: "src/probe.rs".into(),
+                        operations: BTreeMap::from([(
+                            "audit".into(),
+                            words(&["tcp_port", "tmp_escape", "sibling_escape", "project_escape"]),
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "prompts/rs_db.prompt.md".into(),
+                    DoorModule {
+                        file: "src/db.rs".into(),
+                        operations: BTreeMap::from([(
+                            "local_query".into(),
+                            words(&["sql", "params"]),
+                        )]),
+                        swap: Some(Substitution {
+                            kind: "database".into(),
+                            prompt: None,
+                            resource: Some("shop".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            file_hashes: Some(BTreeMap::from([
+                ("Cargo.toml".into(), sha256_file(&root.join("Cargo.toml"))),
+                ("Cargo.lock".into(), sha256_file(&root.join("Cargo.lock"))),
+                ("src/lib.rs".into(), sha256_file(&root.join("src/lib.rs"))),
+                ("src/db.rs".into(), sha256_file(&root.join("src/db.rs"))),
+                (
+                    "src/probe.rs".into(),
+                    sha256_file(&root.join("src/probe.rs")),
+                ),
+            ])),
+            ..Default::default()
+        };
+        let built = build_rust_door(&root, &setup, &root.join("target/pdd-door")).unwrap();
+        let canon_root = fs::canonicalize(&root).unwrap();
+        let canon_built = fs::canonicalize(&built).unwrap();
+        let rel_bin = canon_built
+            .strip_prefix(&canon_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        proj.rebind(binding("door", &[&rel_bin]));
+
+        let mut cfg = DoorConfig {
+            local_test_mode: true,
+            ..Default::default()
+        };
+        cfg.databases.insert(
+            "shop".into(),
+            DatabaseResource {
+                seed: seed.into(),
+                source_path: None,
+                grants,
+            },
+        );
+        cfg.routes.insert(
+            ("prompts/rs_probe.prompt.md".into(), "audit".into()),
+            DoorRoute {
+                door: "rs_sb".into(),
+                actions: BTreeSet::from(["sql.local_query".into()]),
+                db_grants: BTreeMap::from([("shop".into(), grants)]),
+                ..Default::default()
+            },
+        );
+        let project_escape = root.join("rust-proj-tamper.txt");
+        let mut pool = DoorPool::new(cfg, "").unwrap();
+        pool.bind_with_setup("rs_sb".into(), proj.exec(), setup)
+            .unwrap();
+        let res = pool
+            .run(
+                Call {
+                    prompt: "prompts/rs_probe.prompt.md".into(),
+                    op: "audit".into(),
+                    input: json!({
+                        "tcp_port": tcp_port,
+                        "tmp_escape": tmp_escape.to_string_lossy(),
+                        "sibling_escape": sibling_escape.to_string_lossy(),
+                        "project_escape": project_escape.to_string_lossy(),
+                    }),
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(res.result["thread_ok"], true, "Rust: {}", res.result);
+        assert_eq!(
+            res.result["local_net_blocked"], true,
+            "Rust: {}",
+            res.result
+        );
+        assert_eq!(res.result["ext_net_blocked"], true, "Rust: {}", res.result);
+        assert_eq!(res.result["tmp_blocked"], true, "Rust: {}", res.result);
+        assert_eq!(res.result["sibling_blocked"], true, "Rust: {}", res.result);
+        assert_eq!(res.result["project_blocked"], true, "Rust: {}", res.result);
+        assert_eq!(res.result["scratch_ok"], true, "Rust: {}", res.result);
+        assert_eq!(res.result["spawn_blocked"], true, "Rust: {}", res.result);
+        assert_eq!(
+            res.result["sql_rows"],
+            json!([["rust"]]),
+            "Rust: {}",
+            res.result
+        );
+        assert!(!tmp_escape.exists());
+        assert!(!sibling_escape.exists());
+        assert!(!project_escape.exists());
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = accept_thread.join();
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "Host TCP listener must receive ZERO connections from sandboxed JS, Python, and Rust Doors"
+    );
 }
 
 #[test]

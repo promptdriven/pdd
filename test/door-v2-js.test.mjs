@@ -1470,3 +1470,200 @@ test('door-v2-js (#4448): database swap.returns shapes, duplicate-column refusal
   });
   assert.notEqual(bad.status, 0);
 });
+
+test('safe read-only node_modules npm loading works with pinned file_hashes while blocking all escapes (#4452)', t => {
+  const outer = mkdtempSync(join(tmpdir(), 'pdd-door-npm-'));
+  t.after(() => rmSync(outer, { recursive: true, force: true }));
+
+  // Ancestor ../node_modules outside --root MUST NEVER be loadable!
+  const parentNm = join(outer, 'node_modules', 'parent-only-pkg');
+  mkdirSync(parentNm, { recursive: true });
+  writeFileSync(join(parentNm, 'package.json'), JSON.stringify({ name: 'parent-only-pkg', type: 'module', main: 'index.js' }));
+  writeFileSync(join(parentNm, 'index.js'), 'export const leaked = "from-parent";\n');
+
+  // External file outside --root for symlink escape attack
+  const outsideFile = join(outer, 'outside-evil.mjs');
+  writeFileSync(outsideFile, 'export const evil = "escaped";\n');
+
+  const root = join(outer, 'proj');
+  const srcDir = join(root, 'src');
+  const nm = join(root, 'node_modules');
+  mkdirSync(srcDir, { recursive: true });
+  mkdirSync(join(nm, 'cjs-pkg'), { recursive: true });
+  mkdirSync(join(nm, 'esm-pkg', 'node_modules', 'nested-dep'), { recursive: true });
+  mkdirSync(join(nm, '@acme', 'dual'), { recursive: true });
+  mkdirSync(join(nm, '.pnpm', 'pnpm-pkg@1.0.0', 'node_modules', 'pnpm-pkg'), { recursive: true });
+  mkdirSync(join(nm, 'pg'), { recursive: true });
+  mkdirSync(join(nm, 'pinned-pkg'), { recursive: true });
+  mkdirSync(join(nm, 'sneaky-pkg'), { recursive: true });
+  mkdirSync(join(nm, 'escape-pkg'), { recursive: true });
+  mkdirSync(join(nm, 'native-pkg'), { recursive: true });
+
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'shop-app', type: 'module' }));
+  writeFileSync(join(nm, 'cjs-pkg', 'package.json'), JSON.stringify({ name: 'cjs-pkg', main: 'index.js' }));
+  writeFileSync(join(nm, 'cjs-pkg', 'data.json'), JSON.stringify({ factor: 3 }));
+  writeFileSync(join(nm, 'cjs-pkg', 'index.js'), 'const d = require("./data.json"); exports.mul = x => x * d.factor;\n');
+
+  writeFileSync(join(nm, 'esm-pkg', 'node_modules', 'nested-dep', 'package.json'), JSON.stringify({ name: 'nested-dep', type: 'module', main: 'index.js' }));
+  writeFileSync(join(nm, 'esm-pkg', 'node_modules', 'nested-dep', 'index.js'), 'export const extra = 5;\n');
+  writeFileSync(join(nm, 'esm-pkg', 'package.json'), JSON.stringify({ name: 'esm-pkg', type: 'module', exports: { '.': './index.js' } }));
+  writeFileSync(join(nm, 'esm-pkg', 'index.js'), 'import { extra } from "nested-dep"; export const boost = x => x + extra;\n');
+
+  writeFileSync(join(nm, '@acme', 'dual', 'package.json'), JSON.stringify({
+    name: '@acme/dual',
+    exports: { '.': { import: './esm.mjs', require: './cjs.cjs' } },
+  }));
+  writeFileSync(join(nm, '@acme', 'dual', 'esm.mjs'), 'export const tag = "scoped-esm";\n');
+  writeFileSync(join(nm, '@acme', 'dual', 'cjs.cjs'), 'exports.tag = "scoped-cjs";\n');
+
+  // pnpm-style internal symlink STILL contained inside node_modules
+  writeFileSync(join(nm, '.pnpm', 'pnpm-pkg@1.0.0', 'node_modules', 'pnpm-pkg', 'package.json'), JSON.stringify({ name: 'pnpm-pkg', type: 'module', main: 'index.js' }));
+  writeFileSync(join(nm, '.pnpm', 'pnpm-pkg@1.0.0', 'node_modules', 'pnpm-pkg', 'index.js'), 'export const pnpmVal = "pnpm-ok";\n');
+  symlinkSync(join('.pnpm', 'pnpm-pkg@1.0.0', 'node_modules', 'pnpm-pkg'), join(nm, 'pnpm-pkg'));
+
+  // Substituted package on disk: setup.substitutions MUST win over node_modules/pg
+  writeFileSync(join(nm, 'pg', 'package.json'), JSON.stringify({ name: 'pg', type: 'module', main: 'index.js' }));
+  writeFileSync(join(nm, 'pg', 'index.js'), 'export function query() { return "REAL_PG_SHOULD_NOT_RUN"; }\n');
+
+  // Explicitly pinned node_modules file
+  writeFileSync(join(nm, 'pinned-pkg', 'package.json'), JSON.stringify({ name: 'pinned-pkg', type: 'module', main: 'index.js' }));
+  const pinnedPkgPath = join(nm, 'pinned-pkg', 'index.js');
+  writeFileSync(pinnedPkgPath, 'export const ver = "pinned-v1";\n');
+
+  // Unpinned project source file (MUST remain blocked under file_hashes)
+  const unpinnedSrc = join(srcDir, 'unpinned.mjs');
+  writeFileSync(unpinnedSrc, 'export const secret = "unpinned-src";\n');
+
+  // Adversarial symlinks inside node_modules
+  writeFileSync(join(nm, 'sneaky-pkg', 'package.json'), JSON.stringify({ name: 'sneaky-pkg', type: 'module', main: 'index.mjs' }));
+  symlinkSync(unpinnedSrc, join(nm, 'sneaky-pkg', 'index.mjs'));
+
+  writeFileSync(join(nm, 'escape-pkg', 'package.json'), JSON.stringify({ name: 'escape-pkg', type: 'module', main: 'index.mjs' }));
+  symlinkSync(outsideFile, join(nm, 'escape-pkg', 'index.mjs'));
+
+  writeFileSync(join(nm, 'native-pkg', 'package.json'), JSON.stringify({ name: 'native-pkg', main: 'addon.node' }));
+  writeFileSync(join(nm, 'native-pkg', 'addon.node'), 'not-a-real-addon');
+
+  const appPath = join(srcDir, 'app.mjs');
+  writeFileSync(appPath, `
+    import { createRequire } from 'node:module';
+    import cjsPkg from 'cjs-pkg';
+    import { boost } from 'esm-pkg';
+    import { tag as esmTag } from '@acme/dual';
+    import { pnpmVal } from 'pnpm-pkg';
+    import { ver } from 'pinned-pkg';
+    import * as pg from 'pg';
+
+    const req = createRequire(import.meta.url);
+    const dualCjs = req('@acme/dual');
+
+    export async function compute(input) {
+      const dbReply = await pg.query('select 1', []);
+      return {
+        mul: cjsPkg.mul(input.n),
+        boost: boost(input.n),
+        esmTag,
+        cjsTag: dualCjs.tag,
+        pnpmVal,
+        ver,
+        dbReply,
+      };
+    }
+
+    export async function tryImport(input) {
+      const m = await import(input.spec);
+      return Object.keys(m);
+    }
+  `);
+
+  const hashOf = p => createHash('sha256').update(readFileSync(p)).digest('hex');
+  const setup = {
+    file: 'src/app.mjs',
+    substitutions: { pg: { kind: 'database', resource: 'orders' } },
+    file_hashes: {
+      'src/app.mjs': hashOf(appPath),
+      'node_modules/pinned-pkg/index.js': hashOf(pinnedPkgPath),
+    },
+  };
+
+  // 1. Legitimate npm packages (CJS + JSON, ESM + nested dep, scoped dual exports, pnpm symlink,
+  //    explicitly pinned pkg, and substituted `pg`) all work cleanly!
+  const okFrames = [
+    { v: 'pdd.door.v2', setup },
+    { v: 'pdd.door.v2', id: 1, call: { prompt: 'app.prompt.md', op: 'compute', input: { n: 4 } } },
+    { id: 1, reply: { rows: [[1]] } },
+  ];
+  const okRes = spawnSync(process.execPath, [host, '--root', root, appPath], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: okFrames.map(f => JSON.stringify(f) + '\n').join(''),
+  });
+  assert.ifError(okRes.error);
+  assert.equal(okRes.status, 0, okRes.stderr);
+  const okOut = okRes.stdout.trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(okOut, [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, port: { op: 'sql.local_query', args: { resource: 'orders', sql: 'select 1', params: [] } } },
+    {
+      id: 1,
+      result: {
+        mul: 12,
+        boost: 9,
+        esmTag: 'scoped-esm',
+        cjsTag: 'scoped-cjs',
+        pnpmVal: 'pnpm-ok',
+        ver: 'pinned-v1',
+        dbReply: { rows: [[1]] },
+      },
+    },
+  ]);
+
+  // 2. Explicit file_hashes pin inside node_modules still rejects tampering!
+  const badPinSetup = {
+    ...setup,
+    file_hashes: {
+      'src/app.mjs': hashOf(appPath),
+      'node_modules/pinned-pkg/index.js': '0'.repeat(64),
+    },
+  };
+  const badPinRes = spawnSync(process.execPath, [host, '--root', root, appPath], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: JSON.stringify({ v: 'pdd.door.v2', setup: badPinSetup }) + '\n',
+  });
+  assert.equal(badPinRes.status, 0, badPinRes.stderr);
+  assert.deepEqual(JSON.parse(badPinRes.stdout.trim()), { v: 'pdd.door.v2', error: { code: 'door-hash-mismatch' } });
+
+  // 3. All adversarial escapes fail closed with door-hash-mismatch!
+  for (const [label, spec] of [
+    ['unpinned project source file', './unpinned.mjs'],
+    ['node_modules symlink escaping --root', 'escape-pkg'],
+    ['node_modules symlink pointing into unpinned src/', 'sneaky-pkg'],
+    ['ancestor ../node_modules outside --root', 'parent-only-pkg'],
+    ['native .node binary addon', 'native-pkg'],
+  ]) {
+    const attackFrames = [
+      { v: 'pdd.door.v2', setup },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'app.prompt.md', op: 'tryImport', input: { spec } } },
+    ];
+    const attackRes = spawnSync(process.execPath, [host, '--root', root, appPath], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 5000,
+      input: attackFrames.map(f => JSON.stringify(f) + '\n').join(''),
+    });
+    assert.ifError(attackRes.error);
+    assert.equal(attackRes.status, 0, `${label}: ${attackRes.stderr}`);
+    const out = attackRes.stdout.trim().split('\n').map(l => JSON.parse(l));
+    assert.deepEqual(
+      out,
+      [
+        { v: 'pdd.door.v2', setup_ok: true },
+        { id: 1, error: { code: 'door-hash-mismatch', declared: false } },
+      ],
+      `${label} must fail closed with door-hash-mismatch`,
+    );
+  }
+});
