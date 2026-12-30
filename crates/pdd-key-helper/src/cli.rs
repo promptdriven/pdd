@@ -219,7 +219,10 @@ pub fn run_cli(
     let want_json = flag_present(rest, "--json");
     let require_tpm = flag_present(rest, "--tpm");
     let platform = platform_override
-        .or_else(|| env.get("PDD_KEY_HELPER_PLATFORM").and_then(|s| Platform::parse(s)))
+        .or_else(|| {
+            env.get("PDD_KEY_HELPER_PLATFORM")
+                .and_then(|s| Platform::parse(s))
+        })
         .unwrap_or_else(Platform::current);
     let home = resolve_key_helper_home(env);
     let telemetry_guard = OfflineTelemetryGuard::new();
@@ -246,7 +249,10 @@ pub fn run_cli(
                     "telemetry_calls": telemetry_guard.calls(),
                     "security_warning": backend.security_warning,
                 });
-                CliOutput::ok(format!("{}\n", serde_json::to_string_pretty(&body).unwrap()))
+                CliOutput::ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&body).unwrap()
+                ))
             } else {
                 let mut lines = vec![
                     format!("backend_kind: {}", backend.backend_kind.as_str()),
@@ -283,12 +289,10 @@ pub fn run_cli(
             };
             let payer = match flag_value(rest, "--payer").and_then(PayerKind::parse) {
                 Some(k) => k,
-                None => {
-                    return CliOutput::err(
-                        2,
-                        "invalid_args: --payer must be personal_subscription, paid_api, or org_seat",
-                    )
-                }
+                None => return CliOutput::err(
+                    2,
+                    "invalid_args: --payer must be personal_subscription, paid_api, or org_seat",
+                ),
             };
             let secret_raw = match stdin.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(s) => Zeroizing::new(s.to_string()),
@@ -357,7 +361,10 @@ pub fn run_cli(
                     "export_supported": false,
                     "security_warning": receipt.security_warning,
                 });
-                CliOutput::ok(format!("{}\n", serde_json::to_string_pretty(&body).unwrap()))
+                CliOutput::ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&body).unwrap()
+                ))
             } else {
                 let mut out = format!(
                     "Stored local {} login '{}' ({}) in {}.\n",
@@ -506,7 +513,9 @@ pub fn run_cli(
             };
             let peer: EnrolledDevicePublic = match serde_json::from_str(raw) {
                 Ok(p) => p,
-                Err(e) => return CliOutput::err(2, format!("invalid_args: malformed peer JSON ({e})")),
+                Err(e) => {
+                    return CliOutput::err(2, format!("invalid_args: malformed peer JSON ({e})"))
+                }
             };
             if let Err(e) = peer.validate() {
                 return CliOutput::err(2, e.to_string());
@@ -526,7 +535,10 @@ pub fn run_cli(
                 "trusted": true,
                 "device_id": device_id,
             });
-            CliOutput::ok(format!("{}\n", serde_json::to_string_pretty(&body).unwrap()))
+            CliOutput::ok(format!(
+                "{}\n",
+                serde_json::to_string_pretty(&body).unwrap()
+            ))
         }
         "pair-seal" => {
             let session_id = match flag_value(rest, "--session")
@@ -567,10 +579,7 @@ pub fn run_cli(
                 Some(s) => s,
                 None => return CliOutput::err(2, "invalid_args: --account is required"),
             };
-            let ttl_seconds: u64 = match flag_value(rest, "--ttl")
-                .unwrap_or("300")
-                .parse::<u64>()
-            {
+            let ttl_seconds: u64 = match flag_value(rest, "--ttl").unwrap_or("300").parse::<u64>() {
                 Ok(v) if (1..=3600).contains(&v) => v,
                 _ => return CliOutput::err(2, "invalid_args: --ttl must be 1..=3600"),
             };
@@ -635,7 +644,10 @@ pub fn run_cli(
                 "ciphertext_only": true,
                 "envelope": sealed.envelope,
             });
-            CliOutput::ok(format!("{}\n", serde_json::to_string_pretty(&body).unwrap()))
+            CliOutput::ok(format!(
+                "{}\n",
+                serde_json::to_string_pretty(&body).unwrap()
+            ))
         }
         "pair-open" => {
             let session_id = match flag_value(rest, "--session")
@@ -859,34 +871,33 @@ pub fn run_cli(
                 },
                 None => Component::Gateway,
             };
-            let hold_state = match flag_value(rest, "--hold-state") {
-                Some(raw) => match HoldState::parse(raw) {
-                    Some(h) => Some(h),
-                    None => {
-                        return CliOutput::err(
+            let hold_state =
+                match flag_value(rest, "--hold-state") {
+                    Some(raw) => match HoldState::parse(raw) {
+                        Some(h) => Some(h),
+                        None => return CliOutput::err(
                             2,
                             "invalid_args: --hold-state must be clear, active_hold, or missing_log",
-                        )
-                    }
-                },
-                None => Some(HoldState::Clear),
-            };
+                        ),
+                    },
+                    None => Some(HoldState::Clear),
+                };
             let switching_to_new_build = flag_present(rest, "--switching-to-new-build");
             let raw = match stdin.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(s) => s,
-                None => {
-                    return CliOutput::err(
-                        2,
-                        "invalid_args: SignedNitroAttestationDocument JSON must be supplied on stdin",
-                    )
-                }
+                None => return CliOutput::err(
+                    2,
+                    "invalid_args: SignedNitroAttestationDocument JSON must be supplied on stdin",
+                ),
             };
             let doc: SignedNitroAttestationDocument = match serde_json::from_str(raw) {
                 Ok(d) => d,
                 Err(e) => {
                     return CliOutput::err(
                         2,
-                        format!("invalid_args: malformed SignedNitroAttestationDocument JSON ({e})"),
+                        format!(
+                            "invalid_args: malformed SignedNitroAttestationDocument JSON ({e})"
+                        ),
                     )
                 }
             };
@@ -925,11 +936,18 @@ pub fn run_cli(
             } else {
                 CliOutput {
                     exit_code: 1,
-                    stdout: if want_json { rendered.clone() } else { String::new() },
+                    stdout: if want_json {
+                        rendered.clone()
+                    } else {
+                        String::new()
+                    },
                     stderr: if want_json {
                         format!(
                             "{}: {}\n",
-                            verdict.error_code.as_deref().unwrap_or("attestation_refused"),
+                            verdict
+                                .error_code
+                                .as_deref()
+                                .unwrap_or("attestation_refused"),
                             verdict.reason
                         )
                     } else {

@@ -19,9 +19,7 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use pdd_infra::fs_safe::{
-    assert_safe_private_dir, open_options_nofollow, write_atomic_private,
-};
+use pdd_infra::fs_safe::{assert_safe_private_dir, open_options_nofollow, write_atomic_private};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -324,7 +322,9 @@ pub fn assert_not_symlink(path: &Path) -> Result<(), KeyStoreError> {
 }
 
 /// Reads an existing private regular file with `O_NOFOLLOW` into a `Zeroizing<Vec<u8>>` buffer.
-pub(crate) fn read_private_file_nofollow(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+pub(crate) fn read_private_file_nofollow(
+    path: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
     assert_not_symlink(path)?;
     if !path.exists() {
         return Ok(None);
@@ -374,11 +374,7 @@ pub fn resolve_key_helper_home(env: &BTreeMap<String, String>) -> PathBuf {
     {
         return PathBuf::from(xdg).join("pdd").join("key-helper");
     }
-    if let Some(home) = env
-        .get("HOME")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(home) = env.get("HOME").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         return PathBuf::from(home)
             .join(".config")
             .join("pdd")
@@ -419,7 +415,11 @@ pub(crate) trait InternalSecretConsumer: KeyStoreBackend {
     ) -> Result<T, KeyStoreError>;
 }
 
-fn validate_secret_inputs(account_id: &str, provider: &str, secret: &str) -> Result<(), KeyStoreError> {
+fn validate_secret_inputs(
+    account_id: &str,
+    provider: &str,
+    secret: &str,
+) -> Result<(), KeyStoreError> {
     if account_id.trim().is_empty() || account_id.contains('/') || account_id.contains("..") {
         return Err(KeyStoreError::InvalidInput(
             "account_id must be non-empty without path traversal".to_string(),
@@ -480,7 +480,9 @@ pub(crate) fn derive_container_key(
                 .map_err(|e| KeyStoreError::Crypto(format!("invalid vault key encoding: {e}")))?,
         );
         if decoded.len() != 32 {
-            return Err(KeyStoreError::Crypto("invalid vault key length".to_string()));
+            return Err(KeyStoreError::Crypto(
+                "invalid vault key length".to_string(),
+            ));
         }
         let mut arr = Zeroizing::new([0u8; 32]);
         arr.copy_from_slice(decoded.as_slice());
@@ -989,7 +991,9 @@ impl LocalKeyStore {
         }
         match platform {
             Platform::Macos => Ok(Self::MacOs(MacOsDataProtectionKeychain::new(home)?)),
-            Platform::Windows | Platform::Linux => Ok(Self::Os(OsKeystoreBackend::new(home, platform)?)),
+            Platform::Windows | Platform::Linux => {
+                Ok(Self::Os(OsKeystoreBackend::new(home, platform)?))
+            }
         }
     }
 }

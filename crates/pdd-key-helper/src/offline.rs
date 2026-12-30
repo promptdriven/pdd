@@ -209,7 +209,10 @@ impl std::error::Error for OfflineError {}
 /// Returns `true` when telemetry is disabled for Path A (`PDD_TELEMETRY=0` or unset).
 /// Path A defaults timing telemetry OFF so direct local work executes with zero PDD network calls.
 pub fn is_telemetry_disabled(env: &BTreeMap<String, String>) -> bool {
-    match env.get("PDD_TELEMETRY").map(|v| v.trim().to_ascii_lowercase()) {
+    match env
+        .get("PDD_TELEMETRY")
+        .map(|v| v.trim().to_ascii_lowercase())
+    {
         None => true,
         Some(v) if v.is_empty() || v == "0" || v == "false" || v == "off" => true,
         Some(_) => false,
@@ -475,8 +478,7 @@ pub fn select_local_seat(
         .iter()
         .copied()
         .filter(|s| {
-            req.allow_payer_switch
-                || origin_payer.map(|op| s.payer_kind == op).unwrap_or(true)
+            req.allow_payer_switch || origin_payer.map(|op| s.payer_kind == op).unwrap_or(true)
         })
         .collect();
 
@@ -497,7 +499,10 @@ pub fn select_local_seat(
     eligible.sort_by(|a, b| {
         a.weekly_used_percent
             .total_cmp(&b.weekly_used_percent)
-            .then_with(|| a.five_hour_used_percent.total_cmp(&b.five_hour_used_percent))
+            .then_with(|| {
+                a.five_hour_used_percent
+                    .total_cmp(&b.five_hour_used_percent)
+            })
             .then_with(|| match (&a.weekly_reset_at, &b.weekly_reset_at) {
                 (Some(ra), Some(rb)) => ra.cmp(rb),
                 (Some(_), None) => std::cmp::Ordering::Less,

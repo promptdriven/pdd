@@ -195,11 +195,14 @@ impl SignedNitroAttestationDocument {
         let sig_bytes = B64
             .decode(self.signature_b64.trim())
             .map_err(|e| PinningError::InvalidInput(format!("bad signature_b64: {e}")))?;
-        let payload: NitroAttestationPayload = serde_json::from_slice(&payload_bytes)
-            .map_err(|e| PinningError::InvalidInput(format!("bad attestation payload JSON: {e}")))?;
+        let payload: NitroAttestationPayload =
+            serde_json::from_slice(&payload_bytes).map_err(|e| {
+                PinningError::InvalidInput(format!("bad attestation payload JSON: {e}"))
+            })?;
 
-        let root_pk = hex::decode(attestation_root_pubkey_hex.trim())
-            .map_err(|_| PinningError::InvalidInput("invalid attestation root pubkey hex".into()))?;
+        let root_pk = hex::decode(attestation_root_pubkey_hex.trim()).map_err(|_| {
+            PinningError::InvalidInput("invalid attestation root pubkey hex".into())
+        })?;
         let sig_structure = cose_sign1_sig_structure(&protected, &payload_bytes);
         let sig_valid = root_pk.len() == 32
             && sig_bytes.len() == 64
@@ -311,11 +314,7 @@ pub fn resolve_build_pinning_path(env: &BTreeMap<String, String>) -> PathBuf {
     {
         return PathBuf::from(xdg).join("pdd").join("build-pinning.json");
     }
-    if let Some(home) = env
-        .get("HOME")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(home) = env.get("HOME").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         return PathBuf::from(home)
             .join(".config")
             .join("pdd")
@@ -380,7 +379,10 @@ pub fn sign_build_review_hex(
         .map_err(|_| PinningError::Io("invalid Ed25519 reviewer seed".into()))?;
     let msg = format!("{}:{norm_hash}", component.as_str());
     let sig = kp.sign(msg.as_bytes());
-    Ok((hex::encode(kp.public_key().as_ref()), hex::encode(sig.as_ref())))
+    Ok((
+        hex::encode(kp.public_key().as_ref()),
+        hex::encode(sig.as_ref()),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,7 +434,10 @@ pub fn pin_build(
         build_hash,
         hash_alg: hash_alg.to_string(),
         pinned_at: now_iso.to_string(),
-        note: note.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        note: note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     };
     policy
         .pinned_builds
@@ -644,7 +649,8 @@ pub fn verify_enclave_attestation(
     };
 
     // 7. Strict PCR0 image hash equality
-    if !(is_valid_hex_of_len(&pcr0, 64) || is_valid_hex_of_len(&pcr0, 96)) || pcr0 != pinned_expected
+    if !(is_valid_hex_of_len(&pcr0, 64) || is_valid_hex_of_len(&pcr0, 96))
+        || pcr0 != pinned_expected
     {
         return refused(
             comp_str,

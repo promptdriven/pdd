@@ -426,7 +426,10 @@ impl TrustedPeerRegistry {
         Ok(())
     }
 
-    pub fn get_trusted_recipient(&self, device_id: &str) -> Result<&EnrolledDevicePublic, PairingError> {
+    pub fn get_trusted_recipient(
+        &self,
+        device_id: &str,
+    ) -> Result<&EnrolledDevicePublic, PairingError> {
         validate_device_id(device_id)?;
         self.peers.get(device_id).ok_or_else(|| {
             PairingError::RecipientNotTrusted(format!(
@@ -435,7 +438,10 @@ impl TrustedPeerRegistry {
         })
     }
 
-    pub fn get_trusted_sender(&self, device_id: &str) -> Result<&EnrolledDevicePublic, PairingError> {
+    pub fn get_trusted_sender(
+        &self,
+        device_id: &str,
+    ) -> Result<&EnrolledDevicePublic, PairingError> {
         validate_device_id(device_id)?;
         self.peers.get(device_id).ok_or_else(|| {
             PairingError::SenderNotTrusted(format!(
@@ -590,8 +596,9 @@ impl DeviceIdentity {
             &sealed_file.ciphertext_b64,
         )
         .map_err(|e| PairingError::Crypto(e.to_string()))?;
-        let stored: StoredDeviceIdentity = serde_json::from_slice(&plain_bytes)
-            .map_err(|e| PairingError::Io(format!("parse decrypted device identity failed: {e}")))?;
+        let stored: StoredDeviceIdentity = serde_json::from_slice(&plain_bytes).map_err(|e| {
+            PairingError::Io(format!("parse decrypted device identity failed: {e}"))
+        })?;
         drop(plain_bytes);
         let signing_seed = decode_exact_32_secret(&stored.signing_seed_b64, "signing_seed")?;
         let kx_privkey = decode_exact_32_secret(&stored.kx_privkey_b64, "kx_privkey")?;
@@ -842,10 +849,10 @@ fn decode_exact_32_public(b64: &str, field: &str) -> Result<[u8; 32], PairingErr
 }
 
 fn decode_exact_32_secret(b64: &str, field: &str) -> Result<Zeroizing<[u8; 32]>, PairingError> {
-    let bytes = Zeroizing::new(
-        B64.decode(b64.trim())
-            .map_err(|e| PairingError::InvalidEnvelope(format!("invalid base64 in {field}: {e}")))?,
-    );
+    let bytes =
+        Zeroizing::new(B64.decode(b64.trim()).map_err(|e| {
+            PairingError::InvalidEnvelope(format!("invalid base64 in {field}: {e}"))
+        })?);
     if bytes.len() != 32 {
         return Err(PairingError::InvalidEnvelope(format!(
             "{field} must be 32 bytes, got {}",
@@ -968,7 +975,9 @@ pub(crate) fn seal_pairing_envelope(
     now_s: i64,
 ) -> Result<SealedPairing, PairingError> {
     if session_id.trim().is_empty() {
-        return Err(PairingError::InvalidEnvelope("session_id must be non-empty".into()));
+        return Err(PairingError::InvalidEnvelope(
+            "session_id must be non-empty".into(),
+        ));
     }
     validate_device_id(&sender.device_id)?;
     recipient_public.validate()?;
@@ -1103,7 +1112,11 @@ pub fn seal_account_for_pairing(
             Ok(())
         })
         .map_err(|e| PairingError::Io(e.to_string()))?;
-    sealed_opt.unwrap_or_else(|| Err(PairingError::Crypto("internal seal closure did not run".into())))
+    sealed_opt.unwrap_or_else(|| {
+        Err(PairingError::Crypto(
+            "internal seal closure did not run".into(),
+        ))
+    })
 }
 
 /// Internal-only decryption & authentication routine (NEVER exposed publicly so raw credentials
@@ -1117,7 +1130,9 @@ pub(crate) fn open_pairing_envelope(
     replay_guard: &mut PairingReplayGuard,
 ) -> Result<(PairingCredentialPayload, String), PairingError> {
     if envelope.session_id.trim().is_empty() {
-        return Err(PairingError::InvalidEnvelope("session_id must be non-empty".into()));
+        return Err(PairingError::InvalidEnvelope(
+            "session_id must be non-empty".into(),
+        ));
     }
     validate_device_id(&recipient.device_id)?;
     sender_public.validate()?;
@@ -1235,7 +1250,9 @@ pub(crate) fn open_pairing_envelope(
             "authenticated payload TTL missing, out of bounds, or mismatched with envelope".into(),
         ));
     }
-    let inner_expires = payload.issued_at_s.saturating_add(payload.ttl_seconds as i64);
+    let inner_expires = payload
+        .issued_at_s
+        .saturating_add(payload.ttl_seconds as i64);
     if now_s > inner_expires || payload.issued_at_s > now_s.saturating_add(300) {
         return Err(PairingError::PairingExpired(
             "authenticated pairing payload expired or backdated".into(),
