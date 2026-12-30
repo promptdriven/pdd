@@ -251,7 +251,15 @@ fn validate_telemetry_targets(home: &Path) -> Result<(PathBuf, PathBuf), String>
     Ok((dot_pdd, file))
 }
 
-fn acquire_telemetry_lock(home: &Path) -> Result<File, String> {
+struct TelemetryLock(File);
+
+impl Drop for TelemetryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_telemetry_lock(home: &Path) -> Result<TelemetryLock, String> {
     let (dot_pdd, _) = validate_telemetry_targets(home)?;
     if !dot_pdd.exists() {
         let mut builder = DirBuilder::new();
@@ -291,7 +299,7 @@ fn acquire_telemetry_lock(home: &Path) -> Result<File, String> {
     let start = Instant::now();
     loop {
         match lock_file.try_lock() {
-            Ok(()) => return Ok(lock_file),
+            Ok(()) => return Ok(TelemetryLock(lock_file)),
             Err(TryLockError::WouldBlock) => {
                 let elapsed = start.elapsed();
                 if elapsed >= LOCK_WAIT {

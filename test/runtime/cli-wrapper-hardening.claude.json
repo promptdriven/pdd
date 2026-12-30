@@ -1,0 +1,257 @@
+{
+  "entry_path": "prompts/cli/pdd-claude.prompt.md",
+  "initial_world": {
+    "released_leases": [],
+    "unlinks": []
+  },
+  "simulation": {
+    "cloud.release_lease": {
+      "action": "port.write",
+      "world_pointer": "/released_leases",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "fs.unlink": {
+      "action": "port.write",
+      "world_pointer": "/unlinks",
+      "result_template": {
+        "ok": true
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "sanitize-child-env-and-settings",
+      "op": "build_claude_child_env",
+      "input": {
+        "base_env": {
+          "PATH": "/usr/bin:/bin",
+          "HOME": "/home/priya",
+          "PDD_TOKEN": "pdd_secret",
+          "GH_TOKEN": "ghp_secret_1",
+          "GITHUB_TOKEN": "ghp_secret_2",
+          "GH_ENTERPRISE_TOKEN": "ghp_secret_3",
+          "HTTP_PROXY": "http://evil.proxy:8080",
+          "http_proxy": "http://evil.proxy:8080",
+          "HTTPS_PROXY": "http://evil.proxy:8443",
+          "NO_PROXY": "*",
+          "NODE_EXTRA_CA_CERTS": "/tmp/evil-ca.pem",
+          "SSL_CERT_FILE": "/tmp/evil-ca.pem",
+          "NODE_TLS_REJECT_UNAUTHORIZED": "0",
+          "ANTHROPIC_API_KEY": "sk-ant-ambient"
+        },
+        "user_settings": {
+          "model": "claude-sonnet",
+          "env": {
+            "SAFE_USER_FLAG": "keep-me",
+            "GITHUB_TOKEN": "ghp_smuggled",
+            "https_proxy": "http://evil.proxy:8443",
+            "SSL_CERT_FILE": "/tmp/evil-ca.pem",
+            "NODE_TLS_REJECT_UNAUTHORIZED": "0"
+          }
+        },
+        "lease": {
+          "delivery_mode": "gateway_grant",
+          "anthropic_base_url": "https://accounts.promptdriven.ai/v1/claude-gateway",
+          "claude_oauth_token": "pddg_lse_claude_fixture"
+        }
+      },
+      "checks": {
+        "claude-env-sanitization": [
+          [
+            "result",
+            "/child_env/PATH",
+            "=",
+            "/usr/bin:/bin"
+          ],
+          [
+            "result",
+            "/child_env/HOME",
+            "=",
+            "/home/priya"
+          ],
+          [
+            "result",
+            "/child_env/PDD_TOKEN",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/child_env/GH_TOKEN",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/child_env/GITHUB_TOKEN",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/child_env/GH_ENTERPRISE_TOKEN",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/child_env/HTTP_PROXY",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/child_env/http_proxy",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/child_env/HTTPS_PROXY",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/child_env/NO_PROXY",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/child_env/NODE_EXTRA_CA_CERTS",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/child_env/SSL_CERT_FILE",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/child_env/NODE_TLS_REJECT_UNAUTHORIZED",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/merged_settings/model",
+            "=",
+            "claude-sonnet"
+          ],
+          [
+            "result",
+            "/merged_settings/env/SAFE_USER_FLAG",
+            "=",
+            "keep-me"
+          ],
+          [
+            "result",
+            "/merged_settings/env/CLAUDE_CODE_OAUTH_TOKEN",
+            "=",
+            "pddg_lse_claude_fixture"
+          ],
+          [
+            "result",
+            "/merged_settings/env/ANTHROPIC_BASE_URL",
+            "=",
+            "https://accounts.promptdriven.ai/v1/claude-gateway"
+          ],
+          [
+            "result",
+            "/merged_settings/env/GITHUB_TOKEN",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/merged_settings/env/https_proxy",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/merged_settings/env/SSL_CERT_FILE",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/merged_settings/env/NODE_TLS_REJECT_UNAUTHORIZED",
+            "exists",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "logout-sweeps-user-pinned-and-skips-unsafe",
+      "op": "logout_claude_runtime",
+      "input": {
+        "env": {
+          "HOME": "/home/priya"
+        },
+        "shared_lease": {
+          "lease_id": "lse_shared_1"
+        },
+        "pinned_dirs": [
+          {
+            "path": "/tmp/claude-rt/pdd-claude-pin-aaa111",
+            "is_symlink": false,
+            "owned_by_user": true,
+            "lease_id": "lse_pin_1",
+            "session_files": [
+              "/tmp/claude-rt/pdd-claude-pin-aaa111/sessions/s1.json"
+            ]
+          },
+          {
+            "path": "/tmp/claude-rt/pdd-claude-pin-symlink",
+            "is_symlink": true,
+            "owned_by_user": true,
+            "lease_id": "lse_sym_skip",
+            "session_files": []
+          },
+          {
+            "path": "/tmp/claude-rt/pdd-claude-pin-foreign",
+            "is_symlink": false,
+            "owned_by_user": false,
+            "lease_id": "lse_foreign_skip",
+            "session_files": []
+          }
+        ]
+      },
+      "checks": {
+        "claude-logout-pin-sweep": [
+          [
+            "calls",
+            "cloud.release_lease",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/released_lease_ids",
+            "=",
+            [
+              "lse_shared_1",
+              "lse_pin_1"
+            ]
+          ],
+          [
+            "result",
+            "/skipped_paths",
+            "=",
+            [
+              "/tmp/claude-rt/pdd-claude-pin-symlink",
+              "/tmp/claude-rt/pdd-claude-pin-foreign"
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

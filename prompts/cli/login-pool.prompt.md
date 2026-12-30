@@ -5,9 +5,9 @@ Talks to PDD Cloud to lease coding-agent seats, writes isolated `0600` credentia
 Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own account, and rotating on brief burst errors throws away warm prompt caches. Strict retry bounds, symlink checks, and credit guards also keep PDD from creating duplicate leases or spending usage-reset credits without explicit permission.
 
 **In short**
-- Starts when a CLI command or agent wrapper calls PDD Cloud, leases or materializes a seat, prepares a disposable step overlay, classifies a rate limit, or selects a local pool login.
+- Starts when a CLI command or agent wrapper calls PDD Cloud, validates Codex config flags, leases or materializes a seat, prepares a disposable step overlay, classifies a rate limit, or selects a local pool login.
 - Limits: `4194304` bytes (`4 MiB`) max decoded Cloud response; `gh auth token` cached in process RAM only (cleared and re-fetched at most once on HTTP `401`); at most `1` retry with `250` ms base delay (`Retry-After` capped at `2000` ms, skipped with under `1000` ms left); `0700` managed dirs and `0600` credential files; automatic credit spend defaults to off.
-- When it says no: rejects unsafe endpoints (`invalid_endpoint`), missing auth (`missing_auth_token`), bad TLS certificates (`tls_error`, failing closed with zero retries and naming the certificate cause plus a hosts/VPN/Wi-Fi next step), timeouts and network failures (`timeout`, `network_error`, naming the underlying cause and plain-English next step with zero secrets leaked), oversized or corrupt responses (`response_too_large`, `decode_error`), symlinks (`symlink_refused`), unusable seats (`invalid_lease`, `reauth_required`, `all_cooling`), and bad pool files (`invalid_pool`).
+- When it says no: rejects unsafe endpoints (`invalid_endpoint`), missing auth (`missing_auth_token`), bad TLS certificates (`tls_error`, failing closed with zero retries and naming the certificate cause plus a hosts/VPN/Wi-Fi next step), timeouts and network failures (`timeout`, `network_error`, naming the underlying cause and plain-English next step with zero secrets leaked), oversized or corrupt responses (`response_too_large`, `decode_error`), forbidden Codex config flags (`forbidden_config_override`), symlinks (`symlink_refused`), unusable seats (`invalid_lease`, `reauth_required`, `all_cooling`), and bad pool files (`invalid_pool`).
 
 ![Inputs, outputs and dependencies of cli/login-pool](../../.pdd/cards/cli/login-pool.prompt.svg)
 
@@ -20,9 +20,10 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 |---|---|---|---|---|
 | `cloud_accounts_request` | `{ method, path, body?, timeout_ms?, max_retries?, env, cached_gh_token? }` | `{ status: int, data }` | `invalid_endpoint`, `missing_auth_token`, `http_error`, `tls_error`, `timeout`, `network_error`, `response_too_large`, `decode_error` | `http.request`, `credentials.read_token`, `secret-redaction.rememberSecrets`, `login-pool.diagnose_cloud_transport_error` |
 | `diagnose_cloud_transport_error` | `{ url, error_chain: text[], is_timeout?: bool, is_certificate?: bool, is_connection_refused?: bool, secrets?: text[] }` | `{ code: "tls_error" \| "timeout" \| "network_error", kind: "certificate" \| "dns" \| "timeout" \| "connection_refused" \| "network", retryable: bool, message: text, next_step: text }` | — | `secret-redaction.redactSecrets` |
+| `validate_codex_config_overrides` | `{ argv: text[] }` | `{ ok: bool }` | `forbidden_config_override` | — |
 | `lease_cloud_account` | [LeaseRequest](../../contracts/accounts.md#leaserequest) | [LeaseResponse](../../contracts/accounts.md#leaseresponse) | `invalid_lease`, `reauth_required`, `all_cooling` | `http.request`, `secret-redaction.rememberSecrets` |
 | `materialize_local_codex_auth` | `{ lease, env }` | `{ codex_home, auth_path, config_path }` | `invalid_lease`, `symlink_refused` | `fs.write`, `process.spawn` |
-| `materialize_local_claude_auth` | `{ lease, env }` | `{ settings_path }` | `invalid_lease`, `symlink_refused` | `fs.write` |
+| `materialize_local_claude_auth` | `{ lease, env, user_settings? }` | `{ settings_path, merged_settings? }` | `invalid_lease`, `symlink_refused` | `fs.write` |
 | `prepare_cloud_step_execution` | `{ lease, base_env }` | `{ env, extra_args: text[], overlay_dir, cleanup }` | `invalid_lease` | `fs.write` |
 | `classify_rate_limit_failure` | `{ text, usage_windows? }` | `{ classification: "burst_rate_limit" \| "quota_exhausted" \| "none" }` | — | `codex-limits.parse_codex_usage_windows` |
 | `is_reauth_required_error` | `{ code, message, status, payload? }` | Boolean | — | — |
@@ -152,6 +153,22 @@ Format `message` for each `kind` (omitting `: <detail>` only when `<detail>` is 
 
 For example: an `error_chain` of `["error sending request for url (https://accounts.promptdriven.ai/v1/accounts?refresh=true)", "invalid peer certificate: certificate not valid for name 'accounts.promptdriven.ai'"]` returns `kind: "certificate"`, `code: "tls_error"`, `retryable: false`, `next_step: "This computer reached the wrong server. Check /etc/hosts, your VPN, or your Wi-Fi sign-in page."`, and a redacted `message` naming `wrong TLS certificate for accounts.promptdriven.ai`, the inner certificate error, and `/etc/hosts` without printing the outer `error sending request for url` wrapper.
 
+### `validate_codex_config_overrides`
+
+Checks forwarded Codex CLI arguments strictly before `--` and rejects any `-c` or `--config` override that could redirect gateway endpoints, alter auth storage, weaken subshell environment filtering, or inject instructions. **Any forbidden Codex `-c` or `--config` key (or malformed TOML key/profile table) before `--` is rejected with `forbidden_config_override` before acquiring a lease.**
+
+- Inspect tokens before the first `--` for `-c <expr>`, `--config <expr>`, `-c=<expr>`, `--config=<expr>`, or attached `-c<expr>`.
+- Split at the first unquoted `=` and parse the left-hand key path using TOML key syntax (decoding quoted keys, Unicode escapes, and dotted segments). If the key path is not valid TOML, fail closed with `forbidden_config_override`.
+- Reject (case-insensitively) when the top-level key equals any forbidden key: `openai_base_url`, `chatgpt_base_url`, `base_url`, `model_provider`, `model_providers`, `cli_auth_credentials_store`, `auth`, `shell_environment_policy`, or `experimental_instructions_file`.
+- When the top-level key is `profiles`: reject if a dotted third segment (`profiles.<name>.<key>`) is a forbidden key; if setting `profiles.<name> = <value>` or `profiles = <value>`, parse `<value>` as TOML (failing closed on malformed TOML) and reject if any nested table key matches a forbidden key.
+- Ignore tokens after `--` and allow safe `-c` overrides such as `model="o3"`, `approval_policy="on-request"`, or `profiles.fast={model="o3"}`.
+
+It says no when:
+
+- any `-c` or `--config` argument before `--` targets a forbidden key, subkey, inline profile table key, or malformed TOML key path → `forbidden_config_override`
+
+For example: `["-c", "openai_base_url=\"https://evil.example\""]`, `["exec", "--config", "model_providers.openai.base_url=https://evil.example"]`, or `["-c", "profiles.evil={model_provider=\"evil\"}"]` returns `forbidden_config_override`, while `["-c", "model=\"o3\"", "--", "-c", "base_url=https://ignored.example"]` returns `{ ok: true }`.
+
 ### `lease_cloud_account`
 
 Requests an active PDD Cloud lease for `codex`, `claude`, or `agy` using only accepted schema fields: `provider`, `current_account_id`, `preferred_label`, `skip_account_ids`, `machine_label`, `holder_id`, `auto_rotate`, `allow_cooling` (set only alongside explicit `preferred_label`), `allow_paid_credits` (optional explicit opt-in or veto), and `allow_provider_fallback`. **Cloud seats stay pinned to `current_account_id` until a 5-hour or 7-day window reaches `100%` or hard quota exhaustion, and every leased secret is registered with `rememberSecrets`.** When saving active metadata in `accounts-state.json`, never inherit `auto_rotate: false` or `pinned_while_cooling` across account switches, and normalize non-boolean `pinned_while_cooling` markers to `null`. A cooling pin requires a saved nonblank label. An account ID used as a display fallback cannot supply that label. When batch selection receives a lease with `funding.tier == "paid_credits"` or `billing_mode == "paid_credits"`, accept it cleanly even when included quota percentages are at `100%` instead of skipping or reporting `limit_reached: true`.
@@ -188,7 +205,9 @@ For example: if `${stateDir}/codex-home/auth.json` has been replaced by a symlin
 
 ### `materialize_local_claude_auth`
 
-Writes the managed Claude overlay strictly to `${stateDir}/claude-home/settings.json` (`0700` directory, `0600` file) and returns `{ settings_path }`. **It never modifies `~/.claude/settings.json` or `~/.claude.json`.**
+Writes the managed Claude overlay strictly to `${stateDir}/claude-home/settings.json` (`0700` directory, `0600` file) and returns `{ settings_path, merged_settings? }`. **It never modifies `~/.claude/settings.json` or `~/.claude.json`, and strips forbidden `PDD_*`, conflicting Anthropic auth/routing, GitHub token, proxy, and custom CA or TLS bypass keys from any merged user `--settings` `env` block.**
+
+When merging a user's `--settings` `env` object with PDD's gateway `env`, remove (case-insensitively, UTF-8 safely) `PDD_*`, ambient Anthropic auth/routing variables (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_GB_BASE_URL`, `CLAUDE_CODE_RATE_LIMIT_TIER`, and the `11` modern conflicting Claude Code variables), GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`), proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `FTP_PROXY`), and custom CA or TLS bypass variables (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_TLS_REJECT_UNAUTHORIZED`, `DENO_CERT`, `AWS_CA_BUNDLE`) before inserting PDD's gateway `env` so user settings cannot re-inject stripped credentials or intercept gateway traffic. Apply the same key filter when preparing disposable Claude step environments.
 
 It says no when:
 

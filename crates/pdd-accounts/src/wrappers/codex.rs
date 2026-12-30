@@ -12,11 +12,11 @@ use super::codex_exec::{
 };
 pub use super::codex_session::{
     acquire_pinned_codex_session, acquire_shared_codex_session, apply_codex_heartbeat_refresh,
-    apply_pinned_codex_heartbeat_refresh, build_clean_codex_child_env,
-    gc_abandoned_codex_runtime_dirs, parse_pdd_codex_args, plan_codex_runtime_home_hygiene,
-    prepare_runtime_codex_home, release_shared_codex_session, resolve_codex_runtime_root,
-    resolve_codex_warm_lease_grace_secs, shared_codex_runtime_dir_path, AbandonedDirSnapshot,
-    CodexRuntimeSession, ParsedCodexArgs, PlanCodexRuntimeHomeHygieneInput,
+    apply_pinned_codex_heartbeat_refresh, apply_pinned_codex_heartbeat_refresh_at,
+    build_clean_codex_child_env, gc_abandoned_codex_runtime_dirs, parse_pdd_codex_args,
+    plan_codex_runtime_home_hygiene, prepare_runtime_codex_home, release_shared_codex_session,
+    resolve_codex_runtime_root, resolve_codex_warm_lease_grace_secs, shared_codex_runtime_dir_path,
+    AbandonedDirSnapshot, CodexRuntimeSession, ParsedCodexArgs, PlanCodexRuntimeHomeHygieneInput,
     PlanCodexRuntimeHomeHygieneOutput, RuntimeEntrySnapshot, DEFAULT_CODEX_WARM_LEASE_GRACE_SECS,
     PDD_CODEX_HELP_TEXT,
 };
@@ -47,7 +47,7 @@ use crate::codex_proxy::{
 use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, codex_refresh_url_for_scope,
     resolve_effective_codex_analytics_enabled, resolve_effective_sqlite_home,
-    strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
+    strip_codex_cli_env_exclude_args, validate_codex_config_overrides, CodexGatewayCliArgsInput,
 };
 use crate::config::codex_mirror::{
     build_codex_home_mirror_cli_args, write_back_new_codex_runtime_entries,
@@ -194,6 +194,10 @@ fn run_codex(
 
     let sig_guard = WrapperSignalGuard::install();
     let codex_args = parsed.codex_args();
+    if let Err(err) = validate_codex_config_overrides(codex_args) {
+        let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+        return err.exit_code();
+    }
     let misplaced_flag = parsed.misplaced_wrapper_flag();
     let auto_fail_open = env.get("PDD_CODEX_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
         && parsed.preferred_account().is_none();
@@ -669,8 +673,16 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             seat: Some(&seat_meta),
         });
         if seat_notice.should_print() && !launch_policy.suppress_seat_notice {
+            let mut printed_notice = false;
             if let Some(notice) = seat_notice.notice() {
                 let _ = writeln!(stderr, "{}", redact_secrets(notice, &[]));
+                printed_notice = true;
+            }
+            if let Some(apps_notice) = launch_policy.apps_disabled_notice.as_deref() {
+                let _ = writeln!(stderr, "{}", redact_secrets(apps_notice, &[]));
+                printed_notice = true;
+            }
+            if printed_notice {
                 let _ = stderr.flush();
             }
         }

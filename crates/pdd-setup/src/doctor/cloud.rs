@@ -1278,14 +1278,17 @@ mod tests {
     struct ScriptedReader {
         chunks: Vec<Result<Vec<u8>, io::ErrorKind>>,
         idx: usize,
-        delay_on_idx: Option<(usize, Duration)>,
+        sleep_past_deadline_on_idx: Option<(usize, Instant)>,
     }
 
     impl std::io::Read for ScriptedReader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if let Some((target_idx, delay)) = self.delay_on_idx {
+            if let Some((target_idx, deadline)) = self.sleep_past_deadline_on_idx {
                 if self.idx == target_idx {
-                    std::thread::sleep(delay);
+                    let wait = deadline
+                        .saturating_duration_since(Instant::now())
+                        .saturating_add(Duration::from_millis(25));
+                    std::thread::sleep(wait);
                 }
             }
             if self.idx >= self.chunks.len() {
@@ -1306,6 +1309,7 @@ mod tests {
 
     #[test]
     fn streaming_hosts_scan_preserves_confirmed_line_1_match_on_timeout() {
+        let dl = Instant::now() + Duration::from_millis(500);
         let reader = ScriptedReader {
             chunks: vec![
                 Ok(b"203.0.113.42 accounts.promptdriven.ai\n".to_vec()),
@@ -1313,10 +1317,9 @@ mod tests {
                 Ok(b"127.0.0.1 still-reading.example.invalid\n".to_vec()),
             ],
             idx: 0,
-            delay_on_idx: Some((1, Duration::from_millis(40))),
+            sleep_past_deadline_on_idx: Some((1, dl)),
         };
         let mut buf_reader = BufReader::with_capacity(64, reader);
-        let dl = Instant::now() + Duration::from_millis(20);
         let outcome = inspect_hosts_reader_streaming(
             &mut buf_reader,
             "/etc/hosts",
@@ -1344,7 +1347,7 @@ mod tests {
                 Err(io::ErrorKind::PermissionDenied),
             ],
             idx: 0,
-            delay_on_idx: None,
+            sleep_past_deadline_on_idx: None,
         };
         let mut buf_reader = BufReader::with_capacity(64, reader);
         let outcome = inspect_hosts_reader_streaming(
@@ -1368,22 +1371,29 @@ mod tests {
     #[test]
     fn channel_hosts_receiver_returns_at_deadline_with_confirmed_matches_without_blocking() {
         let (tx, rx) = mpsc::channel::<HostsScanEvent>();
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_c = Arc::clone(&cancel);
-        let dl = Instant::now() + Duration::from_millis(40);
         let worker = std::thread::spawn(move || {
             let _ = tx.send(HostsScanEvent::Entry(DoctorHostsOverrideEntry {
                 line: 1,
                 address: "203.0.113.42".to_string(),
             }));
-            for _ in 0..40 {
+            let _ = ready_tx.send(());
+            // Hold `tx` open up to 5s unless canceled so any regression that waits for worker exit
+            // fails the 2s bound decisively while normal deadline return tolerates CI jitter.
+            for _ in 0..500 {
                 if cancel_c.load(Ordering::Relaxed) {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker queued confirmed line 1 entry");
         let start = Instant::now();
+        let dl = start + Duration::from_millis(50);
         let outcome = receive_hosts_events_until_deadline(
             &rx,
             &cancel,
@@ -1393,7 +1403,7 @@ mod tests {
         );
         let elapsed = start.elapsed();
         assert!(
-            elapsed < Duration::from_millis(300),
+            elapsed < Duration::from_secs(2),
             "timeout return blocked past deadline: {elapsed:?}"
         );
         assert!(cancel.load(Ordering::Relaxed));

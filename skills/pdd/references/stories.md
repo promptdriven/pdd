@@ -71,7 +71,7 @@ Assert rendered `html_*` on initial `render` and genuine view, screen, modal, or
 
 Aim for 5–8 readable steps (advisory `scenario-oversized` triggers above 15 steps or 1,000 lines). Keep compact single-Story flows (`<12` steps) in one scenario file instead of unnecessarily splitting into 3+ files; split genuinely long flows into `<slug>.<variant>.json` siblings with independent starting worlds. Check coverage across siblings (one variant is partial evidence) and keep negative/security probes.
 
-Run offline `pdd lint` after integrating prompt, Story, and scenario and before [Prompt Space proof](../SKILL.md#3-prove-and-review-in-prompt-space) (checks pointers, operators, mocks, coverage; zero AI/network). See [Story harnesses](story-harnesses.md) for ports/fixtures/`--live-local`/cross-space runs and [Ports and native code](ports-and-native.md) for CLI/native adapters.
+Run offline `pdd lint` after integrating prompt, Story, and scenario and before [Prompt Space proof](../SKILL.md#3-prove-and-review-in-prompt-space) (checks pointers, operators, mocks, coverage; zero AI/network). See [Story harnesses](story-harnesses.md) for ports/fixtures/local proof (default; `--mock` simulated-only)/cross-space runs and [Ports and native code](ports-and-native.md) for CLI/native adapters.
 
 ### Full Story & test coverage
 
@@ -81,4 +81,4 @@ Before reporting done, every requirement rule, UI control/state, error path, and
 
 ### Real dependencies
 
-Only when the request or PRD requires real services, tools, or test APIs, configure `pdd.json` and run `--live-local` per [Live-local proof](story-harnesses.md#live-local-proof-pddjson). Report each part `Simulated`, `Live-local`, or `Not proved`; one part never covers another.
+Only when the request or PRD requires real services, tools, or test APIs, configure `pdd.json` and run local proof (default; `--mock` for simulated-only) per [Local proof](story-harnesses.md#local-proof-pddjson). Report each part `Simulated`, `Live-local`, or `Not proved`; one part never covers another.

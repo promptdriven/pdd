@@ -133,7 +133,7 @@ Pair this scenario with the [task Story](stories.md#2-story-structure).
 }
 ```
 
-## Live-local proof (`pdd.json`)
+## Local proof (`pdd.json`)
 
 **When a request or PRD requires real services, tools, or test APIs, draft and maintain `pdd.json` automatically — never ask the user to edit `pdd.json` by hand.** Run `pdd doctor` only when using `pdd.json` `needs` to surface any `You need to do once:` action (repo approval, tool install, Linux `bwrap` AppArmor fix, `pdd connect <need>`) or manual `--real <need>` step.
 
@@ -151,7 +151,7 @@ Pair this scenario with the [task Story](stories.md#2-story-structure).
 ```
 
 - Built-in catalog `spawn` images: `postgres`, `redis`, `mailpit`, `localstack` (or repo-local `{"kind": "spawn", "program": "scripts/svc.py", "args": [...], "ports": {"http": 18080}}`). Never put secrets, mounts, `privileged`, or `must_match` in `pdd.json`.
-- `pdd test <STORY> --live-local` and `pdd <STORY|.> --live-local` work directly in pure Prompt Space (zero implementation code, zero manual `--command-manifest`): PDD auto-synthesizes local bindings from eligible `needs` and `.prompt.md` `## External ports`, running every call inside its throwaway sandbox with spawned services and the outside-sandbox `test-api` proxy.
+- `pdd test <STORY>` and `pdd <STORY|.>` run real sandboxed local execution by default whenever `pdd.json` declares `needs` or `Live-local` clauses (working directly in pure Prompt Space with zero implementation code and zero manual `--command-manifest`: PDD auto-synthesizes local bindings from eligible `needs` and `.prompt.md` `## External ports`, running every call inside its throwaway sandbox with spawned services and the outside-sandbox `test-api` proxy). Pass `--mock` for simulated/mocked-only runs.
 - `--command-manifest <path>` (outside Git) stays optional as a strict narrowing filter (add `--allow-live-writes` for confirmed writes). `pdd prove` runs Code Space `verify.checks` inside the same sandbox. See `pdd test --help --all`.
 
 ## Cross-space changes and CI

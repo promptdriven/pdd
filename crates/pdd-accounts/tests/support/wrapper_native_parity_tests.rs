@@ -10,7 +10,7 @@ use pdd_accounts::config::codex_mirror::{
 use pdd_accounts::config::wrapper_native_parity::{
     classify_claude_enrollment, resolve_claude_launch_policy, resolve_codex_launch_policy,
     ClaudeEnrollmentInput, ClaudeLaunchPolicyInput, CodexLaunchPolicyInput,
-    MODERN_CLAUDE_STRIPPED_ENV_VARS,
+    CODEX_BORROWED_APPS_DISABLED_NOTICE, MODERN_CLAUDE_STRIPPED_ENV_VARS,
 };
 use pdd_accounts::wrappers::codex::run_pdd_codex_cli_with_tty;
 use pdd_accounts::wrappers::session::{HeartbeatConfig, HeartbeatHandle};
@@ -67,7 +67,20 @@ fn codex_and_claude_native_parity_policy_invariants() {
                             assert_eq!(res.route, expected_route, "argv={argv:?}");
                             let is_leased =
                                 matches!(expected_route, "leased_interactive" | "leased_exec");
-                            assert_eq!(res.features_apps, is_leased);
+                            assert_eq!(
+                                res.features_apps,
+                                is_leased && is_owner,
+                                "argv={argv:?} is_owner={is_owner} auto_rotate={auto_rotate}"
+                            );
+                            let expected_apps_notice = (expected_route == "leased_interactive"
+                                && !is_owner
+                                && !res.suppress_seat_notice)
+                                .then_some(CODEX_BORROWED_APPS_DISABLED_NOTICE);
+                            assert_eq!(
+                                res.apps_disabled_notice.as_deref(),
+                                expected_apps_notice,
+                                "argv={argv:?} is_owner={is_owner} auto_rotate={auto_rotate} is_tty={is_tty} json={is_json_output}"
+                            );
                             if is_leased {
                                 assert_eq!(
                                     res.refresh_token_url_override.as_deref(),
@@ -391,7 +404,14 @@ exit 0
         String::from_utf8_lossy(&err)
     );
 
-    // 2. Shared auto-rotating launch with --cloud --env prod: zero-Bucket-B keeps features.apps=true
+    // Owner solo seat must never print the borrowed-seat connected-apps notice.
+    assert!(
+        !String::from_utf8_lossy(&err).contains(CODEX_BORROWED_APPS_DISABLED_NOTICE),
+        "owner seat must not print borrowed-seat apps notice: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    // 2. Owned auto-rotating launch with --cloud --env prod keeps features.apps=true with no notice
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_pdd_codex_cli_with_tty(
@@ -406,6 +426,83 @@ exit 0
     let rep = fs::read_to_string(&report).unwrap();
     assert!(rep.contains("features.apps=true"), "{rep}");
     assert!(!rep.contains("features.shell_snapshot=false"), "{rep}");
+    assert!(
+        !String::from_utf8_lossy(&err).contains(CODEX_BORROWED_APPS_DISABLED_NOTICE),
+        "owned auto-rotating seat must not print borrowed-seat apps notice: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    // 2b. Borrowed pinned seat (`--account shared-seat`, `is_owner: false`): disables features.apps
+    //     even when user config.toml enables apps, and prints the one-line notice on interactive TTY.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_pdd_codex_cli_with_tty(
+        &["--account".into(), "shared-seat".into(), "hello".into()],
+        root,
+        &env,
+        &mut out,
+        &mut err,
+        true,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+    let rep = fs::read_to_string(&report).unwrap();
+    assert!(rep.contains("features.apps=false"), "{rep}");
+    assert!(!rep.contains("features.apps=true"), "{rep}");
+    assert!(!rep.contains("features.shell_snapshot=false"), "{rep}");
+    let borrowed_err = String::from_utf8_lossy(&err);
+    assert!(
+        borrowed_err.contains("shared-seat"),
+        "expected seat notice on borrowed interactive TTY: {borrowed_err}"
+    );
+    assert!(
+        borrowed_err.contains(CODEX_BORROWED_APPS_DISABLED_NOTICE),
+        "expected borrowed-seat connected-apps notice on interactive TTY: {borrowed_err}"
+    );
+
+    // 2c. Borrowed pinned seat non-TTY / quiet subcommands / exec / review:
+    //     features.apps=false with ZERO stderr notice noise!
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_pdd_codex_cli_with_tty(
+        &["--account".into(), "shared-seat".into(), "hello".into()],
+        root,
+        &env,
+        &mut out,
+        &mut err,
+        false,
+    );
+    assert_eq!(code, 0);
+    let rep = fs::read_to_string(&report).unwrap();
+    assert!(rep.contains("features.apps=false"), "{rep}");
+    assert!(
+        err.is_empty(),
+        "non-TTY borrowed launch must print zero stderr notices, got: {}",
+        String::from_utf8_lossy(&err)
+    );
+    for sub in [
+        vec!["--account", "shared-seat", "plugin", "list"],
+        vec!["--account", "shared-seat", "remote-control"],
+        vec!["--account", "shared-seat", "exec", "check"],
+        vec!["--account", "shared-seat", "review"],
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let argv: Vec<String> = sub.into_iter().map(String::from).collect();
+        let code = run_pdd_codex_cli_with_tty(&argv, root, &env, &mut out, &mut err, true);
+        assert_eq!(
+            code,
+            0,
+            "argv={argv:?} stderr={}",
+            String::from_utf8_lossy(&err)
+        );
+        let rep = fs::read_to_string(&report).unwrap();
+        assert!(rep.contains("features.apps=false"), "argv={argv:?} {rep}");
+        assert!(
+            err.is_empty(),
+            "quiet/exec borrowed launch {argv:?} must print zero stderr notices, got: {}",
+            String::from_utf8_lossy(&err)
+        );
+    }
 
     // 3. Quiet subcommands (remote-control, plugin list): suppress seat notice even on TTY
     for sub in [vec!["remote-control"], vec!["plugin", "list"]] {
@@ -474,6 +571,17 @@ exit 0
     assert!(
         rep.contains("exec --color always --json summarize"),
         "{rep}"
+    );
+    // Attempt 2 failed over from owner-seat (is_owner=true) to shared-seat (is_owner=false),
+    // so the second attempt must pass features.apps=false with zero borrowed notice on stderr!
+    assert!(
+        rep.contains("features.apps=false"),
+        "failover onto borrowed shared-seat must flip features.apps=false: {rep}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&err).contains(CODEX_BORROWED_APPS_DISABLED_NOTICE),
+        "exec failover onto borrowed seat must not print interactive notice: {}",
+        String::from_utf8_lossy(&err)
     );
 
     // 5b. NO_COLOR=1 suppresses `--color always` on `exec`, and `-C e exec` injects after `exec` not `e`
@@ -946,4 +1054,100 @@ printf '{"result":"stock-untouched"}\n'
     assert!(legacy.inference_only);
     assert!(legacy.refresh_token.is_none());
     assert_eq!(legacy.scopes, vec!["user:inference"]);
+}
+
+#[test]
+fn codex_borrowed_auto_rotate_and_unknown_owner_disable_apps_overriding_user_config() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let user_codex = root.join("home/.codex");
+    fs::create_dir_all(&user_codex).unwrap();
+    // User explicitly enabled connected apps in personal config.toml.
+    fs::write(
+        user_codex.join("config.toml"),
+        "model = \"gpt-5.4\"\n[features]\napps = true\n",
+    )
+    .unwrap();
+
+    let report = root.join("borrowed-report.txt");
+    let fake_codex = write_exe(
+        root,
+        "codex",
+        r#"
+if [ "${1:-}" = "app-server" ] && [ "${2:-}" = "daemon" ] && [ "${3:-}" = "stop" ]; then
+    exit 0
+fi
+printf ARGS=%sn "$*" > "$REPORT_FILE"
+exit 0
+"#,
+    );
+
+    // 1. Unpinned auto-rotating pool where the leased seat is borrowed (`is_owner: false`, owned by `alice`).
+    let borrowed_server = super::MockWrapperServer::start(vec![json!({
+        "account_id": "acc_borrowed_pool",
+        "label": "alice-team",
+        "provider": "codex",
+        "state": "ready",
+        "is_owner": false,
+        "owner_login": "alice"
+    })]);
+    let mut env =
+        super::base_wrapper_env(root, &root.join("state-borrowed"), &borrowed_server.origin);
+    env.insert("PDD_CODEX_BIN".into(), fake_codex.display().to_string());
+    env.insert("REPORT_FILE".into(), report.display().to_string());
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_pdd_codex_cli_with_tty(&["hello".into()], root, &env, &mut out, &mut err, true);
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+    let rep = fs::read_to_string(&report).unwrap();
+    assert!(
+        rep.contains("-c features.apps=false"),
+        "borrowed auto-rotating seat must override config.toml apps=true with -c features.apps=false: {rep}"
+    );
+    assert!(!rep.contains("features.apps=true"), "{rep}");
+    let stderr_text = String::from_utf8_lossy(&err);
+    assert!(
+        stderr_text.contains(
+            "pdd-codex: using PDD Cloud seat \"alice-team\" (shared by alice, auto-rotate on)"
+        ),
+        "expected standard seat notice: {stderr_text}"
+    );
+    assert!(
+        stderr_text.contains(CODEX_BORROWED_APPS_DISABLED_NOTICE),
+        "expected borrowed connected-apps explanation notice: {stderr_text}"
+    );
+
+    // 2. Fail-closed when lease metadata omits `is_owner` (`None`): must still pass `-c features.apps=false`.
+    let unknown_owner_server = super::MockWrapperServer::start(vec![json!({
+        "account_id": "acc_unknown_owner",
+        "label": "mystery-seat",
+        "provider": "codex",
+        "state": "ready"
+    })]);
+    let mut unknown_env = super::base_wrapper_env(
+        root,
+        &root.join("state-unknown"),
+        &unknown_owner_server.origin,
+    );
+    unknown_env.insert("PDD_CODEX_BIN".into(), fake_codex.display().to_string());
+    unknown_env.insert("REPORT_FILE".into(), report.display().to_string());
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_pdd_codex_cli_with_tty(
+        &["hello".into()],
+        root,
+        &unknown_env,
+        &mut out,
+        &mut err,
+        true,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+    let rep = fs::read_to_string(&report).unwrap();
+    assert!(
+        rep.contains("-c features.apps=false"),
+        "missing is_owner metadata must fail closed to -c features.apps=false: {rep}"
+    );
+    assert!(!rep.contains("features.apps=true"), "{rep}");
 }
