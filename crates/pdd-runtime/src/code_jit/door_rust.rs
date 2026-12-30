@@ -3122,6 +3122,11 @@ fn canonicalize_build_setup_value(setup_val: &Value, pinned: bool) -> String {
                         if let Some(r) = sw.get("resource").and_then(Value::as_str) {
                             nsw.insert("resource".into(), json!(r));
                         }
+                        if let Some(ret) = sw.get("returns").and_then(Value::as_object) {
+                            if !ret.is_empty() {
+                                nsw.insert("returns".into(), Value::Object(ret.clone()));
+                            }
+                        }
                         nm.insert("swap".into(), Value::Object(nsw));
                     }
                     if let Some(errs) = mo.get("errors").and_then(Value::as_object) {
@@ -3165,6 +3170,11 @@ fn canonicalize_build_setup_value(setup_val: &Value, pinned: bool) -> String {
                     }
                     if let Some(r) = sw.get("resource").and_then(Value::as_str) {
                         nsw.insert("resource".into(), json!(r));
+                    }
+                    if let Some(ret) = sw.get("returns").and_then(Value::as_object) {
+                        if !ret.is_empty() {
+                            nsw.insert("returns".into(), Value::Object(ret.clone()));
+                        }
                     }
                     nsubs.insert(k.clone(), Value::Object(nsw));
                 }
@@ -3505,6 +3515,7 @@ fn build_effective_modules(
                     kind: sub.kind.clone(),
                     prompt: sub.prompt.clone(),
                     resource: sub.resource.clone(),
+                    returns: sub.returns.clone(),
                 }),
                 errors: BTreeMap::new(),
             },
@@ -11151,7 +11162,7 @@ fn validate_runtime_setup_structure(setup: &Map<String, Value>) {
     let validate_swap_obj = |so: &Map<String, Value>| {
         if so
             .keys()
-            .any(|k| !matches!(k.as_str(), "kind" | "prompt" | "resource"))
+            .any(|k| !matches!(k.as_str(), "kind" | "prompt" | "resource" | "returns"))
         {
             protocol_fail("door-invalid-frame");
         }
@@ -11162,6 +11173,7 @@ fn validate_runtime_setup_structure(setup: &Map<String, Value>) {
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty() && !s.contains('\0'))
                     || !so.get("resource").map_or(true, Value::is_null)
+                    || !so.get("returns").map_or(true, Value::is_null)
                 {
                     protocol_fail("door-invalid-frame");
                 }
@@ -11174,6 +11186,52 @@ fn validate_runtime_setup_structure(setup: &Map<String, Value>) {
                     || !so.get("prompt").map_or(true, Value::is_null)
                 {
                     protocol_fail("door-invalid-frame");
+                }
+                if let Some(ret) = so.get("returns") {
+                    if !ret.is_null() {
+                        let Some(rmap) = ret.as_object() else {
+                            protocol_fail("door-invalid-frame");
+                        };
+                        let is_valid_shape = |s: &str| {
+                            matches!(
+                                s,
+                                "rows"
+                                    | "row"
+                                    | "tuples"
+                                    | "tuple"
+                                    | "scalar"
+                                    | "columns"
+                                    | "row_count"
+                                    | "changes"
+                                    | "last_insert_id"
+                                    | "none"
+                                    | "raw"
+                            )
+                        };
+                        for (k, v) in rmap {
+                            if k.is_empty() || k.contains('\0') {
+                                protocol_fail("door-invalid-frame");
+                            }
+                            if let Some(s) = v.as_str() {
+                                if !is_valid_shape(s) {
+                                    protocol_fail("door-invalid-frame");
+                                }
+                            } else if let Some(obj) = v.as_object() {
+                                if obj.is_empty()
+                                    || obj.len() > 32
+                                    || obj.iter().any(|(fk, fv)| {
+                                        fk.is_empty()
+                                            || fk.contains('\0')
+                                            || !fv.as_str().is_some_and(is_valid_shape)
+                                    })
+                                {
+                                    protocol_fail("door-invalid-frame");
+                                }
+                            } else {
+                                protocol_fail("door-invalid-frame");
+                            }
+                        }
+                    }
                 }
             }
             _ => protocol_fail("door-invalid-frame"),
@@ -11264,6 +11322,11 @@ fn runtime_build_setup_fingerprint(setup: &Map<String, Value>) -> String {
                         if let Some(r) = sw.get("resource").and_then(Value::as_str) {
                             nsw.insert("resource".into(), json!(r));
                         }
+                        if let Some(ret) = sw.get("returns").and_then(Value::as_object) {
+                            if !ret.is_empty() {
+                                nsw.insert("returns".into(), Value::Object(ret.clone()));
+                            }
+                        }
                         nm.insert("swap".into(), Value::Object(nsw));
                     }
                     if let Some(errs) = mo.get("errors").and_then(Value::as_object) {
@@ -11307,6 +11370,11 @@ fn runtime_build_setup_fingerprint(setup: &Map<String, Value>) -> String {
                     }
                     if let Some(r) = sw.get("resource").and_then(Value::as_str) {
                         nsw.insert("resource".into(), json!(r));
+                    }
+                    if let Some(ret) = sw.get("returns").and_then(Value::as_object) {
+                        if !ret.is_empty() {
+                            nsw.insert("returns".into(), Value::Object(ret.clone()));
+                        }
                     }
                     nsubs.insert(k.clone(), Value::Object(nsw));
                 }

@@ -6152,6 +6152,7 @@ public static class Pricing
             kind: "prompt".into(),
             prompt: Some("prompts/pricing.prompt.md".into()),
             resource: None,
+            returns: BTreeMap::new(),
         };
         let module = DoorModule {
             file: "Shop/Pricing.cs".into(),

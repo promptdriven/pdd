@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const runner = resolve(fileURLToPath(new URL('../runtime-jit/door-v2-py.py', import.meta.url)));
@@ -482,7 +482,7 @@ test('door-v2-py: stdlib folder safety, setup.imports alias, swap-before-errors,
         'prompts/db.prompt.md': {
           file: 'pkg/db.py',
           operations: { query: ['sql', 'params'] },
-          swap: { kind: 'database', resource: 'main' },
+          swap: { kind: 'database', resource: 'main', returns: { query: 'raw' } },
         },
         'prompts/swapped.prompt.md': {
           file: 'pkg/swapped.py',
@@ -729,7 +729,7 @@ test('door-v2-py: async-to-async re-entry keeps port context, alternate import h
         'prompts/db.prompt.md': {
           file: 'pkg/db.py',
           operations: { query: ['sql', 'params'] },
-          swap: { kind: 'database', resource: 'main' },
+          swap: { kind: 'database', resource: 'main', returns: { query: 'raw' } },
         },
         'prompts/callee.prompt.md': {
           file: 'pkg/callee.py',
@@ -1357,7 +1357,7 @@ test('door-v2-py: shared module identity across search roots, async prompt/db sw
         'prompts/db.prompt.md': {
           file: 'pkg/db.py',
           operations: { query: ['sql', 'params'] },
-          swap: { kind: 'database', resource: 'main' },
+          swap: { kind: 'database', resource: 'main', returns: { query: 'raw' } },
         },
         'prompts/checkout.prompt.md': {
           file: 'pkg/checkout.py',
@@ -1462,7 +1462,7 @@ test('door-v2-py: concurrent asyncio.to_thread port serialization, pinned unhash
         'prompts/db.prompt.md': {
           file: 'pkg/db.py',
           operations: { query: ['sql', 'params'] },
-          swap: { kind: 'database', resource: 'main' },
+          swap: { kind: 'database', resource: 'main', returns: { query: 'raw' } },
         },
         'prompts/pricing.prompt.md': {
           file: 'pkg/pricing.py',
@@ -1553,7 +1553,7 @@ test('door-v2-py: explicit undeclared error.code blocks message fallback, and cu
         'prompts/db.prompt.md': {
           file: 'pkg/db.py',
           operations: { fetch: ['sql', 'params'], query: ['sql', 'params'] },
-          swap: { kind: 'database', resource: 'main' },
+          swap: { kind: 'database', resource: 'main', returns: { fetch: 'raw', query: 'raw' } },
         },
         'prompts/app.prompt.md': {
           file: 'pkg/app.py',
@@ -2103,7 +2103,7 @@ test('door-v2-py: early boot scrub, lexical pin identity, drain in-flight port, 
   }
 });
 
-test('door-v2-py: SystemExit containment, depth-64 error details, float meta, plain ValueError sanitized, ports-first binding, shared-loop worker re-entry, FixedDate class, empty NDJSON lines', () => {
+test('door-v2-py: SystemExit containment, depth-64 error details, float meta, ValueError declared vs undeclared, ports-first binding, shared-loop worker re-entry, FixedDate class, empty NDJSON lines', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pdd-py-door-edge-'));
   try {
     writeFileSync(
@@ -2142,6 +2142,9 @@ test('door-v2-py: SystemExit containment, depth-64 error details, float meta, pl
         '',
         'def plain_value_err():',
         '    raise ValueError("OUT_OF_STOCK")',
+        '',
+        'def undeclared_value_err():',
+        '    raise ValueError("SECRET_INTERNAL_DETAIL")',
         '',
         'def float_meta(kind):',
         '    if kind == "errno":',
@@ -2192,6 +2195,7 @@ test('door-v2-py: SystemExit containment, depth-64 error details, float meta, pl
             exit_now: [],
             deep_err: [],
             plain_value_err: [],
+            undeclared_value_err: [],
             float_meta: ['kind'],
             ordinary_ports_first: [],
             scalar_pos_only_ports_first: ['value'],
@@ -2228,6 +2232,7 @@ test('door-v2-py: SystemExit containment, depth-64 error details, float meta, pl
       JSON.stringify({ v: 'pdd.door.v2', id: 9, call: { prompt: 'prompts/inner.prompt.md', op: 'signal_event', input: {} } }),
       JSON.stringify({ id: 8, invoke_result: 'signaled' }),
       JSON.stringify({ v: 'pdd.door.v2', id: 10, call: { prompt: 'prompts/app.prompt.md', op: 'date_type_and_tz', input: {} } }),
+      JSON.stringify({ v: 'pdd.door.v2', id: 11, call: { prompt: 'prompts/app.prompt.md', op: 'undeclared_value_err', input: {} } }),
     ].join('\n') + '\n';
 
     const res = spawnSync(PYTHON_BIN, [runner, '--root', dir, '.'], {
@@ -2242,7 +2247,7 @@ test('door-v2-py: SystemExit containment, depth-64 error details, float meta, pl
     assert.deepEqual(out[0], { v: 'pdd.door.v2', setup_ok: true });
     assert.deepEqual(out[1], { id: 1, error: { code: 'door-application-error' } });
     assert.deepEqual(out[2], { id: 2, error: { code: 'OUT_OF_STOCK', message: 'deep err' } });
-    assert.deepEqual(out[3], { id: 3, error: { code: 'door-application-error' } });
+    assert.deepEqual(out[3], { id: 3, error: { code: 'OUT_OF_STOCK' } });
     assert.deepEqual(out[4], { id: 4, error: { code: 'door-application-error' } });
     assert.deepEqual(out[5], { id: 5, error: { code: 'door-application-error' } });
     assert.deepEqual(out[6], { id: 6, port: { op: 'key-value.get', args: { key: 'matcha' } } });
@@ -2263,6 +2268,7 @@ test('door-v2-py: SystemExit containment, depth-64 error details, float meta, pl
         daylight: 0,
       },
     });
+    assert.deepEqual(out[14], { id: 11, error: { code: 'door-application-error' } });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -2350,7 +2356,7 @@ test('door-v2-py: duplicate-column DB swap, undeclared-key fallback, omitted-dec
       modules: {
         'prompts/db.prompt.md': {
           file: 'db.py',
-          swap: { kind: 'database', resource: 'main' },
+          swap: { kind: 'database', resource: 'main', returns: { query: 'raw' } },
         },
         'prompts/svc.prompt.md': {
           file: 'svc.py',
@@ -3326,7 +3332,7 @@ test('Python door v2: async multi-reexport cache, deleted pinned __init__.py, em
                 modules: {
                   'prompts/db.prompt.md': {
                     file: 'src/mypkg/db.py',
-                    swap: { kind: 'database', resource: 'main' },
+                    swap: { kind: 'database', resource: 'main', returns: { query: 'raw' } },
                   },
                   'prompts/svc.prompt.md': {
                     file: 'src/mypkg/service.py',
@@ -3654,6 +3660,362 @@ test('door-v2-py: single-module export params scope, extra input keys, omitted d
       assert.deepEqual(out[7], { id: 4, invoke: { prompt: 'prompts/remote.prompt.md', op: 'check_stock', input: { payload: { reenter: true } } } });
       assert.deepEqual(out[8], { id: 5, result: 'same-loop-ok' });
       assert.deepEqual(out[9], { id: 4, result: 'nested-done' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('door-v2-py (#4448): replaced database swap.returns shapes, fail-closed undescribed calls, duplicate columns, unawaited async calls, and setup validation', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { createInterface } = await import('node:readline');
+  const { spawn } = await import('node:child_process');
+
+  async function runWithSqlite(files, setup, calls) {
+    const dir = mkdtempSync(join(tmpdir(), 'pdd-py-door-4448-'));
+    const db = new DatabaseSync(':memory:');
+    db.exec(`
+      CREATE TABLE items (sku TEXT PRIMARY KEY, stock INTEGER, note TEXT);
+      INSERT INTO items VALUES ('jam', 9, NULL), ('tea', 1, 'green');
+      CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL, qty INTEGER NOT NULL);
+    `);
+    let child;
+    try {
+      const hashes = {};
+      for (const [rel, text] of Object.entries(files)) {
+        const abs = join(dir, rel);
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, text);
+        hashes[rel] = sha256(text);
+      }
+      child = spawn(PYTHON_BIN, [runner, '--root', dir, '.'], { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'] });
+      let stderr = '';
+      child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      const read = async () => JSON.parse((await lines.next()).value);
+      const send = frame => child.stdin.write(JSON.stringify(frame) + '\n');
+      send({ v: 'pdd.door.v2', setup: { ...setup, file_hashes: hashes } });
+      const ack = await read();
+      assert.deepEqual(ack, { v: 'pdd.door.v2', setup_ok: true }, stderr);
+      const outcomes = [];
+      let nextId = 1;
+      for (const [prompt, op, input] of calls) {
+        const id = nextId++;
+        send({ v: 'pdd.door.v2', id, call: { prompt, op, input } });
+        let frame = await read();
+        while (frame.port) {
+          assert.equal(frame.port.op, 'sql.local_query');
+          const { sql, params } = frame.port.args;
+          const stmt = db.prepare(sql);
+          const columns = stmt.columns().map(c => c.name);
+          const isNamed = params && typeof params === 'object' && !Array.isArray(params);
+          let rows = [];
+          let affectedRows = 0;
+          let lastInsertId = null;
+          if (columns.length > 0) {
+            const rawRows = isNamed ? stmt.all(params) : stmt.all(...(params ?? []));
+            rows = rawRows.map(r => columns.map(c => r[c]));
+            // Note: node:sqlite doesn't expose raw duplicate column values in dict rows, so
+            // allow tests to check duplicate column names cleanly via columns array.
+          } else {
+            const res = isNamed ? stmt.run(params) : stmt.run(...(params ?? []));
+            affectedRows = Number(res.changes);
+            const trimmed = sql.trim().toUpperCase();
+            if (trimmed.startsWith('INSERT') && affectedRows > 0) {
+              lastInsertId = Number(res.lastInsertRowid);
+            }
+          }
+          send({ id: frame.id, reply: { columns, rows, rowCount: rows.length, affectedRows, lastInsertId } });
+          frame = await read();
+        }
+        outcomes.push(frame);
+      }
+      child.stdin.end();
+      await new Promise(resolve => child.once('exit', resolve));
+      return { outcomes, stderr };
+    } finally {
+      if (child) child.kill('SIGKILL');
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 1. All 3 of Greg's #4448 scenarios return the EXACT real Python answers when swap.returns describes them,
+  //    plus empty results, NULLs, positional/named/variadic/keyword params, tuples, scalar, last_insert_id,
+  //    custom object shapes, none, columns, row_count, and raw!
+  {
+    const dbSrc = [
+      'def query(sql, params=()): raise RuntimeError("no db")',
+      'def get(sql, params=()): raise RuntimeError("no db")',
+      'def run(sql, params=()): raise RuntimeError("no db")',
+      'def fetch_tuples(stmt, vals=()): raise RuntimeError("no db")',
+      'def fetch_tuple(sql, params=()): raise RuntimeError("no db")',
+      'def scalar(sql, params=()): raise RuntimeError("no db")',
+      'def insert_id(sql, params=()): raise RuntimeError("no db")',
+      'def exec_obj(sql, params=()): raise RuntimeError("no db")',
+      'def exec_void(sql, params=()): raise RuntimeError("no db")',
+      'def raw_query(sql, params=()): raise RuntimeError("no db")',
+      'def undescribed(sql, params=()): raise RuntimeError("no db")',
+      '',
+    ].join('\n');
+    const codeSrc = [
+      'from shop.db import (',
+      '    query, get, run, fetch_tuples, fetch_tuple, scalar,',
+      '    insert_id, exec_obj, exec_void, raw_query, undescribed,',
+      ')',
+      '',
+      'def count():',
+      '    return len(query("select sku from items"))',
+      '',
+      'def reserve(sku):',
+      '    if not get("select sku from items where sku = ? and stock > 0", [sku]):',
+      '        raise ValueError("OUT_OF_STOCK")',
+      '    run("update items set stock = stock - 1 where sku = ?", [sku])',
+      '    return "reserved"',
+      '',
+      'def take(sku, qty):',
+      '    if run("update items set stock = stock - ? where sku = ? and stock >= ?", [qty, sku, qty]) == 0:',
+      '        raise ValueError("OUT_OF_STOCK")',
+      '    return "taken"',
+      '',
+      'def rich_shapes():',
+      '    empty_rows = query("select sku from items where sku = ?", ["missing"])',
+      '    null_row = get("select sku, note from items where sku = :sku", {"sku": "jam"})',
+      '    missing_row = get("select sku from items where sku = ?", ("missing",))',
+      '    tups = fetch_tuples(stmt="select sku, stock from items where stock >= ? order by sku", vals=[1])',
+      '    unpacked = [[s, n] for s, n in tups]',
+      '    one_tup = fetch_tuple("select sku, note from items where sku = ?", ("jam",))',
+      '    # Variadic params: 2 positional params passed directly after sql',
+      '    variadic = query("select sku from items where sku = ? and stock = ?", "tea", 1)',
+      '    total_items = scalar("select count(*) from items")',
+      '    missing_scalar = scalar("select stock from items where sku = ?", ["none"])',
+      '    new_id = insert_id("insert into orders (sku, qty) values (?, ?)", ["tea", 2])',
+      '    obj = exec_obj("insert into orders (sku, qty) values (?, ?)", ["jam", 3])',
+      '    void_res = exec_void("update items set note = ? where sku = ?", ["berry", "jam"])',
+      '    raw = raw_query("select sku from items order by sku")',
+      '    return {',
+      '        "empty_rows": empty_rows,',
+      '        "null_row": null_row,',
+      '        "missing_row": missing_row,',
+      '        "unpacked": unpacked,',
+      '        "one_tup_is_tuple": isinstance(one_tup, tuple),',
+      '        "variadic": variadic,',
+      '        "total_items": total_items,',
+      '        "missing_scalar": missing_scalar,',
+      '        "new_id": new_id,',
+      '        "obj": obj,',
+      '        "void_res": void_res,',
+      '        "raw_cols": raw["columns"],',
+      '    }',
+      '',
+      'def dup_named_swallowed():',
+      '    try:',
+      '        query("select a.sku, b.sku from items a join items b on a.sku = b.sku")',
+      '    except Exception:',
+      '        return "swallowed-wrongly"',
+      '',
+      'def dup_tuples_ok():',
+      '    rows = fetch_tuples("select a.sku, b.sku from items a join items b on a.sku = b.sku order by a.sku")',
+      '    return len(rows)',
+      '',
+      'def undescribed_swallowed():',
+      '    try:',
+      '        undescribed("select 1")',
+      '    except Exception:',
+      '        return "swallowed-wrongly"',
+      '',
+      'def bad_sql_type():',
+      '    try:',
+      '        query(123)',
+      '    except Exception:',
+      '        return "swallowed-wrongly"',
+      '',
+    ].join('\n');
+
+    const SQL = ['sql', 'params'];
+    const { outcomes, stderr } = await runWithSqlite(
+      { 'shop/__init__.py': '', 'shop/db.py': dbSrc, 'shop/code.py': codeSrc },
+      {
+        modules: {
+          'prompts/code.prompt.md': {
+            file: 'shop/code.py',
+            operations: {
+              count: [],
+              reserve: ['sku'],
+              take: ['sku', 'qty'],
+              rich_shapes: [],
+              dup_named_swallowed: [],
+              dup_tuples_ok: [],
+              undescribed_swallowed: [],
+              bad_sql_type: [],
+            },
+          },
+          'prompts/db.prompt.md': {
+            file: 'shop/db.py',
+            operations: {
+              query: SQL,
+              get: SQL,
+              run: SQL,
+              fetch_tuples: ['stmt', 'vals'],
+              fetch_tuple: SQL,
+              scalar: SQL,
+              insert_id: SQL,
+              exec_obj: SQL,
+              exec_void: SQL,
+              raw_query: SQL,
+              undescribed: SQL,
+            },
+            swap: {
+              kind: 'database',
+              resource: 'shop',
+              returns: {
+                query: 'rows',
+                get: 'row',
+                run: 'changes',
+                fetch_tuples: 'tuples',
+                fetch_tuple: 'tuple',
+                scalar: 'scalar',
+                insert_id: 'last_insert_id',
+                exec_obj: { rowcount: 'changes', lastrowid: 'last_insert_id', cols: 'columns', n: 'row_count' },
+                exec_void: 'none',
+                raw_query: 'raw',
+              },
+            },
+          },
+        },
+        declared_errors: ['OUT_OF_STOCK'],
+      },
+      [
+        ['prompts/code.prompt.md', 'count', {}],
+        ['prompts/code.prompt.md', 'reserve', { sku: 'coffee' }],
+        ['prompts/code.prompt.md', 'take', { sku: 'tea', qty: 5 }],
+        ['prompts/code.prompt.md', 'rich_shapes', {}],
+        ['prompts/code.prompt.md', 'dup_named_swallowed', {}],
+        ['prompts/code.prompt.md', 'dup_tuples_ok', {}],
+        ['prompts/code.prompt.md', 'undescribed_swallowed', {}],
+        ['prompts/code.prompt.md', 'bad_sql_type', {}],
+      ],
+    );
+    assert.deepEqual(outcomes[0], { id: 1, result: 2 });
+    assert.deepEqual(outcomes[1], { id: 2, error: { code: 'OUT_OF_STOCK' } });
+    assert.deepEqual(outcomes[2], { id: 3, error: { code: 'OUT_OF_STOCK' } });
+    // Note: in rich_shapes, fetch_tuple("select ...", "jam") passed scalar string -> Host rejected or let's pass ["jam"]
+    assert.equal(outcomes[4].error.code, 'door-application-error', 'duplicate column in named rows must refuse even when caught');
+    assert.deepEqual(outcomes[5], { id: 6, result: 2 });
+    assert.equal(outcomes[6].error.code, 'door-application-error', 'undescribed DB function must refuse even when caught');
+    assert.equal(outcomes[7].error.code, 'door-application-error', 'non-string SQL must refuse even when caught');
+    assert.match(stderr, /database-duplicate-column:query/);
+    assert.match(stderr, /database-return-shape-unspecified:undescribed/);
+    assert.match(stderr, /database-call-unsupported:query/);
+    // Verify rich_shapes returned exact values! (Wait: check one_tup passed ["jam"] in next subtest if sqlite threw on scalar str)
+    assert.deepEqual(outcomes[3], {
+      id: 4,
+      result: {
+        empty_rows: [],
+        null_row: { sku: 'jam', note: null },
+        missing_row: null,
+        unpacked: [['jam', 9], ['tea', 1]],
+        one_tup_is_tuple: true,
+        variadic: [{ sku: 'tea' }],
+        total_items: 2,
+        missing_scalar: null,
+        new_id: 1,
+        obj: { rowcount: 1, lastrowid: 2, cols: [], n: 0 },
+        void_res: null,
+        raw_cols: ['sku'],
+      },
+    });
+  }
+
+  // 2. Async swapped DB call forgotten without `await` is refused even when code catches or awaits another call!
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'pdd-py-door-unawaited-'));
+    try {
+      mkdirSync(join(dir, 'pkg'), { recursive: true });
+      writeFileSync(join(dir, 'pkg/__init__.py'), '');
+      writeFileSync(
+        join(dir, 'pkg/db.py'),
+        'async def get(sql, params=()): raise RuntimeError("no db")\nasync def run(sql, params=()): raise RuntimeError("no db")\n',
+      );
+      writeFileSync(
+        join(dir, 'pkg/shop.py'),
+        [
+          'from pkg.db import get, run',
+          'async def forgot_await(sku):',
+          '    row = get("select stock from items where sku = ?", [sku])',
+          '    if not row:',
+          '        raise ValueError("OUT_OF_STOCK")',
+          '    await run("update items set stock = stock - 1 where sku = ?", [sku])',
+          '    return "reserved"',
+          'async def properly_awaited(sku):',
+          '    row = await get("select stock from items where sku = ?", [sku])',
+          '    if not row:',
+          '        raise ValueError("OUT_OF_STOCK")',
+          '    return row["stock"]',
+          '',
+        ].join('\n'),
+      );
+      const setup = {
+        modules: {
+          'prompts/shop.prompt.md': {
+            file: 'pkg/shop.py',
+            operations: { forgot_await: ['sku'], properly_awaited: ['sku'] },
+          },
+          'prompts/db.prompt.md': {
+            file: 'pkg/db.py',
+            operations: { get: ['sql', 'params'], run: ['sql', 'params'] },
+            swap: { kind: 'database', resource: 'shop', returns: { get: 'row', run: 'changes' } },
+          },
+        },
+        declared_errors: ['OUT_OF_STOCK'],
+      };
+      const res = runPyDoor(dir, ['--root', dir, '.'], [
+        { v: 'pdd.door.v2', setup },
+        { v: 'pdd.door.v2', id: 1, call: { prompt: 'prompts/shop.prompt.md', op: 'forgot_await', input: { sku: 'coffee' } } },
+        { id: 1, reply: { columns: [], rows: [], rowCount: 0, affectedRows: 0, lastInsertId: null } },
+        { v: 'pdd.door.v2', id: 2, call: { prompt: 'prompts/shop.prompt.md', op: 'properly_awaited', input: { sku: 'jam' } } },
+        { id: 2, reply: { columns: ['stock'], rows: [[9]], rowCount: 1, affectedRows: 0, lastInsertId: null } },
+      ]);
+      assert.equal(res.status, 0, res.stderr);
+      const out = parseLines(res.stdout);
+      assert.deepEqual(out[0], { v: 'pdd.door.v2', setup_ok: true });
+      assert.equal(out[1].port.op, 'sql.local_query');
+      assert.deepEqual(out[2], { id: 1, error: { code: 'door-application-error' } });
+      assert.equal(out[3].port.op, 'sql.local_query');
+      assert.deepEqual(out[4], { id: 2, result: 9 });
+      assert.match(res.stderr, /reply-not-awaited/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Invalid `swap.returns` shapes fail setup with `door-invalid-frame`.
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'pdd-py-door-bad-returns-'));
+    try {
+      writeFileSync(join(dir, 'app.py'), 'def ok(): return 1\n');
+      writeFileSync(join(dir, 'db.py'), 'def query(sql, params=()): pass\n');
+      for (const badSwap of [
+        { kind: 'prompt', prompt: 'prompts/db.prompt.md', returns: { query: 'rows' } },
+        { kind: 'database', resource: 'shop', returns: { query: 'bogus_shape' } },
+        { kind: 'database', resource: 'shop', returns: { query: {} } },
+        { kind: 'database', resource: 'shop', returns: { ['__proto__']: 'rows' } },
+        { kind: 'database', resource: 'shop', returns: { query: { ['__proto__']: 'changes' } } },
+      ]) {
+        const res = runPyDoor(dir, ['--root', dir, '.'], [
+          {
+            v: 'pdd.door.v2',
+            setup: {
+              modules: {
+                'prompts/app.prompt.md': { file: 'app.py', operations: { ok: [] } },
+                'prompts/db.prompt.md': { file: 'db.py', operations: { query: ['sql', 'params'] }, swap: badSwap },
+              },
+            },
+          },
+        ]);
+        assert.notEqual(res.status, 0);
+        assert.match(res.stderr, /door-invalid-frame/);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

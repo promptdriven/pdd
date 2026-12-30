@@ -383,6 +383,7 @@ int main() {
                 kind: "prompt".into(),
                 prompt: Some("prompts/pricing.prompt.md".into()),
                 resource: None,
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },
@@ -408,6 +409,7 @@ int main() {
                 kind: "database".into(),
                 resource: Some("orders".into()),
                 prompt: None,
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },
@@ -799,6 +801,7 @@ pdd::Json buy(const std::string& sku) {
                 kind: "prompt".into(),
                 prompt: Some("prompts/stockroom.prompt.md".into()),
                 resource: None,
+                ..Default::default()
             }),
             errors: BTreeMap::from([(
                 "OUT_OF_STOCK".into(),
@@ -1086,6 +1089,7 @@ pdd_json_t* catalog_bad_write(const char* sku, int price) {
                 kind: "prompt".into(),
                 prompt: Some("prompts/pricing.prompt.md".into()),
                 resource: None,
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },
@@ -1111,6 +1115,7 @@ pdd_json_t* catalog_bad_write(const char* sku, int price) {
                 kind: "database".into(),
                 resource: Some("orders".into()),
                 prompt: None,
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },
@@ -2064,6 +2069,7 @@ pdd_json_t* buy(const char* sku) {
                 kind: "prompt".into(),
                 prompt: Some("prompts/stockroom.prompt.md".into()),
                 resource: None,
+                ..Default::default()
             }),
             errors: BTreeMap::from([(
                 "OUT_OF_STOCK".into(),
@@ -2532,6 +2538,7 @@ std::optional<std::vector<int>> scale_items(std::optional<std::vector<int>> item
                     kind: "prompt".into(),
                     prompt: Some("prompts/sum.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 }),
                 errors: BTreeMap::new(),
             },
