@@ -75,6 +75,11 @@ pub const EMBEDDED_RUNNERS: &[EmbeddedRunner] = &[
         executable: false,
     },
     EmbeddedRunner {
+        name: "execute-real.mjs",
+        contents: include_str!("../../../runtime-jit/execute-real.mjs"),
+        executable: false,
+    },
+    EmbeddedRunner {
         name: "plain-ui-serve.mjs",
         contents: include_str!("../../../runtime-jit/plain-ui-serve.mjs"),
         executable: false,

@@ -8,6 +8,7 @@ mod door_java;
 mod door_rust;
 mod door_sql;
 pub mod executor;
+pub mod host_exec;
 pub use door::*;
 pub use door_cpp::*;
 pub use door_csharp::*;
@@ -18,6 +19,7 @@ pub use door_sql::{
     classify_single_sql, scratch_db_filename, DatabaseResource, DbGrants, SqlKind, TableSnapshots,
 };
 pub use executor::*;
+pub use host_exec::{run_host_exec_real_cli, HOST_EXEC_REAL_ARG};
 
 pub mod router;
 pub use router::*;

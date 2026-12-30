@@ -78,12 +78,38 @@ pub enum SqlKind {
 /// resource_name -> (table_name -> rows)
 pub type TableSnapshots = BTreeMap<String, BTreeMap<String, Vec<Value>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserTxKind {
+    Transaction,
+    Savepoint,
+}
+
+#[derive(Clone, Debug)]
+struct UserTxFrame {
+    host_depth: usize,
+    kind: UserTxKind,
+    user_name: Option<String>,
+    sqlite_sp: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TxControl {
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint(String),
+    Release(String),
+    RollbackTo(String),
+}
+
 pub(super) struct MountedDb {
     pub conn: Connection,
     pub path: PathBuf,
     pub grants: DbGrants,
     pub active_deadline: Arc<Mutex<Option<Instant>>>,
     pub preexisting_fk_clean: bool,
+    user_tx_stack: Vec<UserTxFrame>,
+    user_tx_seq: u64,
 }
 
 pub(super) struct DbPool {
@@ -772,6 +798,207 @@ impl DbPool {
         Ok(())
     }
 
+    /// Roll back any uncommitted user `BEGIN` / `SAVEPOINT` frames belonging to the current
+    /// (or deeper) host savepoint depth so aborted or early-returning calls never silently commit
+    /// uncommitted transactions or leak open transactions across steps.
+    pub fn rollback_uncommitted_user_transactions(&mut self) -> io::Result<()> {
+        self.ensure_healthy()?;
+        let min_depth = self.savepoint_depth;
+        for mounted in self.dbs.values_mut() {
+            let Some(first_idx) = mounted
+                .user_tx_stack
+                .iter()
+                .position(|f| f.host_depth >= min_depth)
+            else {
+                continue;
+            };
+            let sp = mounted.user_tx_stack[first_idx].sqlite_sp.clone();
+            let sql = format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}");
+            if mounted.conn.execute_batch(&sql).is_err() {
+                self.poisoned = true;
+                return Err(error("door-db-operation-failed"));
+            }
+            mounted.user_tx_stack.truncate(first_idx);
+        }
+        Ok(())
+    }
+
+    pub fn execute_local_query(
+        &mut self,
+        resource: &str,
+        sql: &str,
+        params: &Value,
+        grants: DbGrants,
+        timeout: Duration,
+    ) -> io::Result<SqlExecution> {
+        self.ensure_healthy()?;
+        if !params.is_array() && !params.is_object() {
+            return Err(invalid_action());
+        }
+        if !grants.read && !grants.write {
+            return Err(error("door-sql-grant-denied"));
+        }
+        if timeout.is_zero() {
+            return Err(error("door-timeout"));
+        }
+        if let Some(tx) = parse_transaction_control(sql)? {
+            let params_empty = params.as_array().map_or_else(
+                || params.as_object().is_some_and(|m| m.is_empty()),
+                Vec::is_empty,
+            );
+            if !params_empty {
+                return Err(invalid_action());
+            }
+            let host_depth = self.savepoint_depth;
+            let mounted = self
+                .dbs
+                .get_mut(resource)
+                .ok_or_else(|| error("door-resource-denied"))?;
+            let deadline = Instant::now() + timeout;
+            let _active_dl = ActiveDeadlineGuard::set(&mounted.active_deadline, deadline);
+            let deadline_guard = SqlDeadlineGuard::start(&mounted.conn, deadline)?;
+            let timed_out = deadline_guard.timed_out_flag();
+            let map_err = |err: rusqlite::Error| map_deadline_err(err, &timed_out, deadline);
+            match tx {
+                TxControl::Begin => {
+                    if mounted
+                        .user_tx_stack
+                        .iter()
+                        .any(|f| f.host_depth == host_depth)
+                    {
+                        return Err(error("door-db-operation-failed"));
+                    }
+                    mounted.user_tx_seq = mounted
+                        .user_tx_seq
+                        .checked_add(1)
+                        .ok_or_else(|| error("door-db-operation-failed"))?;
+                    let sp = format!("pdd_utx_{}", mounted.user_tx_seq);
+                    mounted
+                        .conn
+                        .execute_batch(&format!("SAVEPOINT {sp}"))
+                        .map_err(&map_err)?;
+                    mounted.user_tx_stack.push(UserTxFrame {
+                        host_depth,
+                        kind: UserTxKind::Transaction,
+                        user_name: None,
+                        sqlite_sp: sp,
+                    });
+                }
+                TxControl::Commit => {
+                    let Some(idx) = mounted
+                        .user_tx_stack
+                        .iter()
+                        .position(|f| f.host_depth == host_depth)
+                    else {
+                        return Err(error("door-db-operation-failed"));
+                    };
+                    let sp = mounted.user_tx_stack[idx].sqlite_sp.clone();
+                    mounted
+                        .conn
+                        .execute_batch(&format!("RELEASE SAVEPOINT {sp}"))
+                        .map_err(&map_err)?;
+                    mounted.user_tx_stack.truncate(idx);
+                }
+                TxControl::Rollback => {
+                    let Some(idx) = mounted
+                        .user_tx_stack
+                        .iter()
+                        .position(|f| f.host_depth == host_depth)
+                    else {
+                        return Err(error("door-db-operation-failed"));
+                    };
+                    let sp = mounted.user_tx_stack[idx].sqlite_sp.clone();
+                    mounted
+                        .conn
+                        .execute_batch(&format!(
+                            "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
+                        ))
+                        .map_err(&map_err)?;
+                    mounted.user_tx_stack.truncate(idx);
+                }
+                TxControl::Savepoint(name) => {
+                    mounted.user_tx_seq = mounted
+                        .user_tx_seq
+                        .checked_add(1)
+                        .ok_or_else(|| error("door-db-operation-failed"))?;
+                    let sp = format!("pdd_usp_{}", mounted.user_tx_seq);
+                    mounted
+                        .conn
+                        .execute_batch(&format!("SAVEPOINT {sp}"))
+                        .map_err(&map_err)?;
+                    mounted.user_tx_stack.push(UserTxFrame {
+                        host_depth,
+                        kind: UserTxKind::Savepoint,
+                        user_name: Some(name),
+                        sqlite_sp: sp,
+                    });
+                }
+                TxControl::Release(name) => {
+                    let Some(idx) = mounted.user_tx_stack.iter().rposition(|f| {
+                        f.host_depth == host_depth
+                            && f.kind == UserTxKind::Savepoint
+                            && f.user_name.as_deref() == Some(name.as_str())
+                    }) else {
+                        return Err(error("door-db-operation-failed"));
+                    };
+                    let sp = mounted.user_tx_stack[idx].sqlite_sp.clone();
+                    mounted
+                        .conn
+                        .execute_batch(&format!("RELEASE SAVEPOINT {sp}"))
+                        .map_err(&map_err)?;
+                    mounted.user_tx_stack.truncate(idx);
+                }
+                TxControl::RollbackTo(name) => {
+                    let Some(idx) = mounted.user_tx_stack.iter().rposition(|f| {
+                        f.host_depth == host_depth
+                            && f.kind == UserTxKind::Savepoint
+                            && f.user_name.as_deref() == Some(name.as_str())
+                    }) else {
+                        return Err(error("door-db-operation-failed"));
+                    };
+                    let sp = mounted.user_tx_stack[idx].sqlite_sp.clone();
+                    mounted
+                        .conn
+                        .execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}"))
+                        .map_err(&map_err)?;
+                    mounted.user_tx_stack.truncate(idx + 1);
+                }
+            }
+            if deadline_guard.is_timed_out() {
+                return Err(error("door-timeout"));
+            }
+            return Ok(SqlExecution {
+                columns: vec![],
+                rows: vec![],
+                affected_rows: Some(0),
+                wire_value: json!({
+                    "columns": [],
+                    "rows": [],
+                    "rowCount": 0,
+                    "affectedRows": 0,
+                    "lastInsertId": Value::Null
+                }),
+                did_write: false,
+            });
+        }
+        let mounted = self
+            .dbs
+            .get(resource)
+            .ok_or_else(|| error("door-resource-denied"))?;
+        execute_sql(
+            &mounted.conn,
+            sql,
+            params,
+            SqlExecOptions {
+                grants,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout,
+                active_deadline: Some(Arc::clone(&mounted.active_deadline)),
+            },
+        )
+    }
+
     pub fn savepoint_release(&mut self, name: &str) -> io::Result<()> {
         self.savepoint_release_with_hooks(name, |_, _| Ok(()), |_, _| Ok(()))
     }
@@ -787,6 +1014,7 @@ impl DbPool {
         R: FnMut(&str, &Connection) -> io::Result<()>,
     {
         self.ensure_healthy()?;
+        self.rollback_uncommitted_user_transactions()?;
         let depth = self.savepoint_depth;
         let deadline = Instant::now() + self.timeout;
 
@@ -906,6 +1134,9 @@ impl DbPool {
                     // Never allow reuse of a pool whose multi-DB recovery could not be confirmed.
                     self.poisoned = true;
                 }
+                for mounted in self.dbs.values_mut() {
+                    mounted.user_tx_stack.retain(|f| f.host_depth < depth);
+                }
                 self.savepoint_depth = depth.saturating_sub(1);
                 return Err(err);
             }
@@ -923,12 +1154,16 @@ impl DbPool {
     }
 
     pub fn savepoint_rollback(&mut self, name: &str) -> io::Result<()> {
+        let rolled_depth = self.savepoint_depth;
         let sql = format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}");
         let mut first_err = None;
-        for mounted in self.dbs.values() {
+        for mounted in self.dbs.values_mut() {
             if mounted.conn.execute_batch(&sql).is_err() && first_err.is_none() {
                 first_err = Some(error("door-db-operation-failed"));
             }
+            mounted
+                .user_tx_stack
+                .retain(|f| f.host_depth < rolled_depth);
         }
         self.savepoint_depth = self.savepoint_depth.saturating_sub(1);
         if self.savepoint_depth == 0 {
@@ -1631,6 +1866,8 @@ fn open_isolated_db(
         grants: res.grants,
         active_deadline,
         preexisting_fk_clean,
+        user_tx_stack: Vec::new(),
+        user_tx_seq: 0,
     })
 }
 
@@ -1864,6 +2101,143 @@ fn classify_single_sql_verb(sql: &str) -> io::Result<(SqlKind, bool)> {
         }
         // Block administrative, transaction-control, and attach/escape statements.
         _ => Err(invalid_action()),
+    }
+}
+
+fn extract_savepoint_name(tok: &SqlToken) -> io::Result<String> {
+    let raw = match tok {
+        SqlToken::Word(w) => w.clone(),
+        SqlToken::SingleQuoted(s) => {
+            if s.len() < 2 {
+                return Err(invalid_action());
+            }
+            s[1..s.len() - 1].replace("''", "'")
+        }
+        SqlToken::Other(s) => {
+            if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+                s[1..s.len() - 1].replace("\"\"", "\"")
+            } else if s.len() >= 2 && s.starts_with('`') && s.ends_with('`') {
+                s[1..s.len() - 1].replace("``", "`")
+            } else if s.len() >= 2 && s.starts_with('[') && s.ends_with(']') {
+                s[1..s.len() - 1].to_owned()
+            } else {
+                return Err(invalid_action());
+            }
+        }
+        SqlToken::Punct(_) => return Err(invalid_action()),
+    };
+    if raw.is_empty() || raw.len() > 128 || raw.contains('\0') {
+        return Err(invalid_action());
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+pub(super) fn parse_transaction_control(sql: &str) -> io::Result<Option<TxControl>> {
+    if sql.is_empty() || sql.len() > 32 * 1024 || sql.contains('\0') {
+        return Err(invalid_action());
+    }
+    let tokens = tokenize_sql(sql)?;
+    if tokens.is_empty() {
+        return Err(invalid_action());
+    }
+    for (idx, tok) in tokens.iter().enumerate() {
+        if *tok == SqlToken::Punct(';') && idx + 1 < tokens.len() {
+            return Err(invalid_action());
+        }
+    }
+    let body = if tokens.last() == Some(&SqlToken::Punct(';')) {
+        &tokens[..tokens.len() - 1]
+    } else {
+        &tokens[..]
+    };
+    if body.is_empty() {
+        return Err(invalid_action());
+    }
+    let word_at = |i: usize| -> Option<String> {
+        match body.get(i) {
+            Some(SqlToken::Word(w)) => Some(w.to_ascii_uppercase()),
+            _ => None,
+        }
+    };
+    let Some(first) = word_at(0) else {
+        return Ok(None);
+    };
+    match first.as_str() {
+        "BEGIN" => {
+            let valid = match body.len() {
+                1 => true,
+                2 => matches!(
+                    word_at(1).as_deref(),
+                    Some("TRANSACTION" | "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE")
+                ),
+                3 => {
+                    matches!(
+                        word_at(1).as_deref(),
+                        Some("DEFERRED" | "IMMEDIATE" | "EXCLUSIVE")
+                    ) && word_at(2).as_deref() == Some("TRANSACTION")
+                }
+                _ => false,
+            };
+            if valid {
+                Ok(Some(TxControl::Begin))
+            } else {
+                Err(invalid_action())
+            }
+        }
+        "COMMIT" | "END" => {
+            let valid = match body.len() {
+                1 => true,
+                2 => word_at(1).as_deref() == Some("TRANSACTION"),
+                _ => false,
+            };
+            if valid {
+                Ok(Some(TxControl::Commit))
+            } else {
+                Err(invalid_action())
+            }
+        }
+        "ROLLBACK" => {
+            if body.len() == 1 || (body.len() == 2 && word_at(1).as_deref() == Some("TRANSACTION"))
+            {
+                return Ok(Some(TxControl::Rollback));
+            }
+            let mut idx = 1;
+            if word_at(idx).as_deref() == Some("TRANSACTION") {
+                idx += 1;
+            }
+            if word_at(idx).as_deref() != Some("TO") {
+                return Err(invalid_action());
+            }
+            idx += 1;
+            if word_at(idx).as_deref() == Some("SAVEPOINT") {
+                idx += 1;
+            }
+            if idx + 1 != body.len() {
+                return Err(invalid_action());
+            }
+            let name = extract_savepoint_name(&body[idx])?;
+            Ok(Some(TxControl::RollbackTo(name)))
+        }
+        "SAVEPOINT" => {
+            if body.len() != 2 {
+                return Err(invalid_action());
+            }
+            let name = extract_savepoint_name(&body[1])?;
+            Ok(Some(TxControl::Savepoint(name)))
+        }
+        "RELEASE" => {
+            let idx = if word_at(1).as_deref() == Some("SAVEPOINT") {
+                2
+            } else {
+                1
+            };
+            if idx + 1 != body.len() {
+                return Err(invalid_action());
+            }
+            let name = extract_savepoint_name(&body[idx])?;
+            Ok(Some(TxControl::Release(name)))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -3452,5 +3826,279 @@ mod tests {
             json!(1),
             "self-table AFTER INSERT trigger must not overwrite caller's lastInsertId"
         );
+    }
+
+    #[test]
+    fn local_query_transactions_commit_rollback_savepoints_and_enforce_guards() {
+        let rw = DbGrants {
+            read: true,
+            write: true,
+        };
+        let ro = DbGrants {
+            read: true,
+            write: false,
+        };
+        let wo = DbGrants {
+            read: false,
+            write: true,
+        };
+        let none = DbGrants {
+            read: false,
+            write: false,
+        };
+        let resources = BTreeMap::from([
+            (
+                "shop".into(),
+                DatabaseResource {
+                    seed: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);".into(),
+                    source_path: None,
+                    grants: rw,
+                },
+            ),
+            (
+                "ro_db".into(),
+                DatabaseResource {
+                    seed: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO items VALUES (1, 'tea');".into(),
+                    source_path: None,
+                    grants: ro,
+                },
+            ),
+            (
+                "wo_db".into(),
+                DatabaseResource {
+                    seed: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);".into(),
+                    source_path: None,
+                    grants: wo,
+                },
+            ),
+        ]);
+        let mut pool = DbPool::open(&resources, "", None, None, Duration::from_secs(5)).unwrap();
+
+        let exec = |pool: &mut DbPool, res: &str, sql: &str, params: Value, grants: DbGrants| {
+            pool.execute_local_query(res, sql, &params, grants, Duration::from_secs(5))
+        };
+
+        // 1. Inside an enclosing host savepoint (`pdd_turn`), BEGIN/COMMIT/END/ROLLBACK/SAVEPOINT work.
+        pool.savepoint_begin("pdd_turn").unwrap();
+        let begin_res = exec(
+            &mut pool,
+            "shop",
+            "BEGIN IMMEDIATE TRANSACTION;",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        assert!(!begin_res.did_write);
+        assert_eq!(begin_res.wire_value["affectedRows"], json!(0));
+        assert_eq!(begin_res.wire_value["lastInsertId"], Value::Null);
+        // Double BEGIN at same host scope fails like SQLite.
+        assert_eq!(
+            exec(&mut pool, "shop", "BEGIN", json!([]), rw)
+                .unwrap_err()
+                .to_string(),
+            "door-db-operation-failed"
+        );
+        exec(
+            &mut pool,
+            "shop",
+            "INSERT INTO items VALUES (1, 'tea')",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        // User SAVEPOINT colliding with Host savepoint name `pdd_turn` is safely namespaced.
+        exec(&mut pool, "shop", "SAVEPOINT pdd_turn", json!([]), rw).unwrap();
+        exec(
+            &mut pool,
+            "shop",
+            "INSERT INTO items VALUES (2, 'milk')",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        exec(
+            &mut pool,
+            "shop",
+            "ROLLBACK TRANSACTION TO SAVEPOINT pdd_turn",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        exec(
+            &mut pool,
+            "shop",
+            "RELEASE SAVEPOINT pdd_turn",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        exec(&mut pool, "shop", "COMMIT TRANSACTION", json!([]), rw).unwrap();
+
+        let rows = exec(
+            &mut pool,
+            "shop",
+            "SELECT id, name FROM items ORDER BY id",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        assert_eq!(rows.rows, vec![json!([1, "tea"])]);
+
+        // 2. BEGIN DEFERRED + write + ROLLBACK discards only the transaction writes.
+        exec(&mut pool, "shop", "BEGIN DEFERRED", json!([]), rw).unwrap();
+        exec(
+            &mut pool,
+            "shop",
+            "INSERT INTO items VALUES (3, 'sugar')",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        exec(&mut pool, "shop", "ROLLBACK", json!([]), rw).unwrap();
+        let after_rb = exec(
+            &mut pool,
+            "shop",
+            "SELECT id FROM items ORDER BY id",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        assert_eq!(after_rb.rows, vec![json!([1])]);
+
+        // 3. COMMIT or ROLLBACK without active transaction fails cleanly.
+        assert_eq!(
+            exec(&mut pool, "shop", "COMMIT", json!([]), rw)
+                .unwrap_err()
+                .to_string(),
+            "door-db-operation-failed"
+        );
+        assert_eq!(
+            exec(&mut pool, "shop", "ROLLBACK", json!([]), rw)
+                .unwrap_err()
+                .to_string(),
+            "door-db-operation-failed"
+        );
+        assert_eq!(
+            exec(&mut pool, "shop", "RELEASE missing_sp", json!([]), rw)
+                .unwrap_err()
+                .to_string(),
+            "door-db-operation-failed"
+        );
+        assert_eq!(
+            exec(&mut pool, "shop", "ROLLBACK TO missing_sp", json!([]), rw)
+                .unwrap_err()
+                .to_string(),
+            "door-db-operation-failed"
+        );
+
+        // 4. Dangling uncommitted BEGIN is rolled back on host savepoint release (never silently committed).
+        exec(&mut pool, "shop", "BEGIN", json!([]), rw).unwrap();
+        exec(
+            &mut pool,
+            "shop",
+            "INSERT INTO items VALUES (4, 'uncommitted')",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        pool.savepoint_release("pdd_turn").unwrap();
+        let after_release = exec(
+            &mut pool,
+            "shop",
+            "SELECT id FROM items ORDER BY id",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        assert_eq!(after_release.rows, vec![json!([1])]);
+
+        // 5. Outer host savepoint rollback (comparison_only) still rolls back user COMMITted writes!
+        pool.savepoint_begin("pdd_turn").unwrap();
+        exec(&mut pool, "shop", "BEGIN", json!([]), rw).unwrap();
+        exec(
+            &mut pool,
+            "shop",
+            "INSERT INTO items VALUES (5, 'ephemeral')",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        exec(&mut pool, "shop", "END TRANSACTION", json!([]), rw).unwrap();
+        pool.savepoint_rollback("pdd_turn").unwrap();
+        let after_host_rb = exec(
+            &mut pool,
+            "shop",
+            "SELECT id FROM items ORDER BY id",
+            json!([]),
+            rw,
+        )
+        .unwrap();
+        assert_eq!(after_host_rb.rows, vec![json!([1])]);
+
+        // 6. Multi-statement, bad syntax, and non-empty params are rejected with `door-invalid-action`.
+        for bad_sql in [
+            "BEGIN; INSERT INTO items VALUES (9, 'x')",
+            "BEGIN BOGUS",
+            "COMMIT EXTRA",
+            "ROLLBACK TO",
+            "SAVEPOINT a b",
+        ] {
+            assert_eq!(
+                exec(&mut pool, "shop", bad_sql, json!([]), rw)
+                    .unwrap_err()
+                    .to_string(),
+                "door-invalid-action",
+                "bad txn sql must be rejected: {bad_sql}"
+            );
+        }
+        assert_eq!(
+            exec(&mut pool, "shop", "BEGIN", json!([1]), rw)
+                .unwrap_err()
+                .to_string(),
+            "door-invalid-action"
+        );
+
+        // 7. Read-only, write-only, and zero-grant enforcement inside user transactions.
+        pool.savepoint_begin("pdd_turn").unwrap();
+        exec(&mut pool, "ro_db", "BEGIN", json!([]), ro).unwrap();
+        let ro_sel = exec(&mut pool, "ro_db", "SELECT name FROM items", json!([]), ro).unwrap();
+        assert_eq!(ro_sel.rows, vec![json!(["tea"])]);
+        assert_eq!(
+            exec(
+                &mut pool,
+                "ro_db",
+                "INSERT INTO items VALUES (2, 'bad')",
+                json!([]),
+                ro
+            )
+            .unwrap_err()
+            .to_string(),
+            "door-sql-grant-denied"
+        );
+        exec(&mut pool, "ro_db", "COMMIT", json!([]), ro).unwrap();
+
+        exec(&mut pool, "wo_db", "BEGIN", json!([]), wo).unwrap();
+        exec(
+            &mut pool,
+            "wo_db",
+            "INSERT INTO items VALUES (2, 'ok')",
+            json!([]),
+            wo,
+        )
+        .unwrap();
+        assert_eq!(
+            exec(&mut pool, "wo_db", "SELECT id FROM items", json!([]), wo)
+                .unwrap_err()
+                .to_string(),
+            "door-sql-grant-denied"
+        );
+        exec(&mut pool, "wo_db", "COMMIT", json!([]), wo).unwrap();
+        assert_eq!(
+            exec(&mut pool, "shop", "BEGIN", json!([]), none)
+                .unwrap_err()
+                .to_string(),
+            "door-sql-grant-denied"
+        );
+        pool.savepoint_release("pdd_turn").unwrap();
     }
 }

@@ -1869,6 +1869,12 @@ fn run_check_command(
         if let Some(handoff) = ext.real_code.as_ref().filter(|h| h.is_valid(false)) {
             if let (Some(map), Ok(val)) = (payload.as_object_mut(), serde_json::to_value(handoff)) {
                 map.insert("real_code".to_string(), val);
+                if let Ok(exe) = std::env::current_exe() {
+                    map.insert(
+                        "host_executable".to_string(),
+                        Value::String(exe.to_string_lossy().into_owned()),
+                    );
+                }
             }
         }
     }
@@ -2024,6 +2030,12 @@ pub fn run_try_ext(
                 map.insert("real_code".to_string(), val);
                 if allow_unverified {
                     map.insert("real_code_dev".to_string(), Value::Bool(true));
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    map.insert(
+                        "host_executable".to_string(),
+                        Value::String(exe.to_string_lossy().into_owned()),
+                    );
                 }
             }
         }

@@ -29,6 +29,7 @@ import {
   watchTryClosedFromWebsite,
   withJobContextHeaders,
 } from './hosted-context.mjs';
+import { createHostExecuteReal } from './execute-real.mjs';
 import { redactHostedString, runHeadlessCall } from './headless-call.mjs';
 import { prepareManagedServeRun } from './managed-serve.mjs';
 import { maybeServePlainUiTry } from './plain-ui-serve.mjs';
@@ -3919,6 +3920,23 @@ async function main() {
     const realCode = checkRealCodeBlocked
       ? undefined
       : sanitizeRealCodeHandoff(payload.real_code, { allowUnverified: false });
+    const hostExecutable = typeof payload.host_executable === 'string' && payload.host_executable.trim()
+      ? payload.host_executable.trim()
+      : (typeof payload.snapshot_executable === 'string' && payload.snapshot_executable.trim()
+        ? payload.snapshot_executable.trim()
+        : undefined);
+    const checkExecuteReal = realCode
+      ? createHostExecuteReal({ realCode, hostExecutable, allowUnverified: false, env: runEnv })
+      : undefined;
+    const effectiveCheckPorts = checkExecuteReal
+      ? {
+        ...checkPorts,
+        executeReal: checkExecuteReal,
+        ...(checkPorts.clientJit && typeof checkPorts.clientJit === 'object'
+          ? { clientJit: { ...checkPorts.clientJit, executeReal: checkExecuteReal } }
+          : {}),
+      }
+      : checkPorts;
     const readPriorCachedPasses = rootDir => {
       const passes = new Set();
       if (!rootDir) return passes;
@@ -3963,9 +3981,10 @@ async function main() {
             runtimeClientVersion: located.version,
           },
         },
-        checkPorts,
+        effectiveCheckPorts,
       );
     } finally {
+      await checkExecuteReal?.close?.();
       filteredStderr?.flush();
       filteredStdout?.flush();
     }
@@ -4147,22 +4166,44 @@ async function main() {
     const realCode = tryRealCodeBlocked
       ? undefined
       : sanitizeRealCodeHandoff(payload.real_code, { allowUnverified });
-    const code = await mod.runTry(
-      {
-        cwd: payload.cwd ?? process.cwd(),
-        words: payload.words ?? [],
-        options: forwardedTryOpts,
-        ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
-        ...(archGraphPath ? { archGraphPath } : {}),
-        ...(realCode ? { realCode } : {}),
-        client: {
-          version: effectivePorts.clientVersion,
-          pddVersion: effectivePorts.clientVersion,
-          runtimeClientVersion: located.version,
+    const hostExecutable = typeof payload.host_executable === 'string' && payload.host_executable.trim()
+      ? payload.host_executable.trim()
+      : (typeof payload.snapshot_executable === 'string' && payload.snapshot_executable.trim()
+        ? payload.snapshot_executable.trim()
+        : undefined);
+    const tryExecuteReal = realCode
+      ? createHostExecuteReal({ realCode, hostExecutable, allowUnverified, env: runEnv })
+      : undefined;
+    const effectiveTryPorts = tryExecuteReal
+      ? {
+        ...tryPorts,
+        executeReal: tryExecuteReal,
+        ...(tryPorts.clientJit && typeof tryPorts.clientJit === 'object'
+          ? { clientJit: { ...tryPorts.clientJit, executeReal: tryExecuteReal } }
+          : {}),
+      }
+      : tryPorts;
+    let code;
+    try {
+      code = await mod.runTry(
+        {
+          cwd: payload.cwd ?? process.cwd(),
+          words: payload.words ?? [],
+          options: forwardedTryOpts,
+          ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
+          ...(archGraphPath ? { archGraphPath } : {}),
+          ...(realCode ? { realCode } : {}),
+          client: {
+            version: effectivePorts.clientVersion,
+            pddVersion: effectivePorts.clientVersion,
+            runtimeClientVersion: located.version,
+          },
         },
-      },
-      tryPorts,
-    );
+        effectiveTryPorts,
+      );
+    } finally {
+      await tryExecuteReal?.close?.();
+    }
     const closed = Boolean(websiteClose && await websiteClose.closedFromWebsite());
     const result = finishTryExit(code, closed);
     if (result.message) process.stdout.write(result.message);

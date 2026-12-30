@@ -181,9 +181,12 @@ pub fn open_door_graph(
             if targets
                 .get(&callee_prompt)
                 .is_some_and(|t| t["kind"].as_str() == Some("door"))
-                && visited_routes.insert((callee_prompt.clone(), callee_op.clone()))
             {
-                worklist.push_back((callee_prompt, callee_op));
+                if visited_routes.insert((callee_prompt.clone(), callee_op.clone())) {
+                    worklist.push_back((callee_prompt, callee_op));
+                }
+            } else if !targets.contains_key(&callee_prompt) {
+                config.external_invokes.insert((callee_prompt, callee_op));
             }
         }
     }
@@ -782,6 +785,17 @@ pub fn run_stories_with_hosted(
             };
             sessions.insert(owner, session);
         }
+        // Mark declared `invokes` targets that belong to prompt-only modules (not bound
+        // in `targets`) as external invokes so calling them signals `door-callee-interpreter`
+        // for clean Interpreter fallback rather than `door-invoke-denied`.
+        let external_targets: Vec<Target> = config
+            .routes
+            .values()
+            .flat_map(|r| r.invokes.iter())
+            .filter(|t| !config.routes.contains_key(*t) && !targets.contains_key(&t.0))
+            .cloned()
+            .collect();
+        config.external_invokes.extend(external_targets);
         // All doors in this Story share the same transactional port state.
         let mut door = if doors.is_empty() {
             None
@@ -864,6 +878,9 @@ pub fn run_stories_with_hosted(
                 ) {
                     Ok(out) => out,
                     Err(err) => {
+                        if err.to_string() == "door-callee-interpreter" {
+                            return Err(err);
+                        }
                         // A transport, MCP tool, or Door failure ran against this local
                         // binding and must invalidate any warm passing receipt, including
                         // any nested Door callees invoked before the failure.
@@ -899,6 +916,17 @@ pub fn run_stories_with_hosted(
                 )?;
                 hosted_started = true;
                 observed_hosted(owner);
+                if !out.revision_contradiction
+                    && out.base_world_revision.is_none()
+                    && out.world_revision.is_none()
+                    && !out.side_effect_started
+                    && !matches!(out.outcome, Outcome::Unknown)
+                {
+                    // Hosted reply omitted state revision completely (with no uncertain
+                    // side effect); let the router fall back to running this Story wholly
+                    // on the Interpreter instead of failing with `revision-mismatch`.
+                    return Err(error("hosted-revision-omitted"));
+                }
                 let expected_post = if matches!(out.outcome, Outcome::Returned) {
                     world_revision.saturating_add(1)
                 } else {
