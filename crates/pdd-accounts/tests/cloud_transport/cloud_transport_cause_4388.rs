@@ -25,6 +25,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 struct LocalTlsServer {
+    addr: SocketAddr,
     origin: String,
     hits: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -76,7 +77,6 @@ impl LocalTlsServer {
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls listener");
         let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
 
         let hits = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -84,28 +84,29 @@ impl LocalTlsServer {
         let stop_c = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
-            while !stop_c.load(Ordering::Relaxed) {
+            while !stop_c.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if stop_c.load(Ordering::Acquire) {
+                            break;
+                        }
                         hits_c.fetch_add(1, Ordering::SeqCst);
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(2_000)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(2_000)));
                         if let Ok(mut conn) = rustls::ServerConnection::new(Arc::clone(&tls_cfg)) {
                             let mut tls = rustls::Stream::new(&mut conn, &mut stream);
                             let mut buf = [0u8; 256];
                             let _ = tls.read(&mut buf);
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
         });
 
         Self {
+            addr,
             origin: format!("https://{addr}"),
             hits,
             stop,
@@ -120,7 +121,8 @@ impl LocalTlsServer {
 
 impl Drop for LocalTlsServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -141,7 +143,6 @@ impl ManagedTcpServer {
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp listener");
         let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
 
         let hits = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -149,16 +150,16 @@ impl ManagedTcpServer {
         let stop_c = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
-            while !stop_c.load(Ordering::Relaxed) {
+            while !stop_c.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if stop_c.load(Ordering::Acquire) {
+                            break;
+                        }
                         let attempt = hits_c.fetch_add(1, Ordering::SeqCst) + 1;
-                        let _ = stream.set_nonblocking(false);
                         handler(attempt, stream, &stop_c);
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -179,7 +180,8 @@ impl ManagedTcpServer {
 
 impl Drop for ManagedTcpServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -187,7 +189,7 @@ impl Drop for ManagedTcpServer {
 }
 
 fn read_http_request_headers(stream: &mut TcpStream) -> String {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2_000)));
     let mut data = Vec::new();
     let mut buf = [0u8; 512];
     while !data.windows(4).any(|w| w == b"\r\n\r\n") && data.len() < 16_384 {
@@ -201,6 +203,7 @@ fn read_http_request_headers(stream: &mut TcpStream) -> String {
 }
 
 fn cloud_env(url: &str, token: &str, home: &std::path::Path) -> BTreeMap<String, String> {
+    crate::warm_shared_cloud_client();
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
     env.insert(
@@ -382,27 +385,24 @@ fn real_tls_wrong_san_fails_closed_across_client_cli_codex_and_agy_wrappers_in_o
     let sentinel = tmp.path().join("personal-codex-invoked");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let fake_codex = fake_bin_dir.join("codex");
-        fs::write(
+        crate::test_executable::write_executable(
             &fake_codex,
             format!(
                 "#!/bin/sh\necho invoked > \"{}\"\nexit 0\n",
                 sentinel.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let fake_agy = fake_bin_dir.join("agy");
-        fs::write(
+        crate::test_executable::write_executable(
             &fake_agy,
             format!(
                 "#!/bin/sh\necho invoked > \"{}\"\nexit 0\n",
                 sentinel.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
     }
     env.insert(
         "PATH".to_string(),
@@ -788,7 +788,7 @@ fn real_mid_body_eof_explains_network_error_without_secret_leak() {
             body: None,
             cwd: tmp.path(),
             env: &env,
-            timeout_ms: 2_000,
+            timeout_ms: 5_000,
             max_retries: Some(0),
             deadline_ms: None,
         },
@@ -900,10 +900,13 @@ fn diagnose_classifier_covers_all_five_priorities_and_structured_localized_refus
 }
 
 #[test]
-fn get_with_tight_900ms_budget_does_not_split_prematurely_and_succeeds_at_650ms() {
+fn get_with_tight_budget_does_not_split_prematurely_and_succeeds_past_split_point() {
+    // `client.rs` splits 65% for attempt 1 only when `remaining_ms - split >= 1_000` (MIN_RETRY_REMAINING_MS).
+    // At 2,400ms, a naive 65% split would cap attempt 1 at 1,560ms (< 1,650ms server delay and fail),
+    // while keeping the full 2,400ms budget gives 750ms of headroom above 1,650ms under CI load.
     let server = ManagedTcpServer::start(|_attempt, mut stream, _stop| {
         let _ = read_http_request_headers(&mut stream);
-        std::thread::sleep(Duration::from_millis(650));
+        std::thread::sleep(Duration::from_millis(1_650));
         let body = r#"{"accounts":[]}"#;
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -915,7 +918,7 @@ fn get_with_tight_900ms_budget_does_not_split_prematurely_and_succeeds_at_650ms(
     let tmp = tempdir().unwrap();
     let env = cloud_env(
         &format!("http://{}", server.addr),
-        "tok_budget_900_4388",
+        "tok_budget_tight_4388",
         tmp.path(),
     );
     let data = cloud_accounts_request(
@@ -925,12 +928,14 @@ fn get_with_tight_900ms_budget_does_not_split_prematurely_and_succeeds_at_650ms(
             body: None,
             cwd: tmp.path(),
             env: &env,
-            timeout_ms: 900,
+            timeout_ms: 2_400,
             max_retries: Some(1),
             deadline_ms: None,
         },
     )
-    .expect("GET responding at 650ms inside a 900ms budget must not time out prematurely");
+    .expect(
+        "GET responding at 1650ms inside an unsplit 2400ms budget must not time out prematurely",
+    );
     assert_eq!(data, json!({"accounts": []}));
     assert_eq!(server.hits(), 1);
 }
@@ -1013,15 +1018,14 @@ fn real_claude_and_reusable_agy_shared_lease_fail_closed_in_one_call_on_tls_erro
 
     for bin_name in ["claude", "agy"] {
         let fake_bin = bin_dir.join(bin_name);
-        fs::write(
+        crate::test_executable::write_executable(
             &fake_bin,
             format!(
                 "#!/bin/sh\necho invoked > \"{}\"\nexit 0\n",
                 sentinel.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
     }
 
     seed_saved_accounts_state(tmp.path());

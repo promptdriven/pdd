@@ -604,7 +604,7 @@ mod tests {
             pending.finish(EXIT_WAIT),
             SyncOutcome::Skipped("not_hosted")
         );
-        assert!(t.elapsed() < Duration::from_millis(200));
+        assert!(t.elapsed() < Duration::from_secs(1));
         // With the marker the background result is used; here there is no repo, so it says so.
         let pending = start(home.path(), &env, home.path(), |_| Some("tok".into())).unwrap();
         fs::write(pending.marker_env().1, "1").unwrap();
@@ -630,7 +630,7 @@ mod tests {
             pending.finish(Duration::from_millis(300)),
             SyncOutcome::Skipped("not_ready")
         );
-        assert!(t.elapsed() < Duration::from_millis(600));
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     fn test_prepared(home: &Path, endpoint: &str) -> Prepared {

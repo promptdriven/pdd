@@ -225,12 +225,28 @@ fn commit(
     // Windows denies competing writers and deletion when opening the writer.
     // Unix locks cooperate with other setup runs. The open handle always keeps
     // this write away from a replacement, even if a rename occurs after the check.
+    // Explicitly unlock on return so a concurrent Unix fork cannot hold the flock past drop.
     #[cfg(unix)]
-    writer.try_lock().map_err(|error| {
-        let error: io::Error = error.into();
-        (format!("cannot lock instruction file: {error}"), DRIFT_FIX)
-    })?;
+    {
+        writer.try_lock().map_err(|error| {
+            let error: io::Error = error.into();
+            (format!("cannot lock instruction file: {error}"), DRIFT_FIX)
+        })?;
+        let result = commit_locked(path, original, writer, old, content);
+        let _ = writer.unlock();
+        result
+    }
+    #[cfg(not(unix))]
+    commit_locked(path, original, writer, old, content)
+}
 
+fn commit_locked(
+    path: &Path,
+    original: &File,
+    writer: &mut File,
+    old: &[u8],
+    content: &[u8],
+) -> Result<(), Failure> {
     if identity(original).map_err(access)? != identity(writer).map_err(access)? {
         return Err(drift());
     }

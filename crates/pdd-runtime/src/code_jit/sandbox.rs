@@ -2754,13 +2754,11 @@ name = "privpkg"
     #[cfg(unix)]
     #[test]
     fn repo_local_bwrap_is_rejected_by_trusted_executable_check() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
         let fake_bwrap = repo.join("bwrap");
-        fs::write(&fake_bwrap, "#!/bin/sh\necho PWNED\n").unwrap();
-        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&fake_bwrap, "#!/bin/sh\necho PWNED\n", 0o755);
 
         assert!(!is_trusted_system_executable(&fake_bwrap, Some(&repo)));
         assert!(!is_trusted_system_executable(
