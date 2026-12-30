@@ -720,9 +720,65 @@ function isContainedOrSameDir(worktree, candidateCwd) {
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
 }
 
+const HANDOFF_DB_RETURN_SHAPES = new Set([
+  'rows',
+  'row',
+  'tuples',
+  'tuple',
+  'scalar',
+  'columns',
+  'row_count',
+  'changes',
+  'last_insert_id',
+  'none',
+  'raw',
+]);
+
+function sanitizeDoorDbReturns(rawReturns) {
+  if (!rawReturns || typeof rawReturns !== 'object' || Array.isArray(rawReturns)) return undefined;
+  const entries = Object.entries(rawReturns);
+  if (entries.length > 256) return undefined;
+  const clean = {};
+  for (const [fnName, shapeSpec] of entries) {
+    if (
+      FORBIDDEN_HANDOFF_KEYS.has(fnName)
+      || fnName.length === 0
+      || fnName.length > 256
+      || fnName.includes('\0')
+    ) {
+      return undefined;
+    }
+    if (typeof shapeSpec === 'string') {
+      if (!HANDOFF_DB_RETURN_SHAPES.has(shapeSpec)) return undefined;
+      clean[fnName] = shapeSpec;
+    } else if (shapeSpec && typeof shapeSpec === 'object' && !Array.isArray(shapeSpec)) {
+      const fields = Object.entries(shapeSpec);
+      if (fields.length === 0 || fields.length > 32) return undefined;
+      const cleanFields = {};
+      for (const [fieldName, fieldShape] of fields) {
+        if (
+          FORBIDDEN_HANDOFF_KEYS.has(fieldName)
+          || fieldName.length === 0
+          || fieldName.length > 128
+          || fieldName.includes('\0')
+          || typeof fieldShape !== 'string'
+          || !HANDOFF_DB_RETURN_SHAPES.has(fieldShape)
+        ) {
+          return undefined;
+        }
+        cleanFields[fieldName] = fieldShape;
+      }
+      clean[fnName] = cleanFields;
+    } else {
+      return undefined;
+    }
+  }
+  return clean;
+}
+
 function sanitizeDoorSubstitution(rawSub) {
   if (!rawSub || typeof rawSub !== 'object' || Array.isArray(rawSub)) return undefined;
-  const allowed = new Set(['kind', 'prompt', 'resource']);
+  const allowed = new Set(['kind', 'prompt', 'resource', 'returns']);
   for (const k of Object.keys(rawSub)) {
     if (FORBIDDEN_HANDOFF_KEYS.has(k) || !allowed.has(k)) return undefined;
   }
@@ -733,6 +789,7 @@ function sanitizeDoorSubstitution(rawSub) {
       || rawSub.prompt.length > 512
       || rawSub.prompt.includes('\0')
       || (rawSub.resource !== undefined && rawSub.resource !== null)
+      || (rawSub.returns !== undefined && rawSub.returns !== null)
     ) {
       return undefined;
     }
@@ -746,7 +803,13 @@ function sanitizeDoorSubstitution(rawSub) {
     ) {
       return undefined;
     }
-    return { kind: 'database', resource: rawSub.resource };
+    const out = { kind: 'database', resource: rawSub.resource };
+    if (rawSub.returns !== undefined && rawSub.returns !== null) {
+      const cleanReturns = sanitizeDoorDbReturns(rawSub.returns);
+      if (!cleanReturns) return undefined;
+      if (Object.keys(cleanReturns).length > 0) out.returns = cleanReturns;
+    }
+    return out;
   }
   return undefined;
 }

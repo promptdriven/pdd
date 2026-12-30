@@ -499,21 +499,80 @@ function validateDeclaredErrors(setup) {
   return declared;
 }
 
+const DB_RETURN_SHAPES = new Set([
+  'rows',
+  'row',
+  'tuples',
+  'tuple',
+  'scalar',
+  'columns',
+  'row_count',
+  'changes',
+  'last_insert_id',
+  'none',
+  'raw',
+]);
+
+function validateDbReturns(rawReturns) {
+  requireFrame(rawReturns && typeof rawReturns === 'object' && !Array.isArray(rawReturns));
+  const entries = Object.entries(rawReturns);
+  requireFrame(entries.length <= MAX_SUBSTITUTIONS);
+  const clean = {};
+  for (const [fnName, shapeSpec] of entries) {
+    requireFrame(
+      typeof fnName === 'string'
+      && fnName.length > 0
+      && fnName.length <= 256
+      && !fnName.includes('\0')
+      && !RESERVED_IDENTIFIERS.has(fnName),
+    );
+    if (typeof shapeSpec === 'string') {
+      requireFrame(DB_RETURN_SHAPES.has(shapeSpec));
+      clean[fnName] = shapeSpec;
+    } else if (shapeSpec && typeof shapeSpec === 'object' && !Array.isArray(shapeSpec)) {
+      const fields = Object.entries(shapeSpec);
+      requireFrame(fields.length >= 1 && fields.length <= 32);
+      const cleanFields = {};
+      for (const [fieldName, fieldShape] of fields) {
+        requireFrame(
+          typeof fieldName === 'string'
+          && fieldName.length > 0
+          && fieldName.length <= 128
+          && !fieldName.includes('\0')
+          && !RESERVED_IDENTIFIERS.has(fieldName)
+          && typeof fieldShape === 'string'
+          && DB_RETURN_SHAPES.has(fieldShape),
+        );
+        cleanFields[fieldName] = fieldShape;
+      }
+      clean[fnName] = cleanFields;
+    } else {
+      throw new ProtocolError('door-invalid-frame');
+    }
+  }
+  return clean;
+}
+
 function validateOneSubstitution(sub) {
   requireFrame(sub && typeof sub === 'object' && !Array.isArray(sub));
-  const allowedKeys = new Set(['kind', 'prompt', 'resource']);
+  const allowedKeys = new Set(['kind', 'prompt', 'resource', 'returns']);
   for (const k of Object.keys(sub)) {
     requireFrame(allowedKeys.has(k));
   }
   if (sub.kind === 'prompt') {
     requireFrame(typeof sub.prompt === 'string' && sub.prompt.length > 0 && sub.prompt.length <= 512 && !sub.prompt.includes('\0'));
     requireFrame(sub.resource === undefined || sub.resource === null);
+    requireFrame(sub.returns === undefined || sub.returns === null);
     return { kind: 'prompt', prompt: sub.prompt };
   }
   if (sub.kind === 'database') {
     requireFrame(isValidIdentifier(sub.resource));
     requireFrame(sub.prompt === undefined || sub.prompt === null);
-    return { kind: 'database', resource: sub.resource };
+    const out = { kind: 'database', resource: sub.resource };
+    if (sub.returns !== undefined && sub.returns !== null) {
+      out.returns = validateDbReturns(sub.returns);
+    }
+    return out;
   }
   throw new ProtocolError('door-invalid-frame');
 }
@@ -941,6 +1000,118 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
     ].join('\n') + '\n';
   }
   const resourceExpr = JSON.stringify(sub.resource);
+  const returnsMap = sub.returns && typeof sub.returns === 'object' ? sub.returns : null;
+  if (returnsMap !== null) {
+    const shapeFnVar = `__pdd_${ns}_shapeDb`;
+    const allNames = new Set(Object.keys(returnsMap));
+    if (sub.operations && typeof sub.operations === 'object') {
+      for (const opName of Object.keys(sub.operations)) allNames.add(opName);
+    }
+    if (allNames.size === 0) allNames.add('query');
+    let opIdx = 0;
+    const exposedNames = new Set();
+    for (const opName of allNames) {
+      if (!isValidJsIdentifier(opName) || opName === 'resource' || reservedExports.has(opName)) {
+        continue;
+      }
+      reservedExports.add(opName);
+      exposedNames.add(opName);
+      const fnVar = `__pdd_${ns}_dbop_${opIdx}`;
+      opIdx += 1;
+      if (Object.hasOwn(returnsMap, opName)) {
+        const shapeExpr = JSON.stringify(returnsMap[opName]);
+        opLines.push(
+          `async function ${fnVar}(sql, ...rest) {`,
+          `  if (typeof sql !== 'string') throw new TypeError('database-call-unsupported');`,
+          `  const params = rest.length === 0 || (rest.length === 1 && (rest[0] === undefined || rest[0] === null)) ? [] : (rest.length === 1 && typeof rest[0] === 'object' ? rest[0] : rest);`,
+          `  const reply = await ${getPortsVar}().call('sql.local_query', { resource: ${resourceVar}, sql, params });`,
+          `  return ${shapeFnVar}(reply, ${shapeExpr}, ${JSON.stringify(opName)});`,
+          `}`,
+          `export { ${fnVar} as ${opName} };`,
+        );
+      } else {
+        opLines.push(
+          `function ${fnVar}() { throw new TypeError(${JSON.stringify(`database-return-shape-unspecified:${opName}`)}); }`,
+          `export { ${fnVar} as ${opName} };`,
+        );
+      }
+      defaultEntries.push(`[${JSON.stringify(opName)}]: ${fnVar}`);
+    }
+    const helperExports = [`${resourceVar} as resource`];
+    const dbDefaultParts = [`resource: ${resourceVar}`, ...defaultEntries];
+    if (!exposedNames.has('execute') && !reservedExports.has('execute')) {
+      helperExports.push(`${executeVar} as execute`);
+      dbDefaultParts.push(`execute: ${executeVar}`);
+    }
+    if (!exposedNames.has('localQuery') && !reservedExports.has('localQuery')) {
+      helperExports.push(`${localQueryVar} as localQuery`);
+      dbDefaultParts.push(`localQuery: ${localQueryVar}`);
+    }
+    return [
+      ...reexportLines,
+      `const ${getPortsVar} = () => globalThis[Symbol.for(${keyExpr})]();`,
+      `const ${resourceVar} = ${resourceExpr};`,
+      `function ${executeVar}(statement, params = []) {`,
+      `  return ${getPortsVar}().call('sql.execute', { resource: ${resourceVar}, statement, params });`,
+      `}`,
+      `function ${localQueryVar}(sql, params = []) {`,
+      `  return ${getPortsVar}().call('sql.local_query', { resource: ${resourceVar}, sql, params });`,
+      `}`,
+      `function ${shapeFnVar}(reply, shapeSpec, fnName) {`,
+      `  if (shapeSpec === 'raw') return reply;`,
+      `  if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new TypeError('database-reply-invalid:' + fnName);`,
+      `  const columns = reply.columns === undefined || reply.columns === null ? [] : reply.columns;`,
+      `  if (!Array.isArray(columns) || !columns.every(c => typeof c === 'string')) throw new TypeError('database-reply-invalid:' + fnName);`,
+      `  const rows = reply.rows === undefined || reply.rows === null ? [] : reply.rows;`,
+      `  if (!Array.isArray(rows) || !rows.every(r => Array.isArray(r) && (columns.length === 0 || r.length === columns.length))) throw new TypeError('database-reply-invalid:' + fnName);`,
+      `  const extract = kind => {`,
+      `    if (kind === 'raw') return reply;`,
+      `    if (kind === 'none') return null;`,
+      `    if (kind === 'columns') return [...columns];`,
+      `    if (kind === 'rows') {`,
+      `      if (new Set(columns).size !== columns.length) throw new TypeError('database-duplicate-column:' + fnName);`,
+      `      return columns.length === 0 || rows.length === 0 ? [] : rows.map(r => Object.fromEntries(columns.map((c, i) => [c, r[i]])));`,
+      `    }`,
+      `    if (kind === 'row') {`,
+      `      if (new Set(columns).size !== columns.length) throw new TypeError('database-duplicate-column:' + fnName);`,
+      `      return columns.length === 0 || rows.length === 0 ? null : Object.fromEntries(columns.map((c, i) => [c, rows[0][i]]));`,
+      `    }`,
+      `    if (kind === 'tuples') return columns.length === 0 || rows.length === 0 ? [] : rows.map(r => [...r]);`,
+      `    if (kind === 'tuple') return columns.length === 0 || rows.length === 0 ? null : [...rows[0]];`,
+      `    if (kind === 'scalar') return columns.length === 0 || rows.length === 0 || rows[0].length === 0 ? null : rows[0][0];`,
+      `    if (kind === 'row_count') {`,
+      `      if (Object.hasOwn(reply, 'rowCount')) {`,
+      `        if (!Number.isInteger(reply.rowCount)) throw new TypeError('database-reply-invalid:' + fnName);`,
+      `        return reply.rowCount;`,
+      `      }`,
+      `      return rows.length;`,
+      `    }`,
+      `    if (kind === 'changes') {`,
+      `      if (Object.hasOwn(reply, 'affectedRows')) {`,
+      `        if (!Number.isInteger(reply.affectedRows)) throw new TypeError('database-reply-invalid:' + fnName);`,
+      `        return reply.affectedRows;`,
+      `      }`,
+      `      return 0;`,
+      `    }`,
+      `    if (kind === 'last_insert_id') {`,
+      `      if (Object.hasOwn(reply, 'lastInsertId')) {`,
+      `        if (reply.lastInsertId !== null && !Number.isInteger(reply.lastInsertId)) throw new TypeError('database-reply-invalid:' + fnName);`,
+      `        return reply.lastInsertId;`,
+      `      }`,
+      `      return null;`,
+      `    }`,
+      `    throw new TypeError('database-return-shape-unsupported:' + fnName);`,
+      `  };`,
+      `  if (typeof shapeSpec === 'string') return extract(shapeSpec);`,
+      `  const out = {};`,
+      `  for (const [k, v] of Object.entries(shapeSpec)) out[k] = extract(v);`,
+      `  return out;`,
+      `}`,
+      `export { ${helperExports.join(', ')} };`,
+      ...opLines,
+      `export default { ${dbDefaultParts.join(', ')} };`,
+    ].join('\n') + '\n';
+  }
   const builtinNames = new Set(['resource', 'execute', 'localQuery', 'query']);
   if (sub.operations && typeof sub.operations === 'object') {
     let opIdx = 0;

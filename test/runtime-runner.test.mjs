@@ -3704,6 +3704,42 @@ export async function runTry(input) {
       `should reject ${JSON.stringify(badProg)}`,
     );
   }
+
+  // Database swap `returns` shapes pass through sanitizeRealCodeHandoff cleanly and reject invalid shapes.
+  {
+    const okSwap = makePyHandoff(['python3', pyDoorScript, '--root', worktree, '.'], {
+      modules: {
+        'prompts/basket.prompt.md': { file: 'shop/basket.py', operations: { total: [] } },
+        'prompts/db.prompt.md': {
+          file: 'shop/db.py',
+          operations: { query: ['sql', 'params'], run: ['sql', 'params'] },
+          swap: {
+            kind: 'database',
+            resource: 'shop',
+            returns: { query: 'rows', run: { changes: 'changes', lastrowid: 'last_insert_id' } },
+          },
+        },
+      },
+      file_hashes: { 'shop/basket.py': basketHash },
+    });
+    assert.deepEqual(sanitizeRealCodeHandoff(okSwap, { allowUnverified: false }), okSwap);
+
+    for (const badSwap of [
+      { kind: 'prompt', prompt: 'prompts/db.prompt.md', returns: { query: 'rows' } },
+      { kind: 'database', resource: 'shop', returns: { query: 'invalid_shape' } },
+      { kind: 'database', resource: 'shop', returns: { query: {} } },
+      { kind: 'database', resource: 'shop', returns: { ['__proto__']: 'rows' } },
+    ]) {
+      const badH = makePyHandoff(['python3', pyDoorScript, '--root', worktree, '.'], {
+        modules: {
+          'prompts/basket.prompt.md': { file: 'shop/basket.py', operations: { total: [] } },
+          'prompts/db.prompt.md': { file: 'shop/db.py', operations: { query: ['sql', 'params'] }, swap: badSwap },
+        },
+        file_hashes: { 'shop/basket.py': basketHash },
+      });
+      assert.equal(sanitizeRealCodeHandoff(badH, { allowUnverified: true }), undefined);
+    }
+  }
 });
 
 test('runtime-runner respects headless/agent env vars and forwards --no-wait unless explicit interactive flag is set', async t => {

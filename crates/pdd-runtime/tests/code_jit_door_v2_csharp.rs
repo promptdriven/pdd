@@ -440,12 +440,14 @@ fn csharp_shop_setup(swapped_prompts: &[&str], typed: bool) -> DoorSetup {
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("shop".into()),
+                ..Default::default()
             })
         } else if swapped_prompts.contains(name) {
             Some(Substitution {
                 kind: "prompt".into(),
                 prompt: Some(prompt(name)),
                 resource: None,
+                ..Default::default()
             })
         } else {
             None
@@ -1077,6 +1079,7 @@ public static class HelperSwap
                 kind: "prompt".into(),
                 prompt: Some(prompt("helper")),
                 resource: None,
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },
@@ -1434,6 +1437,7 @@ public static class Service
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("catalog".into()),
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -1450,6 +1454,7 @@ public static class Service
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("orders".into()),
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -2032,6 +2037,7 @@ public static class Swapped
                         kind: "prompt".into(),
                         prompt: Some(prompt("swapped")),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },

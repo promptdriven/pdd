@@ -180,6 +180,7 @@ export async function checkout(input, ports) {
                     kind: "prompt".into(),
                     prompt: Some("prompts/tax.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 },
             ),
             (
@@ -188,6 +189,7 @@ export async function checkout(input, ports) {
                     kind: "database".into(),
                     prompt: None,
                     resource: Some("orders".into()),
+                    ..Default::default()
                 },
             ),
         ]),
@@ -3421,6 +3423,7 @@ export async function checkout(input) {
                         kind: "prompt".into(),
                         prompt: Some("tax.prompt.md".into()),
                         resource: None,
+                        ..Default::default()
                     },
                 ),
                 (
@@ -3429,6 +3432,7 @@ export async function checkout(input) {
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("orders".into()),
+                        ..Default::default()
                     },
                 ),
             ]),
@@ -4277,6 +4281,7 @@ for line in sys.stdin: print(json.dumps(dict(id=json.loads(line)["id"], result={
                     kind: "prompt".into(),
                     prompt: Some("prompts/pricing.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -4685,6 +4690,7 @@ fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
                 kind: "prompt".into(),
                 prompt: Some("prompts/pricing.prompt.md".into()),
                 resource: None,
+                ..Default::default()
             },
         )]),
         ..Default::default()
@@ -4844,6 +4850,7 @@ export async function list() {
                             kind: "database".into(),
                             prompt: None,
                             resource: Some("shop".into()),
+                            ..Default::default()
                         }),
                         ..Default::default()
                     },
@@ -5017,6 +5024,10 @@ def list():
                             kind: "database".into(),
                             prompt: None,
                             resource: Some("shop".into()),
+                            returns: BTreeMap::from([(
+                                "query".into(),
+                                DbReturnShape::Named("raw".into()),
+                            )]),
                         }),
                         ..Default::default()
                     },
@@ -5186,6 +5197,7 @@ pub fn list() -> Value {
                             kind: "database".into(),
                             prompt: None,
                             resource: Some("shop".into()),
+                            ..Default::default()
                         }),
                         ..Default::default()
                     },
@@ -5255,4 +5267,295 @@ pub fn list() -> Value {
             .unwrap();
         assert_tx_matrix(&mut pool, prompt);
     }
+}
+
+#[test]
+fn python_replaced_database_returns_shapes_transactions_and_fail_closed_end_to_end() {
+    let grants = DbGrants {
+        read: true,
+        write: true,
+    };
+    let seed = "CREATE TABLE items (sku TEXT PRIMARY KEY, stock INTEGER NOT NULL, note TEXT); \
+                INSERT INTO items VALUES ('jam', 9, NULL), ('tea', 1, 'green'); \
+                CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL, qty INTEGER NOT NULL);";
+
+    let tmp = tempdir().unwrap();
+    let shop = tmp.path().join("shop");
+    fs::create_dir_all(&shop).unwrap();
+    fs::write(shop.join("__init__.py"), "").unwrap();
+    fs::write(
+        shop.join("db.py"),
+        r#"def query(sql, params=()):
+    raise RuntimeError("no database")
+def get(sql, params=()):
+    raise RuntimeError("no database")
+def run(sql, params=()):
+    raise RuntimeError("no database")
+def fetch_tuples(sql, params=()):
+    raise RuntimeError("no database")
+def scalar(sql, params=()):
+    raise RuntimeError("no database")
+def insert_row(sql, params=()):
+    raise RuntimeError("no database")
+def tx(sql, params=()):
+    raise RuntimeError("no database")
+def undescribed(sql, params=()):
+    raise RuntimeError("no database")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        shop.join("code.py"),
+        r#"from shop.db import query, get, run, fetch_tuples, scalar, insert_row, tx, undescribed
+
+def count():
+    return len(query("select sku from items"))
+
+def reserve(sku):
+    if not get("select sku from items where sku = ? and stock > 0", [sku]):
+        raise ValueError("OUT_OF_STOCK")
+    run("update items set stock = stock - 1 where sku = ?", [sku])
+    return "reserved"
+
+def take(sku, qty):
+    if run("update items set stock = stock - ? where sku = ? and stock >= ?", [qty, sku, qty]) == 0:
+        raise ValueError("OUT_OF_STOCK")
+    return "taken"
+
+def query_edges():
+    empty = query("select sku from items where sku = :sku", {"sku": "none"})
+    null_row = get("select sku, note from items where sku = :sku", {"sku": "jam"})
+    tups = fetch_tuples("select sku, stock from items order by sku")
+    total = scalar("select sum(stock) from items")
+    created = insert_row("insert into orders (sku, qty) values (?, ?)", ["jam", 2])
+    ret = query("insert into orders (sku, qty) values (?, ?) returning id, sku", ["tea", 1])
+    return {
+        "empty": empty,
+        "null_row": null_row,
+        "tups": [[s, n] for s, n in tups],
+        "total": total,
+        "created": created,
+        "ret": ret,
+    }
+
+def tx_commit_and_rollback():
+    tx("BEGIN")
+    run("insert into orders (sku, qty) values (?, ?)", ["jam", 10])
+    tx("COMMIT")
+    tx("BEGIN")
+    run("insert into orders (sku, qty) values (?, ?)", ["discarded", 99])
+    tx("ROLLBACK")
+    return [r["sku"] for r in query("select sku from orders order by id")]
+
+def expected_err_preserves_prior_write():
+    run("update items set stock = stock - 1 where sku = ?", ["jam"])
+    tx("BEGIN")
+    run("insert into orders (sku, qty) values (?, ?)", ["uncommitted", 1])
+    raise ValueError("OUT_OF_STOCK")
+
+def call_undescribed_after_write():
+    run("update items set stock = 0 where sku = ?", ["jam"])
+    try:
+        undescribed("select 1")
+    except Exception:
+        return "swallowed"
+    return "unexpected"
+"#,
+    )
+    .unwrap();
+
+    let py_runner = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime-jit/door-v2-py.py")
+        .canonicalize()
+        .unwrap();
+    let py_exe = if cfg!(windows) { "python" } else { "python3" };
+    let proj = DoorProject::new(&[py_exe, py_runner.to_str().unwrap(), "."]);
+    copy_tree(tmp.path(), proj._root.path());
+
+    let prompt = "prompts/code.prompt.md";
+    let sql_params = words(&["sql", "params"]);
+    let setup = DoorSetup {
+        modules: BTreeMap::from([
+            (
+                prompt.into(),
+                DoorModule {
+                    file: "shop/code.py".into(),
+                    operations: BTreeMap::from([
+                        ("count".into(), vec![]),
+                        ("reserve".into(), words(&["sku"])),
+                        ("take".into(), words(&["sku", "qty"])),
+                        ("query_edges".into(), vec![]),
+                        ("tx_commit_and_rollback".into(), vec![]),
+                        ("expected_err_preserves_prior_write".into(), vec![]),
+                        ("call_undescribed_after_write".into(), vec![]),
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "prompts/db.prompt.md".into(),
+                DoorModule {
+                    file: "shop/db.py".into(),
+                    operations: BTreeMap::from([
+                        ("query".into(), sql_params.clone()),
+                        ("get".into(), sql_params.clone()),
+                        ("run".into(), sql_params.clone()),
+                        ("fetch_tuples".into(), sql_params.clone()),
+                        ("scalar".into(), sql_params.clone()),
+                        ("insert_row".into(), sql_params.clone()),
+                        ("tx".into(), sql_params.clone()),
+                        ("undescribed".into(), sql_params),
+                    ]),
+                    swap: Some(Substitution {
+                        kind: "database".into(),
+                        prompt: None,
+                        resource: Some("shop".into()),
+                        returns: BTreeMap::from([
+                            ("query".into(), DbReturnShape::Named("rows".into())),
+                            ("get".into(), DbReturnShape::Named("row".into())),
+                            ("run".into(), DbReturnShape::Named("changes".into())),
+                            ("fetch_tuples".into(), DbReturnShape::Named("tuples".into())),
+                            ("scalar".into(), DbReturnShape::Named("scalar".into())),
+                            (
+                                "insert_row".into(),
+                                DbReturnShape::Object(BTreeMap::from([
+                                    ("changes".into(), "changes".into()),
+                                    ("lastrowid".into(), "last_insert_id".into()),
+                                ])),
+                            ),
+                            ("tx".into(), DbReturnShape::Named("none".into())),
+                        ]),
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        file_hashes: Some(BTreeMap::from([
+            (
+                "shop/__init__.py".into(),
+                sha256_file(&shop.join("__init__.py")),
+            ),
+            ("shop/db.py".into(), sha256_file(&shop.join("db.py"))),
+            ("shop/code.py".into(), sha256_file(&shop.join("code.py"))),
+        ])),
+        declared_errors: words(&["OUT_OF_STOCK"]),
+        ..Default::default()
+    };
+
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        record: true,
+        ..Default::default()
+    };
+    cfg.databases.insert(
+        "shop".into(),
+        DatabaseResource {
+            seed: seed.into(),
+            source_path: None,
+            grants,
+        },
+    );
+    for op in [
+        "count",
+        "reserve",
+        "take",
+        "query_edges",
+        "tx_commit_and_rollback",
+        "expected_err_preserves_prior_write",
+        "call_undescribed_after_write",
+    ] {
+        cfg.routes.insert(
+            (prompt.into(), op.into()),
+            DoorRoute {
+                door: "py_shop".into(),
+                actions: BTreeSet::from(["sql.local_query".into()]),
+                errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
+                db_grants: BTreeMap::from([("shop".into(), grants)]),
+                ..Default::default()
+            },
+        );
+    }
+
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind_with_setup("py_shop".into(), proj.exec(), setup.clone())
+        .unwrap();
+
+    // 1. Greg's 3 exact scenarios + rich shapes + transactions + write-preserving declared error!
+    let mk = |op: &str, input: Value| Call {
+        prompt: prompt.into(),
+        op: op.into(),
+        input,
+    };
+    let case = pool
+        .run_case(
+            vec![
+                mk("count", json!({})),
+                mk("reserve", json!({"sku": "coffee"})),
+                mk("take", json!({"sku": "tea", "qty": 5})),
+                mk("query_edges", json!({})),
+                mk("tx_commit_and_rollback", json!({})),
+                mk("expected_err_preserves_prior_write", json!({})),
+                mk("reserve", json!({"sku": "tea"})),
+            ],
+            false,
+        )
+        .unwrap();
+    assert_eq!(case.steps[0].result, json!(2));
+    assert_eq!(
+        case.steps[1].error.as_ref().map(|e| e.code.as_str()),
+        Some("OUT_OF_STOCK")
+    );
+    assert_eq!(
+        case.steps[2].error.as_ref().map(|e| e.code.as_str()),
+        Some("OUT_OF_STOCK")
+    );
+    assert_eq!(
+        case.steps[3].result,
+        json!({
+            "empty": [],
+            "null_row": {"sku": "jam", "note": null},
+            "tups": [["jam", 9], ["tea", 1]],
+            "total": 10,
+            "created": {"changes": 1, "lastrowid": 1},
+            "ret": [{"id": 2, "sku": "tea"}],
+        })
+    );
+    assert_eq!(case.steps[4].result, json!(["jam", "tea", "jam"]));
+    assert_eq!(
+        case.steps[5].error.as_ref().map(|e| e.code.as_str()),
+        Some("OUT_OF_STOCK")
+    );
+    assert_eq!(case.steps[6].result, json!("reserved"));
+    let final_items = &case.steps[6].recording.as_ref().unwrap().after_tables["shop"]["items"];
+    assert_eq!(
+        json!(final_items),
+        json!([
+            {"sku": "jam", "stock": 8, "note": null},
+            {"sku": "tea", "stock": 0, "note": "green"}
+        ]),
+        "jam=8 proves pre-tx write preserved on declared ValueError('OUT_OF_STOCK'), tea=0 proves next step committed"
+    );
+    let final_orders = &case.steps[6].recording.as_ref().unwrap().after_tables["shop"]["orders"];
+    assert_eq!(
+        final_orders.len(),
+        3,
+        "uncommitted insert inside aborted tx must be rolled back"
+    );
+
+    // 2. Calling an undescribed DB function fails closed (even when caught) and rolls back prior writes!
+    pool.bind_with_setup("py_shop".into(), proj.exec(), setup)
+        .unwrap();
+    let err = pool
+        .run(mk("call_undescribed_after_write", json!({})), false)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "door-application-error");
+    let after_refusal = pool.current_world().unwrap();
+    assert_eq!(
+        after_refusal["databases"]["shop"]["items"],
+        json!([
+            {"sku": "jam", "stock": 8, "note": null},
+            {"sku": "tea", "stock": 0, "note": "green"}
+        ]),
+        "undescribed DB refusal must roll back jam=0 write"
+    );
 }
