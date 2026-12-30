@@ -75,16 +75,20 @@ struct ExecRequest {
     invokes: Vec<Value>,
 }
 
+struct RouteDefaults {
+    actions: BTreeSet<String>,
+    errors: BTreeSet<String>,
+    invokes: BTreeSet<Target>,
+    db_grants: BTreeMap<String, DbGrants>,
+    local_test_mode: bool,
+}
+
 struct ActiveDoorSession {
     key: String,
     pool: DoorPool,
     worktree: PathBuf,
     targets: serde_json::Map<String, Value>,
-    local_test_mode: bool,
-    default_actions: BTreeSet<String>,
-    default_errors: BTreeSet<String>,
-    default_invokes: BTreeSet<Target>,
-    default_db_grants: BTreeMap<String, DbGrants>,
+    route_defaults: RouteDefaults,
 }
 
 fn read_bounded_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
@@ -274,11 +278,7 @@ fn build_door_route(
     owner: &str,
     unit: &RealCodeUnit,
     target: Option<&Value>,
-    req_actions: &BTreeSet<String>,
-    req_errors: &BTreeSet<String>,
-    req_invokes: &BTreeSet<Target>,
-    db_grants: &BTreeMap<String, DbGrants>,
-    local_test_mode: bool,
+    defaults: &RouteDefaults,
 ) -> io::Result<DoorRoute> {
     let mut route = DoorRoute {
         door: owner.to_owned(),
@@ -297,22 +297,22 @@ fn build_door_route(
             route.invokes.insert(pair);
         }
     }
-    route.actions.extend(req_actions.iter().cloned());
-    route.errors.extend(req_errors.iter().cloned());
-    route.invokes.extend(req_invokes.iter().cloned());
+    route.actions.extend(defaults.actions.iter().cloned());
+    route.errors.extend(defaults.errors.iter().cloned());
+    route.invokes.extend(defaults.invokes.iter().cloned());
     if let Some(setup) = unit.setup.as_ref() {
         route.errors.extend(collect_setup_errors(owner, setup));
         route.invokes.extend(collect_setup_prompt_invokes(setup));
         let setup_dbs = collect_setup_db_resources(setup);
-        if !setup_dbs.is_empty() && local_test_mode {
+        if !setup_dbs.is_empty() && defaults.local_test_mode {
             route.actions.insert("sql.local_query".into());
         }
     }
-    if local_test_mode && !db_grants.is_empty() {
+    if defaults.local_test_mode && !defaults.db_grants.is_empty() {
         route.actions.insert("sql.local_query".into());
     }
-    if !db_grants.is_empty() {
-        route.db_grants = db_grants.clone();
+    if !defaults.db_grants.is_empty() {
+        route.db_grants = defaults.db_grants.clone();
     }
     Ok(route)
 }
@@ -447,9 +447,13 @@ fn open_door_session(
         .iter()
         .map(|(k, v)| (k.clone(), v.grants))
         .collect();
-    let req_actions: BTreeSet<String> = req.actions.iter().cloned().collect();
-    let req_errors: BTreeSet<String> = req.errors.iter().cloned().collect();
-    let req_invokes: BTreeSet<Target> = parse_invoke_list(&req.invokes).into_iter().collect();
+    let route_defaults = RouteDefaults {
+        actions: req.actions.iter().cloned().collect(),
+        errors: req.errors.iter().cloned().collect(),
+        invokes: parse_invoke_list(&req.invokes).into_iter().collect(),
+        db_grants,
+        local_test_mode,
+    };
 
     let mut config = DoorConfig {
         statements,
@@ -466,16 +470,7 @@ fn open_door_session(
             continue;
         }
         let target = targets.get(owner);
-        let route = build_door_route(
-            owner,
-            unit,
-            target,
-            &req_actions,
-            &req_errors,
-            &req_invokes,
-            &db_grants,
-            local_test_mode,
-        )?;
+        let route = build_door_route(owner, unit, target, &route_defaults)?;
         let mut ops: BTreeSet<String> = unit.operations.iter().cloned().collect();
         if owner == &call.prompt {
             ops.insert(call.op.clone());
@@ -502,11 +497,7 @@ fn open_door_session(
         pool,
         worktree: worktree.to_path_buf(),
         targets,
-        local_test_mode,
-        default_actions: req_actions,
-        default_errors: req_errors,
-        default_invokes: req_invokes,
-        default_db_grants: db_grants,
+        route_defaults,
     })
 }
 
@@ -819,11 +810,7 @@ pub fn run_host_exec_real_cli() -> io::Result<()> {
             &call_req.prompt,
             unit,
             sess.targets.get(&call_req.prompt),
-            &sess.default_actions,
-            &sess.default_errors,
-            &sess.default_invokes,
-            &sess.default_db_grants,
-            sess.local_test_mode,
+            &sess.route_defaults,
         ) {
             Ok(r) => r,
             Err(err) => {
