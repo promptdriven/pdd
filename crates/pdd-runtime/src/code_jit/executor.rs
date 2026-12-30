@@ -1,6 +1,7 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
 use super::door::{build_relevant_setup, validate_setup, DoorSetup};
+use super::sandbox::{prepare_door_command, resolve_door_sandbox, PreparedDoorCommand};
 use pdd_core::code_jit::{reverse_sync::Outcome, *};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
@@ -742,14 +743,17 @@ impl Executor {
             validate_setup(setup, None)?;
         }
         let scratch = tempfile::tempdir()?;
+        let canon_scratch = strip_windows_verbatim(
+            fs::canonicalize(scratch.path()).unwrap_or_else(|_| scratch.path().to_path_buf()),
+        );
         let ambient = binding
             .env
             .iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
             .collect();
-        let mut env = try_environment(&binding.env, &ambient, scratch.path());
+        let mut env = try_environment(&binding.env, &ambient, &canon_scratch);
         if let Some(setup) = &setup {
-            let path = scratch.path().join("door-setup.json");
+            let path = canon_scratch.join("door-setup.json");
             fs::write(&path, serde_json::to_vec(setup)?)?;
             env.insert("PDD_DOOR_SETUP".into(), path.to_string_lossy().into_owned());
         }
@@ -795,9 +799,12 @@ impl Executor {
             validate_setup(setup, None)?;
         }
         let scratch = tempfile::tempdir()?;
-        let mut env = try_environment(&binding.env, &unit.env, scratch.path());
+        let canon_scratch = strip_windows_verbatim(
+            fs::canonicalize(scratch.path()).unwrap_or_else(|_| scratch.path().to_path_buf()),
+        );
+        let mut env = try_environment(&binding.env, &unit.env, &canon_scratch);
         if let Some(setup) = &unit.setup {
-            let path = scratch.path().join("door-setup.json");
+            let path = canon_scratch.join("door-setup.json");
             fs::write(&path, serde_json::to_vec(setup)?)?;
             env.insert("PDD_DOOR_SETUP".into(), path.to_string_lossy().into_owned());
         }
@@ -828,7 +835,11 @@ impl Executor {
         self.setup.as_ref()
     }
     pub(super) fn update_runtime_setup(&mut self, setup: &DoorSetup) -> io::Result<()> {
-        let path = self.scratch.path().join("door-setup.json");
+        let canon_scratch = strip_windows_verbatim(
+            fs::canonicalize(self.scratch.path())
+                .unwrap_or_else(|_| self.scratch.path().to_path_buf()),
+        );
+        let path = canon_scratch.join("door-setup.json");
         fs::write(&path, serde_json::to_vec(setup)?)?;
         self.env
             .insert("PDD_DOOR_SETUP".into(), path.to_string_lossy().into_owned());
@@ -1231,6 +1242,208 @@ impl Executor {
             }
         }
         Ok(self.command(&self.binding().start, false))
+    }
+    /// Prepare a `DoorPool` guest command wrapped in real OS-enforced sandboxing
+    /// (macOS Seatbelt / Linux Landlock + seccomp-BPF / trusted bwrap / Windows Job Object)
+    /// plus Node `--permission` defense-in-depth for JavaScript/TypeScript doors.
+    fn start_door(&self) -> io::Result<PreparedDoorCommand> {
+        self.check()?;
+        if self.handoff.is_none() && self.artifact_digest()? != self.artifact {
+            return Err(error("artifact-changed"));
+        }
+        if self.binding().kind != "door" {
+            return Err(error("wrong-boundary"));
+        }
+        let custom_path = self
+            .binding()
+            .env
+            .iter()
+            .any(|k| k == "PATH")
+            .then(|| self.env.get("PATH").map(String::as_str))
+            .flatten();
+        let canon_scratch = strip_windows_verbatim(
+            fs::canonicalize(self.scratch.path())
+                .unwrap_or_else(|_| self.scratch.path().to_path_buf()),
+        );
+        let args = &self.binding().start;
+        let artifact_idx = self.artifact_index();
+        let bundled_door = self.bundled_door_script();
+        let bundled_door_idx = bundled_door.map(|(i, _)| i);
+
+        let (canon_worktree, base_dir, resolved_exe, has_existing_root, target_idx) =
+            if let Some(h) = &self.handoff {
+                let (next_is_root, target_idx) = if let Some((script_idx, door_kind)) = bundled_door
+                {
+                    let next_is_root = args
+                        .get(script_idx + 1)
+                        .is_some_and(|a| a == "--root" || a.starts_with("--root="));
+                    let target_idx = if next_is_root {
+                        parse_handoff_bundled_door_target(door_kind, script_idx, args, &h.worktree)?
+                    } else {
+                        parse_bundled_door_launch_target(door_kind, script_idx, args)?
+                    };
+                    if let Some(t_idx) = target_idx {
+                        let raw_target = &args[t_idx];
+                        if raw_target.contains('\0')
+                            || raw_target.split(['/', '\\']).any(|seg| seg == "..")
+                        {
+                            return Err(error("permission"));
+                        }
+                        let target_path = Path::new(raw_target);
+                        let lexical = if target_path.is_absolute() {
+                            target_path.to_path_buf()
+                        } else {
+                            h.cwd.join(target_path)
+                        };
+                        let target = strip_windows_verbatim(fs::canonicalize(&lexical)?);
+                        if !target.starts_with(&h.worktree)
+                            || (door_kind == BundledDoorKind::Js && target == h.worktree)
+                        {
+                            return Err(error("permission"));
+                        }
+                    }
+                    (next_is_root, target_idx)
+                } else {
+                    (false, None)
+                };
+                let exe_path = Path::new(&args[0]);
+                let resolved_exe = if exe_path.components().count() > 1 {
+                    let raw = if exe_path.is_absolute() {
+                        exe_path.to_path_buf()
+                    } else {
+                        h.cwd.join(exe_path)
+                    };
+                    strip_windows_verbatim(fs::canonicalize(&raw).unwrap_or(raw))
+                } else {
+                    resolve_bare_executable_in_path(&args[0], custom_path)
+                        .unwrap_or_else(|| exe_path.to_path_buf())
+                };
+                (
+                    h.worktree.clone(),
+                    h.cwd.clone(),
+                    resolved_exe,
+                    next_is_root,
+                    target_idx,
+                )
+            } else {
+                let workspace = self.workspace.as_ref().unwrap();
+                let canon_root = strip_windows_verbatim(
+                    fs::canonicalize(workspace.root())
+                        .unwrap_or_else(|_| workspace.root().to_path_buf()),
+                );
+                let target_idx = if let Some((script_idx, door_kind)) = bundled_door {
+                    let target_idx = parse_bundled_door_launch_target(door_kind, script_idx, args)?;
+                    if let Some(t_idx) = target_idx {
+                        let raw_target = &args[t_idx];
+                        if raw_target.contains('\0')
+                            || raw_target.split(['/', '\\']).any(|seg| seg == "..")
+                        {
+                            return Err(error("permission"));
+                        }
+                        let target = strip_windows_verbatim(fs::canonicalize(
+                            workspace.root().join(raw_target),
+                        )?);
+                        if !target.starts_with(&canon_root)
+                            || (door_kind == BundledDoorKind::Js && target == canon_root)
+                        {
+                            return Err(error("permission"));
+                        }
+                    }
+                    target_idx
+                } else {
+                    self.door_target_index()
+                };
+                let exe_path = Path::new(&args[0]);
+                let resolved_exe = if exe_path.components().count() > 1 {
+                    let raw = canon_root.join(exe_path);
+                    strip_windows_verbatim(fs::canonicalize(&raw).unwrap_or(raw))
+                } else {
+                    resolve_bare_executable_in_path(&args[0], custom_path)
+                        .unwrap_or_else(|| exe_path.to_path_buf())
+                };
+                (
+                    canon_root.clone(),
+                    canon_root,
+                    resolved_exe,
+                    false,
+                    target_idx,
+                )
+            };
+
+        let mut extra_ro_files: Vec<PathBuf> = Vec::new();
+        let mut final_args: Vec<String> = Vec::with_capacity(args.len() + 8);
+        for (i, arg) in args.iter().enumerate().skip(1) {
+            if artifact_idx == Some(i) || target_idx == Some(i) {
+                let p = Path::new(arg);
+                let joined = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    base_dir.join(p)
+                };
+                let resolved = strip_windows_verbatim(fs::canonicalize(&joined).unwrap_or(joined));
+                if resolved.is_file() && !resolved.starts_with(&canon_worktree) {
+                    extra_ro_files.push(resolved.clone());
+                }
+                final_args.push(resolved.to_string_lossy().into_owned());
+            } else {
+                final_args.push(arg.clone());
+            }
+            if bundled_door_idx == Some(i) && !has_existing_root {
+                final_args.push("--root".into());
+                final_args.push(canon_worktree.to_string_lossy().into_owned());
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        let resolved_exe = resolve_macos_java_stub(resolved_exe);
+
+        // If the Door target executable is a shebang script (e.g. `#!/usr/bin/env python3`
+        // or `#!/usr/bin/env node`), resolve its interpreter in the Host so the OS sandbox
+        // executes the real runtime binary directly (avoiding macOS `/usr/bin/env` / `xcrun`
+        // stub indirection and ensuring `#!/usr/bin/env node` also gets `--permission`).
+        let (resolved_exe, mut final_args) =
+            unwrap_door_shebang(resolved_exe, final_args, custom_path);
+
+        #[cfg(target_os = "macos")]
+        let resolved_exe = resolve_macos_java_stub(resolved_exe);
+
+        // Defense-in-depth for Node.js doors on all platforms (macOS, Linux, Windows):
+        // enable Node `--permission` restricting reads to the canonical worktree, scratch dir,
+        // and bundled runner file, restricting writes strictly to the per-case scratch dir,
+        // and refusing child_process / worker_threads / native addons inside Node itself.
+        let exe_stem = resolved_exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        if exe_stem.as_deref() == Some("node")
+            && !final_args
+                .iter()
+                .any(|a| a == "--permission" || a == "--experimental-permission")
+        {
+            let mut node_flags: Vec<String> = Vec::with_capacity(4 + extra_ro_files.len());
+            node_flags.push("--permission".into());
+            node_flags.push(format!("--allow-fs-read={}", canon_worktree.display()));
+            node_flags.push(format!("--allow-fs-read={}", canon_scratch.display()));
+            for ro_file in &extra_ro_files {
+                node_flags.push(format!("--allow-fs-read={}", ro_file.display()));
+            }
+            node_flags.push(format!("--allow-fs-write={}", canon_scratch.display()));
+            node_flags.extend(final_args);
+            final_args = node_flags;
+        }
+
+        let real_home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let limit = resolve_door_sandbox(
+            &canon_worktree,
+            &canon_scratch,
+            &resolved_exe,
+            &extra_ro_files,
+            real_home.as_deref(),
+        );
+        prepare_door_command(&resolved_exe, &final_args, &self.env, &limit)
     }
     pub fn cli(&self, argv: &[String], stdin: &[u8]) -> io::Result<Output> {
         self.cli_with_timeout(argv, stdin, DEFAULT_CLI_TIMEOUT)
@@ -1835,6 +2048,95 @@ fn resolve_bare_executable_in_path(name: &str, explicit_path: Option<&str>) -> O
     find_in_path_list(name, &path_var)
 }
 
+fn unwrap_door_shebang(
+    script_exe: PathBuf,
+    args: Vec<String>,
+    custom_path: Option<&str>,
+) -> (PathBuf, Vec<String>) {
+    let Ok(mut f) = File::open(&script_exe) else {
+        return (script_exe, args);
+    };
+    let mut buf = [0u8; 256];
+    let Ok(n) = f.read(&mut buf) else {
+        return (script_exe, args);
+    };
+    let Ok(text) = std::str::from_utf8(&buf[..n]) else {
+        return (script_exe, args);
+    };
+    let Some(first_line) = text.lines().next() else {
+        return (script_exe, args);
+    };
+    let Some(rest) = first_line.strip_prefix("#!").map(str::trim) else {
+        return (script_exe, args);
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.is_empty() {
+        return (script_exe, args);
+    }
+    let interp_path = Path::new(tokens[0]);
+    let (new_exe, extra_interp_args): (PathBuf, Vec<String>) =
+        if interp_path.file_name().and_then(|s| s.to_str()) == Some("env") {
+            let mut idx = 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+            let Some(&prog_name) = tokens.get(idx) else {
+                return (script_exe, args);
+            };
+            let Some(found) = resolve_bare_executable_in_path(prog_name, custom_path) else {
+                return (script_exe, args);
+            };
+            let extra = tokens[idx + 1..].iter().map(|s| (*s).to_owned()).collect();
+            (found, extra)
+        } else if interp_path.is_absolute() && interp_path.is_file() {
+            let extra = tokens[1..].iter().map(|s| (*s).to_owned()).collect();
+            (interp_path.to_path_buf(), extra)
+        } else {
+            return (script_exe, args);
+        };
+    let mut new_args = Vec::with_capacity(extra_interp_args.len() + 1 + args.len());
+    new_args.extend(extra_interp_args);
+    new_args.push(script_exe.to_string_lossy().into_owned());
+    new_args.extend(args);
+    (new_exe, new_args)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_java_stub(resolved_exe: PathBuf) -> PathBuf {
+    if resolved_exe == Path::new("/usr/bin/python3") {
+        let clt = PathBuf::from("/Library/Developer/CommandLineTools/usr/bin/python3");
+        if clt.is_file() {
+            return clt;
+        }
+        return resolved_exe;
+    }
+    if resolved_exe != Path::new("/usr/bin/java") {
+        return resolved_exe;
+    }
+    if let Some(jh) = std::env::var_os("JAVA_HOME") {
+        let cand = PathBuf::from(jh).join("bin/java");
+        if cand.is_file() {
+            return fs::canonicalize(&cand).unwrap_or(cand);
+        }
+    }
+    if let Ok(out) = Command::new("/usr/libexec/java_home")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let home = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !home.is_empty() {
+                let cand = PathBuf::from(home).join("bin/java");
+                if cand.is_file() {
+                    return fs::canonicalize(&cand).unwrap_or(cand);
+                }
+            }
+        }
+    }
+    resolved_exe
+}
+
 fn parse_handoff_bundled_door_target(
     door_kind: BundledDoorKind,
     script_idx: usize,
@@ -2418,6 +2720,7 @@ mod win_job {
 
     type Handle = *mut c_void;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     pub(super) const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
@@ -2494,7 +2797,10 @@ mod win_job {
     unsafe impl Send for WindowsJob {}
 
     impl WindowsJob {
-        pub(super) fn create_and_assign(child: &Child) -> io::Result<Self> {
+        pub(super) fn create_and_assign(
+            child: &Child,
+            deny_child_processes: bool,
+        ) -> io::Result<Self> {
             let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
@@ -2502,6 +2808,10 @@ mod win_job {
             let job = Self(handle);
             let mut info = JobObjectExtendedLimitInformation::default();
             info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if deny_child_processes {
+                info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.basic_limit_information.active_process_limit = 1;
+            }
             let ok = unsafe {
                 SetInformationJobObject(
                     job.0,
@@ -2596,8 +2906,24 @@ struct Process {
 }
 impl Process {
     fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        Self::spawn_with_options(cmd, false, false)
+    }
+    fn spawn_prepared(prepared: &mut PreparedDoorCommand) -> io::Result<Self> {
+        Self::spawn_with_options(
+            &mut prepared.command,
+            prepared.pgid_configured,
+            prepared.deny_child_processes,
+        )
+    }
+    fn spawn_with_options(
+        cmd: &mut Command,
+        pgid_configured: bool,
+        deny_child_processes: bool,
+    ) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        let _ = deny_child_processes;
         #[cfg(unix)]
-        {
+        if !pgid_configured {
             use std::os::unix::process::CommandExt;
             // Place child in its own process group (pgid == child pid) so teardown kills
             // the child AND any grandchildren inheriting stdin/stdout pipes.
@@ -2610,6 +2936,8 @@ impl Process {
                 });
             }
         }
+        #[cfg(not(unix))]
+        let _ = pgid_configured;
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -2620,7 +2948,7 @@ impl Process {
         let mut child = cmd.spawn()?;
         #[cfg(windows)]
         let job = {
-            let job = match win_job::WindowsJob::create_and_assign(&child) {
+            let job = match win_job::WindowsJob::create_and_assign(&child, deny_child_processes) {
                 Ok(job) => job,
                 Err(err) => {
                     let _ = child.kill();
@@ -2981,11 +3309,21 @@ impl Wire {
         Self::with_timeout(host, kind, Duration::from_secs(5))
     }
     pub fn with_timeout(host: Executor, kind: &str, timeout: Duration) -> io::Result<Self> {
-        let mut cmd = host.start(kind)?;
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut process = Process::spawn(&mut cmd)?;
+        let mut process = if kind == "door" {
+            let mut prepared = host.start_door()?;
+            prepared
+                .command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            Process::spawn_prepared(&mut prepared)?
+        } else {
+            let mut cmd = host.start(kind)?;
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            Process::spawn(&mut cmd)?
+        };
         let door = kind == "door";
         let mut stdin = process.child.as_mut().unwrap().stdin.take().unwrap();
         let mut reader = BufReader::new(process.child.as_mut().unwrap().stdout.take().unwrap());
