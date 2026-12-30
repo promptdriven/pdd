@@ -2,22 +2,30 @@
 
 //! Path A Local-Only Key Helper CLI command dispatcher.
 //!
-//! NON-NEGOTIABLE GUARDRAIL:
-//! No `export`, `dump`, `print`, `show-secret`, `reveal`, `--raw`, or raw secret-read
-//! command or flag exists anywhere. Every such attempt is rejected first with exit code `2`
-//! and `"export_forbidden: Key Helper has no export command; logins never leave local custody"`.
+//! NON-NEGOTIABLE GUARDRAILS:
+//! - No `export`, `dump`, `print`, `show-secret`, `reveal`, `--raw`, or raw secret-read
+//!   command or flag exists anywhere. Every such attempt is rejected first with exit code `2`
+//!   and `"export_forbidden: Key Helper has no export command; logins never leave local custody"`.
+//! - `pair-seal` and `pair-open` resolve peer public keys strictly from the local `0600`
+//!   `TrustedPeerRegistry` (never accepting ad-hoc peer keys on CLI or stdin).
+//! - `verify-attestation` performs real cryptographic Ed25519 COSE_Sign1 verification against
+//!   an explicit `--root-pubkey-hex`, `--challenge-nonce`, `--target-node-pubkey-hex`, and the
+//!   real local system clock (`Utc::now().timestamp()`), never trusting caller-supplied booleans.
+//! - Compile-time `option_env!("KEY_HELPER_TEAM_ID")` governs macOS Team ID isolation; no runtime
+//!   env override exists for Team ID or TPM device paths.
 
 use crate::offline::{
     build_quota_table, is_telemetry_disabled, select_local_seat, LocalSeatQuota, LocalSeatStore,
     OfflineTelemetryGuard, PayerKind, Provider, SeatStatus, SelectSeatRequest,
 };
 use crate::pairing::{
-    open_and_store_pairing_envelope, seal_stored_account_for_pairing, DeviceIdentity,
-    EnrolledDevicePublic, PairingEnvelope, PairingReplayGuard,
+    lock_pairing_replay_guard, open_and_store_pairing_envelope, seal_account_for_pairing,
+    validate_device_id, DeviceIdentity, EnrolledDevicePublic, PairingEnvelope, PairingReplayGuard,
+    SealAccountRequest, TrustedPeerRegistry,
 };
 use crate::pinning::{
-    pin_build, require_attestation, verify_enclave_attestation, BuildPinStore,
-    NitroAttestationInput,
+    pin_build, require_attestation, verify_signed_nitro_document, BuildPinStore, Component,
+    HoldState, SignedNitroAttestationDocument,
 };
 use crate::store::{
     resolve_backend, resolve_key_helper_home, KeyStoreBackend, LocalKeyStore, Platform,
@@ -25,7 +33,6 @@ use crate::store::{
 use chrono::Utc;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 pub const EXPORT_FORBIDDEN_MESSAGE: &str =
@@ -144,10 +151,11 @@ fn first_positional(args: &[String]) -> Option<&str> {
                         | "--note"
                         | "--reviewer-key"
                         | "--reviewer-sig"
-                        | "--tpm-device"
-                        | "--recipient-pub-json"
-                        | "--sender-pub-json"
                         | "--device-id"
+                        | "--root-pubkey-hex"
+                        | "--challenge-nonce"
+                        | "--target-node-pubkey-hex"
+                        | "--hold-state"
                 )
             {
                 i += 2;
@@ -172,12 +180,13 @@ fn help_text() -> String {
         "  store --provider P --label L --payer K      Store provider login from stdin locally only",
         "  quota [--provider P] [--json]               Display offline local quota and reset visibility",
         "  select --provider P [options]               Run offline local optimizer and payer-safe switch",
-        "  pair-enroll --device-id ID --label L        Generate local Ed25519 + X25519 pairing identity",
-        "  pair-seal [options]                         Seal local login into ciphertext-only envelope",
-        "  pair-open [options]                         Verify and store ciphertext-only pairing envelope",
+        "  pair-enroll --device-id ID --label L        Generate encrypted local Ed25519 + X25519 identity",
+        "  pair-trust [--json]                         Register enrolled peer public JSON from stdin",
+        "  pair-seal --session S --sender A --recipient B --account ID [--ttl SEC] [--json]",
+        "  pair-open --session S --recipient B [--sas 6DIGITS] [--json]",
         "  pin-build <HASH> [--component C]            Pin approved gateway or key_helper build hash",
         "  require-attestation <REVIEWER_PUBKEY_HEX>   Require team Ed25519 reviewer signature",
-        "  verify-attestation [--json]                 Verify fresh AWS Nitro attestation JSON on stdin",
+        "  verify-attestation --root-pubkey-hex H --challenge-nonce N --target-node-pubkey-hex K [--json]",
         "",
         "Note: Key Helper has NO export command; logins never leave local custody.",
         "",
@@ -212,14 +221,6 @@ pub fn run_cli(
     let platform = platform_override
         .or_else(|| env.get("PDD_KEY_HELPER_PLATFORM").and_then(|s| Platform::parse(s)))
         .unwrap_or_else(Platform::current);
-    let tpm_device_path: Option<PathBuf> = flag_value(rest, "--tpm-device")
-        .map(PathBuf::from)
-        .or_else(|| {
-            env.get("PDD_KEY_HELPER_TPM_DEVICE")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        });
     let home = resolve_key_helper_home(env);
     let telemetry_guard = OfflineTelemetryGuard::new();
     let now = Utc::now();
@@ -228,13 +229,8 @@ pub fn run_cli(
 
     match subcommand.as_str() {
         "status" => {
-            let backend = match resolve_backend(
-                platform,
-                require_tpm,
-                tpm_device_path.as_deref(),
-                tpm_available_override,
-                env.get("PDD_KEY_HELPER_TEAM_ID").map(String::as_str),
-            ) {
+            let backend = match resolve_backend(platform, require_tpm, None, tpm_available_override)
+            {
                 Ok(b) => b,
                 Err(e) => return CliOutput::err(1, e.to_string()),
             };
@@ -313,9 +309,8 @@ pub fn run_cli(
                 home.clone(),
                 platform,
                 require_tpm,
-                tpm_device_path.as_deref(),
+                None,
                 tpm_available_override,
-                env.get("PDD_KEY_HELPER_TEAM_ID").map(String::as_str),
             ) {
                 Ok(s) => s,
                 Err(e) => return CliOutput::err(1, e.to_string()),
@@ -471,11 +466,16 @@ pub fn run_cli(
             }
         }
         "pair-enroll" => {
-            let device_id = flag_value(rest, "--device-id")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("dev-{}", uuid::Uuid::new_v4()));
+            let device_id = match flag_value(rest, "--device-id") {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if let Err(e) = validate_device_id(trimmed) {
+                        return CliOutput::err(2, e.to_string());
+                    }
+                    trimmed.to_string()
+                }
+                None => format!("dev-{}", uuid::Uuid::new_v4()),
+            };
             let label = flag_value(rest, "--label")
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -494,6 +494,40 @@ pub fn run_cli(
                 serde_json::to_string_pretty(&enrolled).unwrap()
             ))
         }
+        "pair-trust" => {
+            let raw = match stdin.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => s,
+                None => {
+                    return CliOutput::err(
+                        2,
+                        "invalid_args: EnrolledDevicePublic JSON must be supplied on stdin",
+                    )
+                }
+            };
+            let peer: EnrolledDevicePublic = match serde_json::from_str(raw) {
+                Ok(p) => p,
+                Err(e) => return CliOutput::err(2, format!("invalid_args: malformed peer JSON ({e})")),
+            };
+            if let Err(e) = peer.validate() {
+                return CliOutput::err(2, e.to_string());
+            }
+            let mut registry = match TrustedPeerRegistry::load(&home) {
+                Ok(r) => r,
+                Err(e) => return CliOutput::err(1, e.to_string()),
+            };
+            let device_id = peer.device_id.clone();
+            if let Err(e) = registry.trust(peer) {
+                return CliOutput::err(2, e.to_string());
+            }
+            if let Err(e) = registry.save(&home) {
+                return CliOutput::err(1, e.to_string());
+            }
+            let body = json!({
+                "trusted": true,
+                "device_id": device_id,
+            });
+            CliOutput::ok(format!("{}\n", serde_json::to_string_pretty(&body).unwrap()))
+        }
         "pair-seal" => {
             let session_id = match flag_value(rest, "--session")
                 .map(str::trim)
@@ -506,8 +540,25 @@ pub fn run_cli(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(s) => s,
+                Some(s) => {
+                    if let Err(e) = validate_device_id(s) {
+                        return CliOutput::err(2, e.to_string());
+                    }
+                    s
+                }
                 None => return CliOutput::err(2, "invalid_args: --sender is required"),
+            };
+            let recipient_id = match flag_value(rest, "--recipient")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => {
+                    if let Err(e) = validate_device_id(s) {
+                        return CliOutput::err(2, e.to_string());
+                    }
+                    s
+                }
+                None => return CliOutput::err(2, "invalid_args: --recipient is required"),
             };
             let account_id = match flag_value(rest, "--account")
                 .map(str::trim)
@@ -523,18 +574,14 @@ pub fn run_cli(
                 Ok(v) if (1..=3600).contains(&v) => v,
                 _ => return CliOutput::err(2, "invalid_args: --ttl must be 1..=3600"),
             };
-            let recipient_pub_json = flag_value(rest, "--recipient-pub-json")
-                .or(stdin)
-                .unwrap_or("");
-            let recipient_pub: EnrolledDevicePublic = match serde_json::from_str(recipient_pub_json)
-            {
+
+            let registry = match TrustedPeerRegistry::load(&home) {
+                Ok(r) => r,
+                Err(e) => return CliOutput::err(1, e.to_string()),
+            };
+            let recipient_pub = match registry.get_trusted_recipient(recipient_id) {
                 Ok(p) => p,
-                Err(e) => {
-                    return CliOutput::err(
-                        2,
-                        format!("invalid_args: valid recipient enrolled public JSON required ({e})"),
-                    )
-                }
+                Err(e) => return CliOutput::err(1, e.to_string()),
             };
             let sender_identity = match DeviceIdentity::load_local(&home, sender_id) {
                 Ok(id) => id,
@@ -558,23 +605,25 @@ pub fn run_cli(
                 home.clone(),
                 platform,
                 require_tpm,
-                tpm_device_path.as_deref(),
+                None,
                 tpm_available_override,
-                env.get("PDD_KEY_HELPER_TEAM_ID").map(String::as_str),
             ) {
                 Ok(s) => s,
                 Err(e) => return CliOutput::err(1, e.to_string()),
             };
-            let sealed = match seal_stored_account_for_pairing(
+            let sealed = match seal_account_for_pairing(
                 &store,
-                &sender_identity,
-                &recipient_pub,
-                session_id,
-                &seat.account_id,
-                seat.provider.as_str(),
-                &seat.label,
-                ttl_seconds,
-                now_s,
+                &SealAccountRequest {
+                    sender: &sender_identity,
+                    recipient_public: recipient_pub,
+                    session_id,
+                    account_id: &seat.account_id,
+                    provider: seat.provider.as_str(),
+                    label: &seat.label,
+                    payer_kind: seat.payer_kind,
+                    ttl_seconds,
+                    now_s,
+                },
             ) {
                 Ok(s) => s,
                 Err(e) => return CliOutput::err(1, e.to_string()),
@@ -589,25 +638,24 @@ pub fn run_cli(
             CliOutput::ok(format!("{}\n", serde_json::to_string_pretty(&body).unwrap()))
         }
         "pair-open" => {
-            let recipient_id = match flag_value(rest, "--recipient")
+            let session_id = match flag_value(rest, "--session")
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
                 Some(s) => s,
-                None => return CliOutput::err(2, "invalid_args: --recipient is required"),
+                None => return CliOutput::err(2, "invalid_args: --session is required"),
             };
-            let sender_pub_json = match flag_value(rest, "--sender-pub-json") {
-                Some(s) => s,
-                None => return CliOutput::err(2, "invalid_args: --sender-pub-json is required"),
-            };
-            let sender_pub: EnrolledDevicePublic = match serde_json::from_str(sender_pub_json) {
-                Ok(p) => p,
-                Err(e) => {
-                    return CliOutput::err(
-                        2,
-                        format!("invalid_args: bad --sender-pub-json ({e})"),
-                    )
+            let recipient_id = match flag_value(rest, "--recipient")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => {
+                    if let Err(e) = validate_device_id(s) {
+                        return CliOutput::err(2, e.to_string());
+                    }
+                    s
                 }
+                None => return CliOutput::err(2, "invalid_args: --recipient is required"),
             };
             let envelope_json = match stdin.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(s) => s,
@@ -624,6 +672,21 @@ pub fn run_cli(
                     return CliOutput::err(2, format!("invalid_envelope: malformed JSON ({e})"))
                 }
             };
+            if envelope.session_id != session_id {
+                return CliOutput::err(
+                    1,
+                    "pairing_mitm_rejected: envelope session_id does not match --session",
+                );
+            }
+
+            let registry = match TrustedPeerRegistry::load(&home) {
+                Ok(r) => r,
+                Err(e) => return CliOutput::err(1, e.to_string()),
+            };
+            let sender_pub = match registry.get_trusted_sender(&envelope.sender_device_id) {
+                Ok(p) => p,
+                Err(e) => return CliOutput::err(1, e.to_string()),
+            };
             let recipient_identity = match DeviceIdentity::load_local(&home, recipient_id) {
                 Ok(id) => id,
                 Err(e) => return CliOutput::err(1, e.to_string()),
@@ -632,11 +695,16 @@ pub fn run_cli(
                 home.clone(),
                 platform,
                 require_tpm,
-                tpm_device_path.as_deref(),
+                None,
                 tpm_available_override,
-                env.get("PDD_KEY_HELPER_TEAM_ID").map(String::as_str),
             ) {
                 Ok(s) => s,
+                Err(e) => return CliOutput::err(1, e.to_string()),
+            };
+
+            // Serialize replay-guard load -> decrypt & store -> atomic replay-guard persist.
+            let _lock = match lock_pairing_replay_guard(&home) {
+                Ok(l) => l,
                 Err(e) => return CliOutput::err(1, e.to_string()),
             };
             let replay_path = home.join("pairing-consumed.json");
@@ -648,7 +716,7 @@ pub fn run_cli(
             let receipt = match open_and_store_pairing_envelope(
                 &store,
                 &recipient_identity,
-                &sender_pub,
+                sender_pub,
                 &envelope,
                 expected_sas,
                 now_s,
@@ -668,7 +736,7 @@ pub fn run_cli(
                         account_id: receipt.account_id.clone(),
                         provider: prov,
                         label: receipt.label.clone(),
-                        payer_kind: PayerKind::PersonalSubscription,
+                        payer_kind: receipt.payer_kind,
                         status: SeatStatus::Ready,
                         five_hour_used_percent: 0.0,
                         weekly_used_percent: 0.0,
@@ -756,19 +824,70 @@ pub fn run_cli(
             }
         }
         "verify-attestation" => {
+            let root_pubkey_hex = match flag_value(rest, "--root-pubkey-hex")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(k) => k,
+                None => return CliOutput::err(2, "invalid_args: --root-pubkey-hex is required"),
+            };
+            let challenge_nonce = match flag_value(rest, "--challenge-nonce")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(n) => n,
+                None => return CliOutput::err(2, "invalid_args: --challenge-nonce is required"),
+            };
+            let target_node_pubkey_hex = match flag_value(rest, "--target-node-pubkey-hex")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(k) => k,
+                None => {
+                    return CliOutput::err(2, "invalid_args: --target-node-pubkey-hex is required")
+                }
+            };
+            let component = match flag_value(rest, "--component") {
+                Some(raw) => match Component::parse(raw) {
+                    Some(c) => c,
+                    None => {
+                        return CliOutput::err(
+                            2,
+                            "invalid_component: --component must be gateway or key_helper",
+                        )
+                    }
+                },
+                None => Component::Gateway,
+            };
+            let hold_state = match flag_value(rest, "--hold-state") {
+                Some(raw) => match HoldState::parse(raw) {
+                    Some(h) => Some(h),
+                    None => {
+                        return CliOutput::err(
+                            2,
+                            "invalid_args: --hold-state must be clear, active_hold, or missing_log",
+                        )
+                    }
+                },
+                None => Some(HoldState::Clear),
+            };
+            let switching_to_new_build = flag_present(rest, "--switching-to-new-build");
             let raw = match stdin.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(s) => s,
                 None => {
                     return CliOutput::err(
                         2,
-                        "invalid_args: NitroAttestationInput JSON must be supplied on stdin",
+                        "invalid_args: SignedNitroAttestationDocument JSON must be supplied on stdin",
                     )
                 }
             };
-            let input: NitroAttestationInput = match serde_json::from_str(raw) {
-                Ok(i) => i,
+            let doc: SignedNitroAttestationDocument = match serde_json::from_str(raw) {
+                Ok(d) => d,
                 Err(e) => {
-                    return CliOutput::err(2, format!("invalid_args: malformed JSON ({e})"))
+                    return CliOutput::err(
+                        2,
+                        format!("invalid_args: malformed SignedNitroAttestationDocument JSON ({e})"),
+                    )
                 }
             };
             let pin_store = BuildPinStore::from_env(env);
@@ -776,7 +895,19 @@ pub fn run_cli(
                 Ok(p) => p,
                 Err(e) => return CliOutput::err(1, e.to_string()),
             };
-            let verdict = verify_enclave_attestation(&policy, &input);
+            let verdict = verify_signed_nitro_document(
+                &policy,
+                component,
+                &doc,
+                root_pubkey_hex,
+                challenge_nonce,
+                target_node_pubkey_hex,
+                now_s,
+                flag_value(rest, "--reviewer-key"),
+                flag_value(rest, "--reviewer-sig"),
+                hold_state,
+                switching_to_new_build,
+            );
             let exit_code = if verdict.approved { 0 } else { 1 };
             let rendered = if want_json {
                 format!("{}\n", serde_json::to_string_pretty(&verdict).unwrap())

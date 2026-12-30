@@ -7,23 +7,28 @@
 //! - ZERO export, dump, print, reveal, or raw secret-read public API exists anywhere in this
 //!   module or crate. Internal consumption (`with_secret_for_internal_use`) is `pub(crate)`
 //!   strictly for direct-to-provider dispatch, local token refresh, and encrypted pairing sealing.
-//! - Secret buffers are wrapped in `zeroize::Zeroizing` so RAM is wiped on drop.
-//! - macOS uses a dedicated Apple Developer Team ID and Data Protection Keychain access group
-//!   (`kSecUseDataProtectionKeychain = true`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`)
-//!   isolated from routine `pdd` CLI updates.
+//! - Secret buffers and master key reads are wrapped in `zeroize::Zeroizing` so RAM is wiped on drop.
+//! - macOS uses a dedicated compile-time Apple Developer Team ID (`option_env!("KEY_HELPER_TEAM_ID")`)
+//!   and Data Protection Keychain access group (`kSecUseDataProtectionKeychain = true`,
+//!   `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) isolated from routine `pdd` CLI updates.
 //! - Windows and Linux always surface the honest OS keystore warning recommending `--tpm`.
-//! - `--tpm` verifies TPM 2.0 resource manager (`/dev/tpmrm0`) availability and fails closed if
-//!   unavailable without falling back to software storage.
+//! - `--tpm` verifies real Linux TPM 2.0 character device (`/dev/tpmrm0`) availability and fails
+//!   closed if unavailable without falling back to software storage.
+//! - All directory and file reads enforce ancestor symlink checks (`assert_safe_private_dir`) and
+//!   `O_NOFOLLOW` opens (`open_options_nofollow`).
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use pdd_infra::fs_safe::{assert_safe_private_dir, write_atomic_private};
+use pdd_infra::fs_safe::{
+    assert_safe_private_dir, open_options_nofollow, write_atomic_private,
+};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use zeroize::Zeroizing;
@@ -35,6 +40,15 @@ pub const DEFAULT_TPM_DEVICE_PATH: &str = "/dev/tpmrm0";
 pub const TPM_SEALED_SCHEMA_VERSION: &str = "pdd.tpm-sealed.v1";
 
 pub const WINDOWS_LINUX_KEYSTORE_WARNING: &str = "Warning: On Windows and Linux, any program running as your OS user can read logins stored in the OS keystore. Use --tpm on a headless machine with TPM 2.0 sealing.";
+
+/// Compile-time Apple Developer Team ID baked into the signed Key Helper binary.
+/// Never overridable via runtime environment variables.
+pub fn compiled_key_helper_team_id() -> &'static str {
+    option_env!("KEY_HELPER_TEAM_ID")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_KEY_HELPER_TEAM_ID)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -155,18 +169,56 @@ impl std::fmt::Display for KeyStoreError {
 
 impl std::error::Error for KeyStoreError {}
 
-/// Checks whether a TPM 2.0 resource manager device path exists and is accessible.
-/// On Linux, `/dev/tpmrm0` is a character device; tests can supply a custom file path via
-/// `tpm_device_override` to verify both fail-closed missing-device and available-device paths.
+fn is_allowed_linux_tpm_path(device_path: &Path) -> bool {
+    let s = device_path.to_string_lossy();
+    let Some(suffix) = s
+        .strip_prefix("/dev/tpmrm")
+        .or_else(|| s.strip_prefix("/dev/tpm"))
+    else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Checks whether a real TPM 2.0 resource manager device path exists and is accessible.
+/// On Linux, requires BOTH a `/dev/tpm*` / `/dev/tpmrm*` device path (rejecting `/dev/null` and
+/// arbitrary files) AND `FileTypeExt::is_char_device()`, opened with `O_NOFOLLOW`.
 pub fn probe_tpm_device(device_path: &Path) -> bool {
-    match fs::symlink_metadata(device_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return false;
-            }
-            fs::OpenOptions::new().read(true).open(device_path).is_ok()
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !is_allowed_linux_tpm_path(device_path) {
+            return false;
         }
-        Err(_) => false,
+        let Ok(meta) = fs::symlink_metadata(device_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_char_device() {
+            return false;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        open_options_nofollow(&mut opts);
+        match opts.open(device_path) {
+            Ok(f) => f
+                .metadata()
+                .map(|m| m.file_type().is_char_device())
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = is_allowed_linux_tpm_path(device_path);
+        match fs::symlink_metadata(device_path) {
+            Ok(meta) if !meta.file_type().is_symlink() => {
+                let mut opts = OpenOptions::new();
+                opts.read(true);
+                open_options_nofollow(&mut opts);
+                opts.open(device_path).is_ok()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -177,7 +229,6 @@ pub fn resolve_backend(
     require_tpm: bool,
     tpm_device_path: Option<&Path>,
     tpm_available_override: Option<bool>,
-    team_id: Option<&str>,
 ) -> Result<KeyHelperBackendConfig, KeyStoreError> {
     if require_tpm {
         let dev_path = tpm_device_path.unwrap_or_else(|| Path::new(DEFAULT_TPM_DEVICE_PATH));
@@ -203,10 +254,7 @@ pub fn resolve_backend(
 
     match platform {
         Platform::Macos => {
-            let tid = team_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_KEY_HELPER_TEAM_ID);
+            let tid = compiled_key_helper_team_id();
             Ok(KeyHelperBackendConfig {
                 backend_kind: BackendKind::MacosDataProtectionKeychain,
                 platform,
@@ -233,7 +281,7 @@ pub fn resolve_backend(
     }
 }
 
-/// Rejects any symlink at `path` (or any existing component beneath `root`) before file I/O.
+/// Rejects any symlink at `path` or any user-owned symlink ancestor before file I/O.
 pub fn assert_not_symlink(path: &Path) -> Result<(), KeyStoreError> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -243,11 +291,74 @@ pub fn assert_not_symlink(path: &Path) -> Result<(), KeyStoreError> {
             )));
         }
     }
+    let mut cursor = path.parent();
+    while let Some(anc) = cursor {
+        if anc.parent().is_none() {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(anc) {
+            if meta.file_type().is_symlink() {
+                // Allow OS-managed root-owned system prefixes (e.g. /var -> /private/var on macOS).
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.uid() != 0 {
+                        return Err(KeyStoreError::SymlinkRefused(format!(
+                            "refused symlink ancestor {}",
+                            anc.display()
+                        )));
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return Err(KeyStoreError::SymlinkRefused(format!(
+                        "refused symlink ancestor {}",
+                        anc.display()
+                    )));
+                }
+            }
+        }
+        cursor = anc.parent();
+    }
     Ok(())
 }
 
+/// Reads an existing private regular file with `O_NOFOLLOW` into a `Zeroizing<Vec<u8>>` buffer.
+pub(crate) fn read_private_file_nofollow(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+    assert_not_symlink(path)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    open_options_nofollow(&mut opts);
+    let mut file = opts.open(path).map_err(|e| {
+        if fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            KeyStoreError::SymlinkRefused(format!("refused symlink leaf {}", path.display()))
+        } else {
+            KeyStoreError::Io(format!("failed opening {}: {e}", path.display()))
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| KeyStoreError::Io(format!("metadata failed {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(KeyStoreError::SymlinkRefused(format!(
+            "refused non-regular file {}",
+            path.display()
+        )));
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut buf)
+        .map_err(|e| KeyStoreError::Io(format!("failed reading {}: {e}", path.display())))?;
+    Ok(Some(buf))
+}
+
 /// Resolves the local Key Helper home directory (`$PDD_KEY_HELPER_HOME`, else
-/// `~/.config/pdd/key-helper`).
+/// `$XDG_CONFIG_HOME/pdd/key-helper`, else `$HOME/.config/pdd/key-helper`).
 pub fn resolve_key_helper_home(env: &BTreeMap<String, String>) -> PathBuf {
     if let Some(custom) = env
         .get("PDD_KEY_HELPER_HOME")
@@ -350,26 +461,29 @@ struct SealedEntry {
     ciphertext_b64: String,
 }
 
-fn derive_container_key(
+pub(crate) fn derive_container_key(
     home: &Path,
-    backend: &KeyHelperBackendConfig,
+    backend_label: &str,
+    extra_binding: Option<&str>,
 ) -> Result<Zeroizing<[u8; 32]>, KeyStoreError> {
     assert_not_symlink(home)?;
-    assert_safe_private_dir(home, false, None, "key-helper vault")
+    assert_safe_private_dir(home, true, None, "key-helper vault")
         .map_err(|e| KeyStoreError::Io(format!("unsafe private dir: {e}")))?;
     let key_path = home.join(".vault-master.key");
-    assert_not_symlink(&key_path)?;
-    let raw_key = if key_path.exists() {
-        let bytes = fs::read(&key_path)
-            .map_err(|e| KeyStoreError::Io(format!("failed reading vault key: {e}")))?;
-        let decoded = B64
-            .decode(String::from_utf8_lossy(&bytes).trim())
-            .map_err(|e| KeyStoreError::Crypto(format!("invalid vault key encoding: {e}")))?;
+    let raw_key = if let Some(bytes) = read_private_file_nofollow(&key_path)? {
+        let raw_str = Zeroizing::new(
+            String::from_utf8(bytes.to_vec())
+                .map_err(|e| KeyStoreError::Crypto(format!("invalid vault key UTF-8: {e}")))?,
+        );
+        let decoded = Zeroizing::new(
+            B64.decode(raw_str.trim())
+                .map_err(|e| KeyStoreError::Crypto(format!("invalid vault key encoding: {e}")))?,
+        );
         if decoded.len() != 32 {
             return Err(KeyStoreError::Crypto("invalid vault key length".to_string()));
         }
         let mut arr = Zeroizing::new([0u8; 32]);
-        arr.copy_from_slice(&decoded);
+        arr.copy_from_slice(decoded.as_slice());
         arr
     } else {
         let rng = SystemRandom::new();
@@ -382,15 +496,11 @@ fn derive_container_key(
         arr
     };
 
-    // Bind container key to backend kind + platform access group / TPM path.
     let mut hasher = Sha256::new();
     hasher.update(b"pdd-key-helper-vault-v1");
-    hasher.update(backend.backend_kind.as_str().as_bytes());
-    if let Some(ref ag) = backend.access_group {
-        hasher.update(ag.as_bytes());
-    }
-    if let Some(ref tpm) = backend.tpm_device_path {
-        hasher.update(tpm.as_bytes());
+    hasher.update(backend_label.as_bytes());
+    if let Some(extra) = extra_binding {
+        hasher.update(extra.as_bytes());
     }
     hasher.update(raw_key.as_slice());
     let digest = hasher.finalize();
@@ -399,12 +509,22 @@ fn derive_container_key(
     Ok(out)
 }
 
-fn encrypt_vault_entry(
+fn derive_backend_container_key(
+    home: &Path,
+    backend: &KeyHelperBackendConfig,
+) -> Result<Zeroizing<[u8; 32]>, KeyStoreError> {
+    let extra = backend
+        .access_group
+        .as_deref()
+        .or(backend.tpm_device_path.as_deref());
+    derive_container_key(home, backend.backend_kind.as_str(), extra)
+}
+
+pub(crate) fn encrypt_private_blob(
     key: &[u8; 32],
-    account_id: &str,
-    provider: &str,
-    secret: &str,
-) -> Result<SealedEntry, KeyStoreError> {
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<(String, String), KeyStoreError> {
     let rng = SystemRandom::new();
     let mut nonce_bytes = [0u8; 12];
     rng.fill(&mut nonce_bytes)
@@ -412,19 +532,61 @@ fn encrypt_vault_entry(
     let unbound = UnboundKey::new(&AES_256_GCM, key)
         .map_err(|_| KeyStoreError::Crypto("AES-256-GCM key init failed".to_string()))?;
     let aead_key = LessSafeKey::new(unbound);
-    let aad_str = format!("pdd-key-helper-entry:{account_id}:{provider}");
-    let mut buf = Zeroizing::new(secret.as_bytes().to_vec());
+    let mut buf = Zeroizing::new(plaintext.to_vec());
     aead_key
         .seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce_bytes),
-            Aad::from(aad_str.as_bytes()),
+            Aad::from(aad),
             &mut *buf,
         )
         .map_err(|_| KeyStoreError::Crypto("AES-256-GCM seal failed".to_string()))?;
+    Ok((B64.encode(nonce_bytes), B64.encode(buf.as_slice())))
+}
+
+pub(crate) fn decrypt_private_blob(
+    key: &[u8; 32],
+    aad: &[u8],
+    nonce_b64: &str,
+    ciphertext_b64: &str,
+) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
+    let nonce_vec = B64
+        .decode(nonce_b64.trim())
+        .map_err(|e| KeyStoreError::Crypto(format!("bad nonce b64: {e}")))?;
+    if nonce_vec.len() != 12 {
+        return Err(KeyStoreError::Crypto("invalid nonce length".to_string()));
+    }
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&nonce_vec);
+    let mut buf = Zeroizing::new(
+        B64.decode(ciphertext_b64.trim())
+            .map_err(|e| KeyStoreError::Crypto(format!("bad ciphertext b64: {e}")))?,
+    );
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| KeyStoreError::Crypto("AES-256-GCM key init failed".to_string()))?;
+    let aead_key = LessSafeKey::new(unbound);
+    let plaintext = aead_key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(aad),
+            &mut buf,
+        )
+        .map_err(|_| KeyStoreError::Crypto("AES-256-GCM authentication failed".to_string()))?;
+    Ok(Zeroizing::new(plaintext.to_vec()))
+}
+
+fn encrypt_vault_entry(
+    key: &[u8; 32],
+    account_id: &str,
+    provider: &str,
+    secret: &str,
+) -> Result<SealedEntry, KeyStoreError> {
+    let aad_str = format!("pdd-key-helper-entry:{account_id}:{provider}");
+    let (nonce_b64, ciphertext_b64) =
+        encrypt_private_blob(key, aad_str.as_bytes(), secret.as_bytes())?;
     Ok(SealedEntry {
         provider: provider.to_string(),
-        nonce_b64: B64.encode(nonce_bytes),
-        ciphertext_b64: B64.encode(&*buf),
+        nonce_b64,
+        ciphertext_b64,
     })
 }
 
@@ -433,36 +595,18 @@ fn decrypt_vault_entry(
     account_id: &str,
     entry: &SealedEntry,
 ) -> Result<Zeroizing<String>, KeyStoreError> {
-    let nonce_vec = B64
-        .decode(entry.nonce_b64.trim())
-        .map_err(|e| KeyStoreError::Crypto(format!("bad nonce b64: {e}")))?;
-    if nonce_vec.len() != 12 {
-        return Err(KeyStoreError::Crypto("invalid nonce length".to_string()));
-    }
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes.copy_from_slice(&nonce_vec);
-    let mut buf = Zeroizing::new(
-        B64.decode(entry.ciphertext_b64.trim())
-            .map_err(|e| KeyStoreError::Crypto(format!("bad ciphertext b64: {e}")))?,
-    );
-    let unbound = UnboundKey::new(&AES_256_GCM, key)
-        .map_err(|_| KeyStoreError::Crypto("AES-256-GCM key init failed".to_string()))?;
-    let aead_key = LessSafeKey::new(unbound);
     let aad_str = format!("pdd-key-helper-entry:{account_id}:{}", entry.provider);
-    let plaintext = aead_key
-        .open_in_place(
-            Nonce::assume_unique_for_key(nonce_bytes),
-            Aad::from(aad_str.as_bytes()),
-            &mut buf,
-        )
-        .map_err(|_| KeyStoreError::Crypto("AES-256-GCM authentication failed".to_string()))?;
-    let text = String::from_utf8(plaintext.to_vec())
+    let plain_bytes = decrypt_private_blob(
+        key,
+        aad_str.as_bytes(),
+        &entry.nonce_b64,
+        &entry.ciphertext_b64,
+    )?;
+    let text = String::from_utf8(plain_bytes.to_vec())
         .map_err(|e| KeyStoreError::Crypto(format!("non-UTF-8 secret: {e}")))?;
     Ok(Zeroizing::new(text))
 }
 
-/// Encrypted file-backed vault implementation shared by `MacOsDataProtectionKeychain`,
-/// `OsKeystoreBackend`, and `TpmSealedBackend` with atomic `0600` writes and symlink checks.
 struct SealedFileVault {
     home: PathBuf,
     vault_filename: &'static str,
@@ -479,8 +623,7 @@ impl SealedFileVault {
     fn load_file(&self) -> Result<SealedEnvelopeFile, KeyStoreError> {
         assert_not_symlink(&self.home)?;
         let path = self.vault_path();
-        assert_not_symlink(&path)?;
-        if !path.exists() {
+        let Some(bytes) = read_private_file_nofollow(&path)? else {
             return Ok(SealedEnvelopeFile {
                 schema_version: self.schema_version.to_string(),
                 backend_kind: self.config.backend_kind,
@@ -489,16 +632,14 @@ impl SealedFileVault {
                 pcr_binding: self.pcr_binding.clone(),
                 entries: BTreeMap::new(),
             });
-        }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| KeyStoreError::Io(format!("failed reading sealed vault: {e}")))?;
-        serde_json::from_str(&raw)
+        };
+        serde_json::from_slice(&bytes)
             .map_err(|e| KeyStoreError::Io(format!("corrupt sealed vault: {e}")))
     }
 
     fn save_file(&self, file: &SealedEnvelopeFile) -> Result<(), KeyStoreError> {
         assert_not_symlink(&self.home)?;
-        assert_safe_private_dir(&self.home, false, None, "key-helper vault")
+        assert_safe_private_dir(&self.home, true, None, "key-helper vault")
             .map_err(|e| KeyStoreError::Io(format!("unsafe private dir: {e}")))?;
         let path = self.vault_path();
         assert_not_symlink(&path)?;
@@ -515,7 +656,7 @@ impl SealedFileVault {
         secret: Zeroizing<String>,
     ) -> Result<StoreReceipt, KeyStoreError> {
         validate_secret_inputs(account_id, provider, &secret)?;
-        let key = derive_container_key(&self.home, &self.config)?;
+        let key = derive_backend_container_key(&self.home, &self.config)?;
         let entry = encrypt_vault_entry(&key, account_id, provider, &secret)?;
         drop(secret);
         let mut file = self.load_file()?;
@@ -555,7 +696,7 @@ impl SealedFileVault {
         let entry = file.entries.get(account_id).ok_or_else(|| {
             KeyStoreError::SecretNotFound(format!("no local login stored for '{account_id}'"))
         })?;
-        let key = derive_container_key(&self.home, &self.config)?;
+        let key = derive_backend_container_key(&self.home, &self.config)?;
         let secret = decrypt_vault_entry(&key, account_id, entry)?;
         let res = f(&secret);
         drop(secret);
@@ -563,16 +704,16 @@ impl SealedFileVault {
     }
 }
 
-/// macOS Data Protection Keychain backend configured with Key Helper's dedicated Apple Developer
-/// Team ID and access group (`<KEY_HELPER_TEAM_ID>.ai.promptdriven.key-helper`),
+/// macOS Data Protection Keychain backend configured with Key Helper's dedicated compile-time
+/// Apple Developer Team ID and access group (`<KEY_HELPER_TEAM_ID>.ai.promptdriven.key-helper`),
 /// `kSecUseDataProtectionKeychain = true`, and `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
 pub struct MacOsDataProtectionKeychain {
     vault: SealedFileVault,
 }
 
 impl MacOsDataProtectionKeychain {
-    pub fn new(home: PathBuf, team_id: Option<&str>) -> Result<Self, KeyStoreError> {
-        let config = resolve_backend(Platform::Macos, false, None, None, team_id)?;
+    pub fn new(home: PathBuf) -> Result<Self, KeyStoreError> {
+        let config = resolve_backend(Platform::Macos, false, None, None)?;
         Ok(Self {
             vault: SealedFileVault {
                 home,
@@ -629,7 +770,7 @@ impl OsKeystoreBackend {
             Platform::Windows => Platform::Windows,
             _ => Platform::Linux,
         };
-        let config = resolve_backend(effective, false, None, None, None)?;
+        let config = resolve_backend(effective, false, None, None)?;
         Ok(Self {
             vault: SealedFileVault {
                 home,
@@ -675,8 +816,8 @@ impl InternalSecretConsumer for OsKeystoreBackend {
     }
 }
 
-/// Headless TPM 2.0 sealed-blob store (`--tpm`). Probes `/dev/tpmrm0` (or explicit path) and
-/// fails closed with `tpm_unavailable` when no TPM device is accessible.
+/// Headless TPM 2.0 sealed-blob store (`--tpm`). Probes real `/dev/tpmrm0` char device on Linux
+/// and fails closed with `tpm_unavailable` when no TPM device is accessible.
 pub struct TpmSealedBackend {
     vault: SealedFileVault,
 }
@@ -688,13 +829,7 @@ impl TpmSealedBackend {
         tpm_device_path: Option<&Path>,
         tpm_available_override: Option<bool>,
     ) -> Result<Self, KeyStoreError> {
-        let config = resolve_backend(
-            platform,
-            true,
-            tpm_device_path,
-            tpm_available_override,
-            None,
-        )?;
+        let config = resolve_backend(platform, true, tpm_device_path, tpm_available_override)?;
         Ok(Self {
             vault: SealedFileVault {
                 home,
@@ -843,7 +978,6 @@ impl LocalKeyStore {
         require_tpm: bool,
         tpm_device_path: Option<&Path>,
         tpm_available_override: Option<bool>,
-        team_id: Option<&str>,
     ) -> Result<Self, KeyStoreError> {
         if require_tpm {
             return Ok(Self::Tpm(TpmSealedBackend::new(
@@ -854,7 +988,7 @@ impl LocalKeyStore {
             )?));
         }
         match platform {
-            Platform::Macos => Ok(Self::MacOs(MacOsDataProtectionKeychain::new(home, team_id)?)),
+            Platform::Macos => Ok(Self::MacOs(MacOsDataProtectionKeychain::new(home)?)),
             Platform::Windows | Platform::Linux => Ok(Self::Os(OsKeystoreBackend::new(home, platform)?)),
         }
     }

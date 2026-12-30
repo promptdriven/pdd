@@ -85,7 +85,19 @@
       ]
     },
     "pairing_kv": {
-      "consumed_sessions": {}
+      "consumed_sessions": {},
+      "trusted_peers": {
+        "dev-mac": {
+          "device_id": "dev-mac",
+          "label": "MacBook",
+          "platform": "macos"
+        },
+        "dev-linux": {
+          "device_id": "dev-linux",
+          "label": "LinuxBox",
+          "platform": "linux"
+        }
+      }
     },
     "vault_writes": [],
     "relay_outbox": [],
@@ -444,6 +456,22 @@
           ["result", "/stdout", "=", ""],
           ["result", "/stderr", "contains", "payer_switch_refused"],
           ["calls", "telemetry.emit", "=", 0],
+          ["calls", "relay.send", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "pair-seal-rejects-untrusted-recipient",
+      "op": "main",
+      "input": {
+        "argv": ["pair-seal", "--session", "sess-untrusted-1", "--sender", "dev-mac", "--recipient", "dev-untrusted", "--account", "acc-ready-personal", "--ttl", "300", "--json"],
+        "env": {"PDD_TELEMETRY": "0"},
+        "platform": "macos"
+      },
+      "checks": {
+        "pairing-ciphertext-and-mitm-rejection": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "contains", "recipient_not_trusted"],
           ["calls", "relay.send", "=", 0]
         ]
       }

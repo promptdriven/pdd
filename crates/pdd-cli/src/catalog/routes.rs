@@ -18,6 +18,7 @@ const CHOICES_3: &[&str] = &[
 const CHOICES_4: &[&str] = &["call", "screen", "terminal", "world"];
 const CHOICES_5: &[&str] = &["codex", "claude"];
 const ACCOUNT_ENROLL_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
+const BUILD_PINNING_COMPONENTS: &[&str] = &["gateway", "key_helper"];
 const ON_OFF_CHOICES: &[&str] = &["on", "off"];
 const RESET_CREDITS_MODES: &[&str] = &["auto", "expiring", "expiring_only", "manual"];
 const RESET_TYPE_CHOICES: &[&str] = &["general", "fable_opus", "fable", "opus"];
@@ -787,6 +788,44 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         operands: &[],
         options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS)],
         forms: &[HelpForm { form: "pdd accounts next [--provider codex|claude|agy]", description: "Skip the active seat and switch to the next ready account sorted by soonest weekly reset." }],
+        hidden_forms: &[],
+    },
+    RouteSpec {
+        id: "policy.pin-build",
+        prefix: &["policy", "pin-build"],
+        local: "accounts",
+        quiet: &[],
+        implies: &[],
+        passthrough: false,
+        topics: &[],
+        operands: &[OperandSpec { name: "hash", ty: OperandType::Text, optional: false, repeat: false }],
+        options: &[
+            OptionSpec::value("--component", BUILD_PINNING_COMPONENTS),
+            OptionSpec::text("--note"),
+            OptionSpec::text("--reviewer-key"),
+            OptionSpec::text("--reviewer-sig"),
+            OptionSpec::flag("--json"),
+        ],
+        forms: &[HelpForm {
+            form: "pdd policy pin-build <HASH> [--component gateway|key_helper] [--note TEXT] [--reviewer-key HEX] [--reviewer-sig HEX] [--json]",
+            description: "Pin an explicitly approved Path B gateway or Key Helper build hash locally (silence never approves a build).",
+        }],
+        hidden_forms: &[],
+    },
+    RouteSpec {
+        id: "policy.require-attestation",
+        prefix: &["policy", "require-attestation"],
+        local: "accounts",
+        quiet: &[],
+        implies: &[],
+        passthrough: false,
+        topics: &[],
+        operands: &[OperandSpec { name: "key", ty: OperandType::Text, optional: false, repeat: false }],
+        options: &[OptionSpec::flag("--json")],
+        forms: &[HelpForm {
+            form: "pdd policy require-attestation <KEY> [--json]",
+            description: "Require a team reviewer Ed25519 signature before pinning or approving any new enclave build.",
+        }],
         hidden_forms: &[],
     },
     RouteSpec {

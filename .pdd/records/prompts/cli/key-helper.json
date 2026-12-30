@@ -3,7 +3,7 @@
   "prompt_verification": {
     "code_files": {},
     "config_files": {
-      "pdd.json": "028a5bb580501f9b6afe9fe139a201f993a4974d3702b03a1065779c331b4dc2"
+      "pdd.json": "ce28c77b62cb54438986d791375d2c8a611c480bcb87fdbae410148e12e8f587"
     },
     "contracts": {
       "contracts/key-helper.md": "1b6e6146f80c2263a4634d219d049d36adff8b03f1511c577c597518987bbac3"
@@ -11,9 +11,9 @@
     "dependency_prompts": {
       "prompts/cli/build-pinning.prompt.md": "bae11ceabbf7dc3985f13814b85b3a1feea9a07936ec54ca2d3d9c9f84ffdba5"
     },
-    "prompt_sha256": "20040ee90b1402094f639a5f995b8516fd78b1ef125ca5423b3188155ca33772",
+    "prompt_sha256": "70650761706f2eaf6b02fa642436370593acfc2e12584dbe5c2fcca6e83b3c4f",
     "scenarios": {
-      "test/runtime/path-a-key-helper.json": "d674a40630766934401ab0d84b1e8ba2449cc0d64459e95003370d16a151f665"
+      "test/runtime/path-a-key-helper.json": "8d98ae04be7db4fd3874ac004c94d2a2d632674efa9ee1d4ef3d8071ffe40312"
     },
     "stories": {
       "user_stories/path-a-key-helper.md": "a8334705e807931df8064191ec1141ee2ef2c6de401fd2788786eba10b601bd5"

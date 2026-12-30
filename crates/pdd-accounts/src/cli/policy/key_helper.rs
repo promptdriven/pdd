@@ -140,5 +140,59 @@ mod tests {
         );
         assert_eq!(ok_pin.exit_code, 0, "stderr={}", ok_pin.stderr);
         assert!(ok_pin.stdout.contains(&hash));
+
+        // Verify real production dispatch through `run_accounts_cli` (zero dead code).
+        let cli_tmp = TempDir::new().unwrap();
+        let cli_env = BTreeMap::from([(
+            "PDD_KEY_HELPER_HOME".to_string(),
+            cli_tmp.path().to_string_lossy().into_owned(),
+        )]);
+        let mut req_opts = BTreeMap::new();
+        req_opts.insert(
+            "--json".to_string(),
+            crate::cli::AccountsOptionValue::Flag(true),
+        );
+        let req_res = crate::cli::run_accounts_cli(&crate::cli::AccountsCliInput {
+            command_id: "policy.require-attestation",
+            operands: std::slice::from_ref(&reviewer_pk),
+            options: &req_opts,
+            cwd: cli_tmp.path(),
+            env: &cli_env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stdin_text: None,
+        });
+        assert_eq!(req_res.exit_code(), 0, "msg={}", req_res.message());
+        assert!(req_res.message().contains(&reviewer_pk));
+
+        let mut pin_opts = BTreeMap::new();
+        pin_opts.insert(
+            "--component".to_string(),
+            crate::cli::AccountsOptionValue::Text("gateway".to_string()),
+        );
+        pin_opts.insert(
+            "--reviewer-key".to_string(),
+            crate::cli::AccountsOptionValue::Text(reviewer_pk.clone()),
+        );
+        pin_opts.insert(
+            "--reviewer-sig".to_string(),
+            crate::cli::AccountsOptionValue::Text(reviewer_sig.clone()),
+        );
+        pin_opts.insert(
+            "--json".to_string(),
+            crate::cli::AccountsOptionValue::Flag(true),
+        );
+        let pin_res = crate::cli::run_accounts_cli(&crate::cli::AccountsCliInput {
+            command_id: "policy.pin-build",
+            operands: std::slice::from_ref(&hash),
+            options: &pin_opts,
+            cwd: cli_tmp.path(),
+            env: &cli_env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stdin_text: None,
+        });
+        assert_eq!(pin_res.exit_code(), 0, "msg={}", pin_res.message());
+        assert!(pin_res.message().contains(&hash));
     }
 }

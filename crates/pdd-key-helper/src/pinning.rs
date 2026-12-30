@@ -21,14 +21,13 @@
 //!   refuses symlinks.
 
 use crate::pairing::verify_ed25519_hex;
-use crate::store::assert_not_symlink;
+use crate::store::{assert_not_symlink, read_private_file_nofollow};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use pdd_infra::fs_safe::{assert_safe_private_dir, write_atomic_private};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const BUILD_PINNING_SCHEMA_VERSION: &str = "pdd.build-pinning.v1";
@@ -347,23 +346,19 @@ impl BuildPinStore {
     }
 
     pub fn load(&self) -> Result<BuildPinPolicy, PinningError> {
-        if let Some(parent) = self.path.parent() {
-            assert_not_symlink(parent).map_err(|e| PinningError::SymlinkRefused(e.to_string()))?;
-        }
-        assert_not_symlink(&self.path).map_err(|e| PinningError::SymlinkRefused(e.to_string()))?;
-        if !self.path.exists() {
+        let Some(bytes) = read_private_file_nofollow(&self.path)
+            .map_err(|e| PinningError::SymlinkRefused(e.to_string()))?
+        else {
             return Ok(BuildPinPolicy::default());
-        }
-        let raw = fs::read_to_string(&self.path)
-            .map_err(|e| PinningError::Io(format!("read build-pinning policy failed: {e}")))?;
-        serde_json::from_str(&raw)
+        };
+        serde_json::from_slice(&bytes)
             .map_err(|e| PinningError::Io(format!("parse build-pinning policy failed: {e}")))
     }
 
     pub fn save(&self, policy: &BuildPinPolicy) -> Result<(), PinningError> {
         if let Some(parent) = self.path.parent() {
             assert_not_symlink(parent).map_err(|e| PinningError::SymlinkRefused(e.to_string()))?;
-            assert_safe_private_dir(parent, false, None, "key-helper build pinning")
+            assert_safe_private_dir(parent, true, None, "key-helper build pinning")
                 .map_err(|e| PinningError::Io(format!("unsafe private dir: {e}")))?;
         }
         assert_not_symlink(&self.path).map_err(|e| PinningError::SymlinkRefused(e.to_string()))?;
@@ -595,9 +590,18 @@ pub fn verify_enclave_attestation(
         );
     }
 
-    // 4. Timestamp freshness check (<= 300s skew)
-    let skew = (input.now_s - input.attested_timestamp_s).abs();
-    if input.attested_timestamp_s <= 0 || skew > MAX_ATTESTATION_SKEW_SECONDS {
+    // 4. Timestamp freshness check (<= 300s skew, overflow-safe via abs_diff)
+    if input.attested_timestamp_s <= 0 || input.now_s <= 0 {
+        return refused(
+            comp_str,
+            &pcr0,
+            pinned_hash,
+            "attestation_stale",
+            "Attestation timestamp or local clock must be positive Unix seconds.",
+        );
+    }
+    let skew = input.now_s.abs_diff(input.attested_timestamp_s);
+    if skew > (MAX_ATTESTATION_SKEW_SECONDS as u64) {
         return refused(
             comp_str,
             &pcr0,

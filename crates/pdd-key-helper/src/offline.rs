@@ -7,11 +7,10 @@
 //! Direct local work makes ZERO HTTP calls to PDD servers and works identically when all
 //! PDD domains are blocked or unreachable.
 
-use crate::store::assert_not_symlink;
+use crate::store::{assert_not_symlink, read_private_file_nofollow};
 use pdd_infra::fs_safe::{assert_safe_private_dir, write_atomic_private};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -258,23 +257,19 @@ impl LocalSeatStore {
     }
 
     pub fn load(&self) -> Result<Vec<LocalSeatQuota>, OfflineError> {
-        if let Some(parent) = self.path.parent() {
-            assert_not_symlink(parent).map_err(|e| OfflineError::SymlinkRefused(e.to_string()))?;
-        }
-        assert_not_symlink(&self.path).map_err(|e| OfflineError::SymlinkRefused(e.to_string()))?;
-        if !self.path.exists() {
+        let Some(bytes) = read_private_file_nofollow(&self.path)
+            .map_err(|e| OfflineError::SymlinkRefused(e.to_string()))?
+        else {
             return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&self.path)
-            .map_err(|e| OfflineError::Io(format!("read local seats failed: {e}")))?;
-        serde_json::from_str(&raw)
+        };
+        serde_json::from_slice(&bytes)
             .map_err(|e| OfflineError::Io(format!("parse local seats failed: {e}")))
     }
 
     pub fn save(&self, seats: &[LocalSeatQuota]) -> Result<(), OfflineError> {
         if let Some(parent) = self.path.parent() {
             assert_not_symlink(parent).map_err(|e| OfflineError::SymlinkRefused(e.to_string()))?;
-            assert_safe_private_dir(parent, false, None, "key-helper local seats")
+            assert_safe_private_dir(parent, true, None, "key-helper local seats")
                 .map_err(|e| OfflineError::Io(format!("unsafe private dir: {e}")))?;
         }
         assert_not_symlink(&self.path).map_err(|e| OfflineError::SymlinkRefused(e.to_string()))?;
@@ -453,13 +448,17 @@ pub fn select_local_seat(
                 .map(|s| s.payer_kind)
         })
         .or_else(|| {
-            let cooling: Vec<PayerKind> = seats
+            let mut unique_payers: Vec<PayerKind> = Vec::new();
+            for seat in seats
                 .iter()
                 .filter(|s| s.provider == req.provider && s.status == SeatStatus::Cooling)
-                .map(|s| s.payer_kind)
-                .collect();
-            if cooling.len() == 1 {
-                Some(cooling[0])
+            {
+                if !unique_payers.contains(&seat.payer_kind) {
+                    unique_payers.push(seat.payer_kind);
+                }
+            }
+            if unique_payers.len() == 1 {
+                Some(unique_payers[0])
             } else {
                 None
             }
