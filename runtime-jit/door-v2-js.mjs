@@ -913,7 +913,84 @@ function formatForPinnedUrl(
   return 'module';
 }
 
-function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
+function shapeDbReply(reply, shapeSpec, fnName) {
+  if (shapeSpec === 'raw') return reply;
+  if (!reply || typeof reply !== 'object' || Array.isArray(reply)) {
+    throw new TypeError(`database-reply-invalid:${fnName}`);
+  }
+  const columns = reply.columns === undefined || reply.columns === null ? [] : reply.columns;
+  if (!Array.isArray(columns) || !columns.every(c => typeof c === 'string')) {
+    throw new TypeError(`database-reply-invalid:${fnName}`);
+  }
+  const rows = reply.rows === undefined || reply.rows === null ? [] : reply.rows;
+  if (!Array.isArray(rows) || !rows.every(r => Array.isArray(r) && (columns.length === 0 || r.length === columns.length))) {
+    throw new TypeError(`database-reply-invalid:${fnName}`);
+  }
+  const extract = kind => {
+    if (kind === 'raw') return reply;
+    if (kind === 'none') return null;
+    if (kind === 'columns') return [...columns];
+    if (kind === 'rows') {
+      if (new Set(columns).size !== columns.length) {
+        throw new TypeError(`database-duplicate-column:${fnName}`);
+      }
+      return columns.length === 0 || rows.length === 0
+        ? []
+        : rows.map(r => Object.fromEntries(columns.map((c, i) => [c, r[i]])));
+    }
+    if (kind === 'row') {
+      if (new Set(columns).size !== columns.length) {
+        throw new TypeError(`database-duplicate-column:${fnName}`);
+      }
+      return columns.length === 0 || rows.length === 0
+        ? null
+        : Object.fromEntries(columns.map((c, i) => [c, rows[0][i]]));
+    }
+    if (kind === 'tuples') {
+      return columns.length === 0 || rows.length === 0 ? [] : rows.map(r => [...r]);
+    }
+    if (kind === 'tuple') {
+      return columns.length === 0 || rows.length === 0 ? null : [...rows[0]];
+    }
+    if (kind === 'scalar') {
+      return columns.length === 0 || rows.length === 0 || rows[0].length === 0 ? null : rows[0][0];
+    }
+    if (kind === 'row_count') {
+      if (Object.hasOwn(reply, 'rowCount')) {
+        if (!Number.isInteger(reply.rowCount)) {
+          throw new TypeError(`database-reply-invalid:${fnName}`);
+        }
+        return reply.rowCount;
+      }
+      return rows.length;
+    }
+    if (kind === 'changes') {
+      if (Object.hasOwn(reply, 'affectedRows')) {
+        if (!Number.isInteger(reply.affectedRows)) {
+          throw new TypeError(`database-reply-invalid:${fnName}`);
+        }
+        return reply.affectedRows;
+      }
+      return 0;
+    }
+    if (kind === 'last_insert_id') {
+      if (Object.hasOwn(reply, 'lastInsertId')) {
+        if (reply.lastInsertId !== null && !Number.isInteger(reply.lastInsertId)) {
+          throw new TypeError(`database-reply-invalid:${fnName}`);
+        }
+        return reply.lastInsertId;
+      }
+      return null;
+    }
+    throw new TypeError(`database-return-shape-unsupported:${fnName}`);
+  };
+  if (typeof shapeSpec === 'string') return extract(shapeSpec);
+  const out = {};
+  for (const [k, v] of Object.entries(shapeSpec)) out[k] = extract(v);
+  return out;
+}
+
+function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken, registerDbShape = null) {
   const ns = randomBytes(4).toString('hex');
   const getPortsVar = `__pdd_${ns}_getPorts`;
   const promptVar = `__pdd_${ns}_prompt`;
@@ -1001,8 +1078,7 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
   }
   const resourceExpr = JSON.stringify(sub.resource);
   const returnsMap = sub.returns && typeof sub.returns === 'object' ? sub.returns : null;
-  if (returnsMap !== null) {
-    const shapeFnVar = `__pdd_${ns}_shapeDb`;
+  if (returnsMap !== null && typeof registerDbShape === 'function') {
     const allNames = new Set(Object.keys(returnsMap));
     if (sub.operations && typeof sub.operations === 'object') {
       for (const opName of Object.keys(sub.operations)) allNames.add(opName);
@@ -1019,19 +1095,19 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
       const fnVar = `__pdd_${ns}_dbop_${opIdx}`;
       opIdx += 1;
       if (Object.hasOwn(returnsMap, opName)) {
-        const shapeExpr = JSON.stringify(returnsMap[opName]);
+        const shapeId = registerDbShape(returnsMap[opName], opName);
         opLines.push(
           `async function ${fnVar}(sql, ...rest) {`,
           `  if (typeof sql !== 'string') throw new TypeError('database-call-unsupported');`,
           `  const params = rest.length === 0 || (rest.length === 1 && (rest[0] === undefined || rest[0] === null)) ? [] : (rest.length === 1 && typeof rest[0] === 'object' ? rest[0] : rest);`,
           `  const reply = await ${getPortsVar}().call('sql.local_query', { resource: ${resourceVar}, sql, params });`,
-          `  return ${shapeFnVar}(reply, ${shapeExpr}, ${JSON.stringify(opName)});`,
+          `  return ${getPortsVar}().shapeDb(${shapeId}, reply);`,
           `}`,
           `export { ${fnVar} as ${opName} };`,
         );
       } else {
         opLines.push(
-          `function ${fnVar}() { throw new TypeError(${JSON.stringify(`database-return-shape-unspecified:${opName}`)}); }`,
+          `function ${fnVar}() { throw new TypeError('database-return-shape-unspecified'); }`,
           `export { ${fnVar} as ${opName} };`,
         );
       }
@@ -1056,56 +1132,6 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
       `}`,
       `function ${localQueryVar}(sql, params = []) {`,
       `  return ${getPortsVar}().call('sql.local_query', { resource: ${resourceVar}, sql, params });`,
-      `}`,
-      `function ${shapeFnVar}(reply, shapeSpec, fnName) {`,
-      `  if (shapeSpec === 'raw') return reply;`,
-      `  if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new TypeError('database-reply-invalid:' + fnName);`,
-      `  const columns = reply.columns === undefined || reply.columns === null ? [] : reply.columns;`,
-      `  if (!Array.isArray(columns) || !columns.every(c => typeof c === 'string')) throw new TypeError('database-reply-invalid:' + fnName);`,
-      `  const rows = reply.rows === undefined || reply.rows === null ? [] : reply.rows;`,
-      `  if (!Array.isArray(rows) || !rows.every(r => Array.isArray(r) && (columns.length === 0 || r.length === columns.length))) throw new TypeError('database-reply-invalid:' + fnName);`,
-      `  const extract = kind => {`,
-      `    if (kind === 'raw') return reply;`,
-      `    if (kind === 'none') return null;`,
-      `    if (kind === 'columns') return [...columns];`,
-      `    if (kind === 'rows') {`,
-      `      if (new Set(columns).size !== columns.length) throw new TypeError('database-duplicate-column:' + fnName);`,
-      `      return columns.length === 0 || rows.length === 0 ? [] : rows.map(r => Object.fromEntries(columns.map((c, i) => [c, r[i]])));`,
-      `    }`,
-      `    if (kind === 'row') {`,
-      `      if (new Set(columns).size !== columns.length) throw new TypeError('database-duplicate-column:' + fnName);`,
-      `      return columns.length === 0 || rows.length === 0 ? null : Object.fromEntries(columns.map((c, i) => [c, rows[0][i]]));`,
-      `    }`,
-      `    if (kind === 'tuples') return columns.length === 0 || rows.length === 0 ? [] : rows.map(r => [...r]);`,
-      `    if (kind === 'tuple') return columns.length === 0 || rows.length === 0 ? null : [...rows[0]];`,
-      `    if (kind === 'scalar') return columns.length === 0 || rows.length === 0 || rows[0].length === 0 ? null : rows[0][0];`,
-      `    if (kind === 'row_count') {`,
-      `      if (Object.hasOwn(reply, 'rowCount')) {`,
-      `        if (!Number.isInteger(reply.rowCount)) throw new TypeError('database-reply-invalid:' + fnName);`,
-      `        return reply.rowCount;`,
-      `      }`,
-      `      return rows.length;`,
-      `    }`,
-      `    if (kind === 'changes') {`,
-      `      if (Object.hasOwn(reply, 'affectedRows')) {`,
-      `        if (!Number.isInteger(reply.affectedRows)) throw new TypeError('database-reply-invalid:' + fnName);`,
-      `        return reply.affectedRows;`,
-      `      }`,
-      `      return 0;`,
-      `    }`,
-      `    if (kind === 'last_insert_id') {`,
-      `      if (Object.hasOwn(reply, 'lastInsertId')) {`,
-      `        if (reply.lastInsertId !== null && !Number.isInteger(reply.lastInsertId)) throw new TypeError('database-reply-invalid:' + fnName);`,
-      `        return reply.lastInsertId;`,
-      `      }`,
-      `      return null;`,
-      `    }`,
-      `    throw new TypeError('database-return-shape-unsupported:' + fnName);`,
-      `  };`,
-      `  if (typeof shapeSpec === 'string') return extract(shapeSpec);`,
-      `  const out = {};`,
-      `  for (const [k, v] of Object.entries(shapeSpec)) out[k] = extract(v);`,
-      `  return out;`,
       `}`,
       `export { ${helperExports.join(', ')} };`,
       ...opLines,
@@ -1163,6 +1189,7 @@ function installModuleHooks(
   bridgeKeyName,
   noswapToken,
   onHashMismatch,
+  registerDbShape = null,
 ) {
   const hasPins = Boolean(pinnedSources && pinnedSources.size > 0);
   const hasModSwaps = Boolean(moduleSwaps && moduleSwaps.size > 0);
@@ -1304,7 +1331,7 @@ function installModuleHooks(
         if (sub) {
           return {
             format: 'module',
-            source: buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken),
+            source: buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken, registerDbShape),
             shortCircuit: true,
           };
         }
@@ -1315,7 +1342,7 @@ function installModuleHooks(
         if (modSub) {
           return {
             format: 'module',
-            source: buildSubstitutionModuleSource(modSub, bridgeKeyName, noswapToken),
+            source: buildSubstitutionModuleSource(modSub, bridgeKeyName, noswapToken, registerDbShape),
             shortCircuit: true,
           };
         }
@@ -1542,6 +1569,12 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   const defaultBaseDir = explicitBaseDir
     ?? (rawModulePath ? dirname(rawModulePath) : process.cwd());
   const portsStore = new AsyncLocalStorage();
+  const dbShapes = [];
+  const registerDbShape = (shapeSpec, fnName) => {
+    const id = dbShapes.length;
+    dbShapes.push([shapeSpec, fnName]);
+    return id;
+  };
   const bridgeKeyName = `pdd.door.v2.bridge.${randomBytes(16).toString('hex')}`;
   const bridgeSym = Symbol.for(bridgeKeyName);
   Object.defineProperty(globalThis, bridgeSym, {
@@ -1684,6 +1717,11 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
       setup: activeSetup,
       call: (op, args) => exchange('port', { op, args }),
       invoke: (prompt, op, input) => exchange('invoke', { prompt, op, input }),
+      shapeDb: (shapeId, reply) => {
+        const entry = dbShapes[shapeId];
+        if (!entry) throw new TypeError('database-return-shape-unsupported');
+        return shapeDbReply(reply, entry[0], entry[1]);
+      },
     };
     let reply;
     try {
@@ -1785,6 +1823,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
           bridgeKeyName,
           noswapToken,
           () => { hashViolation = true; },
+          registerDbShape,
         );
         if (!hookRes.ok) {
           await send({ v: version, error: { code: 'door-hash-mismatch' } });
