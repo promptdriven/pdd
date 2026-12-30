@@ -6,7 +6,7 @@ use super::{
     language::{
         detect_project_languages, extension_language, is_package_install_command,
         validate_binding_languages, validate_candidate_languages,
-        verification_toolchain_fingerprint,
+        verification_toolchain_fingerprint, Language,
     },
     patch_store::{
         compute_candidate_toolchain_id, context_digest, context_digest_from, copy_declared,
@@ -23,6 +23,7 @@ use pdd_core::code_jit::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -650,11 +651,267 @@ fn verify_cached_candidate_for_workspace(
     Ok(())
 }
 
+/// Outcome of synchronously observing one completed interactive shell command.
+#[derive(Clone, Debug, Serialize)]
+pub struct ShellObservation {
+    pub action: &'static str,
+    pub count: usize,
+    pub revision: String,
+    pub flight_active: bool,
+}
+
+struct PromotionSnapshot {
+    project_languages: BTreeSet<Language>,
+    ws_inputs: Files,
+    workspace_inputs: Files,
+    story_hashes: Files,
+    current_ctx: String,
+    eff_rev: String,
+    flight_key: String,
+}
+
+fn compute_promotion_snapshot(
+    ws: &Workspace,
+    owner: &str,
+    pin: &Snapshot,
+    opts: &Options,
+) -> io::Result<PromotionSnapshot> {
+    let project_languages = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
+    let lkey: Vec<&'static str> = project_languages.iter().map(|l| l.label()).collect();
+    let bound = ws.binding(owner).ok();
+    let tc_fp = verification_toolchain_fingerprint(ws.root(), &project_languages, bound, None);
+    let (ws_inputs, workspace_inputs, story_hashes) =
+        snapshot_workspace_state(ws.root(), pin.unit())?;
+    let cfg_h = file_hash(ws.root(), "pdd.json")?;
+    let eff_rev = hash(serde_json::to_vec(&(
+        revision(pin),
+        &story_hashes,
+        &workspace_inputs,
+        &cfg_h,
+        &tc_fp,
+    ))?);
+    let flight_key = hash(serde_json::to_vec(&(
+        &eff_rev,
+        opts.fresh,
+        &opts.model,
+        &opts.effort,
+        bound,
+        &lkey,
+    ))?);
+    let current_ctx = context_digest_from(&ws_inputs, &story_hashes, ws.root(), bound)?;
+    Ok(PromotionSnapshot {
+        project_languages,
+        ws_inputs,
+        workspace_inputs,
+        story_hashes,
+        current_ctx,
+        eff_rev,
+        flight_key,
+    })
+}
+
+/// Synchronously observe one settled interactive `--shell` command without blocking on an active
+/// compilation flight or mutating live session state. Records the qualifying run ID into
+/// `frequency.json` under `frequency.lock` (with `reserve = false`) and reports whether the caller
+/// should spawn an asynchronous background build worker.
+pub fn observe_shell_command(
+    ws: &Workspace,
+    pin: &Snapshot,
+    opts: &Options,
+    now: u64,
+) -> io::Result<ShellObservation> {
+    let owner = pin
+        .unit()
+        .has_owner()
+        .then(|| pin.unit().owner())
+        .ok_or_else(|| err("missing owner"))?;
+
+    if !opts.fresh && !opts.excluded {
+        let fast_trust = build_trust_with_context(ws, owner, pin, None)?;
+        if fast_trust.route == Route::Local
+            && fast_trust.receipt.as_ref().is_some_and(|r| r.matches(pin))
+        {
+            return Ok(ShellObservation {
+                action: "reuse",
+                count: 0,
+                revision: String::new(),
+                flight_active: false,
+            });
+        }
+    }
+
+    let snap = compute_promotion_snapshot(ws, owner, pin, opts)?;
+    let trust = build_trust_with_context(ws, owner, pin, Some(&snap.current_ctx))?;
+    let receipt_ctx_ok = trust.route == Route::Local;
+    let mut pending = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?;
+    if let Some(p) = &mut pending {
+        p.candidate.narrow();
+    }
+    let pending_scoped_intact = pending.as_ref().is_some_and(|p| {
+        p.live.prompt_hash == pin.prompt_hash
+            && p.candidate
+                .live(ws.root())
+                .is_ok_and(|live| live == p.candidate.expected(false))
+    });
+    let previous = trust
+        .receipt
+        .as_ref()
+        .map(Receipt::baseline)
+        .or_else(|| pending.as_ref().map(|p| &p.live));
+    let decision = classify_code_unit_freshness(
+        previous,
+        Ok(pin),
+        trust.receipt.as_ref(),
+        Policy {
+            new_prompt: true,
+            ..Default::default()
+        },
+    );
+    if !pending_scoped_intact && decision.reverse {
+        return Ok(ShellObservation {
+            action: "reverse-sync",
+            count: 0,
+            revision: snap.eff_rev,
+            flight_active: false,
+        });
+    }
+    if opts.excluded
+        || trust.route == Route::Blocked
+        || (!pending_scoped_intact && decision.state == State::Conflict)
+    {
+        return Ok(ShellObservation {
+            action: "skip",
+            count: 0,
+            revision: snap.eff_rev,
+            flight_active: false,
+        });
+    }
+    if decision.state == State::Ready && receipt_ctx_ok && !opts.fresh {
+        return Ok(ShellObservation {
+            action: "reuse",
+            count: 0,
+            revision: snap.eff_rev,
+            flight_active: false,
+        });
+    }
+    if let Some(expected_rev) = opts.expected_revision.as_deref() {
+        if snap.eff_rev != expected_rev {
+            return Ok(ShellObservation {
+                action: "skip",
+                count: 0,
+                revision: snap.eff_rev,
+                flight_active: false,
+            });
+        }
+    }
+    if let Some(p) = &pending {
+        if p.live.prompt_hash == pin.prompt_hash {
+            let pending_tc_ok = !p.candidate.toolchain_id.is_empty()
+                && compute_candidate_toolchain_id(
+                    ws.root(),
+                    owner,
+                    p.candidate.pin.unit().owned(),
+                    &p.candidate.binding,
+                )
+                .is_ok_and(|live_tc| live_tc == p.candidate.toolchain_id);
+            let pending_current = pending_scoped_intact
+                && pending_tc_ok
+                && p.candidate.workspace_inputs_match(ws.root(), false)?
+                && p.candidate.story_hashes == snap.story_hashes;
+            if pending_current && !opts.fresh {
+                return Ok(ShellObservation {
+                    action: "review",
+                    count: 0,
+                    revision: snap.eff_rev,
+                    flight_active: false,
+                });
+            }
+            if !opts.explicit {
+                return Ok(ShellObservation {
+                    action: "skip",
+                    count: 0,
+                    revision: snap.eff_rev,
+                    flight_active: false,
+                });
+            }
+        }
+    }
+    let effective_state = if (decision.state == State::Ready && (!receipt_ctx_ok || opts.fresh))
+        || (decision.state == State::MissingOrUnknown
+            && decision.reason == "unknown-baseline"
+            && opts.explicit
+            && opts.fresh)
+    {
+        State::Stale
+    } else {
+        decision.state
+    };
+    if effective_state == State::MissingOrUnknown && !pin.unit().owned().is_empty() {
+        return Ok(ShellObservation {
+            action: "skip",
+            count: 0,
+            revision: snap.eff_rev,
+            flight_active: false,
+        });
+    }
+    if !pin.current(ws.root()) {
+        return Err(err("conflict"));
+    }
+    if !ws.is_approved()? {
+        return Err(err("workspace approval required"));
+    }
+    let edited = frequency::last_edit_with_extras(
+        ws,
+        pin,
+        snap.workspace_inputs
+            .keys()
+            .chain(snap.story_hashes.keys())
+            .map(String::as_str),
+    )?;
+    let gate = frequency::observe_revision(
+        ws,
+        pin,
+        &snap.eff_rev,
+        effective_state,
+        opts,
+        now,
+        edited,
+        false,
+    )?;
+    let flight_active = if gate.action == "build" {
+        Flight::is_active(ws, &snap.flight_key)?
+    } else {
+        false
+    };
+    Ok(ShellObservation {
+        action: gate.action,
+        count: gate.count,
+        revision: snap.eff_rev,
+        flight_active,
+    })
+}
+
 pub fn promote(
     ws: &Workspace,
     pin: &Snapshot,
     opts: &Options,
     adapter: &dyn Adapter,
+) -> io::Result<ResultInfo> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    promote_at(ws, pin, opts, adapter, now)
+}
+
+/// Same as [`promote`], using an explicit Unix timestamp `now` (seconds) for deterministic
+/// quiet-window evaluation in tests.
+pub fn promote_at(
+    ws: &Workspace,
+    pin: &Snapshot,
+    opts: &Options,
+    adapter: &dyn Adapter,
+    now: u64,
 ) -> io::Result<ResultInfo> {
     let owner = pin
         .unit()
@@ -676,74 +933,33 @@ pub fn promote(
 
     // Acquire flight lock and re-snapshot AFTER acquiring so lengthy waits never use stale
     // workspace inputs, Stories, or flight keys (P1-8).
-    let (
-        flight,
-        project_languages,
-        ws_inputs,
-        workspace_inputs,
-        story_hashes,
-        current_ctx,
-        eff_rev,
-    ) = {
+    let (flight, snap) = {
         let mut attempts = 0usize;
         loop {
             attempts += 1;
-            let langs = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
-            let lkey: Vec<&'static str> = langs.iter().map(|l| l.label()).collect();
-            let bound = ws.binding(owner).ok();
-            let tc_fp = verification_toolchain_fingerprint(ws.root(), &langs, bound, None);
-            let (ws_i, cache_ws_i, stories) = snapshot_workspace_state(ws.root(), pin.unit())?;
-            let cfg_h = file_hash(ws.root(), "pdd.json")?;
-            let eff = hash(serde_json::to_vec(&(
-                revision(pin),
-                &stories,
-                &cache_ws_i,
-                &cfg_h,
-                &tc_fp,
-            ))?);
-            let key = hash(serde_json::to_vec(&(
-                &eff,
-                opts.fresh,
-                &opts.model,
-                &opts.effort,
-                bound,
-                &lkey,
-            ))?);
-            let flight = Flight::acquire(ws, &key)?;
+            let s1 = compute_promotion_snapshot(ws, owner, pin, opts)?;
+            let flight = Flight::acquire(ws, &s1.flight_key)?;
             if !flight.waited() {
-                let ctx = context_digest_from(&ws_i, &stories, ws.root(), bound)?;
-                break (flight, langs, ws_i, cache_ws_i, stories, ctx, eff);
+                break (flight, s1);
             }
-            let langs2 = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
-            let lkey2: Vec<&'static str> = langs2.iter().map(|l| l.label()).collect();
-            let bound2 = ws.binding(owner).ok();
-            let tc_fp2 = verification_toolchain_fingerprint(ws.root(), &langs2, bound2, None);
-            let (ws_i2, cache_ws_i2, stories2) = snapshot_workspace_state(ws.root(), pin.unit())?;
-            let cfg_h2 = file_hash(ws.root(), "pdd.json")?;
-            let eff2 = hash(serde_json::to_vec(&(
-                revision(pin),
-                &stories2,
-                &cache_ws_i2,
-                &cfg_h2,
-                &tc_fp2,
-            ))?);
-            let key2 = hash(serde_json::to_vec(&(
-                &eff2,
-                opts.fresh,
-                &opts.model,
-                &opts.effort,
-                bound2,
-                &lkey2,
-            ))?);
-            if key2 == key {
-                let ctx = context_digest_from(&ws_i2, &stories2, ws.root(), bound2)?;
-                break (flight, langs2, ws_i2, cache_ws_i2, stories2, ctx, eff2);
+            let s2 = compute_promotion_snapshot(ws, owner, pin, opts)?;
+            if s2.flight_key == s1.flight_key {
+                break (flight, s2);
             }
             if attempts >= 3 {
                 return Err(err("conflict"));
             }
         }
     };
+    let PromotionSnapshot {
+        project_languages,
+        ws_inputs,
+        workspace_inputs,
+        story_hashes,
+        current_ctx,
+        eff_rev,
+        ..
+    } = snap;
     let trust = build_trust_with_context(ws, owner, pin, Some(&current_ctx))?;
     let receipt_ctx_ok = trust.route == Route::Local;
     let mut pending = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?;
@@ -992,10 +1208,6 @@ pub fn promote(
         return Err(err("workspace approval required"));
     }
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs();
     let edited = frequency::last_edit_with_extras(
         ws,
         pin,

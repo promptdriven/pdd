@@ -18,6 +18,8 @@ const MAX_ERROR_DETAILS_BYTES = 32 * 1024;
 const MAX_HASHED_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_HASHED_FILES = 256;
 const MAX_TOTAL_HASHED_BYTES = 32 * 1024 * 1024;
+const MAX_NODE_MODULES_FILES = 2048;
+const MAX_TOTAL_NODE_MODULES_BYTES = 64 * 1024 * 1024;
 const MAX_PACKAGE_JSON_BYTES = 256 * 1024;
 const MAX_JSON_DEPTH = 64;
 const MAX_DECLARED_ERRORS = 256;
@@ -462,6 +464,48 @@ function isContainedIn(realRoot, targetPath) {
     && rel !== '..'
     && !rel.startsWith('..' + sep)
     && !isAbsolute(rel);
+}
+
+function hasNodeModulesDirSegment(realRoot, targetPath) {
+  if (!realRoot || !isContainedIn(realRoot, targetPath)) return false;
+  const rel = relative(realRoot, targetPath);
+  const parts = rel.split(/[\\/]/);
+  return parts.length >= 2 && parts.slice(0, -1).includes('node_modules');
+}
+
+function verifyContainedNodeModulesFile(realRoot, rawFileUrl, verifiedCache) {
+  if (!realRoot || !rawFileUrl.startsWith('file://')) return null;
+  const cleanUrl = rawFileUrl.split(/[?#]/)[0];
+  try {
+    const lexicalPath = resolve(fileURLToPath(cleanUrl));
+    if (!hasNodeModulesDirSegment(realRoot, lexicalPath)) return null;
+    const realTarget = realpathSync(lexicalPath);
+    if (!hasNodeModulesDirSegment(realRoot, realTarget)) return null;
+    if (realTarget.toLowerCase().endsWith('.node')) return null;
+    const st = statSync(realTarget);
+    if (!st.isFile() || st.size > MAX_HASHED_FILE_BYTES) return null;
+    const canonUrl = pathToFileURL(realTarget).href;
+    const bytes = readFileSync(realTarget);
+    if (bytes.length > MAX_HASHED_FILE_BYTES) return null;
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    if (verifiedCache.hashes.has(canonUrl)) {
+      if (verifiedCache.hashes.get(canonUrl) !== digest) return null;
+    } else {
+      if (
+        verifiedCache.hashes.size >= MAX_NODE_MODULES_FILES
+        || verifiedCache.totalBytes + bytes.length > MAX_TOTAL_NODE_MODULES_BYTES
+      ) {
+        return null;
+      }
+      verifiedCache.hashes.set(canonUrl, digest);
+      verifiedCache.totalBytes += bytes.length;
+    }
+    const suffixIdx = rawFileUrl.search(/[?#]/);
+    const suffix = suffixIdx === -1 ? '' : rawFileUrl.slice(suffixIdx);
+    return canonUrl + suffix;
+  } catch {
+    return null;
+  }
 }
 
 function isFilesystemOrTempRoot(dirPath) {
@@ -1007,6 +1051,7 @@ function installModuleHooks(
   const subPrefix = 'pdd-sub:///';
   const modSwapPrefix = 'pdd-modswap:///';
   const noswapSuffix = noswapToken ? `?pdd_noswap=${noswapToken}` : null;
+  const verifiedNodeModules = { hashes: new Map(), totalBytes: 0 };
   const resolveCandidateFileUrl = (specifier, context) => {
     if (specifier.startsWith('file://')) {
       return specifier.split(/[?#]/)[0];
@@ -1086,31 +1131,51 @@ function installModuleHooks(
       }
       // When hash pinning is active, intercept relative/file specifiers lexically BEFORE
       // Node follows a symlink that may have been swapped on disk after setup verification.
-      if (hasPins && pinnedLexicalUrls) {
-        const candidateUrl = resolveCandidateFileUrl(specifier, context);
-        if (candidateUrl && pinnedLexicalUrls.has(candidateUrl)) {
-          const canonUrl = pinnedLexicalUrls.get(candidateUrl);
-          // Verify the path was not swapped to a different symlink target after setup.
-          let liveCanon = null;
-          try {
-            liveCanon = pathToFileURL(realpathSync(fileURLToPath(candidateUrl))).href;
-          } catch {
-            // Deleted file still falls back to setup-verified bytes only if not swapped.
-            liveCanon = canonUrl;
-          }
-          if (liveCanon !== canonUrl) {
-            failHash();
-          }
-          const suffixIdx = specifier.search(/[?#]/);
-          const suffix = suffixIdx === -1 ? '' : specifier.slice(suffixIdx);
-          return {
-            url: canonUrl + suffix,
-            format: formatForPinnedUrl(canonUrl, undefined, pinnedSources.get(canonUrl), realRoot, pinnedSources),
-            shortCircuit: true,
-          };
+      const candidateUrl = resolveCandidateFileUrl(specifier, context);
+      if (hasPins && pinnedLexicalUrls && candidateUrl && pinnedLexicalUrls.has(candidateUrl)) {
+        const canonUrl = pinnedLexicalUrls.get(candidateUrl);
+        // Verify the path was not swapped to a different symlink target after setup.
+        let liveCanon = null;
+        try {
+          liveCanon = pathToFileURL(realpathSync(fileURLToPath(candidateUrl))).href;
+        } catch {
+          // Deleted file still falls back to setup-verified bytes only if not swapped.
+          liveCanon = canonUrl;
+        }
+        if (liveCanon !== canonUrl) {
+          failHash();
+        }
+        const suffixIdx = specifier.search(/[?#]/);
+        const suffix = suffixIdx === -1 ? '' : specifier.slice(suffixIdx);
+        return {
+          url: canonUrl + suffix,
+          format: formatForPinnedUrl(canonUrl, undefined, pinnedSources.get(canonUrl), realRoot, pinnedSources),
+          shortCircuit: true,
+        };
+      }
+      // Reject relative/file specifiers escaping realRoot BEFORE Node's resolver or
+      // `--permission` checks touch the parent filesystem, preserving consistent
+      // `door-hash-mismatch` diagnostics.
+      if (realRoot && candidateUrl) {
+        let candidatePath = null;
+        try {
+          candidatePath = resolve(fileURLToPath(candidateUrl));
+        } catch {
+          failHash();
+        }
+        if (!candidatePath || !isContainedIn(realRoot, candidatePath)) {
+          failHash();
         }
       }
-      const resolved = nextResolve(specifier, context);
+      let resolved;
+      try {
+        resolved = nextResolve(specifier, context);
+      } catch (err) {
+        if (err && err.code === 'ERR_ACCESS_DENIED') {
+          failHash();
+        }
+        throw err;
+      }
       // Match module swaps AFTER Node resolution too so extensionless require('./pricing'),
       // package #imports, and package self-references cannot bypass a swap.
       if (hasModSwaps && resolved?.url?.startsWith('file://')) {
@@ -1122,6 +1187,37 @@ function installModuleHooks(
             format: 'module',
             shortCircuit: true,
           };
+        }
+      }
+      // Enforce strict worktree containment and safe `node_modules`-only fallback on all
+      // resolved `file://` URLs (blocks parent-directory `../node_modules` walks, symlink
+      // escapes, symlinks into unpinned project source files, and `.node` binary addons).
+      if (realRoot && resolved?.url?.startsWith('file://')) {
+        const cleanResolved = resolved.url.split(/[?#]/)[0];
+        let lexicalPath = null;
+        let realTarget = null;
+        try {
+          lexicalPath = resolve(fileURLToPath(cleanResolved));
+          if (!isContainedIn(realRoot, lexicalPath)) {
+            failHash();
+          }
+          realTarget = realpathSync(lexicalPath);
+        } catch {
+          failHash();
+        }
+        if (!realTarget || !isContainedIn(realRoot, realTarget) || realTarget.toLowerCase().endsWith('.node')) {
+          failHash();
+        }
+        if (hasPins) {
+          const canonUrl = pathToFileURL(realTarget).href;
+          if (!pinnedSources.has(cleanResolved) && !pinnedSources.has(canonUrl)) {
+            if (
+              !hasNodeModulesDirSegment(realRoot, lexicalPath)
+              || !hasNodeModulesDirSegment(realRoot, realTarget)
+            ) {
+              failHash();
+            }
+          }
         }
       }
       return resolved;
@@ -1158,7 +1254,7 @@ function installModuleHooks(
               lookupUrl = pathToFileURL(realTarget).href;
             }
           } catch {
-            // fall through to fail-closed check below
+            // fall through to safe node_modules / fail-closed checks below
           }
         }
         if (pinnedSources.has(lookupUrl)) {
@@ -1169,20 +1265,32 @@ function installModuleHooks(
             shortCircuit: true,
           };
         }
-        // Fail closed: when file_hashes pinning is active, never load an unpinned file: module
-        // (prevents symlink-swap escapes or unverified transitive disk reads).
+        // Allow read-only npm package files strictly contained inside `<realRoot>/.../node_modules/`
+        // (both lexical path and canonical realpath inside `node_modules` within `realRoot`,
+        // rejecting native `.node` addons and mid-session disk tampering).
+        const safeNmUrl = verifyContainedNodeModulesFile(realRoot, url, verifiedNodeModules);
+        if (safeNmUrl) {
+          return nextLoad(safeNmUrl, context);
+        }
+        // Fail closed: when file_hashes pinning is active, never load an unpinned non-node_modules
+        // file: module (prevents symlink-swap escapes or unverified transitive disk reads).
         failHash();
       }
       // Enforce workspace containment for all loaded file: modules even when file_hashes is omitted.
       if (realRoot && url.startsWith('file://')) {
         const cleanUrl = url.split(/[?#]/)[0];
+        let lexicalPath = null;
         let realTarget = null;
         try {
-          realTarget = realpathSync(fileURLToPath(cleanUrl));
+          lexicalPath = resolve(fileURLToPath(cleanUrl));
+          if (!isContainedIn(realRoot, lexicalPath)) {
+            failHash();
+          }
+          realTarget = realpathSync(lexicalPath);
         } catch {
           failHash();
         }
-        if (!realTarget || !isContainedIn(realRoot, realTarget)) {
+        if (!realTarget || !isContainedIn(realRoot, realTarget) || realTarget.toLowerCase().endsWith('.node')) {
           failHash();
         }
       }
