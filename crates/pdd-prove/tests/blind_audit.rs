@@ -1,11 +1,14 @@
 use pdd_prove::blind_audit::sandbox::{
-    collect_repo_blind_surface, export_blind_bundle, verify_materialized_isolation,
+    collect_repo_blind_surface, export_blind_bundle, load_and_verify_cached_receipt,
+    persist_cached_receipt, validate_safe_output_path, verify_materialized_isolation,
     ReadonlyBlindSandbox,
 };
 use pdd_prove::blind_audit::{
     evaluate_repro_gate, redact_canary, scan_blackbox_surface, select_blind_surface,
     verify_blind_audit_receipt, BlackboxProbeInput, BlindAuditEvidence, BlindAuditFinding,
-    BlindAuditRepro, BlindSurfaceEntry, PublicDocInput, ReproResultInput, ScanBlackboxRequest,
+    BlindAuditOracleInfo, BlindAuditReport, BlindAuditRepro, BlindAuditReproGate,
+    BlindAuditSummary, BlindSurfaceEntry, DiscoveredSurfaces, PublicDocInput, ReproResultInput,
+    ScanBlackboxRequest, BLIND_AUDIT_REPORT_SCHEMA, DEFAULT_COLD_START_SLA_MS,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -502,4 +505,290 @@ fn os_enforced_readonly_sandbox_excludes_internals_symlinks_and_supports_base_re
     .unwrap();
     assert!(pinned_api.contains("GET /health"));
     assert!(!pinned_api.contains("BACKPATCHED"));
+}
+
+#[test]
+fn nested_prompts_src_and_build_dirs_under_docs_are_excluded_before_materialization() {
+    let td = TempDir::new().unwrap();
+    let repo = td.path().join("aura-like-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Tester"],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    write_file(&repo, "README.md", "# Aura-like Repo\n");
+    write_file(&repo, "docs/guide.md", "# Public Guide\n");
+    write_file(&repo, "docs/prompts.md", "# Public Doc Named prompts.md\n");
+    write_file(
+        &repo,
+        "docs/prompts/v21/workflow.md",
+        "# Nested prompt dir MUST NOT leak\n",
+    );
+    write_file(
+        &repo,
+        "docs/src/internal.md",
+        "# Nested src dir MUST NOT leak\n",
+    );
+    write_file(
+        &repo,
+        "docs/node_modules/pkg/README.md",
+        "# Nested node_modules MUST NOT leak\n",
+    );
+    write_file(&repo, "docs/.venv/lib/README.md", "# Nested venv\n");
+    write_file(
+        &repo,
+        "docs/.worktrees/wt1/README.md",
+        "# Nested worktree\n",
+    );
+    write_file(&repo, "docs/__pycache__/README.md", "# Nested pycache\n");
+    write_file(&repo, "docs/.next/README.md", "# Nested next\n");
+    // Multi-language source files inside docs/ and repo root
+    write_file(&repo, "docs/leak.py", "print('py')\n");
+    write_file(&repo, "docs/leak.ts", "export const x = 1;\n");
+    write_file(&repo, "docs/leak.rs", "fn main() {}\n");
+    write_file(&repo, "docs/leak.go", "package main\n");
+    write_file(&repo, "docs/leak.kt", "fun main() {}\n");
+    // Monorepo nested build dirs outside allowlisted roots
+    write_file(
+        &repo,
+        "services/web/node_modules/pkg/README.md",
+        "# Monorepo node_modules\n",
+    );
+    write_file(
+        &repo,
+        "services/api/.venv/lib/python3.12/README.md",
+        "# Monorepo venv\n",
+    );
+    write_file(&repo, ".worktrees/branch-1/docs/prd.md", "# Worktree PRD\n");
+
+    assert!(Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    for base_ref in [None, Some("HEAD")] {
+        let collected = collect_repo_blind_surface(&repo, base_ref, false).unwrap();
+        assert!(collected.selection.manifest.isolated_ok);
+        assert_eq!(
+            collected.selection.included_paths,
+            vec!["README.md", "docs/guide.md", "docs/prompts.md"],
+            "unexpected included paths for base_ref={base_ref:?}"
+        );
+        assert!(
+            collected.selection.manifest.excluded_counts.prompts >= 1,
+            "expected docs/prompts/ to be counted under prompts"
+        );
+        assert!(
+            collected.selection.manifest.excluded_counts.internal_code >= 6,
+            "expected docs/src/ and multi-language code files (.py/.ts/.rs/.go/.kt) to be excluded as internal_code"
+        );
+
+        let sb = ReadonlyBlindSandbox::materialize(
+            &collected.selection.manifest,
+            &collected.file_bytes,
+            &BTreeMap::new(),
+        )
+        .expect(
+            "materializing aura-like repo with docs/prompts/ must succeed without isolation crash",
+        );
+        verify_materialized_isolation(sb.path(), &collected.selection.manifest).unwrap();
+        assert!(sb.path().join("docs/guide.md").is_file());
+        assert!(sb.path().join("docs/prompts.md").is_file());
+        assert!(!sb.path().join("docs/prompts").exists());
+        assert!(!sb.path().join("docs/src").exists());
+        assert!(!sb.path().join("docs/node_modules").exists());
+        assert!(!sb.path().join("services").exists());
+        assert!(!sb.path().join(".worktrees").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_safe_output_path_allows_tmp_prefix_and_rejects_nested_symlinks() {
+    let unique = format!(
+        "pdd-blind-tmp-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let tmp_base = Path::new("/tmp").join(&unique);
+    let real_target = tmp_base.join("real-target");
+    let evil_link = tmp_base.join("evil-link");
+    fs::create_dir_all(&real_target).unwrap();
+    std::os::unix::fs::symlink(&real_target, &evil_link).unwrap();
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(tmp_base.clone());
+
+    let cwd = Path::new("/tmp");
+    let ok_bundle = tmp_base.join("bundle");
+    let ok_receipt = tmp_base.join("receipt.json");
+    assert!(
+        validate_safe_output_path(cwd, ok_bundle.to_str().unwrap()).is_ok(),
+        "expected /tmp/... export path to be allowed on Unix/macOS"
+    );
+    assert!(
+        validate_safe_output_path(cwd, ok_receipt.to_str().unwrap()).is_ok(),
+        "expected /tmp/... receipt path to be allowed on Unix/macOS"
+    );
+
+    let err_direct = validate_safe_output_path(cwd, evil_link.to_str().unwrap()).unwrap_err();
+    assert_eq!(err_direct.code, "unsafe_export_path");
+    assert_eq!(err_direct.exit_code, 2);
+
+    let err_nested =
+        validate_safe_output_path(cwd, evil_link.join("nested").to_str().unwrap()).unwrap_err();
+    assert_eq!(err_nested.code, "unsafe_export_path");
+    assert_eq!(err_nested.exit_code, 2);
+
+    #[cfg(target_os = "macos")]
+    {
+        let err_tmp_root = validate_safe_output_path(cwd, "/tmp").unwrap_err();
+        assert_eq!(err_tmp_root.code, "unsafe_export_path");
+        assert_eq!(err_tmp_root.exit_code, 2);
+    }
+}
+
+#[test]
+fn include_stories_receipt_proves_and_invalidates_on_story_edit() {
+    let td = TempDir::new().unwrap();
+    let repo = td.path().join("stories-cache-repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Tester"],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    write_file(&repo, "README.md", "# Stories Repo\n");
+    write_file(&repo, "contracts/api.md", "# API\n");
+    write_file(&repo, "user_stories/checkout.md", "# Checkout Story v1\n");
+
+    assert!(Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let collected = collect_repo_blind_surface(&repo, None, true).unwrap();
+    assert!(collected
+        .selection
+        .included_paths
+        .iter()
+        .any(|p| p == "user_stories/checkout.md"));
+    let head = collected.head_sha.clone().unwrap();
+
+    let report = BlindAuditReport {
+        schema_version: BLIND_AUDIT_REPORT_SCHEMA.to_string(),
+        mode: "blind-consumer".to_string(),
+        dry_run: false,
+        include_stories: true,
+        head_sha: Some(head.clone()),
+        base_ref: None,
+        blind_surface_manifest: collected.selection.manifest,
+        discovered_surfaces: DiscoveredSurfaces {
+            endpoint: None,
+            mcp_url: None,
+            cli_bin: None,
+            cold_start_sla_ms: DEFAULT_COLD_START_SLA_MS,
+            probes: Vec::new(),
+        },
+        oracle: BlindAuditOracleInfo {
+            mode: "deterministic-probes".to_string(),
+            provider: None,
+            model: None,
+            effort: None,
+            status: "completed".to_string(),
+            warning: None,
+        },
+        repro_gate: BlindAuditReproGate {
+            required: false,
+            admitted: 0,
+            rejected_unreproduced: 0,
+        },
+        summary: BlindAuditSummary {
+            outcome: "Proved".to_string(),
+            exit_code: 0,
+            critical: 0,
+            high: 0,
+            medium: 0,
+            low: 0,
+            info: 0,
+            total_findings: 0,
+        },
+        findings: Vec::new(),
+        export_path: None,
+    };
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    persist_cached_receipt(&repo, &json).unwrap();
+
+    let ok_status = load_and_verify_cached_receipt(&repo, &head).unwrap();
+    assert!(
+        ok_status.verification.valid,
+        "expected cached --include-stories receipt to verify as Proved: {:?}",
+        ok_status.verification
+    );
+    assert_eq!(ok_status.verification.status, "Proved");
+
+    // Modifying an included story must immediately invalidate the cached receipt to Stale.
+    write_file(&repo, "user_stories/checkout.md", "# Checkout Story v2\n");
+    let stale_status = load_and_verify_cached_receipt(&repo, &head).unwrap();
+    assert!(!stale_status.verification.valid);
+    assert_eq!(stale_status.verification.status, "Stale");
+    assert_eq!(
+        stale_status.verification.reason.as_deref(),
+        Some("manifest-sha-mismatch")
+    );
+
+    // Restoring story restores Proved, while tampering with include_stories fails closed.
+    write_file(&repo, "user_stories/checkout.md", "# Checkout Story v1\n");
+    let tampered = json.replace("\"include_stories\": true", "\"include_stories\": false");
+    persist_cached_receipt(&repo, &tampered).unwrap();
+    let tampered_status = load_and_verify_cached_receipt(&repo, &head).unwrap();
+    assert!(!tampered_status.verification.valid);
+    assert_eq!(tampered_status.verification.status, "Stale");
+    assert_eq!(
+        tampered_status.verification.reason.as_deref(),
+        Some("manifest-sha-mismatch")
+    );
 }

@@ -609,3 +609,137 @@ fn audit_blind_cli_bin_doc_parity_and_require_repro_promotion() {
         "expected verified repro to be promoted to tests/regressions/blind_ba_001.sh"
     );
 }
+
+#[test]
+fn audit_blind_nested_docs_prompts_monorepo_and_include_stories_prove_flow() {
+    let td = TempDir::new().unwrap();
+    let home = td.path().join("home");
+    let repo = td.path().join("multi-lang-repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    init_git_repo(&repo);
+    write_file(&repo, "pdd.json", "{\"verify\":{\"test\":\"true\"}}\n");
+    write_file(&repo, ".pdd/.gitignore", "cache/\n");
+    write_file(&repo, "README.md", "# Polyglot App\n");
+    write_file(&repo, "contracts/api.md", "# API\nGET /health\n");
+    write_file(&repo, "docs/guide.md", "# Guide\n");
+    write_file(&repo, "docs/prompts/v21/README.md", "# Internal prompt\n");
+    write_file(&repo, "docs/src/hidden.md", "# Internal src doc\n");
+    write_file(&repo, "docs/node_modules/pkg/README.md", "# Dep readme\n");
+    write_file(&repo, "docs/leak.kt", "fun secret() {}\n");
+    write_file(&repo, "user_stories/flow.md", "# Consumer Flow v1\n");
+    write_file(&repo, "src/main.py", "print('py')\n");
+    write_file(&repo, "src/index.ts", "export const ok = true;\n");
+    write_file(&repo, "crates/core/src/lib.rs", "pub fn ok() {}\n");
+    write_file(&repo, "cmd/server/main.go", "package main\n");
+    write_file(&repo, "services/web/node_modules/pkg/README.md", "# Huge\n");
+    write_file(&repo, "services/api/.venv/README.md", "# Venv\n");
+    write_file(&repo, ".worktrees/w1/docs/prd.md", "# Worktree\n");
+    git_commit_all(&repo, "init");
+
+    let (code, stdout, stderr) = run_pdd(
+        &repo,
+        &home,
+        &["audit", "--blind", "--include-stories", "--json"],
+        &[],
+    );
+    assert_eq!(code, 0, "expected exit 0: stdout={stdout}\nstderr={stderr}");
+    let json: Value = serde_json::from_str(&stdout).expect("valid JSON");
+    assert_eq!(json["include_stories"], true);
+    assert_eq!(json["blind_surface_manifest"]["isolated_ok"], true);
+    let paths: Vec<&str> = json["blind_surface_manifest"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "README.md",
+            "contracts/api.md",
+            "docs/guide.md",
+            "user_stories/flow.md",
+        ]
+    );
+
+    // `pdd prove --base HEAD --json` must verify the `--include-stories` receipt as Proved.
+    let (pcode, pout, perr) = run_pdd(&repo, &home, &["prove", "--base", "HEAD", "--json"], &[]);
+    assert_eq!(pcode, 0, "prove failed: stdout={pout}\nstderr={perr}");
+    let pjson: Value = serde_json::from_str(&pout).expect("valid prove JSON");
+    assert_eq!(pjson["blindAudit"]["status"], "Proved");
+    assert_eq!(pjson["proofTiers"]["adversarial"]["status"], "Proved");
+
+    // Modifying the included story must invalidate the cached receipt to Stale.
+    write_file(&repo, "user_stories/flow.md", "# Consumer Flow v2\n");
+    let (_pcode2, pout2, _perr2) =
+        run_pdd(&repo, &home, &["prove", "--base", "HEAD", "--json"], &[]);
+    let pjson2: Value = serde_json::from_str(&pout2).expect("valid prove JSON 2");
+    assert_eq!(pjson2["blindAudit"]["status"], "Stale");
+    assert_eq!(pjson2["blindAudit"]["reason"], "manifest-sha-mismatch");
+    assert_eq!(pjson2["proofTiers"]["adversarial"]["status"], "Not proved");
+
+    // On Unix/macOS, `/tmp/...` export path succeeds while a user symlink inside `/tmp/...` exits 2.
+    #[cfg(unix)]
+    {
+        let unique = format!(
+            "pdd-blind-cli-tmp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let tmp_base = Path::new("/tmp").join(&unique);
+        let target_dir = tmp_base.join("target");
+        let evil_link = tmp_base.join("evil-link");
+        let good_export = tmp_base.join("bundle");
+        fs::create_dir_all(&target_dir).unwrap();
+        std::os::unix::fs::symlink(&target_dir, &evil_link).unwrap();
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(tmp_base);
+
+        let (ecode, eout, eerr) = run_pdd(
+            &repo,
+            &home,
+            &[
+                "audit",
+                "--blind",
+                "--dry-run",
+                "--export-bundle",
+                good_export.to_str().unwrap(),
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(
+            ecode, 0,
+            "expected /tmp export to succeed: stdout={eout}\nstderr={eerr}"
+        );
+        assert!(good_export.join("blind_surface_manifest.json").is_file());
+
+        let (bad_code, _bad_out, bad_err) = run_pdd(
+            &repo,
+            &home,
+            &[
+                "audit",
+                "--blind",
+                "--dry-run",
+                "--export-bundle",
+                evil_link.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert_eq!(
+            bad_code, 2,
+            "expected user symlink under /tmp to fail closed with exit 2: {bad_err}"
+        );
+    }
+}

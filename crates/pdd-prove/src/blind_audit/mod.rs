@@ -47,11 +47,14 @@ const BUILD_ARTIFACT_DIRS: &[&str] = &[
     "vendor",
     "dist",
     "build",
+    ".worktrees",
+    "__pycache__",
+    ".next",
 ];
 const CODE_EXTENSIONS: &[&str] = &[
-    ".rs", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".java", ".cs", ".c", ".cc",
-    ".cpp", ".h", ".hpp", ".rb", ".php", ".sh", ".ps1", ".bat", ".exe", ".dll", ".so", ".dylib",
-    ".wasm", ".sqlite", ".db",
+    ".rs", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".java", ".kt", ".kts",
+    ".cs", ".c", ".cc", ".cpp", ".h", ".hpp", ".rb", ".php", ".sh", ".ps1", ".bat", ".exe", ".dll",
+    ".so", ".dylib", ".wasm", ".sqlite", ".db",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +272,8 @@ pub struct BlindAuditReport {
     pub schema_version: String,
     pub mode: String,
     pub dry_run: bool,
+    #[serde(default)]
+    pub include_stories: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -442,9 +447,10 @@ pub fn select_blind_surface(
 
         let segments: Vec<&str> = entry.path.split('/').collect();
         let first = segments[0];
+        let dir_segments = &segments[..segments.len().saturating_sub(1)];
         let base = *segments.last().unwrap_or(&"");
 
-        if first == ".git" {
+        if segments.iter().any(|s| s.eq_ignore_ascii_case(".git")) {
             counts.git_metadata += 1;
             excluded_paths.push(ExcludedPathEntry {
                 path: entry.path.clone(),
@@ -452,7 +458,7 @@ pub fn select_blind_surface(
             });
             continue;
         }
-        if first == ".pdd" {
+        if segments.iter().any(|s| s.eq_ignore_ascii_case(".pdd")) {
             counts.internal_state += 1;
             excluded_paths.push(ExcludedPathEntry {
                 path: entry.path.clone(),
@@ -468,7 +474,11 @@ pub fn select_blind_surface(
             });
             continue;
         }
-        if first == "prompts" {
+        if first.eq_ignore_ascii_case("prompts")
+            || dir_segments
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("prompts"))
+        {
             counts.prompts += 1;
             excluded_paths.push(ExcludedPathEntry {
                 path: entry.path.clone(),
@@ -492,7 +502,9 @@ pub fn select_blind_surface(
             });
             continue;
         }
-        if INTERNAL_CODE_DIRS.contains(&first) {
+        if INTERNAL_CODE_DIRS.contains(&first)
+            || dir_segments.iter().any(|s| s.eq_ignore_ascii_case("src"))
+        {
             counts.internal_code += 1;
             excluded_paths.push(ExcludedPathEntry {
                 path: entry.path.clone(),
@@ -500,7 +512,13 @@ pub fn select_blind_surface(
             });
             continue;
         }
-        if BUILD_ARTIFACT_DIRS.contains(&first) {
+        if BUILD_ARTIFACT_DIRS.contains(&first)
+            || dir_segments.iter().any(|seg| {
+                BUILD_ARTIFACT_DIRS
+                    .iter()
+                    .any(|b| seg.eq_ignore_ascii_case(b))
+            })
+        {
             counts.build_artifact += 1;
             excluded_paths.push(ExcludedPathEntry {
                 path: entry.path.clone(),

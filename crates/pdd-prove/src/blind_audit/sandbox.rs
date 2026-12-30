@@ -24,11 +24,12 @@ use tempfile::TempDir;
 pub const MAX_BLIND_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WALK_DEPTH: usize = 16;
 
-/// Directories whose interiors are always mechanically excluded; record the directory entry
-/// without walking tens of thousands of build/git objects inside them.
-const PRUNE_EXCLUDED_TOP_DIRS: &[&str] = &[
+/// Directories whose interiors are always mechanically excluded at ANY depth;
+/// record a single representative marker entry without walking giant build/git/worktree trees.
+const PRUNE_ANY_DEPTH_DIRS: &[&str] = &[
     ".git",
     ".pdd",
+    ".worktrees",
     "node_modules",
     "target",
     ".venv",
@@ -36,24 +37,17 @@ const PRUNE_EXCLUDED_TOP_DIRS: &[&str] = &[
     "vendor",
     "dist",
     "build",
-    "src",
-    "crates",
-    "lib",
-    "app",
-    "pkg",
-    "internal",
-    "bin",
-    "scripts",
-    "runtime-jit",
-    "python",
-    "skills",
-    "tests",
-    "test",
-    "__tests__",
-    "spec",
-    "fixtures",
+    "__pycache__",
+    ".next",
     "prompts",
+    "src",
 ];
+
+fn is_allowlisted_root_dir(name: &str, include_stories: bool) -> bool {
+    let low = name.to_ascii_lowercase();
+    matches!(low.as_str(), "docs" | "contracts" | "product" | "landing")
+        || (include_stories && name == "user_stories")
+}
 
 #[derive(Debug, Clone)]
 pub struct BlindAuditError {
@@ -264,14 +258,17 @@ fn collect_from_working_tree(
                 continue;
             }
             if meta.file_type().is_dir() {
-                // Prune excluded top-level directories cleanly without walking giant build/git trees,
-                // recording a representative marker entry so excluded_counts stays accurate.
-                if depth == 0
-                    && (PRUNE_EXCLUDED_TOP_DIRS.contains(&name.as_str())
-                        || (name == "user_stories" && !include_stories))
-                {
+                // Prune heavy/excluded directories at EVERY depth, and at depth 0 skip any
+                // top-level directory that can never match the blind-surface allowlist so
+                // large monorepos never crawl `node_modules`, `.venv`, `.worktrees`, etc.
+                let prune_here = PRUNE_ANY_DEPTH_DIRS
+                    .iter()
+                    .any(|d| name.eq_ignore_ascii_case(d))
+                    || (depth == 0 && !is_allowlisted_root_dir(&name, include_stories))
+                    || (depth == 1 && rel_dir.eq_ignore_ascii_case("product"));
+                if prune_here {
                     raw_entries.push(BlindSurfaceEntry {
-                        path: format!("{name}/__dir__"),
+                        path: format!("{rel}/__dir__"),
                         is_symlink: false,
                         size_bytes: 0,
                         sha256: String::new(),
@@ -554,7 +551,11 @@ pub fn verify_materialized_isolation(
                 )));
             }
             if meta.is_dir() {
-                if name == ".git" || name == ".pdd" || name == "src" || name == "prompts" {
+                if name.eq_ignore_ascii_case(".git")
+                    || name.eq_ignore_ascii_case(".pdd")
+                    || name.eq_ignore_ascii_case("src")
+                    || name.eq_ignore_ascii_case("prompts")
+                {
                     return Err(BlindAuditError::io(format!(
                         "Isolation violation: forbidden directory \"{rel}\" detected inside blind sandbox."
                     )));
@@ -573,6 +574,36 @@ pub fn verify_materialized_isolation(
         }
     }
     Ok(())
+}
+
+/// Returns true ONLY for well-known OS-managed canonical system temp prefixes
+/// (such as macOS `/tmp -> /private/tmp` and `/var -> /private/var`, or strict
+/// top-level prefixes of `std::env::temp_dir()`). Any user-created symlink
+/// beneath `/tmp/...`, `TMPDIR`, or the workspace is still rejected.
+fn is_allowed_os_temp_symlink_prefix(probe: &Path, resolved: &Path) -> bool {
+    if probe == resolved {
+        return false;
+    }
+    let os_tmp = std::env::temp_dir();
+    if os_tmp.starts_with(probe) && probe != os_tmp && probe.components().count() <= 2 {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let expected_target = match probe.to_str() {
+            Some("/tmp") => Some(Path::new("/private/tmp")),
+            Some("/var") => Some(Path::new("/private/var")),
+            _ => None,
+        };
+        if let Some(expected) = expected_target {
+            if let Ok(canon) = fs::canonicalize(probe) {
+                if canon == expected {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Validates a user-supplied output path (`--export-bundle` or `--receipt-out`) against NUL,
@@ -612,25 +643,23 @@ pub fn validate_safe_output_path(cwd: &Path, raw: &str) -> Result<PathBuf, Blind
     } else {
         cwd.join(p)
     };
-    // Verify no existing ancestor or target component is a symlink (starting from repo/cwd boundary).
+    // Verify no existing ancestor or target component is a symlink (allowing only
+    // well-known OS system temp prefixes like macOS `/tmp -> /private/tmp` and
+    // `/var -> /private/var`, never any symlink beneath them).
     let mut probe = PathBuf::new();
     for comp in resolved.components() {
         probe.push(comp);
         if let Ok(meta) = fs::symlink_metadata(&probe) {
-            if meta.file_type().is_symlink() {
-                // Allow OS-managed system temp prefixes like /var -> /private/var on macOS only
-                // when `probe` is a strict prefix of `std::env::temp_dir()`.
-                let os_tmp = std::env::temp_dir();
-                let is_os_tmp_prefix = os_tmp.starts_with(&probe);
-                if !is_os_tmp_prefix {
-                    return Err(BlindAuditError::usage(
-                        "unsafe_export_path",
-                        format!(
-                            "Refusing symlink component in output path: \"{}\".",
-                            probe.display()
-                        ),
-                    ));
-                }
+            if meta.file_type().is_symlink()
+                && !is_allowed_os_temp_symlink_prefix(&probe, &resolved)
+            {
+                return Err(BlindAuditError::usage(
+                    "unsafe_export_path",
+                    format!(
+                        "Refusing symlink component in output path: \"{}\".",
+                        probe.display()
+                    ),
+                ));
             }
         }
     }
@@ -742,7 +771,12 @@ pub fn load_and_verify_cached_receipt(
         DEFAULT_MAX_FILE_BYTES,
     )?;
     let parsed: Option<Value> = serde_json::from_str(&raw).ok();
-    let live = collect_repo_blind_surface(repo_root, None, false).ok()?;
+    let include_stories = parsed
+        .as_ref()
+        .and_then(|v| v.get("include_stories"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let live = collect_repo_blind_surface(repo_root, None, include_stories).ok()?;
     let verification = verify_blind_audit_receipt(
         parsed.as_ref(),
         current_head_sha,

@@ -716,6 +716,7 @@ pub fn dispatch_blind_audit(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         schema_version: BLIND_AUDIT_REPORT_SCHEMA.to_string(),
         mode: "blind-consumer".to_string(),
         dry_run,
+        include_stories,
         head_sha: collected.head_sha,
         base_ref: base_ref.map(String::from),
         blind_surface_manifest: collected.selection.manifest,

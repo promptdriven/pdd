@@ -73,15 +73,15 @@ Evaluate each entry in exact top-to-bottom order and stop at the first match:
 |---|---|---|---|
 | 1 | `path` is empty, starts with `/`, contains `\`, NUL/control characters, a Windows drive prefix (`C:`), or any `.` or `..` segment | Exclude | `unsafe-path` (`unsafe_paths`) |
 | 2 | `is_symlink` is `true` | Exclude | `symlink` (`symlinks`, append to `excluded_symlinks`) |
-| 3 | First segment is `.git` | Exclude | `git-metadata` (`git_metadata`) |
-| 4 | First segment is `.pdd` | Exclude | `internal-state` (`internal_state`) |
+| 3 | Any segment is `.git` | Exclude | `git-metadata` (`git_metadata`) |
+| 4 | Any segment is `.pdd` | Exclude | `internal-state` (`internal_state`) |
 | 5 | Any segment starts with `.env` (case-insensitive), or basename ends with `.pem`, `.key`, `.p12`, or equals `credentials.json`, `auth.json`, or starts with `id_rsa` | Exclude | `secret` (`secrets`) |
-| 6 | First segment is `prompts` | Exclude | `prompts` (`prompts`) |
+| 6 | Any directory segment is `prompts` (or first segment is `prompts`) | Exclude | `prompts` (`prompts`) |
 | 7 | First segment is `user_stories` and `include_stories` is not `true` | Exclude | `user-stories` (`user_stories`) |
 | 8 | First segment is `tests`, `test`, `__tests__`, `spec`, or `fixtures` | Exclude | `private-tests` (`private_tests`) |
-| 9 | First segment is `src`, `crates`, `lib`, `app`, `pkg`, `internal`, `bin`, `scripts`, `runtime-jit`, `python`, or `skills` | Exclude | `internal-code` (`internal_code`) |
-| 10 | First segment is `node_modules`, `target`, `.venv`, `venv`, `vendor`, `dist`, or `build` | Exclude | `build-artifact` (`build_artifact`) |
-| 11 | File extension (case-insensitive) is `.rs`, `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.jsx`, `.go`, `.java`, `.cs`, `.c`, `.cc`, `.cpp`, `.h`, `.hpp`, `.rb`, `.php`, `.sh`, `.ps1`, `.bat`, `.exe`, `.dll`, `.so`, `.dylib`, `.wasm`, `.sqlite`, or `.db` | Exclude | `internal-code` (`internal_code`) |
+| 9 | First segment is `src`, `crates`, `lib`, `app`, `pkg`, `internal`, `bin`, `scripts`, `runtime-jit`, `python`, or `skills`, or any directory segment is `src` | Exclude | `internal-code` (`internal_code`) |
+| 10 | Any directory segment is `node_modules`, `target`, `.venv`, `venv`, `vendor`, `dist`, `build`, `.worktrees`, `__pycache__`, or `.next` | Exclude | `build-artifact` (`build_artifact`) |
+| 11 | File extension (case-insensitive) is `.rs`, `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.jsx`, `.go`, `.java`, `.kt`, `.kts`, `.cs`, `.c`, `.cc`, `.cpp`, `.h`, `.hpp`, `.rb`, `.php`, `.sh`, `.ps1`, `.bat`, `.exe`, `.dll`, `.so`, `.dylib`, `.wasm`, `.sqlite`, or `.db` | Exclude | `internal-code` (`internal_code`) |
 | 12 | Matches public allowlist: root `README.md` (`readme`), root `PRD.md` or `docs/prd.md` (`prd`, case-insensitive), `product/map.md` (`product-map`), `contracts/**/*.md` (`contract`), `docs/**/*.md` (`docs`), `landing/**/*.md` or `landing/**/*.html` (`landing`), root or `docs/**` or `contracts/**` `openapi.json`/`openapi.yaml`/`openapi.yml` (`openapi`), or (`include_stories: true` and `user_stories/**/*.md` → `story`) | Admit | — |
 | 13 | Anything else | Exclude | `non-public` (`non_public`) |
 
@@ -160,8 +160,8 @@ Orchestrates `pdd audit --blind` end to end from CLI flags through read-only san
 
 - Reject missing `blind: true`, `cold_start_sla_ms` outside `1..300000`, `timeout_minutes` outside `1..120`, invalid `--provider` (allowed: `auto`, `codex`, `claude`, `agy`, `pdd-codex`, `pdd-claude`, `pdd-agy`), or malformed `--model`/`--effort` (leading `-`, whitespace, or control chars) → `invalid_args` (exit `2`).
 - When `base_ref` is set, read candidate files from `git.show` at that ref instead of the working tree to prevent Phase-2 prompt-amendment laundering; invalid refs fail with `invalid_base_ref` (exit `2`).
-- Reject any `export_bundle` or `receipt_out` path containing NUL, `..` traversal, `.git` segments, or symlink components → `unsafe_export_path` (exit `2`).
+- Reject any `export_bundle` or `receipt_out` path containing NUL, `..` traversal, `.git` segments, or user symlink components (allowing only OS-managed canonical system temp prefixes such as macOS `/tmp -> /private/tmp` and `/var -> /private/var` as strict ancestor prefixes while still failing closed on any symlink beneath them) → `unsafe_export_path` (exit `2`).
 - Materialize only admitted files from `select_blind_surface` into a fresh read-only temp directory (`fs.mkdtemp_readonly`) and copy to `export_bundle` only when requested (`fs.copy_export`). Always clean up the temp sandbox (clearing read-only attributes before removal on Windows) before returning.
 - When `--dry-run` is set, skip AI reviewer invocation (`oracle.mode: "offline-dry-run"`, `oracle.status: "skipped-dry-run"`) and never write `.pdd/cache/blind-audit.json`.
 - When `--dry-run` is not set and a live AI provider runs (`readonly_agent.run` with `--provider`, `--model`, `--effort` and `cwd` set to the read-only blind temp directory), verify every cited finding source exists in the blind manifest or discovered probes (dropping unverified citations) and merge with deterministic probe findings. If an explicitly requested provider is unavailable or fails, return `outcome: "Not proved"` with exit `3` (`provider_unavailable`).
-- On non-dry-run runs inside a repository, atomically persist the `pdd.blind-audit.v1` receipt to `.pdd/cache/blind-audit.json` (gitignored) so `pdd prove` can verify and surface `adversarial (blind-consumer)=Proved` with the manifest SHA-256.
+- On non-dry-run runs inside a repository, atomically persist the `pdd.blind-audit.v1` receipt (including `include_stories`) to `.pdd/cache/blind-audit.json` (gitignored) so `pdd prove` recomputes the live surface with the receipt's `include_stories` flag and surfaces `adversarial (blind-consumer)=Proved` with the manifest SHA-256 while still invalidating to `Stale` if any included story or public deliverable changes.

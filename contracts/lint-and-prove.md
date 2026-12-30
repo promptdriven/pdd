@@ -288,6 +288,7 @@ Writer: prompts/cli/blind-audit.prompt.md. Structured JSON report and receipt (`
 | schema_version | text | yes | `pdd.blind-audit.v1`. |
 | mode | text | yes | Always `blind-consumer`. |
 | dry_run | bool | yes | True when `--dry-run` skipped live AI oracle execution; dry-run receipts never satisfy `pdd prove`. |
+| include_stories | bool | no | True when `--include-stories` admitted `user_stories/**/*.md` into the manifest (default `false`); honored by `pdd prove` when recomputing the live manifest SHA-256. |
 | head_sha | text | no | 40-char Git `HEAD` SHA when inside a Git repository; `null` outside Git. |
 | base_ref | text | no | Pinned Git ref supplied via `--base REF` for anti-laundering surface grounding, or `null` for working tree. |
 | blind_surface_manifest | object | yes | Embedded [BlindSurfaceManifest](#blindsurfacemanifest). |

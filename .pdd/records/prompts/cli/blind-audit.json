@@ -3,15 +3,15 @@
   "prompt_verification": {
     "code_files": {},
     "config_files": {
-      "pdd.json": "1ad110a578c18d59b0cfeb2c0997c12fd4433e0294cd8d53f95495d16103ca0d"
+      "pdd.json": "3ffede85a4fc38bce403bc8748cac1b69575998c97e7e3ec52c7faa1dd58f2ca"
     },
     "contracts": {
-      "contracts/lint-and-prove.md": "5a8fb1b727fa629c9b47de64b76410456033c4eb818f2a670c74e3cee87691be"
+      "contracts/lint-and-prove.md": "947184ce9813dc0af975ce4c396ef9c37ca5b1c6d672df748108c91f8302cfca"
     },
     "dependency_prompts": {
       "prompts/cli/agent-adapters.prompt.md": "95f10c653f110f9b56fca9f9da823bd507328712332f6481236861bdc32f5a90"
     },
-    "prompt_sha256": "f9349611ebaf3289fb20714a0b2e20a97c2ce08474f559db4abc07041ab5bb2d",
+    "prompt_sha256": "39aa617494f6d94f5f54fa9ea1c0ea65f4baff69d3bee18baa5dddaf163e9916",
     "scenarios": {
       "test/runtime/blind-consumer-audit.json": "ae1b20c7d728d32a60b2a50bfc885642ebe0c16a62d121631e2461012df7201b"
     },
