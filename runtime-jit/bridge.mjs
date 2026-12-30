@@ -309,7 +309,7 @@ export async function createClientJitHost(options = {}) {
     enabled: true, workspace,
     limits: { retentionMs: 7 * DAY_MS, compileMs: ai ? 600_000 : 30_000, ...inventoryLimits },
   }, { cache: atomicCache, now, newId, moduleHost });
-  const discover = createOperationsPort();
+  const discover = createOperationsPort({ hybrid: options.hybrid });
   const scratch = cache.scratch(workspace);
   const identity = {
     // One compiler identity for every generator: a validated artifact serves compile, status and test alike.

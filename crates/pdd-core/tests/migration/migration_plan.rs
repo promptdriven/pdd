@@ -122,18 +122,42 @@ fn checkout_alone_keeps_pricing_and_inventory_as_code() {
 }
 
 #[test]
-fn published_checkout_plan_matches_the_fixture() {
+fn published_sample_plans_match_the_fixtures() {
     let files = shop();
-    let got = format_migration_plan(&plan(&files, &["src/checkout.js"]));
-    let path = fixture_root().join("expected-checkout.json");
-    if std::env::var_os("PDD_WRITE_FIXTURES").is_some() {
-        fs::write(&path, &got).expect("write fixture");
+    // The last sample treats pricing as an already active prompt.
+    let active_pricing = Opts {
+        active: BTreeSet::from(["src/pricing.js".to_string()]),
+        ..Opts::default()
+    };
+    for (name, selection, opts) in [
+        (
+            "expected-checkout.json",
+            "src/checkout.js",
+            &Opts::default(),
+        ),
+        ("expected-pricing.json", "src/pricing.js", &Opts::default()),
+        (
+            "expected-orders.json",
+            "src/orders/place.js",
+            &Opts::default(),
+        ),
+        (
+            "expected-checkout-active-pricing.json",
+            "src/checkout.js",
+            &active_pricing,
+        ),
+    ] {
+        let got = format_migration_plan(&plan_with(&files, &[selection], opts));
+        let path = fixture_root().join(name);
+        if std::env::var_os("PDD_WRITE_FIXTURES").is_some() {
+            fs::write(&path, &got).expect("write fixture");
+        }
+        let want = fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            got, want,
+            "{name}: run with PDD_WRITE_FIXTURES=1 to refresh the published sample"
+        );
     }
-    let want = fs::read_to_string(&path).expect("expected-checkout.json");
-    assert_eq!(
-        got, want,
-        "run with PDD_WRITE_FIXTURES=1 to refresh the published sample"
-    );
 }
 
 #[test]
@@ -482,6 +506,67 @@ fn effects_and_typescript_returns_are_part_of_the_boundary() {
     assert_eq!(store.effects, ["filesystem"]);
     assert_eq!(store.externals, ["better-sqlite3", "fs"]);
     assert_eq!(store.exports[0].returns.as_deref(), Some("Promise<string>"));
+}
+
+#[test]
+fn a_code_route_pins_every_file_it_runs() {
+    // #4138: checkout's inventory route also runs db.js, so a host must check db.js before it
+    // runs inventory. Replacing db.js moves the pins but schedules no migration of db.js.
+    let files = shop();
+    let base = plan(&files, &["src/checkout.js"]);
+    let inventory = |plan: &MigrationPlan| {
+        plan.batches[0]
+            .contract_refs
+            .iter()
+            .find(|r| r.module == "src/inventory.js")
+            .cloned()
+            .expect("inventory route")
+    };
+    let before = inventory(&base);
+    assert_eq!(before.route, "code");
+    let pinned: Vec<&str> = before.pins.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(pinned, vec!["src/db.js", "src/inventory.js"]);
+
+    let mut replaced = files.clone();
+    replaced.insert(
+        "src/db.js".into(),
+        "export async function query(sql, params) {\n  return [];\n}\n".into(),
+    );
+    let after = plan(&replaced, &["src/checkout.js"]);
+    assert_ne!(inventory(&after).pins, before.pins);
+    assert_eq!(
+        inventory(&after).implementation_digest,
+        before.implementation_digest
+    );
+    assert_eq!(after.batches[0].key, base.batches[0].key);
+    assert_eq!(after.batches.len(), 1);
+    assert!(after
+        .batches
+        .iter()
+        .all(|b| !b.modules.iter().any(|m| m == "src/db.js")));
+
+    // A prompt-owned dependency is a contract boundary: nothing behind it is pinned.
+    let mut owned = files.clone();
+    owned.insert(
+        "src/inventory.js".into(),
+        format!(
+            "// Prompt: prompts/inventory.prompt.md\n{}",
+            files["src/inventory.js"]
+        ),
+    );
+    owned.insert("prompts/inventory.prompt.md".into(), "# inventory\n".into());
+    // Owned but not active: it still runs as code, so its files are pinned.
+    let still_code = inventory(&plan(&owned, &["src/checkout.js"]));
+    assert_eq!(still_code.route, "code");
+    let paths: Vec<&str> = still_code.pins.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(paths, vec!["src/db.js", "src/inventory.js"]);
+    let opts = Opts {
+        active: ["src/inventory.js".to_string()].into(),
+        ..Opts::default()
+    };
+    let prompt_route = inventory(&plan_with(&owned, &["src/checkout.js"], &opts));
+    assert_eq!(prompt_route.route, "prompt");
+    assert!(prompt_route.pins.is_empty());
 }
 
 // Review of #4250: each case below reproduced a wrong plan before the fix.

@@ -1,6 +1,6 @@
 {
   "schema_version": "pdd.migration-plan.v1",
-  "plan_id": "plan:e48477a8fd17bef2e71a8e3e075151ad25bfd4fc6ba051494d1acfe70d16c15d",
+  "plan_id": "plan:043dbfd1d145bac9ff73c369b2e9ac412e1221054431b2fcdc6cf89c92368098",
   "language": "javascript",
   "limits": {
     "max_batch_files": 8,
@@ -194,7 +194,19 @@
             "reserve"
           ],
           "contract_digest": "2a9b65a7fdeec301ed1c41f05b9f8ed6a95479af8e6cebf9a84911fa664b8392",
-          "implementation_digest": "9ddd28500f26c6e6282a540aad42404bdc6601ce510d1ebe9973a46a8f068a0a"
+          "implementation_digest": "9ddd28500f26c6e6282a540aad42404bdc6601ce510d1ebe9973a46a8f068a0a",
+          "pins": [
+            {
+              "path": "src/db.ts",
+              "sha256": "856ba70d4781c4869cc0fb2370ed35fa9faf93517e8d4c123f71a24dc4034ea3",
+              "bytes": 196
+            },
+            {
+              "path": "src/inventory.ts",
+              "sha256": "b17c5404b76aa250ba4774582b5f5ef10bb58fd3267ed96867b0594b1f592360",
+              "bytes": 326
+            }
+          ]
         },
         {
           "module": "src/lib/pricing.ts",
@@ -203,7 +215,14 @@
             "quote"
           ],
           "contract_digest": "563d17066a07f2f7ad64217b7478bc367220dc86d24a2bc8f55c7e75fc0f4855",
-          "implementation_digest": "c1e2f76d5e487a0c037af10210059b6c77b5b5abae9f5cc41b65a336ddce1b30"
+          "implementation_digest": "c1e2f76d5e487a0c037af10210059b6c77b5b5abae9f5cc41b65a336ddce1b30",
+          "pins": [
+            {
+              "path": "src/lib/pricing.ts",
+              "sha256": "6cfad3821aabb5304cf860210ce637749676277108db03d225d2803fd2a634c1",
+              "bytes": 356
+            }
+          ]
         }
       ],
       "files": 1,

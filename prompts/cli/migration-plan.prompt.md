@@ -107,6 +107,8 @@ For example: `src/db.js` renames `query` to `renamedQuery`, and `src/inventory.j
 
 **A selected module that is already owned is skipped, with its cycle.** It gives `already-prompt`, and none of its cycle peers are planned. When a selected module's cycle holds an owned member, the cycle has no clear boundary: the code members are blocked with `mixed-cycle` until a contract boundary is added inside it.
 
+**A `code` route pins every file it runs.** Its `pins` list each file reached by required imports, with `sha256`, stopping at a module that is already a prompt. Its `effects` list the outside resources reached anywhere in those files. A host checks the pins before it runs the code. For example: checkout's `src/inventory.js` route pins `src/db.js` and `src/inventory.js`. Replacing `src/db.js` changes those pins but not the batch `key`, and plans no batch for `src/db.js`.
+
 Batches come in dependency order. A batch lists the batches it imports as `prerequisites`.
 
 **`edges` lists the imports of all code that runs.** That is the selected modules and every code module they reach through required imports, stopping at prompts. Each edge has `target`, the file its name resolved to. A host loads that file for the import, so names without an extension and path aliases resolve the same way as in the plan. `build_inputs` lists the nearest `package.json` and `tsconfig.json` (with the files it extends) of each of these files. For example: selecting checkout lists `inventory.js` → `db.js`, though `db.js` has no record in `modules`.
