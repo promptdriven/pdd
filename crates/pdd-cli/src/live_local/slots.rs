@@ -153,6 +153,7 @@ impl LiveRunSlot {
 impl Drop for LiveRunSlot {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.run_record_path);
+        let _ = self._lock_file.unlock();
     }
 }
 

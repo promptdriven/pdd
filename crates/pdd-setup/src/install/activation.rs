@@ -57,6 +57,25 @@ fn owned_with_uid(
     }
 }
 
+/// RAII wrapper around `.pdd-update.lock` that explicitly releases the OS advisory lock
+/// before closing the descriptor so a sibling Unix `fork()` between `fork` and `execve`
+/// cannot transiently hold the open file description locked past drop.
+pub(super) struct UpdateLock(File);
+
+impl std::ops::Deref for UpdateLock {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 // Outside the replaceable tree, so a directory exchange never releases the lock.
 // Manual updates take the same lock but ignore the automatic attempt timestamp.
 pub(super) fn claim(
@@ -64,7 +83,7 @@ pub(super) fn claim(
     native: Option<&Path>,
     uid_override: Option<Option<u32>>,
     owner_uid_override: Option<PathOwnerUidFn<'_>>,
-) -> Option<File> {
+) -> Option<UpdateLock> {
     let owned = |path: &Path| owned_with_uid(path, uid_override, owner_uid_override);
     let dir = if let Some(bin) = native {
         let real = bin.canonicalize().ok()?;
@@ -104,17 +123,18 @@ pub(super) fn claim(
     }
     let file = options.open(&path).ok()?;
     file.try_lock().ok()?;
-    if !owned(&path) || !file.metadata().ok()?.is_file() {
+    let lock = UpdateLock(file);
+    if !owned(&path) || !lock.metadata().ok()?.is_file() {
         return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if file.metadata().ok()?.nlink() != 1 {
+        if lock.metadata().ok()?.nlink() != 1 {
             return None;
         }
     }
-    Some(file)
+    Some(lock)
 }
 
 pub(super) fn record_attempt(mut lock: &File, now: i64) -> Option<()> {

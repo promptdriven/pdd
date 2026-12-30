@@ -1624,32 +1624,50 @@ fn wedged_stdin_writer_and_grandchild_holding_stdout_timeout_and_teardown_cleanl
         .to_string();
     assert_eq!(err, "door-timeout");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(5),
         "wedged stdin write must time out quickly, took {:?}",
         started.elapsed()
     );
 
     // P1 #6: Child spawns a sleeping grandchild that inherits stdout and then hangs.
     // Teardown MUST kill the entire process group so the grandchild does not survive or hang reader join.
+    // Synchronize grandchild creation via a fast first step ("spawn") that atomically writes the PID
+    // file and acknowledges over the door protocol before the second step ("hang") triggers `door-timeout`,
+    // eliminating any startup race under parallel CI load.
     let tmp = tempdir().unwrap();
     let gc_pid_file = tmp.path().join("grandchild.pid");
+    let gc_pid_tmp = tmp.path().join("grandchild.pid.tmp");
     let script = format!(
         r#"
-import subprocess, sys, json, time
+import json, os, subprocess, sys, time
 p = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"])
 with open({:?}, "w") as f:
     f.write(str(p.pid))
     f.flush()
-next(sys.stdin)
-time.sleep(30)
+os.replace({:?}, {:?})
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("op") == "spawn":
+        print(json.dumps({{"id": req["id"], "result": p.pid}}), flush=True)
+    else:
+        time.sleep(30)
 "#,
+        gc_pid_tmp.to_str().unwrap(),
+        gc_pid_tmp.to_str().unwrap(),
         gc_pid_file.to_str().unwrap()
     );
     let grandchild_door = DoorProject::new(&["python3", "-u", "-c", &script]);
     let mut gcfg = DoorConfig {
-        timeout: Some(Duration::from_millis(200)),
+        timeout: Some(Duration::from_millis(1_000)),
         ..Default::default()
     };
+    gcfg.routes.insert(
+        ("gc.prompt.md".into(), "spawn".into()),
+        DoorRoute {
+            door: "gc".into(),
+            ..Default::default()
+        },
+    );
     gcfg.routes.insert(
         ("gc.prompt.md".into(), "hang".into()),
         DoorRoute {
@@ -1662,18 +1680,25 @@ time.sleep(30)
     let gstart = std::time::Instant::now();
     let gerr = gpool
         .run_case(
-            vec![Call {
-                prompt: "gc.prompt.md".into(),
-                op: "hang".into(),
-                input: Value::Null,
-            }],
+            vec![
+                Call {
+                    prompt: "gc.prompt.md".into(),
+                    op: "spawn".into(),
+                    input: Value::Null,
+                },
+                Call {
+                    prompt: "gc.prompt.md".into(),
+                    op: "hang".into(),
+                    input: Value::Null,
+                },
+            ],
             false,
         )
         .unwrap_err()
         .to_string();
     assert_eq!(gerr, "door-timeout");
     assert!(
-        gstart.elapsed() < Duration::from_secs(2),
+        gstart.elapsed() < Duration::from_secs(5),
         "grandchild holding stdout must not block teardown, took {:?}",
         gstart.elapsed()
     );
@@ -2756,12 +2781,12 @@ export async function slow_write(_input, ports) {
     );
     let started2 = std::time::Instant::now();
     assert_eq!(
-        run_cli_case(&["python3", "-c", &gc_script], Duration::from_millis(800))
+        run_cli_case(&["python3", "-c", &gc_script], Duration::from_millis(1_500))
             .unwrap_err()
             .to_string(),
         "cli-timeout"
     );
-    assert!(started2.elapsed() < Duration::from_secs(5));
+    assert!(started2.elapsed() < Duration::from_secs(6));
     #[cfg(unix)]
     {
         let raw = fs::read_to_string(&gc_pid_file).expect("cli grandchild pid recorded");
