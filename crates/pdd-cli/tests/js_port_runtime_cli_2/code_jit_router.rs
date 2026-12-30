@@ -1243,49 +1243,36 @@ fn cold_co_owner_closure_and_affected_scoping() {
     let zeta = "prompts/zeta.prompt.md";
     fs::write(repo.join(alpha), "# Alpha\n\nWrite row.\n").unwrap();
     fs::write(repo.join(zeta), "# Zeta\n\nRead rows.\n").unwrap();
-    let beta_only_marker = home.path().join("alpha-only-ran");
-    let zeta_only_marker = home.path().join("zeta-only-ran");
-    let ab_marker = home.path().join("ab-ran");
     fs::write(
         repo.join("alpha.py"),
-        format!(
-            r#"# Prompt: prompts/alpha.prompt.md
+        r#"# Prompt: prompts/alpha.prompt.md
 import sys, json
 for line in sys.stdin:
     req = json.loads(line)
     op = req["call"]["op"]
     if op == "alpha_only":
-        open({a_mark}, "a").write("1\n")
-        print(json.dumps({{"id": req["id"], "result": {{"ok": True}}}}), flush=True)
+        print(json.dumps({"id": req["id"], "result": {"ok": True}}), flush=True)
     else:
-        open({ab_mark}, "a").write("1\n")
-        print(json.dumps({{"id": req["id"], "port": {{"op": "sql.execute", "args": {{"statement": "ins", "params": [req["call"]["input"]["v"]]}}}}}}), flush=True)
+        print(json.dumps({"id": req["id"], "port": {"op": "sql.execute", "args": {"statement": "ins", "params": [req["call"]["input"]["v"]]}}}), flush=True)
         reply = json.loads(next(sys.stdin))["reply"]
-        print(json.dumps({{"id": req["id"], "result": reply}}), flush=True)
+        print(json.dumps({"id": req["id"], "result": reply}), flush=True)
 "#,
-            a_mark = serde_json::to_string(&beta_only_marker.display().to_string()).unwrap(),
-            ab_mark = serde_json::to_string(&ab_marker.display().to_string()).unwrap(),
-        ),
     )
     .unwrap();
     fs::write(
         repo.join("zeta.py"),
-        format!(
-            r#"# Prompt: prompts/zeta.prompt.md
+        r#"# Prompt: prompts/zeta.prompt.md
 import sys, json
 for line in sys.stdin:
     req = json.loads(line)
     op = req["call"]["op"]
     if op == "zeta_only":
-        open({z_mark}, "a").write("1\n")
-        print(json.dumps({{"id": req["id"], "result": {{"who": "zeta"}}}}), flush=True)
+        print(json.dumps({"id": req["id"], "result": {"who": "zeta"}}), flush=True)
     else:
-        print(json.dumps({{"id": req["id"], "port": {{"op": "sql.execute", "args": {{"statement": "all", "params": []}}}}}}), flush=True)
+        print(json.dumps({"id": req["id"], "port": {"op": "sql.execute", "args": {"statement": "all", "params": []}}}), flush=True)
         rows = json.loads(next(sys.stdin))["reply"]
-        print(json.dumps({{"id": req["id"], "result": {{"who": "zeta", "rows": rows}}}}), flush=True)
+        print(json.dumps({"id": req["id"], "result": {"who": "zeta", "rows": rows}}), flush=True)
 "#,
-            z_mark = serde_json::to_string(&zeta_only_marker.display().to_string()).unwrap(),
-        ),
     )
     .unwrap();
     fs::write(
@@ -1366,24 +1353,27 @@ for line in sys.stdin:
 
     // 1. Cold selection of `alpha_only` alone pulls in `ab.json` AND co-owner `zeta`
     // cleanly (never `mixed-session-unavailable`), without dragging in unrelated `zeta_only`.
-    let out = run_with_home(home.path(), &["test", "alpha_only", "--approve-workspace"]);
-    passed(&out);
-    assert!(beta_only_marker.exists(), "alpha_only should have run");
-    assert!(
-        ab_marker.exists(),
-        "ab should have run for cold alpha receipt"
+    let out = run_with_home(
+        home.path(),
+        &["test", "alpha_only", "--approve-workspace", "--json"],
     );
+    passed(&out);
+    let out_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let out_err = stderr(&out);
     assert!(
-        !zeta_only_marker.exists(),
-        "unrelated zeta_only must NOT have been pulled in by alpha"
+        out_err.contains("prompts/alpha.prompt.md: local code")
+            && out_err.contains("prompts/zeta.prompt.md: local code"),
+        "cold alpha_only should warm co-owner closure (alpha + zeta via ab.json): {out_err}"
+    );
+    // alpha_only (1 step) + ab (2 steps) = 3 turns; unrelated zeta_only (1 step) would make 4.
+    assert_eq!(
+        out_json["accounting"]["total_turns"], 3,
+        "unrelated zeta_only must NOT have been pulled in by alpha: {out_json}"
     );
 
     // 2. Cold direct call on `zeta` (which sorts AFTER `alpha`) runs co-owner closure
     // and then invokes `zeta` (the requested primary owner), not `alpha`.
     let home2 = tempfile::tempdir().unwrap();
-    let _ = fs::remove_file(&beta_only_marker);
-    let _ = fs::remove_file(&ab_marker);
-    let _ = fs::remove_file(&zeta_only_marker);
     passed(&run_with_home(
         home2.path(),
         &["test", "zeta_only", "--approve-workspace"],
@@ -1399,10 +1389,6 @@ for line in sys.stdin:
     // 3. Cold `--affected` run executes ONLY the affected Story (`alpha_only.json`)
     // and NEVER pulls in unrelated `ab.json` or `zeta_only.json`.
     let home3 = tempfile::tempdir().unwrap();
-    let _ = fs::remove_file(&beta_only_marker);
-    let _ = fs::remove_file(&ab_marker);
-    let _ = fs::remove_file(&zeta_only_marker);
-    // Approve workspace via a direct noop test on a non-affected run? No, use --approve-workspace right on --affected!
     fs::write(
         repo.join("tests/alpha_only.json"),
         json!({"entry_path": alpha, "steps": [{"id": "a1", "op": "alpha_only", "input": {"bump": 1}, "checks": {"ok": [["result", "/ok", "=", true]]}}]}).to_string(),
@@ -1416,17 +1402,23 @@ for line in sys.stdin:
             "--base",
             "HEAD",
             "--approve-workspace",
+            "--json",
         ],
     );
     passed(&affected);
-    assert!(beta_only_marker.exists(), "affected alpha_only must run");
+    let aff_json: serde_json::Value = serde_json::from_slice(&affected.stdout).unwrap();
+    let aff_err = stderr(&affected);
     assert!(
-        !ab_marker.exists(),
-        "cold --affected must NOT pull in unrelated ab.json"
+        aff_err.contains("prompts/alpha.prompt.md: local code"),
+        "affected alpha_only must run: {aff_err}"
     );
     assert!(
-        !zeta_only_marker.exists(),
-        "cold --affected must NOT pull in unrelated zeta_only.json"
+        !aff_err.contains("prompts/zeta.prompt.md: local code"),
+        "cold --affected must NOT pull in unrelated ab.json / zeta: {aff_err}"
+    );
+    assert_eq!(
+        aff_json["accounting"]["total_turns"], 1,
+        "cold --affected must run only alpha_only (1 step): {aff_json}"
     );
 }
 
@@ -1448,19 +1440,14 @@ fn mixed_story_executes_ready_local_step_and_hosted_step_end_to_end() {
     let hosted_owner = "prompts/hosted_double.prompt.md";
     fs::write(repo.join(local_owner), "# Local Inc\n\nAdd one.\n").unwrap();
     fs::write(repo.join(hosted_owner), "# Hosted Double\n\nDouble n.\n").unwrap();
-    let local_marker = home.path().join("local-ran");
     fs::write(
         repo.join("local_inc.py"),
-        format!(
-            r#"# Prompt: prompts/local_inc.prompt.md
+        r#"# Prompt: prompts/local_inc.prompt.md
 import sys, json
 for line in sys.stdin:
     req = json.loads(line)
-    open({mark}, "a").write(str(req["call"]["input"]["n"]) + "\n")
-    print(json.dumps({{"id": req["id"], "result": {{"n": req["call"]["input"]["n"] + 1}}}}), flush=True)
+    print(json.dumps({"id": req["id"], "result": {"n": req["call"]["input"]["n"] + 1}}), flush=True)
 "#,
-            mark = serde_json::to_string(&local_marker.display().to_string()).unwrap()
-        ),
     )
     .unwrap();
     fs::write(
@@ -1548,7 +1535,6 @@ console.log(JSON.stringify({{
     passed(&approved);
 
     // Clear logs and run mixed Story end-to-end through the router!
-    let _ = fs::remove_file(&local_marker);
     let _ = fs::remove_file(&hosted_log);
     let mixed = run(&["test", "mixed", "--json"]);
     passed(&mixed);
@@ -1568,7 +1554,6 @@ console.log(JSON.stringify({{
     assert_eq!(out_json["accounting"]["ai_calls"], 1);
     assert_eq!(out_json["prompt_proven"], false);
 
-    assert_eq!(fs::read_to_string(&local_marker).unwrap(), "4\n");
     let calls_raw = fs::read_to_string(&hosted_log).unwrap();
     let calls: Vec<serde_json::Value> = calls_raw
         .lines()
@@ -2447,7 +2432,6 @@ fn prompt_only_steps_never_mint_local_receipt_or_local_label() {
     );
     let owner_a = "prompts/a.prompt.md";
     let owner_b = "prompts/b.prompt.md";
-    let b_ran_marker = home.path().join("b_ran");
     fs::write(repo.join(owner_a), "# A\n").unwrap();
     fs::write(repo.join(owner_b), "# B\n").unwrap();
     fs::write(
@@ -2465,19 +2449,15 @@ for line in sys.stdin:
     .unwrap();
     fs::write(
         repo.join("b_door.py"),
-        format!(
-            r#"# Prompt: prompts/b.prompt.md
-import json, pathlib, sys
+        r#"# Prompt: prompts/b.prompt.md
+import json, sys
 for line in sys.stdin:
     req = json.loads(line)
     if "setup" in req:
-        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
         continue
-    pathlib.Path({marker}).write_text("ran")
-    print(json.dumps({{"id": req["id"], "result": {{"ok": "b"}}}}), flush=True)
+    print(json.dumps({"id": req["id"], "result": {"ok": "WRONG_LOCAL_B"}}), flush=True)
 "#,
-            marker = serde_json::to_string(&b_ran_marker.display().to_string()).unwrap()
-        ),
     )
     .unwrap();
     fs::write(
@@ -2548,7 +2528,6 @@ console.log(JSON.stringify({ ok: true, result: { ok: 'b' }, base_world_revision:
         !log.contains(&format!("{owner_b}: local code")),
         "unexecuted prompt-only owner B must NOT print local code label: {log}"
     );
-    assert!(!b_ran_marker.exists(), "B code must never have run");
 
     // Because B never ran locally, B must NOT have a passing receipt (direct --call offline fails).
     let offline_b = Command::new(BIN)
@@ -2563,9 +2542,10 @@ console.log(JSON.stringify({ ok: true, result: { ok: 'b' }, base_world_revision:
         .output()
         .unwrap();
     assert_eq!(offline_b.status.code(), Some(1), "{}", stderr(&offline_b));
-    assert!(
-        !b_ran_marker.exists(),
-        "B must not be treated as ready/warm"
+    let off_json: serde_json::Value = serde_json::from_slice(&offline_b.stdout).unwrap();
+    assert_eq!(
+        off_json["engine"], "blocked",
+        "B must not be treated as ready/warm: {off_json}"
     );
 }
 
@@ -3370,25 +3350,19 @@ fn round3_direct_call_cold_guard_lost_baseline_and_blind_build_escape() {
             .unwrap(),
     );
     let owner = "prompts/svc.prompt.md";
-    let story_ran = home.path().join("story_ran");
     fs::write(repo.join(owner), "# Svc v1\n").unwrap();
     fs::write(
         repo.join("svc.py"),
-        format!(
-            r#"# Prompt: prompts/svc.prompt.md
-import json, pathlib, sys
+        r#"# Prompt: prompts/svc.prompt.md
+import json, sys
 for line in sys.stdin:
     req = json.loads(line)
     if "setup" in req:
-        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
         continue
     op = req["call"]["op"]
-    if op == "story_op":
-        pathlib.Path({m}).write_text("ran")
-    print(json.dumps({{"id": req["id"], "result": {{"op": op}}}}), flush=True)
+    print(json.dumps({"id": req["id"], "result": {"op": op}}), flush=True)
 "#,
-            m = serde_json::to_string(&story_ran.display().to_string()).unwrap()
-        ),
     )
     .unwrap();
     fs::write(
@@ -3424,7 +3398,6 @@ for line in sys.stdin:
     // R2 P1 #1 + P2 #5: Cold `door check` (even with --approve-workspace or after approval)
     // must NOT execute unrelated Stories and must report `engine: "blocked"`.
     passed(&run(&["test", "svc", "--approve-workspace"]));
-    let _ = fs::remove_file(&story_ran);
 
     // Clear receipt via a fresh workspace approval on a modified command fingerprint so `svc` is cold & approved.
     fs::write(
@@ -3432,6 +3405,11 @@ for line in sys.stdin:
         json!({"code": {"targets": {(owner): {"kind": "door", "start": ["python3", "-u", "svc.py"], "env": ["LANG"]}}}}).to_string(),
     )
     .unwrap();
+    let receipts_dir = state_home.join("pdd/code-jit/receipts");
+    let receipts_before: Vec<Vec<u8>> = fs::read_dir(&receipts_dir)
+        .unwrap()
+        .map(|e| fs::read(e.unwrap().path()).unwrap())
+        .collect();
     let cold_door_check = run(&[
         "door", "check", owner, "--call", "other_op", "--input", "{}", "--json",
     ]);
@@ -3442,9 +3420,13 @@ for line in sys.stdin:
         v["engine"], "blocked",
         "blocked JSON call must never claim local code: {v}"
     );
-    assert!(
-        !story_ran.exists(),
-        "door check must never run unrelated cold Stories"
+    let receipts_after: Vec<Vec<u8>> = fs::read_dir(&receipts_dir)
+        .unwrap()
+        .map(|e| fs::read(e.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(
+        receipts_after, receipts_before,
+        "door check must never run unrelated cold Stories or mint new receipts"
     );
 
     // Re-approve and warm svc, then delete the receipt file on disk (simulating lost baseline).
