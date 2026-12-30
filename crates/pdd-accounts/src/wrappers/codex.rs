@@ -673,8 +673,16 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             seat: Some(&seat_meta),
         });
         if seat_notice.should_print() && !launch_policy.suppress_seat_notice {
+            let mut printed_notice = false;
             if let Some(notice) = seat_notice.notice() {
                 let _ = writeln!(stderr, "{}", redact_secrets(notice, &[]));
+                printed_notice = true;
+            }
+            if let Some(apps_notice) = launch_policy.apps_disabled_notice.as_deref() {
+                let _ = writeln!(stderr, "{}", redact_secrets(apps_notice, &[]));
+                printed_notice = true;
+            }
+            if printed_notice {
                 let _ = stderr.flush();
             }
         }
