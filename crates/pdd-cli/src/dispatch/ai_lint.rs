@@ -1895,9 +1895,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_exec(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(path, "#!/bin/sh\nexit 0\n", 0o755);
     }
 
     #[test]

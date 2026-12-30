@@ -79,7 +79,7 @@ With `--json`, the CLI extends the existing `test` or `prove` JSON envelope with
 |---|---|
 | `outcome` | `Simulated`, `Proved`, `Failed` or `Not proved`. |
 | `coverage` | Clause ID to `{status, parts}`, with `parts` mapping every declared part ID to its displayed proof level. Clause and part order is by ID. |
-| `hint` | `null` or `Run pdd test --live-local.` on successful stage-one tests with missing or stale required live evidence. |
+| `hint` | `null` or `Run pdd test for local proof.` on successful `--mock` simulated tests with missing or stale required live evidence. |
 | `reasons` | Optional map of clause ID to exact plain-English reason when that clause is `Not proved` (missing `real` approval, unconnected `test-api`, cap limit, queued approval, or stale proof hash). |
 | `queued_approvals` | Optional list of queued approval descriptors added to `pdd approvals` during skip mode. |
 | `sandbox_mode` | Optional isolation mode selected for the run: `os` or `vm`. |

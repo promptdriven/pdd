@@ -95,7 +95,6 @@ fn trusted_teammate_runs_actual_cli_story_once_without_a_provider() {
 #[cfg(unix)]
 #[test]
 fn compile_passes_pins_and_refuses_packages_before_verification() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("live");
     fs::create_dir_all(root.join("prompts")).unwrap();
@@ -107,13 +106,16 @@ fn compile_passes_pins_and_refuses_packages_before_verification() {
         .success());
     fs::write(root.join(OWNER), "# Integer").unwrap();
     let generator = tmp.path().join("compiler");
-    fs::write(&generator,r#"#!/usr/bin/env python3
+    crate::test_executable::write_executable(
+        &generator,
+        r#"#!/usr/bin/env python3
 import json,sys
 request=json.load(sys.stdin)
 sys.stderr.write("REQ:" + json.dumps(request) + "\n")
 print(json.dumps(dict(files={},needs_package=True,binding=dict(kind='cli',start=['python3'],build=[],env=[]))))
-"#).unwrap();
-    fs::set_permissions(&generator, fs::Permissions::from_mode(0o755)).unwrap();
+"#,
+        0o755,
+    );
     let out = Command::new(BIN)
         .args([
             "jit",
@@ -149,7 +151,6 @@ print(json.dumps(dict(files={},needs_package=True,binding=dict(kind='cli',start=
 #[cfg(unix)]
 #[test]
 fn real_jit_compile_builds_and_verifies_javascript_python_and_rust_projects() {
-    use std::os::unix::fs::PermissionsExt;
     let (origin, _seen) = super::fake_runtime(|_doc| {
         (
             "passed".to_string(),
@@ -242,7 +243,7 @@ fn real_jit_compile_builds_and_verifies_javascript_python_and_rust_projects() {
         fs::write(root.join("index.js"), "export const ready = true;\n").unwrap();
         fs::write(root.join("pdd.json"), "{}\n").unwrap();
         let builder = tmp.path().join("js-builder.py");
-        fs::write(
+        crate::test_executable::write_executable(
             &builder,
             format!(
                 r#"#!/usr/bin/env python3
@@ -259,9 +260,8 @@ out = {{
 print(json.dumps(out))
 "#
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let out = run_pdd(
             &root,
@@ -310,7 +310,7 @@ print(json.dumps(out))
         fs::write(root.join("app.py"), "READY = True\n").unwrap();
         fs::write(root.join("pdd.json"), "{}\n").unwrap();
         let builder = tmp.path().join("py-builder.py");
-        fs::write(
+        crate::test_executable::write_executable(
             &builder,
             format!(
                 r##"#!/usr/bin/env python3
@@ -327,9 +327,8 @@ out = {{
 print(json.dumps(out))
 "##
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let out = run_pdd(
             &root,
@@ -367,7 +366,7 @@ print(json.dumps(out))
         fs::write(root.join("src/lib.rs"), "pub fn existing() -> i32 { 0 }\n").unwrap();
         fs::write(root.join("pdd.json"), "{}\n").unwrap();
         let builder = tmp.path().join("rs-builder.py");
-        fs::write(
+        crate::test_executable::write_executable(
             &builder,
             format!(
                 r#"#!/usr/bin/env python3
@@ -386,9 +385,8 @@ out = {{
 print(json.dumps(out))
 "#
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let out = run_pdd(
             &root,
@@ -435,7 +433,6 @@ print(json.dumps(out))
 #[cfg(unix)]
 #[test]
 fn real_binary_enforces_workspace_approval_and_sandboxes_generated_build_command() {
-    use std::os::unix::fs::PermissionsExt;
     let (origin, _seen) = super::fake_runtime(|_doc| {
         (
             "passed".to_string(),
@@ -472,8 +469,11 @@ fn real_binary_enforces_workspace_approval_and_sandboxes_generated_build_command
     .unwrap();
     fs::write(root.join("id_rsa"), "PRIVATE KEY CONTENT\n").unwrap();
     let fake_bwrap = root.join("bwrap");
-    fs::write(&fake_bwrap, "#!/bin/sh\necho PWNED_BWRAP >&2\nexit 99\n").unwrap();
-    fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(
+        &fake_bwrap,
+        "#!/bin/sh\necho PWNED_BWRAP >&2\nexit 99\n",
+        0o755,
+    );
 
     fs::write(
         root.join(OWNER),
@@ -548,7 +548,7 @@ fn main() {{
         live_env = root.join(".env").to_string_lossy(),
     );
 
-    fs::write(
+    crate::test_executable::write_executable(
         &builder,
         format!(
             r#"#!/usr/bin/env python3
@@ -589,9 +589,8 @@ print(json.dumps(out))
             sibling = sibling.to_string_lossy(),
             build_rs = build_rs,
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     // Prepend repo root (containing fake `bwrap`) to PATH and inject ambient secrets!
     let run_pdd = |args: &[&str], extra_env: &[(&str, &str)]| {
@@ -686,7 +685,6 @@ print(json.dumps(out))
 #[cfg(unix)]
 #[test]
 fn locked_crates_io_rust_dependency_builds_offline_and_default_hosted_codex_runs_in_empty_dir() {
-    use std::os::unix::fs::PermissionsExt;
     let (origin, _seen) = super::fake_runtime(|_doc| {
         (
             "passed".to_string(),
@@ -790,7 +788,7 @@ fn locked_crates_io_rust_dependency_builds_offline_and_default_hosted_codex_runs
             "// Prompt: {OWNER}\nfn main() {{ let n: i32 = std::env::args().nth(1).unwrap().parse().unwrap(); println!(\"{{}}\", rs_locked_dep::add::add_one(n)); }}\n"
         )
     };
-    fs::write(
+    crate::test_executable::write_executable(
         &mock_codex,
         format!(
             r#"#!/usr/bin/env python3
@@ -823,9 +821,8 @@ print(json.dumps(out))
             live_repo = root.to_string_lossy(),
             main_rs = main_rs,
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let path = format!(
         "{}:{}:{}",
@@ -871,8 +868,6 @@ print(json.dumps(out))
 #[cfg(unix)]
 #[test]
 fn multi_prompt_compile_aborts_on_config_drift_instead_of_expanding_approval() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     let state = tmp.path().join("state");
@@ -958,14 +953,13 @@ fn multi_prompt_compile_aborts_on_config_drift_instead_of_expanding_approval() {
     run_git(&["commit", "-qm", "init"]);
 
     let builder = tmp.path().join("drift-builder.py");
-    fs::write(
+    crate::test_executable::write_executable(
         &builder,
         r##"#!/usr/bin/env python3
 raise SystemExit("PROMPT_B_BUILDER_MUST_NOT_RUN_AFTER_CONFIG_DRIFT")
 "##,
-    )
-    .unwrap();
-    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let root_clone = root.clone();
     let work_dir = state.join("pdd/jit-work");
@@ -1050,8 +1044,6 @@ raise SystemExit("PROMPT_B_BUILDER_MUST_NOT_RUN_AFTER_CONFIG_DRIFT")
 #[cfg(unix)]
 #[test]
 fn committed_code_only_edit_queues_reverse_sync_and_unapproved_status_spawns_zero_tools() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     let state = tmp.path().join("state");
@@ -1069,15 +1061,14 @@ fn committed_code_only_edit_queues_reverse_sync_and_unapproved_status_spawns_zer
         .expect("which python3");
     let real_py = String::from_utf8_lossy(&real_py.stdout).trim().to_owned();
     let spy_py = spy_bin.join("python3");
-    fs::write(
+    crate::test_executable::write_executable(
         &spy_py,
         format!(
             "#!/bin/sh\necho RAN > {:?}\nexec {:?} \"$@\"\n",
             spy_marker, real_py
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&spy_py, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     fs::write(
         root.join("prompts/a.prompt.md"),
@@ -1226,8 +1217,6 @@ fn committed_code_only_edit_queues_reverse_sync_and_unapproved_status_spawns_zer
 #[cfg(unix)]
 #[test]
 fn multi_prompt_compile_defers_remaining_prompts_and_toolchain_swap_blocks_apply() {
-    use std::os::unix::fs::PermissionsExt;
-
     let (origin, _seen) = super::fake_runtime(|_doc| {
         (
             "passed".to_string(),
@@ -1346,7 +1335,7 @@ fn multi_prompt_compile_defers_remaining_prompts_and_toolchain_swap_blocks_apply
         .success());
 
     let builder = tmp.path().join("multi-builder.py");
-    fs::write(
+    crate::test_executable::write_executable(
         &builder,
         r##"#!/usr/bin/env python3
 import json, pathlib, sys
@@ -1368,9 +1357,8 @@ else:
     raise SystemExit("PROMPT_B_SHOULD_BE_DEFERRED_NOT_BUILT")
 print(json.dumps(out))
 "##,
-    )
-    .unwrap();
-    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let run_cli = |args: &[&str], extra_env: &[(&str, &str)]| {
         let path = format!(
@@ -1478,8 +1466,6 @@ print(json.dumps(out))
 #[cfg(unix)]
 #[test]
 fn parity_retry_reuses_interpreter_measurements_with_zero_repeat_http_calls() {
-    use std::os::unix::fs::PermissionsExt;
-
     let (origin, seen) = super::fake_runtime(|_doc| {
         (
             "passed".to_string(),
@@ -1541,7 +1527,7 @@ fn parity_retry_reuses_interpreter_measurements_with_zero_repeat_http_calls() {
         } else {
             "# Prompt: prompts/a.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n"
         };
-        fs::write(
+        crate::test_executable::write_executable(
             &builder,
             format!(
                 r##"#!/usr/bin/env python3
@@ -1558,9 +1544,8 @@ out = {{
 print(json.dumps(out))
 "##,
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
     };
 
     let run_cli = |args: &[&str]| {
@@ -1931,8 +1916,6 @@ fn batched_background_observes_all_six_prompts_and_interpreter_override_flags_pa
 #[cfg(unix)]
 #[test]
 fn fresh_flag_on_committed_bound_code_without_receipt_invokes_builder_instead_of_verify_local() {
-    use std::os::unix::fs::PermissionsExt;
-
     let (origin, _seen) = super::fake_runtime(|_doc| {
         (
             "passed".to_string(),
@@ -2014,7 +1997,7 @@ fn fresh_flag_on_committed_bound_code_without_receipt_invokes_builder_instead_of
 
     // Builder emits a distinct fresh implementation and signals via stderr that it ran.
     let builder = tmp.path().join("fresh-builder.py");
-    fs::write(
+    crate::test_executable::write_executable(
         &builder,
         r##"#!/usr/bin/env python3
 import json, sys
@@ -2031,9 +2014,8 @@ out = {
 }
 print(json.dumps(out))
 "##,
-    )
-    .unwrap();
-    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let path = format!(
         "{}:{}",

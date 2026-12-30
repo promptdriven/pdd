@@ -17,7 +17,7 @@
       "id": "run-without-manifest",
       "op": "main",
       "input": {
-        "argv": ["test", "my-app", "--live-local", "--json"],
+        "argv": ["test", "my-app", "--json"],
         "project": {
           "needs": {"git": {"kind": "tool", "binary": "git"}},
           "parts": ["app"],
@@ -40,7 +40,7 @@
       "id": "run-with-manifest",
       "op": "main",
       "input": {
-        "argv": ["test", "my-app", "--live-local", "--command-manifest", "/tmp/my-app-commands.json", "--json"],
+        "argv": ["test", "my-app", "--command-manifest", "/tmp/my-app-commands.json", "--json"],
         "project": {
           "needs": {"git": {"kind": "tool", "binary": "git"}},
           "parts": ["app"],
@@ -62,7 +62,7 @@
       "id": "reject-malformed-manifest",
       "op": "main",
       "input": {
-        "argv": ["test", "my-app", "--live-local", "--command-manifest", "/tmp/my-app-commands.json", "--json"],
+        "argv": ["test", "my-app", "--command-manifest", "/tmp/my-app-commands.json", "--json"],
         "project": {
           "needs": {"git": {"kind": "tool", "binary": "git"}},
           "parts": ["app"],
@@ -83,7 +83,7 @@
       "id": "reject-unsandboxed-option",
       "op": "main",
       "input": {
-        "argv": ["test", "my-app", "--live-local", "--unsafe-no-sandbox", "--json"],
+        "argv": ["test", "my-app", "--unsafe-no-sandbox", "--json"],
         "project": {
           "needs": {"git": {"kind": "tool", "binary": "git"}},
           "parts": ["app"],
@@ -94,6 +94,49 @@
       "checks": {
         "sandbox-required": [
           ["result", "/exit_code", "=", 2],
+          ["calls", "sandbox.prepare", "=", 0],
+          ["calls", "sandbox.run", "=", 0],
+          ["calls", "sandbox.release", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-mock-sandbox-conflict",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--mock", "--sandbox", "vm", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}},
+          "parts": ["app"],
+          "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}
+        },
+        "host": {"approved": true, "tools": {"git": "ready"}}
+      },
+      "checks": {
+        "sandbox-required": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "sandbox.prepare", "=", 0],
+          ["calls", "sandbox.run", "=", 0],
+          ["calls", "sandbox.release", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-retired-live-local-flag",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--live-local", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}},
+          "parts": ["app"],
+          "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}
+        },
+        "host": {"approved": true, "tools": {"git": "ready"}}
+      },
+      "checks": {
+        "sandbox-required": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stderr", "contains", "--live-local was removed"],
           ["calls", "sandbox.prepare", "=", 0],
           ["calls", "sandbox.run", "=", 0],
           ["calls", "sandbox.release", "=", 0]

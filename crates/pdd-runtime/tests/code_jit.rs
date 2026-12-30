@@ -6,6 +6,10 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, net::TcpListener, path::Path, process::Command};
 use tempfile::{tempdir, TempDir};
 
+#[cfg(unix)]
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 fn words(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
 }
@@ -139,15 +143,13 @@ fn clean_environment() {
 #[test]
 #[cfg(unix)]
 fn allowlisted_toolchain_builds_and_starts() {
-    use std::os::unix::fs::PermissionsExt;
-
     // Isolate the test PATH and HOME from other tests running in parallel.
     if std::env::var_os("CS_TOOLCHAIN_CHILD").is_none() {
         let home = tempdir().unwrap();
         let bin = home.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let tool = bin.join("cart-compiler");
-        fs::write(
+        test_executable::write_executable(
             &tool,
             r#"#!/bin/sh
 set -eu
@@ -158,9 +160,8 @@ case "$0" in
     *) printf x >> builds; /bin/cp "$0" ./app ;;
 esac
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         assert!(Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "allowlisted_toolchain_builds_and_starts"])
             .env("CS_TOOLCHAIN_CHILD", "ambient-secret")

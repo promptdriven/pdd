@@ -43,6 +43,7 @@
         "argv": [
           "test",
           "my-app",
+          "--mock",
           "--json"
         ],
         "project": {
@@ -143,7 +144,7 @@
             "result",
             "/stdout#json:/live_local/hint",
             "=",
-            "Run pdd test --live-local."
+            "Run pdd test for local proof."
           ]
         ]
       }
@@ -155,6 +156,7 @@
         "argv": [
           "test",
           "my-app",
+          "--mock",
           "--json"
         ],
         "project": {
@@ -215,7 +217,7 @@
             "result",
             "/stdout#json:/live_local/hint",
             "=",
-            "Run pdd test --live-local."
+            "Run pdd test for local proof."
           ],
           [
             "calls",
@@ -233,6 +235,7 @@
         "argv": [
           "test",
           "my-app",
+          "--mock",
           "--json"
         ],
         "project": {
@@ -497,7 +500,6 @@
         "argv": [
           "test",
           "my-app",
-          "--live-local",
           "--json"
         ],
         "project": {
