@@ -1396,6 +1396,50 @@ pub fn run_check_ext(
     captured.exit_code
 }
 
+const NON_ORDINARY_CHECK_FLAGS: &[&str] = &[
+    "--step",
+    "--lf",
+    "--retry",
+    "--request",
+    "--read",
+    "--reconcile",
+    "--reconcile-stale",
+    "--screen",
+    "--drawing",
+    "--affected",
+    "--journeys",
+    "--files",
+    "--explain-bindings",
+    "--live-local",
+];
+
+fn is_ordinary_check(options_map: &Map<String, Value>) -> bool {
+    !NON_ORDINARY_CHECK_FLAGS
+        .iter()
+        .any(|flag| options_map.contains_key(*flag))
+}
+
+fn is_client_narrowed_check(ext: &CheckOptionsExt, single_story_lf: bool) -> bool {
+    ext.base.affected || ext.base.journeys.is_some() || (ext.base.last_failed && !single_story_lf)
+}
+
+fn is_scoped_files_check(
+    ext: &CheckOptionsExt,
+    options_map: &Map<String, Value>,
+    client_narrows: bool,
+) -> bool {
+    ext.base.files
+        && !client_narrows
+        && !ext.base.lint_only
+        && !ext.base.local_only
+        && !ext.base.remote
+        && !ext.base.scenario_only
+        && !NON_ORDINARY_CHECK_FLAGS
+            .iter()
+            .filter(|&&flag| flag != "--files")
+            .any(|flag| options_map.contains_key(*flag))
+}
+
 fn read_failed_receipt(receipt: Option<&PayloadTempFile>) -> (BTreeSet<String>, BTreeSet<String>) {
     let Some(file) = receipt else {
         return (BTreeSet::new(), BTreeSet::new());
@@ -1602,52 +1646,52 @@ fn run_check_command(
             let selection = select_tests(&found, &normalized);
             let selected: Vec<_> = selection.selected().iter().collect();
             let is_step = !ext.base.steps.is_empty();
-            let ordinary = ![
-                "--step",
-                "--lf",
-                "--retry",
-                "--request",
-                "--read",
-                "--reconcile",
-                "--reconcile-stale",
-                "--screen",
-                "--drawing",
-                "--affected",
-                "--journeys",
-                "--files",
-                "--explain-bindings",
-                "--live-local",
-            ]
-            .iter()
-            .any(|flag| options_map.contains_key(*flag));
+            let ordinary = is_ordinary_check(&options_map);
             // A refused compact scenario has no compiled overlay. Delegating it
             // would diagnose the raw document as a malformed canonical scenario.
-            // Client-narrowed runs (--affected or multi-Story --lf) may drop a
-            // malformed scenario in the runtime client, so only refuse when the
-            // bridge owns the final selection. Two tests without a Story
-            // (story_path == None) are unrelated and never count as one Story.
+            // Client-narrowed runs (--affected, --journeys, or multi-Story --lf) may
+            // drop a malformed scenario in the runtime client, so only refuse or
+            // scope planning when the bridge owns the final selection. Two tests
+            // without a Story (story_path == None) are unrelated and never count as
+            // one Story.
             let single_story_lf = ext.base.last_failed
+                && !ext.base.files
+                && !ext.base.explain_bindings
+                && ext.base.read.is_none()
+                && ext.base.retry.is_none()
+                && ext.base.reconcile.is_none()
+                && !ext.base.reconcile_stale
                 && selected
                     .first()
                     .and_then(|first| first.story_path())
                     .is_some_and(|story| {
                         selected.iter().all(|test| test.story_path() == Some(story))
                     });
-            let client_narrows = ext.base.affected || (ext.base.last_failed && !single_story_lf);
+            let client_narrows = is_client_narrowed_check(ext, single_story_lf);
+            let scoped_files = is_scoped_files_check(ext, &options_map, client_narrows);
+            let live_local_direct = ext.live_local.enabled
+                && !ext.base.files
+                && !ext.base.explain_bindings
+                && ext.base.read.is_none()
+                && ext.base.retry.is_none()
+                && ext.base.reconcile.is_none()
+                && !ext.base.reconcile_stale;
             let refused_binding = !client_narrows
-                && (ext.base.files || is_step || single_story_lf || ext.live_local.enabled)
+                && (scoped_files || is_step || single_story_lf || live_local_direct)
                 && selected.iter().any(|test| {
                     test.short_refusal()
                         .is_some_and(|r| r.code() == "invalid-simulation-binding")
                 });
-            let all: Vec<_> = found.tests().iter().collect();
+            let all: Vec<_>;
+            let plan_selection = if ordinary || is_step || scoped_files || refused_binding {
+                &selected
+            } else {
+                all = found.tests().iter().collect();
+                &all
+            };
             let plan = plan(
                 &found,
-                if ordinary || is_step || refused_binding {
-                    &selected
-                } else {
-                    &all
-                },
+                plan_selection,
                 PlanOptions {
                     include_documents: true,
                     explicit_file: ordinary
