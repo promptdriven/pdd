@@ -1388,6 +1388,89 @@ export function total(amount, rate = 0.1) {
   await new Promise(resolve => child.once('exit', resolve));
 });
 
+test('door-v2-js (#4448): database swap.returns shapes, duplicate-column refusal, undescribed op refusal, and invalid setup rejection', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-js-returns-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, 'src'), { recursive: true });
+  writeFileSync(join(cwd, 'src', 'db.mjs'), 'export async function query() {}\nexport async function get() {}\nexport async function run() {}\nexport async function extra() {}\n');
+  writeFileSync(join(cwd, 'src', 'shop.mjs'), `
+    import { query, get, run, extra } from './db.mjs';
+    export async function allItems() { return await query('select sku, stock from items'); }
+    export async function oneItem(sku) { return await get('select sku, stock from items where sku = ?', [sku]); }
+    export async function insertOrder(sku) { return await run('insert into orders (sku) values (?)', [sku]); }
+    export async function dupCols() { return await query('select a.sku, b.sku from items a join items b'); }
+    export async function callUndescribed() { return await extra('select 1'); }
+  `);
+  const hashes = {
+    'src/db.mjs': createHash('sha256').update(readFileSync(join(cwd, 'src', 'db.mjs'))).digest('hex'),
+    'src/shop.mjs': createHash('sha256').update(readFileSync(join(cwd, 'src', 'shop.mjs'))).digest('hex'),
+  };
+  const setup = {
+    file: 'src/shop.mjs',
+    modules: {
+      'prompts/shop.prompt.md': {
+        file: 'src/shop.mjs',
+        operations: { allItems: [], oneItem: ['sku'], insertOrder: ['sku'], dupCols: [], callUndescribed: [] },
+      },
+      'prompts/db.prompt.md': {
+        file: 'src/db.mjs',
+        operations: { query: [], get: [], run: [], extra: [] },
+        swap: {
+          kind: 'database',
+          resource: 'shop',
+          returns: {
+            query: 'rows',
+            get: 'row',
+            run: { changes: 'changes', lastInsertRowid: 'last_insert_id' },
+          },
+        },
+      },
+    },
+    file_hashes: hashes,
+  };
+  const res = spawnSync(process.execPath, [host, '--root', cwd, join(cwd, 'src', 'shop.mjs')], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'prompts/shop.prompt.md', op: 'allItems', input: {} } },
+      { id: 1, reply: { columns: ['sku', 'stock'], rows: [['jam', 9], ['tea', 1]], rowCount: 2, affectedRows: 0, lastInsertId: null } },
+      { v: 'pdd.door.v2', id: 2, call: { prompt: 'prompts/shop.prompt.md', op: 'oneItem', input: { sku: 'coffee' } } },
+      { id: 2, reply: { columns: ['sku', 'stock'], rows: [], rowCount: 0, affectedRows: 0, lastInsertId: null } },
+      { v: 'pdd.door.v2', id: 3, call: { prompt: 'prompts/shop.prompt.md', op: 'insertOrder', input: { sku: 'tea' } } },
+      { id: 3, reply: { columns: [], rows: [], rowCount: 0, affectedRows: 1, lastInsertId: 42 } },
+      { v: 'pdd.door.v2', id: 4, call: { prompt: 'prompts/shop.prompt.md', op: 'dupCols', input: {} } },
+      { id: 4, reply: { columns: ['sku', 'sku'], rows: [['jam', 'jam']], rowCount: 1, affectedRows: 0, lastInsertId: null } },
+      { v: 'pdd.door.v2', id: 5, call: { prompt: 'prompts/shop.prompt.md', op: 'callUndescribed', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(res.status, 0, res.stderr);
+  const out = res.stdout.trim().split('\n').map(x => JSON.parse(x));
+  assert.deepEqual(out[0], { v: 'pdd.door.v2', setup_ok: true });
+  assert.deepEqual(out[2], { id: 1, result: [{ sku: 'jam', stock: 9 }, { sku: 'tea', stock: 1 }] });
+  assert.deepEqual(out[4], { id: 2, result: null });
+  assert.deepEqual(out[6], { id: 3, result: { changes: 1, lastInsertRowid: 42 } });
+  assert.deepEqual(out[8], { id: 4, error: { code: 'door-application-error' } });
+  assert.deepEqual(out[9], { id: 5, error: { code: 'door-application-error' } });
+
+  // Invalid `returns` on prompt swap fails closed at setup.
+  const bad = spawnSync(process.execPath, [host, '--root', cwd, join(cwd, 'src', 'shop.mjs')], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: JSON.stringify({
+      v: 'pdd.door.v2',
+      setup: {
+        file: 'src/shop.mjs',
+        substitutions: { './db.mjs': { kind: 'prompt', prompt: 'prompts/db.prompt.md', returns: { query: 'rows' } } },
+        file_hashes: hashes,
+      },
+    }) + '\n',
+  });
+  assert.notEqual(bad.status, 0);
+});
+
 test('safe read-only node_modules npm loading works with pinned file_hashes while blocking all escapes (#4452)', t => {
   const outer = mkdtempSync(join(tmpdir(), 'pdd-door-npm-'));
   t.after(() => rmSync(outer, { recursive: true, force: true }));

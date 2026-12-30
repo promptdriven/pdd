@@ -274,6 +274,11 @@ PY_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,127}\Z", re.ASCII)
 HEX64_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z", re.ASCII)
 SAFE_ID_TOKEN_RE = re.compile(r"\A[1-9][0-9]{0,15}\Z", re.ASCII)
 RESERVED_IDENTIFIERS = frozenset({"constructor", "prototype", "__proto__"})
+DB_RETURN_SHAPES = frozenset({
+    "rows", "row", "tuples", "tuple", "scalar",
+    "columns", "row_count", "changes", "last_insert_id",
+    "none", "raw",
+})
 
 POSIX_ERRNO_CODES = frozenset(
     {
@@ -965,6 +970,13 @@ def sanitize_application_error(
             and (exc_declared or exc_code in declared_codes)
         ):
             resolved_code = exc_code
+        elif exc_code is None and not isinstance(exc, SYSTEM_EXCEPTION_TYPES):
+            try:
+                fallback_msg = str(exc)
+            except (Exception, asyncio.CancelledError):
+                return {"code": "door-application-error"}
+            if is_valid_error_code(fallback_msg) and fallback_msg in declared_codes:
+                resolved_code = fallback_msg
 
     if resolved_code is None or is_system_or_runtime_error(exc, resolved_code, matched_by_class=matched_by_class):
         return {"code": "door-application-error"}
@@ -1011,20 +1023,55 @@ def is_safe_error_object(err) -> bool:
     return True
 
 
+def validate_db_returns(raw_returns) -> dict:
+    require_frame(isinstance(raw_returns, dict) and len(raw_returns) <= MAX_SUBSTITUTIONS)
+    clean = {}
+    for fn_name, shape_spec in raw_returns.items():
+        require_frame(
+            isinstance(fn_name, str)
+            and 0 < len(fn_name) <= 256
+            and "\x00" not in fn_name
+            and fn_name not in RESERVED_IDENTIFIERS
+        )
+        if isinstance(shape_spec, str):
+            require_frame(shape_spec in DB_RETURN_SHAPES)
+            clean[fn_name] = shape_spec
+        elif isinstance(shape_spec, dict):
+            require_frame(1 <= len(shape_spec) <= 32)
+            clean_fields = {}
+            for field_name, field_shape in shape_spec.items():
+                require_frame(
+                    isinstance(field_name, str)
+                    and 0 < len(field_name) <= 128
+                    and "\x00" not in field_name
+                    and field_name not in RESERVED_IDENTIFIERS
+                )
+                require_frame(isinstance(field_shape, str) and field_shape in DB_RETURN_SHAPES)
+                clean_fields[field_name] = field_shape
+            clean[fn_name] = clean_fields
+        else:
+            require_frame(False)
+    return clean
+
+
 def validate_one_substitution(sub) -> dict:
     require_frame(isinstance(sub, dict))
-    require_frame(set(sub.keys()).issubset({"kind", "prompt", "resource"}))
+    require_frame(set(sub.keys()).issubset({"kind", "prompt", "resource", "returns"}))
     kind = sub.get("kind")
     if kind == "prompt":
         prompt = sub.get("prompt")
         require_frame(isinstance(prompt, str) and 0 < len(prompt) <= 512 and "\x00" not in prompt)
         require_frame(sub.get("resource") is None)
+        require_frame(sub.get("returns") is None)
         return {"kind": "prompt", "prompt": prompt}
     if kind == "database":
         resource = sub.get("resource")
         require_frame(is_valid_identifier(resource))
         require_frame(sub.get("prompt") is None)
-        return {"kind": "database", "resource": resource}
+        out = {"kind": "database", "resource": resource}
+        if "returns" in sub and sub["returns"] is not None:
+            out["returns"] = validate_db_returns(sub["returns"])
+        return out
     raise _ProtocolError("door-invalid-frame")
 
 
@@ -1946,6 +1993,103 @@ class DoorSession:
                 return mod
             raise
 
+    def _refuse_call(self, reason: str):
+        ctx = _ACTIVE_CALL_CTX.get()
+        if ctx is not None:
+            guard = ctx[3]
+            with guard["lock"]:
+                if guard["refusal"] is None:
+                    guard["refusal"] = reason
+        try:
+            sys.stderr.write(f"door-v2-py: {reason}\n")
+            sys.stderr.flush()
+        except OSError:
+            pass
+        raise TypeError(reason)
+
+    def _shape_db_reply(self, reply, shape_spec, fn_name: str):
+        if shape_spec == "raw":
+            return reply
+        if not isinstance(reply, dict):
+            self._refuse_call(f"database-reply-invalid:{fn_name}")
+        raw_columns = reply.get("columns")
+        if raw_columns is None:
+            columns = []
+        elif isinstance(raw_columns, list) and all(isinstance(c, str) for c in raw_columns):
+            columns = raw_columns
+        else:
+            self._refuse_call(f"database-reply-invalid:{fn_name}")
+        raw_rows = reply.get("rows")
+        if raw_rows is None:
+            rows = []
+        elif isinstance(raw_rows, list) and all(
+            isinstance(r, list) and (not columns or len(r) == len(columns))
+            for r in raw_rows
+        ):
+            rows = raw_rows
+        else:
+            self._refuse_call(f"database-reply-invalid:{fn_name}")
+
+        def _extract(kind: str):
+            if kind == "raw":
+                return reply
+            if kind == "none":
+                return None
+            if kind == "columns":
+                return list(columns)
+            if kind == "rows":
+                if len(set(columns)) != len(columns):
+                    self._refuse_call(f"database-duplicate-column:{fn_name}")
+                if not columns or not rows:
+                    return []
+                return [dict(zip(columns, r)) for r in rows]
+            if kind == "row":
+                if len(set(columns)) != len(columns):
+                    self._refuse_call(f"database-duplicate-column:{fn_name}")
+                if not columns or not rows:
+                    return None
+                return dict(zip(columns, rows[0]))
+            if kind == "tuples":
+                if not columns or not rows:
+                    return []
+                return [tuple(r) for r in rows]
+            if kind == "tuple":
+                if not columns or not rows:
+                    return None
+                return tuple(rows[0])
+            if kind == "scalar":
+                if not columns or not rows or not rows[0]:
+                    return None
+                return rows[0][0]
+            if kind == "row_count":
+                if "rowCount" in reply:
+                    rc = reply["rowCount"]
+                    if type(rc) is not int:
+                        self._refuse_call(f"database-reply-invalid:{fn_name}")
+                    return rc
+                return len(rows)
+            if kind == "changes":
+                if "affectedRows" in reply:
+                    ar = reply["affectedRows"]
+                    if type(ar) is not int:
+                        self._refuse_call(f"database-reply-invalid:{fn_name}")
+                    return ar
+                return 0
+            if kind == "last_insert_id":
+                if "lastInsertId" in reply:
+                    lid = reply["lastInsertId"]
+                    if lid is not None and type(lid) is not int:
+                        self._refuse_call(f"database-reply-invalid:{fn_name}")
+                    return lid
+                return None
+            self._refuse_call(f"database-return-shape-unsupported:{fn_name}")
+
+        if isinstance(shape_spec, str):
+            return _extract(shape_spec)
+        if isinstance(shape_spec, dict):
+            return {field: _extract(field_shape) for field, field_shape in shape_spec.items()}
+        self._refuse_call(f"database-return-shape-unsupported:{fn_name}")
+
     def ask(self, kind, payload, *, expected_call_id=None, fallback_ctx=None):
         if self.broken:
             raise _ProtocolError("door-invalid-frame")
@@ -1954,7 +2098,7 @@ class DoorSession:
             ctx = fallback_ctx
         if ctx is None:
             raise RuntimeError("door-port-inactive")
-        ctx_cid, ctx_state, parent_cid = ctx
+        ctx_cid, ctx_state, parent_cid, _ctx_guard = ctx
         if expected_call_id is not None and ctx_cid != expected_call_id:
             raise RuntimeError("door-port-inactive")
         cid = ctx_cid
@@ -2319,6 +2463,8 @@ class DoorSession:
         entries: 'list[tuple[dict, dict[str, list[str]]]]',
         reexported_errors: 'dict[str, type]',
         async_ops: 'set[str] | None' = None,
+        *,
+        from_modules: bool = True,
     ) -> 'types.ModuleType':
         mod = types.ModuleType(mod_name)
         for err_name, err_cls in reexported_errors.items():
@@ -2326,33 +2472,54 @@ class DoorSession:
 
         async_names = async_ops or set()
         assigned_ops = {}
+        assigned_db_shapes = {}
         fallback_prompt = None
         has_explicit_ops = False
         db_resource = None
 
         def wrap_maybe_async(fn, name: str):
             if name in async_names:
-                async def _async_wrapper(*args, **kwargs):
-                    loop = asyncio.get_running_loop()
-                    ctx = contextvars.copy_context()
+                def _async_wrapper(*args, **kwargs):
                     active = _ACTIVE_CALL_CTX.get()
-                    # Serialize sibling async swapped ops within the same call id BEFORE
-                    # occupying a worker thread so arbitrary asyncio.gather fan-out uses
-                    # at most 1 thread per active call depth (<= MAX_REENTRY_DEPTH + 1)
-                    # and can never exhaust _swap_executor during re-entry.
-                    swap_lock = self._get_async_swap_lock(active[0], loop) if active is not None else None
-                    if swap_lock is not None:
-                        async with swap_lock:
-                            return await loop.run_in_executor(
-                                self._get_swap_executor(),
-                                lambda: ctx.run(fn, *args, **kwargs),
-                            )
-                    return await loop.run_in_executor(
-                        self._get_swap_executor(),
-                        lambda: ctx.run(fn, *args, **kwargs),
-                    )
+                    entry = None
+                    guard = None
+                    if active is not None:
+                        guard = active[3]
+                        entry = [False, None]
+
+                    async def _run():
+                        if entry is not None and guard is not None:
+                            with guard["lock"]:
+                                entry[0] = True
+                        loop = asyncio.get_running_loop()
+                        ctx = contextvars.copy_context()
+                        cur = _ACTIVE_CALL_CTX.get()
+                        # Serialize sibling async swapped ops within the same call id BEFORE
+                        # occupying a worker thread so arbitrary asyncio.gather fan-out uses
+                        # at most 1 thread per active call depth (<= MAX_REENTRY_DEPTH + 1)
+                        # and can never exhaust _swap_executor during re-entry.
+                        swap_lock = self._get_async_swap_lock(cur[0], loop) if cur is not None else None
+                        if swap_lock is not None:
+                            async with swap_lock:
+                                return await loop.run_in_executor(
+                                    self._get_swap_executor(),
+                                    lambda: ctx.run(fn, *args, **kwargs),
+                                )
+                        return await loop.run_in_executor(
+                            self._get_swap_executor(),
+                            lambda: ctx.run(fn, *args, **kwargs),
+                        )
+
+                    coro = _run()
+                    if entry is not None and guard is not None:
+                        entry[1] = coro
+                        with guard["lock"]:
+                            guard["pending_coros"].append(entry)
+                    return coro
 
                 _async_wrapper.__name__ = name
+                if hasattr(inspect, "markcoroutinefunction"):
+                    inspect.markcoroutinefunction(_async_wrapper)
                 return _async_wrapper
 
             def _sync_wrapper(*args, **kwargs):
@@ -2399,8 +2566,45 @@ class DoorSession:
                 return list(params)
             return params
 
+        def _bind_db_sql_args(fn_name: str, param_names: 'list[str]', args, kwargs):
+            sql_keys = {"sql"}
+            params_keys = {"params"}
+            if len(param_names) >= 1 and param_names[0]:
+                sql_keys.add(param_names[0])
+            if len(param_names) >= 2 and param_names[1]:
+                params_keys.add(param_names[1])
+            kw = dict(kwargs)
+            sql = _UNSET
+            params = _UNSET
+            if len(args) >= 1:
+                sql = args[0]
+            else:
+                for k in list(kw.keys()):
+                    if k in sql_keys:
+                        if sql is not _UNSET:
+                            self._refuse_call(f"database-call-unsupported:{fn_name}")
+                        sql = kw.pop(k)
+            if sql is _UNSET or not isinstance(sql, str):
+                self._refuse_call(f"database-call-unsupported:{fn_name}")
+            if len(args) == 2:
+                params = _normalize_sql_params(args[1])
+            elif len(args) > 2:
+                if any(k in params_keys for k in kw):
+                    self._refuse_call(f"database-call-unsupported:{fn_name}")
+                params = list(args[1:])
+            for k in list(kw.keys()):
+                if k in params_keys:
+                    if params is not _UNSET:
+                        self._refuse_call(f"database-call-unsupported:{fn_name}")
+                    params = _normalize_sql_params(kw.pop(k))
+            if kw:
+                self._refuse_call(f"database-call-unsupported:{fn_name}")
+            return sql, ([] if params is _UNSET else params)
+
         def make_db_fns(resource: str):
             def _local_query(sql: str, params=None):
+                if not isinstance(sql, str):
+                    self._refuse_call("database-call-unsupported:local_query")
                 return self.ask(
                     "port",
                     {
@@ -2414,6 +2618,8 @@ class DoorSession:
                 )
 
             def _execute(statement: str, params=None):
+                if not isinstance(statement, str):
+                    self._refuse_call("database-call-unsupported:execute")
                 return self.ask(
                     "port",
                     {
@@ -2426,7 +2632,31 @@ class DoorSession:
                     },
                 )
 
-            return _local_query, _local_query, _execute
+            def _make_shaped(fn_name: str, shape_spec, param_names: 'list[str]'):
+                def _shaped(*args, **kwargs):
+                    sql, bound_params = _bind_db_sql_args(fn_name, param_names, args, kwargs)
+                    reply = self.ask(
+                        "port",
+                        {
+                            "op": "sql.local_query",
+                            "args": {
+                                "resource": resource,
+                                "sql": sql,
+                                "params": bound_params,
+                            },
+                        },
+                    )
+                    return self._shape_db_reply(reply, shape_spec, fn_name)
+
+                return _shaped
+
+            def _make_refused(fn_name: str):
+                def _refused(*_args, **_kwargs):
+                    self._refuse_call(f"database-return-shape-unspecified:{fn_name}")
+
+                return _refused
+
+            return _local_query, _local_query, _execute, _make_shaped, _make_refused
 
         for swap, operations in entries:
             if swap["kind"] == "prompt":
@@ -2457,27 +2687,57 @@ class DoorSession:
                 if db_resource is not None and db_resource != resource:
                     raise _ProtocolError("door-invalid-frame")
                 db_resource = resource
-                _raw_query, _raw_local_query, _raw_execute = make_db_fns(resource)
+                _raw_query, _raw_local_query, _raw_execute, _make_shaped, _make_refused = make_db_fns(resource)
                 mod.resource = resource  # type: ignore[attr-defined]
-                if operations:
+                returns_map = swap.get("returns")
+                if operations or returns_map:
                     has_explicit_ops = True
-                for name, raw_fn in (
-                    ("query", _raw_query),
-                    ("local_query", _raw_local_query),
-                    ("execute", _raw_execute),
-                ):
-                    owner = ("database", resource)
-                    if name in assigned_ops and assigned_ops[name] != owner:
-                        raise _ProtocolError("door-invalid-frame")
-                    assigned_ops[name] = owner
-                    setattr(mod, name, wrap_maybe_async(raw_fn, name))
-                for op_name in operations:
-                    if op_name not in ("resource", "query", "local_query", "execute"):
+                if not from_modules and returns_map is None:
+                    # Named top-level `substitutions` without explicit `returns` keep the Host's raw reply.
+                    for name, raw_fn in (
+                        ("query", _raw_query),
+                        ("local_query", _raw_local_query),
+                        ("execute", _raw_execute),
+                    ):
+                        owner = ("database", resource)
+                        if name in assigned_ops and assigned_ops[name] != owner:
+                            raise _ProtocolError("door-invalid-frame")
+                        assigned_ops[name] = owner
+                        setattr(mod, name, wrap_maybe_async(raw_fn, name))
+                else:
+                    # Swapped project database module (or substitution with explicit `returns`):
+                    # build the exact declared return shape for every described function, and
+                    # refuse any undescribed function fail-closed instead of leaking raw replies.
+                    ret = returns_map if isinstance(returns_map, dict) else {}
+                    target_names = list(operations.keys())
+                    for rname in ret:
+                        if rname not in target_names:
+                            target_names.append(rname)
+                    if not target_names:
+                        target_names.append("query")
+                    for op_name in target_names:
+                        if op_name == "resource":
+                            continue
                         owner = ("database", resource)
                         if op_name in assigned_ops and assigned_ops[op_name] != owner:
                             raise _ProtocolError("door-invalid-frame")
                         assigned_ops[op_name] = owner
-                        setattr(mod, op_name, wrap_maybe_async(_raw_query, op_name))
+                        if op_name in ret:
+                            shape_spec = ret[op_name]
+                            if op_name in assigned_db_shapes and assigned_db_shapes[op_name] != shape_spec:
+                                raise _ProtocolError("door-invalid-frame")
+                            assigned_db_shapes[op_name] = shape_spec
+                            p_names = operations.get(op_name, [])
+                            setattr(
+                                mod,
+                                op_name,
+                                wrap_maybe_async(_make_shaped(op_name, shape_spec, p_names), op_name),
+                            )
+                        elif op_name not in assigned_db_shapes:
+                            setattr(mod, op_name, wrap_maybe_async(_make_refused(op_name), op_name))
+                    if "execute" not in target_names and "execute" not in assigned_ops:
+                        assigned_ops["execute"] = ("database", resource)
+                        setattr(mod, "execute", wrap_maybe_async(_raw_execute, "execute"))
 
         if fallback_prompt is not None:
             if not hasattr(mod, "invoke"):
@@ -2839,6 +3099,7 @@ class DoorSession:
                     [(s, o) for (_rf, s, o) in spec_entries],
                     {},
                     async_ops=async_ops,
+                    from_modules=True,
                 )
                 swapped_modules[mod_name] = mod_obj
                 if "." not in mod_name:
@@ -2858,7 +3119,7 @@ class DoorSession:
                             sub_mod_names.add(alias_key)
                     async_ops = self._inspect_async_ops(norm_spec, sub_mod_names)
                     mod_obj = self._build_swapped_module(
-                        mod_name, [(sub, {})], {}, async_ops=async_ops
+                        mod_name, [(sub, {})], {}, async_ops=async_ops, from_modules=False
                     )
                     swapped_modules[mod_name] = mod_obj
                     if "." not in mod_name:
@@ -3253,7 +3514,8 @@ class DoorSession:
         prev_id = self.current_id
         self.current_id = cid
         port_active = [True, 0]
-        call_ctx = (cid, port_active, prev_id)
+        call_guard = {"lock": threading.Lock(), "refusal": None, "pending_coros": []}
+        call_ctx = (cid, port_active, prev_id, call_guard)
         ctx_token = _ACTIVE_CALL_CTX.set(call_ctx)
 
         def _scoped_port_call(port_op, args, _cid=cid, _active=port_active, _ctx=call_ctx):
@@ -3385,6 +3647,39 @@ class DoorSession:
             else:
                 reply = {"error": {"code": "door-application-error"}}
         finally:
+            unawaited_detected = False
+            with call_guard["lock"]:
+                pending_coros = list(call_guard["pending_coros"])
+                call_guard["pending_coros"].clear()
+            for awaited_flag, coro in pending_coros:
+                if not awaited_flag:
+                    unawaited_detected = True
+                    if coro is not None:
+                        try:
+                            coro.close()
+                        except Exception:
+                            pass
+            if unawaited_detected:
+                with call_guard["lock"]:
+                    if call_guard["refusal"] is None:
+                        call_guard["refusal"] = "reply-not-awaited"
+                try:
+                    sys.stderr.write(f"door-v2-py: {op}: reply-not-awaited\n")
+                    sys.stderr.flush()
+                except OSError:
+                    pass
+            with call_guard["lock"]:
+                refusal_reason = call_guard["refusal"]
+            if (
+                refusal_reason is not None
+                and reply is not None
+                and not self.hash_violation
+                and not (
+                    isinstance(reply.get("error"), dict)
+                    and reply["error"].get("code") == "door-hash-mismatch"
+                )
+            ):
+                reply = {"error": {"code": "door-application-error"}}
             with self._wire_cv:
                 drain_marked = (
                     self._event_loop_tid is not None

@@ -433,12 +433,14 @@ fn java_shop_setup(swapped_prompts: &[&str], typed: bool) -> DoorSetup {
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("shop".into()),
+                ..Default::default()
             })
         } else if swapped_prompts.contains(name) {
             Some(Substitution {
                 kind: "prompt".into(),
                 prompt: Some(prompt(name)),
                 resource: None,
+                ..Default::default()
             })
         } else {
             None
@@ -1223,6 +1225,7 @@ public class OrderProcessor {
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("orders".into()),
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -1239,6 +1242,7 @@ public class OrderProcessor {
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("catalog".into()),
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -1844,6 +1848,7 @@ public class Swallower {
                         kind: "prompt".into(),
                         prompt: Some(prompt("stockroom")),
                         resource: None,
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -1946,6 +1951,7 @@ public class Report {
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("inv".into()),
+                ..Default::default()
             },
         )]),
         fixed_time: Some("2026-06-15T10:30:00Z".into()),
@@ -2143,6 +2149,7 @@ public class Service {
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("main".into()),
+                ..Default::default()
             },
         )]),
         ..Default::default()
@@ -2233,6 +2240,7 @@ for raw in sys.stdin:
                         kind: "prompt".into(),
                         prompt: Some(prompt("remote")),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::from([(
                         "OUT_OF_STOCK".into(),
@@ -2252,6 +2260,7 @@ for raw in sys.stdin:
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("main".into()),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },

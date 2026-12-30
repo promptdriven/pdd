@@ -325,12 +325,18 @@ fn shop_setup(language: &str, swapped_prompts: &[&str], typed: bool) -> DoorSetu
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("shop".into()),
+                returns: if language == "python" {
+                    BTreeMap::from([("query".into(), DbReturnShape::Named("raw".into()))])
+                } else {
+                    BTreeMap::new()
+                },
             })
         } else if swapped_prompts.contains(name) {
             Some(Substitution {
                 kind: "prompt".into(),
                 prompt: Some(prompt(name)),
                 resource: None,
+                ..Default::default()
             })
         } else {
             None
@@ -946,6 +952,10 @@ def lazy_unpinned():
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("orders".into()),
+                returns: BTreeMap::from([
+                    ("query".into(), DbReturnShape::Named("raw".into())),
+                    ("query_pairs".into(), DbReturnShape::Named("raw".into())),
+                ]),
             }),
             errors: BTreeMap::new(),
         },
@@ -959,6 +969,7 @@ def lazy_unpinned():
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("catalog".into()),
+                returns: BTreeMap::from([("query".into(), DbReturnShape::Named("raw".into()))]),
             }),
             errors: BTreeMap::new(),
         },
@@ -1300,6 +1311,7 @@ pub fn write_readonly_catalog(sku: &str, price: i64) -> Value {
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("orders".into()),
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },
@@ -1313,6 +1325,7 @@ pub fn write_readonly_catalog(sku: &str, price: i64) -> Value {
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("catalog".into()),
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },
@@ -1377,6 +1390,7 @@ pub fn write_readonly_catalog(sku: &str, price: i64) -> Value {
         kind: "prompt".into(),
         prompt: Some(prompt("pricing")),
         resource: None,
+        ..Default::default()
     });
     let swapped_setup = DoorSetup {
         modules: swapped_modules,
@@ -1860,6 +1874,7 @@ pub fn call_nested(_sku: &str) -> String {
                 kind: "prompt".into(),
                 prompt: Some("prompts/nested.prompt.md".into()),
                 resource: None,
+                ..Default::default()
             }),
             errors: BTreeMap::from([(
                 "MISSING_SKU".into(),
@@ -2132,6 +2147,7 @@ pub fn boom() -> Value {
             kind: "database".into(),
             prompt: None,
             resource: Some("main".into()),
+            ..Default::default()
         },
     );
     let mut modules = BTreeMap::new();
@@ -2592,6 +2608,7 @@ pub mod checkout;
                     kind: "prompt".into(),
                     prompt: Some("prompts/pricing.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 }),
                 errors: BTreeMap::new(),
             },
@@ -2634,6 +2651,7 @@ pub mod checkout;
                 kind: "prompt".into(),
                 prompt: Some("prompts/pricing.prompt.md".into()),
                 resource: None,
+                ..Default::default()
             },
         );
         let setup_bad_sub = DoorSetup {
@@ -2807,6 +2825,7 @@ pub fn both_clocks() -> (u64, u64) {
                     kind: "prompt".into(),
                     prompt: Some("prompts/pricing.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 }),
                 errors: err_map,
             },
@@ -2958,6 +2977,7 @@ pub fn version() -> i64 {
                     kind: "prompt".into(),
                     prompt: Some("prompts/pricing.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 }),
                 errors: BTreeMap::new(),
             },
@@ -2980,6 +3000,7 @@ pub fn version() -> i64 {
                 kind: "prompt".into(),
                 prompt: Some("prompts/pricing.prompt.md".into()),
                 resource: None,
+                ..Default::default()
             },
         );
         let err_sub = prepare_rust_door(
@@ -3286,6 +3307,7 @@ def write_then_denied_catalog():
                             kind: "database".into(),
                             prompt: None,
                             resource: Some("orders".into()),
+                            ..Default::default()
                         }),
                         errors: BTreeMap::new(),
                     },
@@ -3299,6 +3321,7 @@ def write_then_denied_catalog():
                             kind: "database".into(),
                             prompt: None,
                             resource: Some("catalog".into()),
+                            ..Default::default()
                         }),
                         errors: BTreeMap::new(),
                     },
@@ -3474,6 +3497,7 @@ pub fn write_then_denied_catalog() -> Value {
                             kind: "database".into(),
                             prompt: None,
                             resource: Some("orders".into()),
+                            ..Default::default()
                         }),
                         errors: BTreeMap::new(),
                     },
@@ -3487,6 +3511,7 @@ pub fn write_then_denied_catalog() -> Value {
                             kind: "database".into(),
                             prompt: None,
                             resource: Some("catalog".into()),
+                            ..Default::default()
                         }),
                         errors: BTreeMap::new(),
                     },
@@ -3655,6 +3680,7 @@ pub use crate::impl_pricing::quote;
                             kind: "prompt".into(),
                             prompt: Some("prompts/pricing.prompt.md".into()),
                             resource: None,
+                            ..Default::default()
                         }),
                         errors: BTreeMap::new(),
                     },
@@ -4095,6 +4121,7 @@ pub fn execute(input: Value) -> Value {
                         kind: "prompt".into(),
                         prompt: Some("prompts/pricing.prompt.md".into()),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -4872,6 +4899,7 @@ pub fn version() -> i64 { 1 }
                     kind: "prompt".into(),
                     prompt: Some("prompts/pricing.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 }),
                 errors: BTreeMap::new(),
             },
@@ -5018,6 +5046,7 @@ include!("unix_impl.rs");
                     kind: "prompt".into(),
                     prompt: Some("prompts/pricing.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 }),
                 errors: BTreeMap::new(),
             },
@@ -5350,6 +5379,7 @@ pub fn summarize(sku: String) -> serde_json::Value {
                         kind: "prompt".into(),
                         prompt: Some("prompts/pricing.prompt.md".into()),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -5485,6 +5515,7 @@ pub fn ping() -> String {
                         kind: "prompt".into(),
                         prompt: Some("prompts/pricing.prompt.md".into()),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -5870,6 +5901,7 @@ pub fn checkout(sku: String) -> Result<serde_json::Value, StockError> {
                     kind: "prompt".into(),
                     prompt: Some("prompts/stock.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 }),
                 errors: BTreeMap::from([(
                     "UNSUPPORTED".into(),
@@ -5898,6 +5930,7 @@ pub fn checkout(sku: String) -> Result<serde_json::Value, StockError> {
                         kind: "prompt".into(),
                         prompt: Some("prompts/stock.prompt.md".into()),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::from([
                         (
@@ -6221,6 +6254,7 @@ pub fn inner_reentry_check() -> serde_json::Value {
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("shop".into()),
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -6234,6 +6268,7 @@ pub fn inner_reentry_check() -> serde_json::Value {
                         kind: "prompt".into(),
                         prompt: Some("prompts/helper.prompt.md".into()),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -7055,6 +7090,7 @@ pub fn release_and_check_worker() -> String {
                         kind: "prompt".into(),
                         prompt: Some("prompts/pricing.prompt.md".into()),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -7763,6 +7799,7 @@ pub fn add(a: i32, b: i32) -> i32 {
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("main".into()),
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -8359,6 +8396,7 @@ pub fn read_clocks() -> Vec<u64> {
                     kind: "database".into(),
                     prompt: None,
                     resource: Some("main".into()),
+                    ..Default::default()
                 }),
                 errors: BTreeMap::new(),
             },
@@ -8390,6 +8428,7 @@ pub fn read_clocks() -> Vec<u64> {
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("main".into()),
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -8823,6 +8862,7 @@ pub fn run_all() -> Result<Summary, String> {
                     kind: "prompt".into(),
                     prompt: Some("prompts/other.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 }),
                 errors: BTreeMap::from([("PRIV_ERR".into(), "src/errors.rs#PrivErr".into())]),
             },
@@ -8852,6 +8892,7 @@ pub fn run_all() -> Result<Summary, String> {
                     kind: "database".into(),
                     prompt: None,
                     resource: Some("main".into()),
+                    ..Default::default()
                 }),
                 errors: BTreeMap::new(),
             },
@@ -8865,6 +8906,7 @@ pub fn run_all() -> Result<Summary, String> {
                     kind: "prompt".into(),
                     prompt: Some("prompts/hosted.prompt.md".into()),
                     resource: None,
+                    ..Default::default()
                 }),
                 errors: BTreeMap::from([(
                     "FAIL_ALIAS".into(),
@@ -9328,6 +9370,7 @@ pub fn roundtrip_nul_err(tag: String) -> Result<String, err_swap::NulErr> {
                         kind: "prompt".into(),
                         prompt: Some("prompts/remote.prompt.md".into()),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -9341,6 +9384,7 @@ pub fn roundtrip_nul_err(tag: String) -> Result<String, err_swap::NulErr> {
                         kind: "prompt".into(),
                         prompt: Some("prompts/err_remote.prompt.md".into()),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::from([("NUL_ERR".into(), "src/err_swap.rs#NulErr".into())]),
                 },
@@ -9863,6 +9907,7 @@ pub fn run_dup_col_pairs() -> Result<Vec<(i64, i64)>, String> {
                     kind: "database".into(),
                     prompt: None,
                     resource: Some("main".into()),
+                    ..Default::default()
                 }),
                 errors: BTreeMap::new(),
             },
@@ -9899,6 +9944,7 @@ pub fn run_dup_col_pairs() -> Result<Vec<(i64, i64)>, String> {
                 kind: "prompt".into(),
                 prompt: Some("prompts/remote.prompt.md".into()),
                 resource: None,
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },
@@ -9915,6 +9961,7 @@ pub fn run_dup_col_pairs() -> Result<Vec<(i64, i64)>, String> {
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("main".into()),
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },

@@ -282,12 +282,14 @@ fn go_shop_setup(swapped_prompts: &[&str], typed: bool) -> DoorSetup {
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("shop".into()),
+                ..Default::default()
             })
         } else if swapped_prompts.contains(name) {
             Some(Substitution {
                 kind: "prompt".into(),
                 prompt: Some(prompt(name)),
                 resource: None,
+                ..Default::default()
             })
         } else {
             None
@@ -963,6 +965,7 @@ func PanicWithSecret() string {
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("orders".into()),
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },
@@ -976,6 +979,7 @@ func PanicWithSecret() string {
                 kind: "database".into(),
                 prompt: None,
                 resource: Some("catalog".into()),
+                ..Default::default()
             }),
             errors: BTreeMap::new(),
         },
@@ -989,6 +993,7 @@ func PanicWithSecret() string {
                 kind: "prompt".into(),
                 prompt: Some(prompt("quota")),
                 resource: None,
+                ..Default::default()
             }),
             errors: BTreeMap::from([("QUOTA_EXCEEDED".into(), "app/errors.go#QuotaError".into())]),
         },
@@ -1426,6 +1431,7 @@ var Discount = func(amount int) int {
                         kind: "prompt".into(),
                         prompt: Some(prompt("pricer")),
                         resource: None,
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },
@@ -1978,6 +1984,7 @@ func TxCommitAndRollback() (map[string]interface{}, error) {
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("logs".into()),
+                        ..Default::default()
                     }),
                     errors: BTreeMap::new(),
                 },

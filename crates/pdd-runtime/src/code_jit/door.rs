@@ -31,6 +31,13 @@ pub struct Call {
     pub input: Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DbReturnShape {
+    Named(String),
+    Object(BTreeMap<String, String>),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Substitution {
@@ -39,6 +46,8 @@ pub struct Substitution {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub returns: BTreeMap<String, DbReturnShape>,
 }
 
 /// One module that a program answers for, or that a prompt or a database answers for it.
@@ -2713,6 +2722,7 @@ pub(crate) fn validate_setup(
                     .as_deref()
                     .is_none_or(|p| p.is_empty() || p.len() > 512 || p.contains('\0'))
                     || sub.resource.is_some()
+                    || !sub.returns.is_empty()
                 {
                     return Err(error("door-invalid-setup"));
                 }
@@ -2726,6 +2736,7 @@ pub(crate) fn validate_setup(
                 {
                     return Err(error("door-invalid-setup"));
                 }
+                validate_db_returns(&sub.returns)?;
             }
             _ => return Err(error("door-invalid-setup")),
         }
@@ -2736,6 +2747,61 @@ pub(crate) fn validate_setup(
     for code in &setup.declared_errors {
         if !is_valid_error_code(code) || code.starts_with("door-") {
             return Err(error("door-invalid-setup"));
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_db_return_shape_name(name: &str) -> bool {
+    matches!(
+        name,
+        "rows"
+            | "row"
+            | "tuples"
+            | "tuple"
+            | "scalar"
+            | "columns"
+            | "row_count"
+            | "changes"
+            | "last_insert_id"
+            | "none"
+            | "raw"
+    )
+}
+
+fn is_valid_db_return_key(key: &str, max_len: usize) -> bool {
+    !key.is_empty()
+        && key.len() <= max_len
+        && !key.contains('\0')
+        && !matches!(key, "constructor" | "prototype" | "__proto__")
+}
+
+fn validate_db_returns(returns: &BTreeMap<String, DbReturnShape>) -> io::Result<()> {
+    if returns.len() > 256 {
+        return Err(error("door-invalid-setup"));
+    }
+    for (fn_name, shape) in returns {
+        if !is_valid_db_return_key(fn_name, 256) {
+            return Err(error("door-invalid-setup"));
+        }
+        match shape {
+            DbReturnShape::Named(name) => {
+                if !is_valid_db_return_shape_name(name) {
+                    return Err(error("door-invalid-setup"));
+                }
+            }
+            DbReturnShape::Object(fields) => {
+                if fields.is_empty() || fields.len() > 32 {
+                    return Err(error("door-invalid-setup"));
+                }
+                for (field_name, field_shape) in fields {
+                    if !is_valid_db_return_key(field_name, 128)
+                        || !is_valid_db_return_shape_name(field_shape)
+                    {
+                        return Err(error("door-invalid-setup"));
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -2811,6 +2877,7 @@ mod setup_validation_tests {
                     kind: "prompt".into(),
                     prompt: Some("prompts/b\0.prompt.md".into()),
                     resource: None,
+                    returns: BTreeMap::new(),
                 }),
                 errors: BTreeMap::new(),
             },
@@ -2841,10 +2908,111 @@ mod setup_validation_tests {
                     kind: "prompt".into(),
                     prompt: Some("prompts/pricing.prompt.md".into()),
                     resource: None,
+                    returns: BTreeMap::new(),
                 }),
                 errors: BTreeMap::new(),
             },
         );
         assert!(validate_setup(&js_multi, None).is_ok());
+
+        // Database swap `returns` accepts valid scalar & object shapes and rejects invalid ones.
+        let mut db_ok = DoorSetup::default();
+        db_ok.modules.insert(
+            "prompts/db.prompt.md".into(),
+            DoorModule {
+                file: "shop/db.py".into(),
+                operations: BTreeMap::from([
+                    ("query".into(), vec!["sql".into(), "params".into()]),
+                    ("run".into(), vec!["sql".into(), "params".into()]),
+                ]),
+                swap: Some(Substitution {
+                    kind: "database".into(),
+                    prompt: None,
+                    resource: Some("shop".into()),
+                    returns: BTreeMap::from([
+                        ("query".into(), DbReturnShape::Named("rows".into())),
+                        (
+                            "run".into(),
+                            DbReturnShape::Object(BTreeMap::from([
+                                ("changes".into(), "changes".into()),
+                                ("lastInsertRowid".into(), "last_insert_id".into()),
+                            ])),
+                        ),
+                    ]),
+                }),
+                errors: BTreeMap::new(),
+            },
+        );
+        assert!(validate_setup(&db_ok, None).is_ok());
+
+        let mut prompt_with_returns = DoorSetup::default();
+        prompt_with_returns.modules.insert(
+            "prompts/p.prompt.md".into(),
+            DoorModule {
+                file: "shop/p.py".into(),
+                operations: BTreeMap::new(),
+                swap: Some(Substitution {
+                    kind: "prompt".into(),
+                    prompt: Some("prompts/p.prompt.md".into()),
+                    resource: None,
+                    returns: BTreeMap::from([("f".into(), DbReturnShape::Named("raw".into()))]),
+                }),
+                errors: BTreeMap::new(),
+            },
+        );
+        assert_eq!(
+            validate_setup(&prompt_with_returns, None)
+                .unwrap_err()
+                .to_string(),
+            "door-invalid-setup"
+        );
+
+        let mut bad_shape = DoorSetup::default();
+        bad_shape.modules.insert(
+            "prompts/db.prompt.md".into(),
+            DoorModule {
+                file: "shop/db.py".into(),
+                operations: BTreeMap::new(),
+                swap: Some(Substitution {
+                    kind: "database".into(),
+                    prompt: None,
+                    resource: Some("shop".into()),
+                    returns: BTreeMap::from([(
+                        "query".into(),
+                        DbReturnShape::Named("unknown_shape".into()),
+                    )]),
+                }),
+                errors: BTreeMap::new(),
+            },
+        );
+        assert_eq!(
+            validate_setup(&bad_shape, None).unwrap_err().to_string(),
+            "door-invalid-setup"
+        );
+
+        let mut empty_obj_shape = DoorSetup::default();
+        empty_obj_shape.modules.insert(
+            "prompts/db.prompt.md".into(),
+            DoorModule {
+                file: "shop/db.py".into(),
+                operations: BTreeMap::new(),
+                swap: Some(Substitution {
+                    kind: "database".into(),
+                    prompt: None,
+                    resource: Some("shop".into()),
+                    returns: BTreeMap::from([(
+                        "query".into(),
+                        DbReturnShape::Object(BTreeMap::new()),
+                    )]),
+                }),
+                errors: BTreeMap::new(),
+            },
+        );
+        assert_eq!(
+            validate_setup(&empty_obj_shape, None)
+                .unwrap_err()
+                .to_string(),
+            "door-invalid-setup"
+        );
     }
 }

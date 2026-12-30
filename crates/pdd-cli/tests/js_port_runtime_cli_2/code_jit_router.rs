@@ -8782,6 +8782,7 @@ pub fn ping() -> Value {
                         kind: "database".into(),
                         prompt: None,
                         resource: Some("rs_db".into()),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -8836,7 +8837,7 @@ pub fn ping() -> Value {
             "prompts/py_db.prompt.md": {
                 "file": "py_pkg/db.py",
                 "operations": { "query": [] },
-                "swap": { "kind": "database", "resource": "py_db" }
+                "swap": { "kind": "database", "resource": "py_db", "returns": { "query": "raw" } }
             }
         },
         "file_hashes": {
