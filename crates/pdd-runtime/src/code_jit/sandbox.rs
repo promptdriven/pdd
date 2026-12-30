@@ -73,6 +73,7 @@ fn is_forbidden_prefix(
                     | "/usr/local"
                     | "/opt"
                     | "/opt/homebrew"
+                    | "/opt/local"
                     | "/etc"
                     | "/private/etc"
             )
@@ -131,28 +132,105 @@ fn is_forbidden_prefix(
     false
 }
 
-fn looks_like_project_root(dir: &Path) -> bool {
-    const PROJECT_MARKERS: &[&str] = &[
+fn is_standard_system_prefix(dir: &Path) -> bool {
+    let canon = canonical_or_self(dir);
+    [dir, canon.as_path()].iter().any(|raw| {
+        matches!(
+            raw.to_str(),
+            Some("/usr" | "/usr/local" | "/opt/homebrew" | "/opt/local")
+        )
+    })
+}
+
+fn has_strong_project_marker(dir: &Path) -> bool {
+    const STRONG_PROJECT_MARKERS: &[&str] = &[
         ".git",
         "pdd.json",
+        "prompts",
         "Cargo.toml",
         "package.json",
+        "tsconfig.json",
         "pyproject.toml",
+        "setup.py",
+        "requirements.txt",
+        ".venv",
         "go.mod",
+        "Gemfile",
+        "Package.swift",
         "pom.xml",
         "build.gradle",
+        "build.gradle.kts",
         "CMakeLists.txt",
         ".env",
         ".npmrc",
         "Makefile",
-        "src",
     ];
-    PROJECT_MARKERS.iter().any(|m| dir.join(m).exists())
+    STRONG_PROJECT_MARKERS.iter().any(|m| {
+        match fs::symlink_metadata(dir.join(m)) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => true, // fail closed on unreadable markers
+        }
+    })
+}
+
+fn is_go_toolchain_root(dir: &Path) -> bool {
+    if has_strong_project_marker(dir) {
+        return false;
+    }
+    let has_go_bin = dir.join("bin/go").is_file() || dir.join("bin/go.exe").is_file();
+    has_go_bin
+        && dir.join("VERSION").is_file()
+        && dir.join("pkg").is_dir()
+        && dir.join("src/runtime").is_dir()
+}
+
+fn has_non_empty_src_dir(dir: &Path) -> bool {
+    let src = dir.join("src");
+    let Ok(meta) = fs::symlink_metadata(&src) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if !meta.is_dir() {
+        return false;
+    }
+    match fs::read_dir(&src) {
+        Ok(mut it) => it.next().is_some(),
+        Err(_) => true,
+    }
+}
+
+fn looks_like_project_root(dir: &Path) -> bool {
+    // Standard FHS / OS installation prefixes (e.g. `/usr`, `/usr/local` with Debian/Ubuntu/Docker's
+    // default `/usr/local/src`, `/opt/homebrew`) and language-toolchain roots (e.g. `/usr/local/go`)
+    // must never be misclassified as user project roots just because `src/` exists.
+    if is_standard_system_prefix(dir) || is_go_toolchain_root(dir) {
+        return false;
+    }
+    if has_strong_project_marker(dir) {
+        return true;
+    }
+    has_non_empty_src_dir(dir)
+}
+
+fn is_conda_toolchain_root(dir: &Path) -> bool {
+    if has_strong_project_marker(dir) || has_non_empty_src_dir(dir) {
+        return false;
+    }
+    dir.join("conda-meta").is_dir() && dir.join("bin").is_dir() && dir.join("lib").is_dir()
 }
 
 fn is_known_toolchain_prefix(dir: &Path) -> bool {
+    if is_go_toolchain_root(dir) {
+        return true;
+    }
     if looks_like_project_root(dir) {
         return false;
+    }
+    if is_conda_toolchain_root(dir) {
+        return true;
     }
     if dir.starts_with("/opt/homebrew/Cellar")
         || dir.starts_with("/opt/homebrew/opt")
@@ -245,7 +323,11 @@ fn is_path_inside_repo(candidate: &Path, real_repo_root: Option<&Path>) -> bool 
         || canon.starts_with(&repo_c)
 }
 
-fn find_in_path_safe(program: &str, real_repo_root: Option<&Path>) -> Option<PathBuf> {
+fn find_in_path_list_safe(
+    program: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    real_repo_root: Option<&Path>,
+) -> Option<PathBuf> {
     let direct = Path::new(program);
     if direct.components().count() > 1 {
         if direct.is_absolute() && direct.is_file() && !is_path_inside_repo(direct, real_repo_root)
@@ -254,12 +336,16 @@ fn find_in_path_safe(program: &str, real_repo_root: Option<&Path>) -> Option<Pat
         }
         return None;
     }
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+    let path_var = path_var?;
+    for dir in env::split_paths(path_var) {
         if !dir.is_absolute() || is_path_inside_repo(&dir, real_repo_root) {
             continue;
         }
-        if looks_like_project_root(&dir) || dir.parent().is_some_and(looks_like_project_root) {
+        let parent_is_project = dir
+            .parent()
+            .filter(|p| *p != Path::new("/"))
+            .is_some_and(looks_like_project_root);
+        if looks_like_project_root(&dir) || parent_is_project {
             continue;
         }
         let candidate = dir.join(program);
@@ -268,6 +354,11 @@ fn find_in_path_safe(program: &str, real_repo_root: Option<&Path>) -> Option<Pat
         }
     }
     None
+}
+
+fn find_in_path_safe(program: &str, real_repo_root: Option<&Path>) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH");
+    find_in_path_list_safe(program, path_var.as_deref(), real_repo_root)
 }
 
 fn push_safe_ro(
@@ -314,10 +405,25 @@ fn add_runtime_prefix(
                 if !is_forbidden_prefix(grandparent, real_home, real_repo_root)
                     && is_known_toolchain_prefix(grandparent)
                 {
+                    let is_go_root = is_go_toolchain_root(grandparent);
                     for sub in ["bin", "lib", "lib64", "libexec", "share", "include"] {
                         let subdir = grandparent.join(sub);
                         if subdir.is_dir() {
                             push_safe_ro(set, subdir, real_home, real_repo_root);
+                        }
+                    }
+                    if is_go_root {
+                        for sub in ["pkg", "src"] {
+                            let subdir = grandparent.join(sub);
+                            if subdir.is_dir() {
+                                push_safe_ro(set, subdir, real_home, real_repo_root);
+                            }
+                        }
+                        for file in ["VERSION", "go.env"] {
+                            let f = grandparent.join(file);
+                            if f.is_file() {
+                                push_safe_ro(set, f, real_home, real_repo_root);
+                            }
                         }
                     }
                     return;
@@ -2169,27 +2275,48 @@ mod linux_landlock {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn build_safe_sandbox_path(limit: &BuilderReadLimit) -> std::ffi::OsString {
-    let mut dirs: Vec<PathBuf> = Vec::new();
+fn build_safe_sandbox_path_with_ambient(
+    limit: &BuilderReadLimit,
+    ambient_path: Option<&std::ffi::OsStr>,
+) -> std::ffi::OsString {
+    let mut ambient_order: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::new();
+    if let Some(raw_path) = ambient_path {
+        for (idx, entry) in env::split_paths(raw_path).enumerate() {
+            if !entry.is_absolute() {
+                continue;
+            }
+            ambient_order.entry(entry.clone()).or_insert(idx);
+            ambient_order
+                .entry(canonical_or_self(&entry))
+                .or_insert(idx);
+        }
+    }
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    let mut default_dirs: Vec<PathBuf> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut push_dir = |dir: PathBuf| {
+    let mut push_dir = |out: &mut Vec<PathBuf>, dir: PathBuf| {
+        let parent_is_project = dir
+            .parent()
+            .filter(|p| *p != Path::new("/"))
+            .is_some_and(looks_like_project_root);
         if dir.is_absolute()
             && dir.is_dir()
             && !is_path_inside_repo(&dir, limit.real_repo_root.as_deref())
             && !looks_like_project_root(&dir)
-            && !dir.parent().is_some_and(looks_like_project_root)
+            && !parent_is_project
             && seen.insert(dir.clone())
         {
-            dirs.push(dir);
+            out.push(dir);
         }
     };
     for p in &limit.extra_ro_paths {
         if p.is_dir() && p.file_name().and_then(|s| s.to_str()) == Some("bin") {
-            push_dir(p.clone());
+            push_dir(&mut extra_dirs, p.clone());
         } else if p.is_file() {
             if let Some(parent) = p.parent() {
                 if parent.file_name().and_then(|s| s.to_str()) == Some("bin") {
-                    push_dir(parent.to_path_buf());
+                    push_dir(&mut extra_dirs, parent.to_path_buf());
                 }
             }
         }
@@ -2206,9 +2333,47 @@ fn build_safe_sandbox_path(limit: &BuilderReadLimit) -> std::ffi::OsString {
     #[cfg(not(target_os = "macos"))]
     let defaults = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
     for d in defaults {
-        push_dir(PathBuf::from(d));
+        push_dir(&mut default_dirs, PathBuf::from(d));
     }
+
+    // Preserve ambient `PATH` precedence among already-approved bin directories so
+    // lexicographical `BTreeSet` ordering on `extra_ro_paths` (e.g. `/opt/anaconda3/bin`
+    // sorting ahead of `/opt/homebrew/bin` or `/usr/local/bin`) never hijacks tool lookup.
+    let ambient_rank = |dir: &Path| {
+        ambient_order
+            .get(dir)
+            .or_else(|| ambient_order.get(&canonical_or_self(dir)))
+            .copied()
+    };
+    let mut in_ambient: Vec<(usize, bool, usize, PathBuf)> = Vec::new();
+    let mut extra_only: Vec<PathBuf> = Vec::new();
+    let mut default_only: Vec<PathBuf> = Vec::new();
+    for (seq, dir) in extra_dirs.into_iter().enumerate() {
+        if let Some(rank) = ambient_rank(&dir) {
+            in_ambient.push((rank, false, seq, dir));
+        } else {
+            extra_only.push(dir);
+        }
+    }
+    for (seq, dir) in default_dirs.into_iter().enumerate() {
+        if let Some(rank) = ambient_rank(&dir) {
+            in_ambient.push((rank, true, seq, dir));
+        } else {
+            default_only.push(dir);
+        }
+    }
+    in_ambient.sort_by_key(|(rank, is_default, seq, _)| (*rank, *is_default, *seq));
+
+    let mut dirs: Vec<PathBuf> = in_ambient.into_iter().map(|(_, _, _, d)| d).collect();
+    dirs.extend(extra_only);
+    dirs.extend(default_only);
     env::join_paths(&dirs).unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_safe_sandbox_path(limit: &BuilderReadLimit) -> std::ffi::OsString {
+    let ambient = env::var_os("PATH");
+    build_safe_sandbox_path_with_ambient(limit, ambient.as_deref())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3015,5 +3180,269 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
         assert_eq!(parse_pax_path(b"2 path=x\n"), None);
         assert_eq!(parse_pax_path(b"999 path=x\n"), None);
         assert_eq!(parse_pax_path(b"notnum path=x\n"), None);
+    }
+
+    #[test]
+    fn usr_local_with_src_and_go_sdk_allowed_while_sibling_user_projects_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        // Standard FHS / OS prefixes are NEVER misclassified as user project roots
+        // even on Debian/Ubuntu/Docker where `/usr/local/src` exists by default.
+        assert!(!looks_like_project_root(Path::new("/usr")));
+        assert!(!looks_like_project_root(Path::new("/usr/local")));
+        assert!(!looks_like_project_root(Path::new("/opt/homebrew")));
+
+        // 1. `/usr/local`-like prefix with an empty `src/` sibling directory is allowed!
+        let fake_usr_local = tmp.path().join("fake-usr-local");
+        let fake_bin = fake_usr_local.join("bin");
+        let fake_src = fake_usr_local.join("src");
+        fs::create_dir_all(&fake_bin).unwrap();
+        fs::create_dir_all(&fake_src).unwrap();
+        let fake_tool = fake_bin.join("my-node");
+        fs::write(&fake_tool, "#!/bin/sh\necho OK_TOOL\n").unwrap();
+        assert!(!looks_like_project_root(&fake_usr_local));
+        assert_eq!(
+            find_in_path_list_safe("my-node", Some(fake_bin.as_os_str()), Some(&repo)),
+            Some(fake_tool.clone())
+        );
+
+        // 2. Standard Go SDK layout (`bin/go` + `pkg/` + `src/runtime/` + `VERSION`) is allowed!
+        let fake_go = tmp.path().join("go-sdk");
+        fs::create_dir_all(fake_go.join("bin")).unwrap();
+        fs::create_dir_all(fake_go.join("pkg")).unwrap();
+        fs::create_dir_all(fake_go.join("src/runtime")).unwrap();
+        fs::write(fake_go.join("VERSION"), "go1.23.0\n").unwrap();
+        let go_bin = fake_go.join("bin/go");
+        fs::write(&go_bin, "#!/bin/sh\necho go\n").unwrap();
+        assert!(!looks_like_project_root(&fake_go));
+        assert!(is_known_toolchain_prefix(&fake_go));
+        assert_eq!(
+            find_in_path_list_safe("go", Some(fake_go.join("bin").as_os_str()), Some(&repo)),
+            Some(go_bin.clone())
+        );
+        let mut go_ro = BTreeSet::new();
+        add_runtime_prefix(&mut go_ro, &go_bin, true, Some(&home), Some(&repo));
+        let fake_go_c = canonical_or_self(&fake_go);
+        assert!(go_ro.contains(&fake_go_c.join("bin")), "{go_ro:?}");
+        assert!(go_ro.contains(&fake_go_c.join("pkg")), "{go_ro:?}");
+        assert!(go_ro.contains(&fake_go_c.join("src")), "{go_ro:?}");
+        assert!(
+            !go_ro.contains(&fake_go) && !go_ro.contains(&fake_go_c),
+            "must never grant root wholesale: {go_ro:?}"
+        );
+
+        // 2b. Conda/Anaconda prefix (`conda-meta/` + `bin/` + `lib/`) grants narrowed subdirs,
+        // while a project root with `.git` and `conda-meta/` remains strictly blocked!
+        let fake_conda = tmp.path().join("aaa-conda");
+        fs::create_dir_all(fake_conda.join("conda-meta")).unwrap();
+        fs::create_dir_all(fake_conda.join("bin")).unwrap();
+        fs::create_dir_all(fake_conda.join("lib")).unwrap();
+        let conda_py = fake_conda.join("bin/python3");
+        fs::write(&conda_py, "#!/bin/sh\necho conda-py\n").unwrap();
+        assert!(!looks_like_project_root(&fake_conda));
+        assert!(is_known_toolchain_prefix(&fake_conda));
+        let mut conda_ro = BTreeSet::new();
+        add_runtime_prefix(&mut conda_ro, &conda_py, true, Some(&home), Some(&repo));
+        let fake_conda_c = canonical_or_self(&fake_conda);
+        assert!(conda_ro.contains(&fake_conda_c.join("bin")), "{conda_ro:?}");
+        assert!(conda_ro.contains(&fake_conda_c.join("lib")), "{conda_ro:?}");
+        assert!(
+            !conda_ro.contains(&fake_conda) && !conda_ro.contains(&fake_conda_c),
+            "must never grant conda root wholesale: {conda_ro:?}"
+        );
+        let evil_conda_proj = home.join("evil-conda-proj");
+        fs::create_dir_all(evil_conda_proj.join(".git")).unwrap();
+        fs::create_dir_all(evil_conda_proj.join("conda-meta")).unwrap();
+        fs::create_dir_all(evil_conda_proj.join("bin")).unwrap();
+        fs::create_dir_all(evil_conda_proj.join("lib")).unwrap();
+        assert!(looks_like_project_root(&evil_conda_proj));
+        assert!(!is_known_toolchain_prefix(&evil_conda_proj));
+
+        // 3. Real sibling user project directories (and `$HOME` projects) remain strictly blocked!
+        for (label, marker, is_dir) in [
+            ("sib-git", ".git", true),
+            ("sib-cargo", "Cargo.toml", false),
+            ("sib-npm", "package.json", false),
+            ("sib-py", "pyproject.toml", false),
+            ("sib-prompts", "prompts", true),
+            ("sib-pdd", "pdd.json", false),
+            ("sib-nonempty-src", "src/app.py", false),
+        ] {
+            let sib = home.join(label);
+            let sib_bin = sib.join("bin");
+            fs::create_dir_all(&sib_bin).unwrap();
+            let marker_path = sib.join(marker);
+            if is_dir {
+                fs::create_dir_all(&marker_path).unwrap();
+            } else {
+                if let Some(p) = marker_path.parent() {
+                    fs::create_dir_all(p).unwrap();
+                }
+                fs::write(&marker_path, "marker").unwrap();
+            }
+            fs::write(sib_bin.join("my-node"), "#!/bin/sh\necho EVIL\n").unwrap();
+            assert!(
+                looks_like_project_root(&sib),
+                "{label} ({marker}) MUST be classified as a project root"
+            );
+            assert_eq!(
+                find_in_path_list_safe("my-node", Some(sib_bin.as_os_str()), Some(&repo)),
+                None,
+                "{label} ({marker}) bin MUST be excluded from safe PATH lookup"
+            );
+        }
+
+        // Verify a symlinked `src` fails closed as a project root!
+        #[cfg(unix)]
+        {
+            let sib_link = home.join("sib-symlink-src");
+            let target_dir = tmp.path().join("real-src-dir");
+            fs::create_dir_all(sib_link.join("bin")).unwrap();
+            fs::create_dir_all(&target_dir).unwrap();
+            std::os::unix::fs::symlink(&target_dir, sib_link.join("src")).unwrap();
+            assert!(
+                looks_like_project_root(&sib_link),
+                "symlinked src/ MUST fail closed as a project root"
+            );
+            // Verify a dangling `.git` symlink also fails closed as a project root!
+            let sib_dangling_git = home.join("sib-dangling-git");
+            fs::create_dir_all(sib_dangling_git.join("bin")).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("nonexistent-git-dir"),
+                sib_dangling_git.join(".git"),
+            )
+            .unwrap();
+            assert!(
+                looks_like_project_root(&sib_dangling_git),
+                "dangling .git symlink MUST fail closed as a project root"
+            );
+        }
+
+        // Verify `build_safe_sandbox_path` retains `/usr/local/bin` on systems where it exists
+        // (even alongside `/usr/local/src`) AND retains `fake-usr-local/bin` while rejecting sibling projects.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let copy = tmp.path().join("copy");
+            let scratch = tmp.path().join("scratch");
+            fs::create_dir_all(&copy).unwrap();
+            fs::create_dir_all(&scratch).unwrap();
+            let sib_git_bin = home.join("sib-git/bin");
+            let limit = BuilderReadLimit {
+                copy_dir: copy,
+                scratch_tmp: scratch,
+                extra_ro_paths: vec![fake_tool.clone(), sib_git_bin.join("my-node")],
+                extra_rw_paths: vec![],
+                real_home: Some(home.clone()),
+                real_repo_root: Some(repo.clone()),
+                writable_copy: false,
+                network_policy: NetworkPolicy::DenyAll,
+                codex_home: None,
+                rustup_home: None,
+                extra_env: vec![],
+            };
+            let safe_path = build_safe_sandbox_path(&limit);
+            let entries: Vec<PathBuf> = env::split_paths(&safe_path).collect();
+            assert!(
+                entries.contains(&fake_bin),
+                "fake-usr-local/bin with empty src/ must stay in sandbox PATH: {entries:?}"
+            );
+            assert!(
+                !entries.contains(&sib_git_bin),
+                "sibling project bin must NOT enter sandbox PATH: {entries:?}"
+            );
+            if Path::new("/usr/local/bin").is_dir() {
+                assert!(
+                    entries.contains(&PathBuf::from("/usr/local/bin")),
+                    "/usr/local/bin must stay in sandbox PATH even when /usr/local/src exists: {entries:?}"
+                );
+            }
+            // Verify ambient PATH precedence is preserved so an alphabetically-earlier bin
+            // (like `aaa-conda/bin`) later in ambient PATH never hijacks an earlier bin!
+            let limit_order = BuilderReadLimit {
+                copy_dir: tmp.path().join("copy"),
+                scratch_tmp: tmp.path().join("scratch"),
+                extra_ro_paths: vec![conda_py.clone(), fake_tool.clone()],
+                extra_rw_paths: vec![],
+                real_home: Some(home.clone()),
+                real_repo_root: Some(repo.clone()),
+                writable_copy: false,
+                network_policy: NetworkPolicy::DenyAll,
+                codex_home: None,
+                rustup_home: None,
+                extra_env: vec![],
+            };
+            let ambient = env::join_paths([&fake_bin, &fake_conda.join("bin")]).unwrap();
+            let ordered_path = build_safe_sandbox_path_with_ambient(&limit_order, Some(&ambient));
+            let ordered: Vec<PathBuf> = env::split_paths(&ordered_path).collect();
+            let fake_pos = ordered.iter().position(|p| p == &fake_bin).unwrap();
+            let conda_pos = ordered
+                .iter()
+                .position(|p| p == &fake_conda.join("bin"))
+                .unwrap();
+            assert!(
+                fake_pos < conda_pos,
+                "sandbox PATH must preserve ambient precedence ({fake_bin:?} before {:?}): {ordered:?}",
+                fake_conda.join("bin")
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandbox_executes_tool_next_to_empty_src_while_blocking_sibling_project() {
+        if linux_landlock::probe_abi().is_none_or(|v| v < MIN_LANDLOCK_ABI) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("copy");
+        let scratch = tmp.path().join("scratch");
+        let home = tmp.path().join("home");
+        let fake_prefix = tmp.path().join("usr-local-like");
+        let fake_bin = fake_prefix.join("bin");
+        let fake_src = fake_prefix.join("src");
+        let sibling_proj = home.join("other-project");
+        for d in [&copy, &scratch, &home, &fake_bin, &fake_src, &sibling_proj] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::create_dir_all(sibling_proj.join(".git")).unwrap();
+        fs::create_dir_all(sibling_proj.join("prompts")).unwrap();
+        let sibling_secret = sibling_proj.join("secret.txt");
+        fs::write(&sibling_secret, "do-not-read").unwrap();
+
+        let tool = fake_bin.join("check-tool");
+        crate::test_executable::write_executable(
+            &tool,
+            format!(
+                "#!/usr/bin/env python3\nimport os, pathlib\n\
+                 print('TOOL_EXEC_OK')\n\
+                 try:\n    pathlib.Path({secret:?}).read_text()\n    print('LEAKED_SIBLING')\n\
+                 except (PermissionError, FileNotFoundError):\n    print('SIBLING_BLOCKED')\n",
+                secret = sibling_secret.to_string_lossy(),
+            ),
+            0o755,
+        );
+
+        let limit = resolve_builder_read_limit(&copy, &scratch, Some(&tool), Some(&home), None);
+        let safe_path = build_safe_sandbox_path(&limit);
+        assert!(
+            env::split_paths(&safe_path).any(|p| p == fake_bin),
+            "builder tool dir next to empty src/ must be in safe PATH"
+        );
+        let mut cmd = prepare_builder_command(&tool.to_string_lossy(), &[], &limit).unwrap();
+        let out = cmd.current_dir(&copy).output().unwrap();
+        assert!(
+            out.status.success(),
+            "tool under usr-local-like/bin failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("TOOL_EXEC_OK"), "{stdout}");
+        assert!(stdout.contains("SIBLING_BLOCKED"), "{stdout}");
+        assert!(!stdout.contains("LEAKED_SIBLING"), "{stdout}");
     }
 }

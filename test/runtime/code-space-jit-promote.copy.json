@@ -42,6 +42,24 @@
       "op": "plan_code_promotion_target",
       "input": {"state":"stale","path":"billing/tax.rs","prompt_path":"prompts/tax.prompt.md","fresh":true,"boundary":"mcp"},
       "checks": {"edit-copy":[["result","/strategy","=","fresh"],["result","/diff","=",null],["result","/boundary","=","mcp"],["result","/path","=","billing/tax.rs"]]}
+    },
+    {
+      "id": "allow-usr-local-bin-with-src",
+      "op": "plan_code_promotion_target",
+      "input": {"state":"prompt-only","path":"billing/tax.ts","prompt_path":"prompts/tax.prompt.md","boundary":"cli","tool_path":"/usr/local/bin/node","tool_root_markers":["src"]},
+      "checks": {"edit-copy":[["result","/tool_allowed","=",true],["result","/read_scope","=","live-copy"],["result","/action","=","verify"]]}
+    },
+    {
+      "id": "block-sibling-project-tool",
+      "op": "plan_code_promotion_target",
+      "input": {"state":"prompt-only","path":"billing/tax.ts","prompt_path":"prompts/tax.prompt.md","boundary":"cli","tool_path":"/home/dev/other-app/bin/node","tool_root_markers":[".git","package.json"]},
+      "checks": {"edit-copy":[["result","/tool_allowed","=",false],["result","/read_scope","=","live-copy"]]}
+    },
+    {
+      "id": "require-direct-story",
+      "op": "admit_promoted_code",
+      "input": {"revision":"z","stories":0,"passed":0,"transitive_stories":1,"transitive_passed":1,"parity":true,"new_files":["billing/a.py"],"existing_files":[]},
+      "checks": {"stop-safely":[["result","/action","=","failed"],["result","/reason","=","stories"],["result","/failed_revision","=","z"],["result","/written","=",[]],["result","/saved","=",[]],["result","/receipt","=","none"],["result","/cleanup","=",true]]}
     }
   ]
 }

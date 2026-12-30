@@ -2061,3 +2061,463 @@ print(json.dumps(out))
     );
     assert_eq!(rows[0]["result"]["action"], "review");
 }
+
+/// Neither prompt has code yet, and no Story uses both. Building one (both explicitly via
+/// `pdd jit compile` and via automatic background build after 3 runs) must not wait for the other.
+#[cfg(unix)]
+#[test]
+fn a_prompt_can_be_built_while_another_prompt_has_no_code() {
+    let (origin, _) = super::fake_runtime(|_| {
+        let check = json!({"criterion_id": "ok", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true});
+        (
+            "passed".to_owned(),
+            json!({"samples": [{"steps": [{"step_id": "one", "checks": [check]}]}]}),
+        )
+    });
+    let (sb, tmp) = (super::sandbox(), tempfile::tempdir().unwrap());
+    let root = tmp.path().join("repo");
+    for folder in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    super::init_git(&root);
+    for (name, number) in [("a", 41), ("b", 40)] {
+        let prompt = format!("prompts/{name}.prompt.md");
+        let step = json!({"id": "one", "op": "main", "input": {"argv": [number.to_string()], "stdin": ""}, "checks": {"ok": [["result", "/stdout", "=", "42\n"]]}});
+        for (path, text) in [
+            (
+                prompt.clone(),
+                format!("# {name}\n\nPrint the input plus {}.\n", 42 - number),
+            ),
+            (
+                format!("user_stories/{name}.md"),
+                format!("# {name}\n\n## Acceptance criteria\n\n1. **ok** Prints 42.\n"),
+            ),
+            (
+                format!("tests/{name}.json"),
+                json!({"entry_path": prompt, "steps": [step]}).to_string(),
+            ),
+        ] {
+            fs::write(root.join(path), text).unwrap();
+        }
+    }
+    fs::write(root.join("pdd.json"), "{}\n").unwrap();
+    let start = json!(["python3", "a.py"]);
+    let answer = json!({
+        "files": {
+            "a.py": "# Prompt: prompts/a.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n",
+            "pdd.json": json!({"code": {"targets": {"prompts/a.prompt.md": {"kind": "cli", "build": [], "command": start}}}}).to_string(),
+        },
+        "binding": {"kind": "cli", "build": [], "start": start, "env": []},
+        "needs_package": false
+    });
+    let builder = tmp.path().join("builder.py");
+    let script = format!(
+        "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint({})\n",
+        json!(answer.to_string())
+    );
+    crate::test_executable::write_executable(&builder, script, 0o755);
+    let path = format!("{}:{}", sb.bin.display(), std::env::var("PATH").unwrap());
+    let out = Command::new(BIN)
+        .args(["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"])
+        .current_dir(&root)
+        .envs(super::mock_lint::HOSTED_TEST_ENV)
+        .env("HOME", &sb.home)
+        .env("XDG_STATE_HOME", &sb.state)
+        .env("PDD_STATE_DIR", &sb.state)
+        .env("PDD_RUNTIME_URL", &origin)
+        .env("PATH", &path)
+        .env("PDD_JIT_BUILDER", &builder)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "explicit compile failed while unrelated prompt b has no code: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(root.join("a.py").exists());
+    assert!(!root.join("b.py").exists());
+
+    // Also verify automatic background build (after 3 qualifying runs + quiet window) succeeds
+    // for prompt `a` in a fresh repo while unrelated prompt `b` has a Story and no code yet.
+    let bg_root = tmp.path().join("repo-bg");
+    for folder in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(bg_root.join(folder)).unwrap();
+    }
+    super::init_git(&bg_root);
+    for (name, number) in [("a", 41), ("b", 40)] {
+        let prompt = format!("prompts/{name}.prompt.md");
+        let step = json!({"id": "one", "op": "main", "input": {"argv": [number.to_string()], "stdin": ""}, "checks": {"ok": [["result", "/stdout", "=", "42\n"]]}});
+        for (p, text) in [
+            (
+                prompt.clone(),
+                format!("# {name}\n\nPrint the input plus {}.\n", 42 - number),
+            ),
+            (
+                format!("user_stories/{name}.md"),
+                format!("# {name}\n\n## Acceptance criteria\n\n1. **ok** Prints 42.\n"),
+            ),
+            (
+                format!("tests/{name}.json"),
+                json!({"entry_path": prompt, "steps": [step]}).to_string(),
+            ),
+        ] {
+            fs::write(bg_root.join(p), text).unwrap();
+        }
+    }
+    fs::write(bg_root.join("pdd.json"), "{}\n").unwrap();
+    // Backdate mtimes by 60s so the 30s quiet window is already satisfied.
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for rel in [
+        "prompts/a.prompt.md",
+        "prompts/b.prompt.md",
+        "user_stories/a.md",
+        "user_stories/b.md",
+        "tests/a.json",
+        "tests/b.json",
+        "pdd.json",
+    ] {
+        let f = fs::File::options()
+            .write(true)
+            .open(bg_root.join(rel))
+            .unwrap();
+        f.set_modified(past).unwrap();
+    }
+    let bg_ws = Workspace::at(&bg_root, &sb.state, Default::default()).unwrap();
+    bg_ws.approve().unwrap();
+    let owners_json = json!(["prompts/a.prompt.md"]).to_string();
+    for run_idx in 1..=3 {
+        let bg_out = Command::new(BIN)
+            .args(["jit", "compile"])
+            .current_dir(&bg_root)
+            .envs(super::mock_lint::HOSTED_TEST_ENV)
+            .env("HOME", &sb.home)
+            .env("XDG_STATE_HOME", &sb.state)
+            .env("PDD_STATE_DIR", &sb.state)
+            .env("PDD_RUNTIME_URL", &origin)
+            .env("PATH", &path)
+            .env("PDD_JIT_BUILDER", &builder)
+            .env("PDD_JIT_RUN_ID", format!("bg-run-{run_idx}"))
+            .env("PDD_JIT_INTERACTIVE", "1")
+            .env("PDD_JIT_BG_OWNERS", &owners_json)
+            .env_remove("CI")
+            .env_remove("PDD_AGENT_ROLE")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .output()
+            .unwrap();
+        assert!(
+            bg_out.status.success(),
+            "background run {run_idx} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&bg_out.stdout),
+            String::from_utf8_lossy(&bg_out.stderr)
+        );
+    }
+    assert!(
+        bg_root.join("a.py").exists(),
+        "automatic background build after 3 runs must land a.py even while unrelated prompt b has no code"
+    );
+    assert!(!bg_root.join("b.py").exists());
+}
+
+/// A Story that reaches the selected prompt transitively (Story S -> Prompt B -> Prompt A)
+/// MUST still be required during `pdd jit compile prompts/a.prompt.md`:
+/// - When Prompt A's generated code breaks transitive Story S, the build is rejected and nothing lands.
+/// - When Prompt A's generated code satisfies BOTH direct Story A and transitive Story S, it lands cleanly.
+#[cfg(unix)]
+#[test]
+fn transitive_story_reaching_selected_prompt_still_gates_jit_compile() {
+    let (origin, _) = super::fake_runtime(|_doc| {
+        let check = json!({"criterion_id": "ok", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true});
+        (
+            "passed".to_owned(),
+            json!({"samples": [{"steps": [{"step_id": "one", "checks": [check]}]}]}),
+        )
+    });
+    let (sb, tmp) = (super::sandbox(), tempfile::tempdir().unwrap());
+    let root = tmp.path().join("repo");
+    for folder in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    super::init_git(&root);
+
+    // Prompt A: add 1 to input (no code yet).
+    fs::write(
+        root.join("prompts/a.prompt.md"),
+        "# A\n\nPrint input plus 1.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("user_stories/a.md"),
+        "# A\n\n## Acceptance criteria\n\n1. **ok** Prints 42.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/a.json"),
+        json!({
+            "entry_path": "prompts/a.prompt.md",
+            "steps": [{"id": "one", "op": "main", "input": {"argv": ["41"], "stdin": ""}, "checks": {"ok": [["result", "/stdout", "=", "42\n"]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Prompt B: depends on [A](a.prompt.md) and doubles A's output (already has code `b.py`).
+    fs::write(
+        root.join("prompts/b.prompt.md"),
+        "# B\n\nDouble A's result.\n\n## Dependencies\n\n- [A](a.prompt.md)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("b.py"),
+        "# Prompt: prompts/b.prompt.md\nimport subprocess, sys\nres = subprocess.check_output([sys.executable, 'a.py', sys.argv[1]], text=True).strip()\nprint(int(res) * 2)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("user_stories/b.md"),
+        "# B\n\n## Acceptance criteria\n\n1. **ok** Prints 42.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/b.json"),
+        json!({
+            "entry_path": "prompts/b.prompt.md",
+            "steps": [{"id": "one", "op": "main", "input": {"argv": ["20"], "stdin": ""}, "checks": {"ok": [["result", "/stdout", "=", "42\n"]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Prompt C: completely unrelated prompt with a Story and NO code yet!
+    fs::write(root.join("prompts/c.prompt.md"), "# C\n\nUnrelated.\n").unwrap();
+    fs::write(
+        root.join("user_stories/c.md"),
+        "# C\n\n## Acceptance criteria\n\n1. **ok** Prints 99.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/c.json"),
+        json!({
+            "entry_path": "prompts/c.prompt.md",
+            "steps": [{"id": "one", "op": "main", "input": {"argv": ["98"], "stdin": ""}, "checks": {"ok": [["result", "/stdout", "=", "99\n"]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let base_pdd = json!({
+        "code": {
+            "targets": {
+                "prompts/b.prompt.md": {"kind": "cli", "build": [], "command": ["python3", "b.py"]}
+            }
+        }
+    });
+    fs::write(root.join("pdd.json"), format!("{base_pdd}\n")).unwrap();
+
+    let mut updated_pdd = base_pdd.clone();
+    updated_pdd["code"]["targets"]["prompts/a.prompt.md"] =
+        json!({"kind": "cli", "build": [], "command": ["python3", "a.py"]});
+
+    let bad_answer = json!({
+        "files": {
+            // Hardcoded 42: passes direct Story A (41 -> 42), FAILS transitive Story B (40 -> 42*2=84 != 82)!
+            "a.py": "# Prompt: prompts/a.prompt.md\nprint(42)\n",
+            "pdd.json": format!("{updated_pdd}\n"),
+        },
+        "binding": {"kind": "cli", "build": [], "start": ["python3", "a.py"], "env": []},
+        "needs_package": false
+    });
+    let bad_builder = tmp.path().join("bad-builder.py");
+    crate::test_executable::write_executable(
+        &bad_builder,
+        format!(
+            "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint({})\n",
+            json!(bad_answer.to_string())
+        ),
+        0o755,
+    );
+
+    let path = format!("{}:{}", sb.bin.display(), std::env::var("PATH").unwrap());
+    let bad_out = Command::new(BIN)
+        .args(["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"])
+        .current_dir(&root)
+        .envs(super::mock_lint::HOSTED_TEST_ENV)
+        .env("HOME", &sb.home)
+        .env("XDG_STATE_HOME", &sb.state)
+        .env("PDD_STATE_DIR", &sb.state)
+        .env("PDD_RUNTIME_URL", &origin)
+        .env("PATH", &path)
+        .env("PDD_JIT_BUILDER", &bad_builder)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    assert!(
+        !bad_out.status.success(),
+        "failing transitive Story B MUST reject compiling Prompt A! stdout={} stderr={}",
+        String::from_utf8_lossy(&bad_out.stdout),
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    assert!(
+        !root.join("a.py").exists(),
+        "rejected build must never land a.py"
+    );
+
+    // 2. Good candidate: implements `int(sys.argv[1]) + 1`, passing BOTH Story A AND transitive Story B,
+    //    while unrelated Prompt C still has no code!
+    let good_answer = json!({
+        "files": {
+            "a.py": "# Prompt: prompts/a.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n",
+            "pdd.json": format!("{updated_pdd}\n"),
+        },
+        "binding": {"kind": "cli", "build": [], "start": ["python3", "a.py"], "env": []},
+        "needs_package": false
+    });
+    let good_builder = tmp.path().join("good-builder.py");
+    crate::test_executable::write_executable(
+        &good_builder,
+        format!(
+            "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint({})\n",
+            json!(good_answer.to_string())
+        ),
+        0o755,
+    );
+
+    let good_out = Command::new(BIN)
+        .args(["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"])
+        .current_dir(&root)
+        .envs(super::mock_lint::HOSTED_TEST_ENV)
+        .env("HOME", &sb.home)
+        .env("XDG_STATE_HOME", &sb.state)
+        .env("PDD_STATE_DIR", &sb.state)
+        .env("PDD_RUNTIME_URL", &origin)
+        .env("PATH", &path)
+        .env("PDD_JIT_BUILDER", &good_builder)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    assert!(
+        good_out.status.success(),
+        "passing direct + transitive Stories (ignoring unrelated C) must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&good_out.stdout),
+        String::from_utf8_lossy(&good_out.stderr)
+    );
+    assert!(root.join("a.py").exists());
+    assert!(!root.join("c.py").exists());
+}
+
+/// Real compiled-binary test proving a builder tool inside a `/usr/local`-like prefix with an
+/// empty `src/` sibling directory executes cleanly under the sandbox while a sibling user project
+/// directory (`.git`, `prompts/`) stays strictly blocked!
+#[cfg(target_os = "linux")]
+#[test]
+fn jit_compile_runs_builder_next_to_empty_src_while_blocking_sibling_project() {
+    let (origin, _) = super::fake_runtime(|_| {
+        let check = json!({"criterion_id": "ok", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true});
+        (
+            "passed".to_owned(),
+            json!({"samples": [{"steps": [{"step_id": "one", "checks": [check]}]}]}),
+        )
+    });
+    let (sb, tmp) = (super::sandbox(), tempfile::tempdir().unwrap());
+    let root = tmp.path().join("repo");
+    let fake_usr_local = tmp.path().join("usr-local-like");
+    let fake_bin = fake_usr_local.join("bin");
+    let fake_src = fake_usr_local.join("src");
+    let sibling_proj = sb.home.join("sibling-app");
+    for d in [
+        root.join("prompts"),
+        root.join("user_stories"),
+        root.join("tests"),
+        fake_bin.clone(),
+        fake_src.clone(),
+        sibling_proj.join(".git"),
+        sibling_proj.join("prompts"),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    super::init_git(&root);
+    let sibling_secret = sibling_proj.join("secret.txt");
+    fs::write(&sibling_secret, "do-not-leak").unwrap();
+
+    fs::write(
+        root.join("prompts/a.prompt.md"),
+        "# A\n\nPrint input plus 1.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("user_stories/a.md"),
+        "# A\n\n## Acceptance criteria\n\n1. **ok** Prints 42.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/a.json"),
+        json!({
+            "entry_path": "prompts/a.prompt.md",
+            "steps": [{"id": "one", "op": "main", "input": {"argv": ["41"], "stdin": ""}, "checks": {"ok": [["result", "/stdout", "=", "42\n"]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("pdd.json"), "{}\n").unwrap();
+
+    // Place the builder inside `<tmp>/usr-local-like/bin` (next to empty `src/` sibling) and
+    // verify inside the sandboxed builder that:
+    // 1. `<tmp>/usr-local-like/bin` is present in PATH (not stripped by `looks_like_project_root`).
+    // 2. Reading `<HOME>/sibling-app/secret.txt` is kernel-blocked (`PermissionError`).
+    let answer = json!({
+        "files": {
+            "a.py": "# Prompt: prompts/a.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n",
+            "pdd.json": json!({"code": {"targets": {"prompts/a.prompt.md": {"kind": "cli", "build": [], "command": ["python3", "a.py"]}}}}).to_string(),
+        },
+        "binding": {"kind": "cli", "build": [], "start": ["python3", "a.py"], "env": []},
+        "needs_package": false
+    });
+    let builder = fake_bin.join("builder-tool");
+    crate::test_executable::write_executable(
+        &builder,
+        format!(
+            "#!/usr/bin/env python3\nimport os, pathlib, sys\nsys.stdin.read()\n\
+             path_entries = os.environ.get('PATH', '').split(os.pathsep)\n\
+             assert {fake_bin:?} in path_entries, f'missing fake_bin in PATH: {{path_entries}}'\n\
+             try:\n    pathlib.Path({secret:?}).read_text()\n    raise SystemExit('LEAKED_SIBLING')\n\
+             except (PermissionError, FileNotFoundError):\n    pass\n\
+             print({answer})\n",
+            fake_bin = fake_bin.to_string_lossy(),
+            secret = sibling_secret.to_string_lossy(),
+            answer = json!(answer.to_string()),
+        ),
+        0o755,
+    );
+
+    let path = format!(
+        "{}:{}:{}",
+        sb.bin.display(),
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(BIN)
+        .args(["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"])
+        .current_dir(&root)
+        .envs(super::mock_lint::HOSTED_TEST_ENV)
+        .env("HOME", &sb.home)
+        .env("XDG_STATE_HOME", &sb.state)
+        .env("PDD_STATE_DIR", &sb.state)
+        .env("PDD_RUNTIME_URL", &origin)
+        .env("PATH", &path)
+        .env("PDD_JIT_BUILDER", &builder)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "builder under usr-local-like/bin with empty src/ must succeed while sibling project stays blocked: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(root.join("a.py").exists());
+}
