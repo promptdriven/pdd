@@ -19,7 +19,7 @@
           ["result", "/stdout", "contains", "Start and remove postgres."],
           ["result", "/stdout", "contains", "You need to do once:"],
           ["result", "/stdout", "contains", "Install git."],
-          ["result", "/stdout", "contains", "Approve this repo for live-local. Run pdd test --live-local in a terminal."],
+          ["result", "/stdout", "contains", "Approve this repo for local proof. Run pdd test in a terminal."],
           ["result", "/stdout", "contains", "Enable a supported sandbox."],
           ["result", "/stdout", "contains", "Optional:"],
           ["calls", "sandbox.prepare", "=", 0],
@@ -47,11 +47,11 @@
     {
       "id": "unapproved",
       "op": "main",
-      "input": {"argv": ["test", "my-app", "--live-local"], "project": {"needs": {"postgres": {"kind": "spawn", "image": "postgres"}, "git": {"kind": "tool", "binary": "git"}}, "parts": ["app"], "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git", "postgres"]}}}, "host": {"approved": false, "tools": {"git": "ready"}, "spawns": {"postgres": "ready"}, "sandbox": "ready", "repo": "my-app", "interactive": false}, "stdin": "yes\n"},
+      "input": {"argv": ["test", "my-app"], "project": {"needs": {"postgres": {"kind": "spawn", "image": "postgres"}, "git": {"kind": "tool", "binary": "git"}}, "parts": ["app"], "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git", "postgres"]}}}, "host": {"approved": false, "tools": {"git": "ready"}, "spawns": {"postgres": "ready"}, "sandbox": "ready", "repo": "my-app", "interactive": false}, "stdin": "yes\n"},
       "checks": {
         "repo-approval": [
           ["result", "/exit_code", "=", 3],
-          ["result", "/stderr", "=", "Live-local is not ready. Run pdd doctor.\n"],
+          ["result", "/stderr", "=", "Local proof is not ready. Run pdd doctor, or pass --mock for simulated-only runs.\n"],
           ["calls", "sandbox.prepare", "=", 0],
           ["calls", "sandbox.run", "=", 0],
           ["calls", "sandbox.release", "=", 0],
@@ -63,7 +63,7 @@
     {
       "id": "owner-skip-mode-approval",
       "op": "main",
-      "input": {"argv": ["test", "my-app", "--live-local", "--json"], "project": {"needs": {"postgres": {"kind": "spawn", "image": "postgres"}, "git": {"kind": "tool", "binary": "git"}}, "parts": ["app"], "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git", "postgres"]}}}, "host": {"approved": false, "auto_approve": true, "tools": {"git": "ready"}, "spawns": {"postgres": "ready"}, "sandbox": "ready", "owner_approved": true, "auto_approve_signed": true, "owner": "promptdriven"}},
+      "input": {"argv": ["test", "my-app", "--json"], "project": {"needs": {"postgres": {"kind": "spawn", "image": "postgres"}, "git": {"kind": "tool", "binary": "git"}}, "parts": ["app"], "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git", "postgres"]}}}, "host": {"approved": false, "auto_approve": true, "tools": {"git": "ready"}, "spawns": {"postgres": "ready"}, "sandbox": "ready", "owner_approved": true, "auto_approve_signed": true, "owner": "promptdriven"}},
       "checks": {
         "owner-auto-approval": [
           ["result", "/exit_code", "=", 0],
@@ -79,13 +79,13 @@
     {
       "id": "missing-git",
       "op": "main",
-      "input": {"argv": ["test", "my-app", "--live-local", "--json"], "project": {"needs": {"git": {"kind": "tool", "binary": "git"}}, "parts": ["app"], "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}}, "host": {"approved": true, "tools": {"git": "missing"}, "sandbox": "ready"}},
+      "input": {"argv": ["test", "my-app", "--json"], "project": {"needs": {"git": {"kind": "tool", "binary": "git"}}, "parts": ["app"], "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}}, "host": {"approved": true, "tools": {"git": "missing"}, "sandbox": "ready"}},
       "checks": {
         "missing-tool": [
           ["result", "/exit_code", "=", 3],
           ["result", "/stdout#json:/live_local/outcome", "=", "Not proved"],
           ["result", "/stdout#json:/live_local/coverage/check/parts/app", "=", "Not proved"],
-          ["result", "/stderr", "=", "Live-local is not ready. Run pdd doctor.\n"],
+          ["result", "/stderr", "=", "Local proof is not ready. Run pdd doctor, or pass --mock for simulated-only runs.\n"],
           ["calls", "sandbox.prepare", "=", 0],
           ["calls", "sandbox.run", "=", 0],
           ["calls", "sandbox.release", "=", 0]
@@ -110,7 +110,7 @@
     {
       "id": "test-rejects-custom-mount",
       "op": "main",
-      "input": {"argv": ["test", "my-app", "--live-local"], "project": {"needs": {"postgres": {"kind": "spawn", "image": "postgres", "mounts": ["/tmp"]}}}, "host": {"approved": true, "spawns": {"postgres": "ready"}, "sandbox": "ready"}},
+      "input": {"argv": ["test", "my-app"], "project": {"needs": {"postgres": {"kind": "spawn", "image": "postgres", "mounts": ["/tmp"]}}}, "host": {"approved": true, "spawns": {"postgres": "ready"}, "sandbox": "ready"}},
       "checks": {
         "invalid-need": [
           ["result", "/exit_code", "=", 2],
@@ -123,7 +123,7 @@
     {
       "id": "test-rejects-real",
       "op": "main",
-      "input": {"argv": ["test", "my-app", "--live-local"], "project": {"needs": {"git": {"kind": "real", "binary": "git"}}}, "host": {"auto_approve": true, "tools": {"git": "ready"}, "sandbox": "ready"}},
+      "input": {"argv": ["test", "my-app"], "project": {"needs": {"git": {"kind": "real", "binary": "git"}}}, "host": {"auto_approve": true, "tools": {"git": "ready"}, "sandbox": "ready"}},
       "checks": {
         "invalid-need": [
           ["result", "/exit_code", "=", 2],
@@ -153,7 +153,7 @@
     {
       "id": "owner-grants-approval-once",
       "op": "main",
-      "input": {"argv": ["test", "my-app", "--live-local", "--json"], "project": {"needs": {"postgres": {"kind": "spawn", "image": "postgres"}, "git": {"kind": "tool", "binary": "git"}}, "parts": ["app"], "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git", "postgres"]}}}, "host": {"repo": "my-app", "interactive": true, "tools": {"git": "ready"}, "spawns": {"postgres": "ready"}, "sandbox": "ready"}, "stdin": "yes\n"},
+      "input": {"argv": ["test", "my-app", "--json"], "project": {"needs": {"postgres": {"kind": "spawn", "image": "postgres"}, "git": {"kind": "tool", "binary": "git"}}, "parts": ["app"], "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git", "postgres"]}}}, "host": {"repo": "my-app", "interactive": true, "tools": {"git": "ready"}, "spawns": {"postgres": "ready"}, "sandbox": "ready"}, "stdin": "yes\n"},
       "checks": {
         "repo-approval": [
           ["result", "/exit_code", "=", 0],
@@ -171,7 +171,7 @@
     {
       "id": "owner-reuses-saved-approval",
       "op": "main",
-      "input": {"argv": ["test", "my-app", "--live-local", "--json"], "project": {"needs": {"postgres": {"kind": "spawn", "image": "postgres"}, "git": {"kind": "tool", "binary": "git"}}, "parts": ["app"], "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git", "postgres"]}}}, "host": {"repo": "my-app", "interactive": true, "approved": true, "tools": {"git": "ready"}, "spawns": {"postgres": "ready"}, "sandbox": "ready"}},
+      "input": {"argv": ["test", "my-app", "--json"], "project": {"needs": {"postgres": {"kind": "spawn", "image": "postgres"}, "git": {"kind": "tool", "binary": "git"}}, "parts": ["app"], "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git", "postgres"]}}}, "host": {"repo": "my-app", "interactive": true, "approved": true, "tools": {"git": "ready"}, "spawns": {"postgres": "ready"}, "sandbox": "ready"}},
       "checks": {
         "repo-approval": [
           ["result", "/exit_code", "=", 0],
@@ -189,7 +189,7 @@
     {
       "id": "test-rejects-repo-must-match",
       "op": "main",
-      "input": {"argv": ["test", "my-app", "--live-local"], "project": {"needs": {"stripe": {"kind": "test-api", "hosts": ["api.stripe.com"], "limits": {"max_calls_per_run": 5, "max_calls_per_24h": 20}, "human": "Create a Stripe test key.", "must_match": "^.*$"}}}, "host": {"approved": true, "sandbox": "ready"}},
+      "input": {"argv": ["test", "my-app"], "project": {"needs": {"stripe": {"kind": "test-api", "hosts": ["api.stripe.com"], "limits": {"max_calls_per_run": 5, "max_calls_per_24h": 20}, "human": "Create a Stripe test key.", "must_match": "^.*$"}}}, "host": {"approved": true, "sandbox": "ready"}},
       "checks": {
         "invalid-need": [
           ["result", "/exit_code", "=", 2],

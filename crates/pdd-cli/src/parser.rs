@@ -15,7 +15,6 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--tab",
     "--new",
     "--fresh",
-    "--live-local",
     "--command-manifest",
     "--allow-live-writes",
     "--unsafe-no-sandbox",
@@ -50,6 +49,9 @@ const DIRECT_SESSION_CONTROL_OPTIONS: &[&str] = &["--stop", "--save-last", "--pr
 /// Removed direct-run options that were read after a prompt file, each with one value. After the
 /// file they say no instead of reaching the program as arguments.
 const RETIRED_DIRECT_TRAILING_OPTIONS: &[&str] = &["--agent", "--app-map"];
+/// Removed boolean direct-run flags that say no after a prompt file instead of passing through.
+const RETIRED_DIRECT_TRAILING_FLAGS: &[&str] = &["--live-local"];
+pub const REMOVED_LIVE_LOCAL_MESSAGE: &str = "--live-local was removed. Real local execution is now the default when pdd.json declares local needs; pass --mock for simulated-only runs.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandInputError {
@@ -164,6 +166,14 @@ fn fail_unknown_option(route: &RouteSpec, word: &str) -> CommandInputError {
         return CommandInputError::new(
             "--bind-criteria was removed. Use named Story criteria instead.".to_string(),
         );
+    }
+    if opt_name == "--live-local"
+        && (route.prefix == ["test"]
+            || route.prefix == ["prove"]
+            || route.prefix == ["prove", "contrast"]
+            || route.prefix.is_empty())
+    {
+        return CommandInputError::new(REMOVED_LIVE_LOCAL_MESSAGE.to_string());
     }
     let clean = sanitize_token(opt_name);
     if route.prefix.is_empty() {
@@ -961,6 +971,15 @@ fn parse_direct_file(
             i += if inline_val.is_some() { 1 } else { 2 };
             continue;
         }
+        if RETIRED_DIRECT_TRAILING_FLAGS.contains(&opt_name) {
+            let err = fail_unknown_option(direct, opt_name);
+            if managed_active {
+                return Err(err);
+            }
+            refused.get_or_insert(err);
+            i += 1;
+            continue;
+        }
         if let Some((err, step)) =
             refused_managed_serve_option(direct, tail, i, &prefix_options, &trailing)
         {
@@ -1698,7 +1717,6 @@ mod direct_help_tests {
             (
                 &[
                     "prompts/app.prompt.md",
-                    "--live-local",
                     "--real",
                     "a",
                     "--real",
@@ -1712,7 +1730,6 @@ mod direct_help_tests {
                     "--real",
                     "a",
                     "prompts/app.prompt.md",
-                    "--live-local",
                     "--real",
                     "b",
                     "--help",
@@ -1761,6 +1778,7 @@ mod direct_help_tests {
         // Retired or invalid PDD options before `--help` still exit 2 instead of silently showing help.
         for bad in [
             &["prompts/app.prompt.md", "--agent", "codex", "--help"][..],
+            &["prompts/app.prompt.md", "--live-local", "--help"][..],
             &["prompts/app.prompt.md", "--serve", "070", "--help"][..],
         ] {
             let err = parse_argv(&args(bad), resolve).expect_err(&format!("{bad:?} must fail"));
@@ -1773,7 +1791,6 @@ mod direct_help_tests {
                 "--real",
                 "a",
                 "prompts/app.prompt.md",
-                "--live-local",
                 "--real",
                 "b",
                 "--real",
