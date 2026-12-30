@@ -1,0 +1,153 @@
+{
+  "entry_path": "prompts/cli/live-local.prompt.md",
+  "initial_world": {
+    "approvals": [],
+    "prepare": {"state": "ready"},
+    "run": {"evidence": [{"clause": "live-local", "part": "app", "status": "passed"}]},
+    "release": {"ok": true}
+  },
+  "simulation": {
+    "approval.save": {"action": "port.write", "world_pointer": "/approvals", "result_template": {"ok": true}},
+    "sandbox.prepare": "world.read(/prepare)",
+    "sandbox.run": "world.read(/run)",
+    "sandbox.release": "world.read(/release)"
+  },
+  "steps": [
+    {
+      "id": "needs-only-unapproved-default-live",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}}
+        },
+        "host": {
+          "approved": false,
+          "tools": {"git": "ready"},
+          "sandbox": "ready",
+          "repo": "my-app",
+          "interactive": false
+        }
+      },
+      "checks": {
+        "needs-only-default-live": [
+          ["result", "/exit_code", "=", 3],
+          ["result", "/stderr", "=", "Local proof is not ready. Run pdd doctor, or pass --mock for simulated-only runs.\n"],
+          ["calls", "sandbox.prepare", "=", 0],
+          ["calls", "sandbox.run", "=", 0],
+          ["calls", "sandbox.release", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "needs-only-approved-default-live",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}}
+        },
+        "host": {
+          "approved": true,
+          "tools": {"git": "ready"},
+          "sandbox": "ready"
+        }
+      },
+      "checks": {
+        "needs-only-default-live": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/live_local/outcome", "=", "Proved"],
+          ["result", "/stdout#json:/live_local/coverage/live-local/status", "=", "Live-local"],
+          ["result", "/stderr", "=", ""],
+          ["calls", "sandbox.prepare", "=", 1],
+          ["calls", "sandbox.run", "=", 1],
+          ["calls", "sandbox.release", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "needs-only-mock-opt-in",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--mock", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}}
+        },
+        "host": {
+          "approved": false,
+          "tools": {"git": "ready"},
+          "sandbox": "ready"
+        },
+        "simulation": {
+          "evidence": [{"clause": "live-local", "part": "app", "status": "passed"}]
+        }
+      },
+      "checks": {
+        "needs-only-default-live": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/live_local/outcome", "=", "Simulated"],
+          ["result", "/stdout#json:/live_local/coverage/live-local/status", "=", "Simulated"],
+          ["result", "/stdout#json:/live_local/hint", "=", "Run pdd test for local proof."],
+          ["calls", "sandbox.prepare", "=", 0],
+          ["calls", "sandbox.run", "=", 0],
+          ["calls", "sandbox.release", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "needs-only-prove-mock-fail-closed",
+      "op": "main",
+      "input": {
+        "argv": ["prove", "--mock", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}}
+        },
+        "host": {
+          "approved": true,
+          "tools": {"git": "ready"},
+          "sandbox": "ready"
+        }
+      },
+      "checks": {
+        "needs-only-default-live": [
+          ["result", "/exit_code", "=", 3],
+          ["result", "/stdout#json:/live_local/outcome", "=", "Not proved"],
+          ["result", "/stdout#json:/live_local/coverage/live-local/status", "=", "Not proved"],
+          ["calls", "sandbox.prepare", "=", 0],
+          ["calls", "sandbox.run", "=", 0],
+          ["calls", "sandbox.release", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "explicit-simulated-only-stays-simulated",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}},
+          "parts": ["app"],
+          "clauses": {"check": {"parts": ["app"], "level": "Simulated", "needs": []}}
+        },
+        "host": {
+          "approved": false,
+          "tools": {"git": "ready"},
+          "sandbox": "ready"
+        },
+        "simulation": {
+          "evidence": [{"clause": "check", "part": "app", "status": "passed"}]
+        }
+      },
+      "checks": {
+        "needs-only-default-live": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/live_local/outcome", "=", "Simulated"],
+          ["result", "/stdout#json:/live_local/hint", "=", null],
+          ["calls", "sandbox.prepare", "=", 0],
+          ["calls", "sandbox.run", "=", 0],
+          ["calls", "sandbox.release", "=", 0]
+        ]
+      }
+    }
+  ]
+}

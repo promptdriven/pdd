@@ -321,7 +321,8 @@ fn evaluate_local_proof_gate(plan: &ParsedPlan, cwd: &Path, is_check: bool) -> L
             has_incompatible,
         };
     }
-    if !decl.is_valid() || !decl.has_live_clauses() {
+    let effective_decl = decl.with_default_live_clause_if_needed();
+    if !effective_decl.is_valid() || !effective_decl.has_live_clauses() {
         return LocalProofGate {
             enabled: false,
             has_explicit_local,
@@ -335,9 +336,10 @@ fn evaluate_local_proof_gate(plan: &ParsedPlan, cwd: &Path, is_check: bool) -> L
             has_incompatible,
         };
     }
-    let selected = selected_clause_ids_for_operands(&repo_root, &decl, &plan.operands);
+    let selected = selected_clause_ids_for_operands(&repo_root, &effective_decl, &plan.operands);
     let has_selected_live = selected.iter().any(|cid| {
-        decl.proof_clauses()
+        effective_decl
+            .proof_clauses()
             .get(cid)
             .is_some_and(|c| c.level() == ProofLevel::LiveLocal)
     });
@@ -644,7 +646,8 @@ pub fn run_live_local_cli_invocation_with_prompt_bridge(
     let sandbox_mode = opt_str(&plan.options, "--sandbox");
     let max_total_calls =
         opt_str(&plan.options, "--max-total-calls").and_then(|s| s.parse::<u64>().ok());
-    let decl_for_scope = load_repo_live_local_declarations(&repo_root);
+    let decl_for_scope =
+        load_repo_live_local_declarations(&repo_root).with_default_live_clause_if_needed();
     let has_specific_operands = !extract_selected_stems(&plan.operands).is_empty();
     let selected_clauses = if has_specific_operands && decl_for_scope.is_valid() {
         Some(selected_clause_ids_for_operands(
@@ -689,7 +692,7 @@ pub fn build_selected_simulated_report(
     hosted_exit_code: i32,
 ) -> Option<LiveLocalReport> {
     let root = git_root(cwd)?;
-    let decl = load_repo_live_local_declarations(&root);
+    let decl = load_repo_live_local_declarations(&root).with_default_live_clause_if_needed();
     if !decl.is_declared() || !decl.is_valid() || decl.proof_clauses().is_empty() {
         return None;
     }

@@ -718,6 +718,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             receipt: None,
         };
     }
+    let active_live_decl = active_live_decl.with_default_live_clause_if_needed();
 
     let mut completed_phases: Vec<Value> = Vec::new();
     let mut not_proved_reasons: Vec<String> = Vec::new();
