@@ -102,6 +102,8 @@ pub const HELP_ADVANCED_GROUP: HelpGroup = HelpGroup {
         "  pdd connect <need>             Connect a test-api key via signed keychain.",
         "  pdd auto-approve on|off        Manage passkey-signed skip mode by owner.",
         "  pdd approvals [--approve]      List or approve queued skip-mode items.",
+        "  pdd policy pin-build|require-attestation",
+        "                                 Pin enclave builds & reviewer attestation keys.",
         "  pdd -VV [--verbose] [--json]   Show CLI & Prompt Interpreter build version.",
     ],
 };

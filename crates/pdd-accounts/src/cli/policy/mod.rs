@@ -4,6 +4,7 @@
 //! reset-credits policy for a PDD Cloud account.
 
 mod all;
+pub mod key_helper;
 
 use super::format::{
     extract_reset_credits_mode, format_local_timestamp_ms_with_relative, sanitize_status_text,

@@ -1,0 +1,284 @@
+{
+  "entry_path": "prompts/cli/build-pinning.prompt.md",
+  "initial_world": {
+    "clock": {
+      "now": "2026-12-30T12:00:00Z",
+      "epoch_s": 1798632000
+    },
+    "policy": null
+  },
+  "simulation": {
+    "pin_store.read": "world.read(/policy)",
+    "pin_store.write": "world.write(/policy, value=/policy)",
+    "clock.now": "clock.now",
+    "crypto.verify_ed25519": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "pubkey_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+            "message": "gateway:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "signature_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "result": {
+            "valid": true
+          }
+        },
+        {
+          "args": {
+            "pubkey_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+            "message": "gateway:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "result": {
+            "valid": false
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "unpinned-build-refused",
+      "op": "verify_enclave_attestation",
+      "input": {
+        "component": "gateway",
+        "challenge_nonce": "nonce-fresh-1",
+        "attested_nonce": "nonce-fresh-1",
+        "attested_timestamp_s": 1798631950,
+        "now_s": 1798632000,
+        "pcr0_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attested_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "target_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "document_signature_valid": true,
+        "hold_state": "clear"
+      },
+      "checks": {
+        "silence-never-approves": [
+          ["result", "/decision", "=", "refused"],
+          ["result", "/approved", "=", false],
+          ["result", "/error_code", "=", "build_not_pinned"]
+        ]
+      }
+    },
+    {
+      "id": "pin-gateway-build",
+      "op": "pin_build",
+      "input": {
+        "component": "gateway",
+        "build_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "note": "Reproducible v1.0.0 release"
+      },
+      "checks": {
+        "pin-and-verify-approved-build": [
+          ["result", "/component", "=", "gateway"],
+          ["result", "/pinned_build/hash_alg", "=", "sha384"],
+          ["result", "/pinned_build/build_hash", "=", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+          ["world", "/policy/pinned_builds/gateway/build_hash", "=", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        ]
+      }
+    },
+    {
+      "id": "verify-pinned-build-approved",
+      "op": "verify_enclave_attestation",
+      "input": {
+        "component": "gateway",
+        "challenge_nonce": "nonce-fresh-2",
+        "attested_nonce": "nonce-fresh-2",
+        "attested_timestamp_s": 1798631950,
+        "now_s": 1798632000,
+        "pcr0_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attested_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "target_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "document_signature_valid": true,
+        "hold_state": "clear"
+      },
+      "checks": {
+        "pin-and-verify-approved-build": [
+          ["result", "/decision", "=", "approved"],
+          ["result", "/approved", "=", true],
+          ["result", "/error_code", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "reject-pcr0-mismatch",
+      "op": "verify_enclave_attestation",
+      "input": {
+        "component": "gateway",
+        "challenge_nonce": "nonce-fresh-3",
+        "attested_nonce": "nonce-fresh-3",
+        "attested_timestamp_s": 1798631950,
+        "now_s": 1798632000,
+        "pcr0_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "attested_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "target_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "document_signature_valid": true,
+        "hold_state": "clear"
+      },
+      "checks": {
+        "reject-pcr0-stale-and-node-key-mismatch": [
+          ["result", "/decision", "=", "refused"],
+          ["result", "/approved", "=", false],
+          ["result", "/error_code", "=", "build_hash_mismatch"]
+        ]
+      }
+    },
+    {
+      "id": "reject-stale-attestation",
+      "op": "verify_enclave_attestation",
+      "input": {
+        "component": "gateway",
+        "challenge_nonce": "nonce-fresh-4",
+        "attested_nonce": "nonce-fresh-4",
+        "attested_timestamp_s": 1798631699,
+        "now_s": 1798632000,
+        "pcr0_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attested_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "target_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "document_signature_valid": true,
+        "hold_state": "clear"
+      },
+      "checks": {
+        "reject-pcr0-stale-and-node-key-mismatch": [
+          ["result", "/decision", "=", "refused"],
+          ["result", "/approved", "=", false],
+          ["result", "/error_code", "=", "attestation_stale"]
+        ]
+      }
+    },
+    {
+      "id": "reject-node-pubkey-mismatch",
+      "op": "verify_enclave_attestation",
+      "input": {
+        "component": "gateway",
+        "challenge_nonce": "nonce-fresh-5",
+        "attested_nonce": "nonce-fresh-5",
+        "attested_timestamp_s": 1798631950,
+        "now_s": 1798632000,
+        "pcr0_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attested_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "target_node_pubkey_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+        "document_signature_valid": true,
+        "hold_state": "clear"
+      },
+      "checks": {
+        "reject-pcr0-stale-and-node-key-mismatch": [
+          ["result", "/decision", "=", "refused"],
+          ["result", "/approved", "=", false],
+          ["result", "/error_code", "=", "node_pubkey_mismatch"]
+        ]
+      }
+    },
+    {
+      "id": "register-team-reviewer",
+      "op": "require_attestation",
+      "input": {
+        "reviewer_pubkey_hex": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "checks": {
+        "team-reviewer-attestation-policy": [
+          ["result", "/added", "=", true],
+          ["result", "/required_reviewer_pubkeys", "=", ["1111111111111111111111111111111111111111111111111111111111111111"]]
+        ]
+      }
+    },
+    {
+      "id": "reject-missing-reviewer-sig",
+      "op": "verify_enclave_attestation",
+      "input": {
+        "component": "gateway",
+        "challenge_nonce": "nonce-fresh-6",
+        "attested_nonce": "nonce-fresh-6",
+        "attested_timestamp_s": 1798631950,
+        "now_s": 1798632000,
+        "pcr0_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attested_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "target_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "document_signature_valid": true,
+        "hold_state": "clear"
+      },
+      "checks": {
+        "team-reviewer-attestation-policy": [
+          ["result", "/decision", "=", "refused"],
+          ["result", "/error_code", "=", "reviewer_attestation_missing"]
+        ]
+      }
+    },
+    {
+      "id": "reject-invalid-reviewer-sig",
+      "op": "verify_enclave_attestation",
+      "input": {
+        "component": "gateway",
+        "challenge_nonce": "nonce-fresh-7",
+        "attested_nonce": "nonce-fresh-7",
+        "attested_timestamp_s": 1798631950,
+        "now_s": 1798632000,
+        "pcr0_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attested_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "target_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "document_signature_valid": true,
+        "reviewer_pubkey_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "reviewer_signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "hold_state": "clear"
+      },
+      "checks": {
+        "team-reviewer-attestation-policy": [
+          ["result", "/decision", "=", "refused"],
+          ["result", "/error_code", "=", "reviewer_attestation_invalid"]
+        ]
+      }
+    },
+    {
+      "id": "approve-with-valid-reviewer-sig",
+      "op": "verify_enclave_attestation",
+      "input": {
+        "component": "gateway",
+        "challenge_nonce": "nonce-fresh-8",
+        "attested_nonce": "nonce-fresh-8",
+        "attested_timestamp_s": 1798631950,
+        "now_s": 1798632000,
+        "pcr0_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attested_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "target_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "document_signature_valid": true,
+        "reviewer_pubkey_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "reviewer_signature_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "hold_state": "clear"
+      },
+      "checks": {
+        "team-reviewer-attestation-policy": [
+          ["result", "/decision", "=", "approved"],
+          ["result", "/approved", "=", true],
+          ["result", "/error_code", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "refuse-active-hold-switch",
+      "op": "verify_enclave_attestation",
+      "input": {
+        "component": "gateway",
+        "challenge_nonce": "nonce-fresh-9",
+        "attested_nonce": "nonce-fresh-9",
+        "attested_timestamp_s": 1798631950,
+        "now_s": 1798632000,
+        "pcr0_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "attested_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "target_node_pubkey_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "document_signature_valid": true,
+        "reviewer_pubkey_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+        "reviewer_signature_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "hold_state": "active_hold",
+        "switching_to_new_build": true
+      },
+      "checks": {
+        "hold-gate-refuses-switch": [
+          ["result", "/decision", "=", "refused"],
+          ["result", "/approved", "=", false],
+          ["result", "/error_code", "=", "active_hold_or_missing_log"]
+        ]
+      }
+    }
+  ]
+}

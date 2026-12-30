@@ -1,0 +1,21 @@
+{
+  "prompt": "prompts/cli/build-pinning.prompt.md",
+  "prompt_verification": {
+    "code_files": {},
+    "config_files": {
+      "pdd.json": "028a5bb580501f9b6afe9fe139a201f993a4974d3702b03a1065779c331b4dc2"
+    },
+    "contracts": {
+      "contracts/key-helper.md": "1b6e6146f80c2263a4634d219d049d36adff8b03f1511c577c597518987bbac3"
+    },
+    "prompt_sha256": "bae11ceabbf7dc3985f13814b85b3a1feea9a07936ec54ca2d3d9c9f84ffdba5",
+    "scenarios": {
+      "test/runtime/personal-build-pinning.json": "eb8923e52e9a02f713660217b9e29eb213445ec7aa7992156c3df0af56844ceb"
+    },
+    "stories": {
+      "user_stories/personal-build-pinning.md": "4b787a88c5c04de392d3688826fa6de69e494b2d9de9b8fa8b8998eed1145396"
+    },
+    "verification_scope": "prompt"
+  },
+  "schema_version": 1
+}

@@ -1657,6 +1657,48 @@ fn dispatch_accounts_inner(
         }
         "use" => handle_use(input),
         "next" => handle_next(input),
+        "policy.pin-build" => {
+            let Some(build_hash) = input.operands.first().map(String::as_str) else {
+                return Ok(AccountsCliResult::new(
+                    2,
+                    "invalid_args: pdd policy pin-build <BUILD_HASH> requires a build hash.",
+                ));
+            };
+            let out = policy::key_helper::run_policy_pin_build(
+                build_hash,
+                opt_str(input.options, "--component"),
+                opt_str(input.options, "--note"),
+                opt_str(input.options, "--reviewer-key"),
+                opt_str(input.options, "--reviewer-sig"),
+                opt_flag(input.options, "--json"),
+                input.env,
+            );
+            let msg = if out.exit_code == 0 {
+                out.stdout
+            } else {
+                out.stderr
+            };
+            Ok(AccountsCliResult::new(out.exit_code, msg.trim_end_matches('\n')))
+        }
+        "policy.require-attestation" => {
+            let Some(key) = input.operands.first().map(String::as_str) else {
+                return Ok(AccountsCliResult::new(
+                    2,
+                    "invalid_args: pdd policy require-attestation <REVIEWER_PUBKEY_HEX> requires a 64-char Ed25519 public key.",
+                ));
+            };
+            let out = policy::key_helper::run_policy_require_attestation(
+                key,
+                opt_flag(input.options, "--json"),
+                input.env,
+            );
+            let msg = if out.exit_code == 0 {
+                out.stdout
+            } else {
+                out.stderr
+            };
+            Ok(AccountsCliResult::new(out.exit_code, msg.trim_end_matches('\n')))
+        }
         "policy" => {
             if let Some(unknown) = input.options.keys().find(|k| {
                 !matches!(

@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="732" viewBox="0 0 1120 732" role="img"><title>Inputs, outputs and dependencies of cli/key-helper-store</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="1119" height="731" rx="12" class="f14 s1a"/>
+<rect x="427.56" y="23" width="308" height="612" rx="10" class="f10" opacity="0.07"/>
+<rect x="426.56" y="20" width="310" height="612" rx="10" class="f1g s1b"/>
+<path d="M426.56 56V30A10 10 0 0 1 436.56 20H726.56A10 10 0 0 1 736.56 30V56Z" class="f10"/>
+<line x1="426.56" y1="210" x2="736.56" y2="210" class="s1a"/>
+<line x1="426.56" y1="345" x2="736.56" y2="345" class="s1a"/>
+<line x1="426.56" y1="458" x2="736.56" y2="458" class="s1a"/>
+<line x1="426.56" y1="519" x2="736.56" y2="519" class="s1a"/>
+<rect x="39.44" y="66" width="349.12" height="134" rx="7" class="f1h"/>
+<path d="M39.44 90V73A7 7 0 0 1 46.44 66H381.56A7 7 0 0 1 388.56 73V90Z" class="f1j"/>
+<line x1="39.44" y1="90" x2="388.56" y2="90" class="s1b"/>
+<rect x="39.44" y="90" width="349.12" height="22" class="f1h"/>
+<rect x="39.44" y="112" width="349.12" height="22" class="f1i"/>
+<rect x="39.44" y="134" width="349.12" height="19" class="f1j"/>
+<line x1="39.44" y1="134" x2="388.56" y2="134" class="s1b"/>
+<line x1="39.44" y1="153" x2="388.56" y2="153" class="s1a"/>
+<rect x="39.44" y="153" width="349.12" height="22" class="f1h"/>
+<path d="M39.44 175H388.56V193A7 7 0 0 1 381.56 200H46.44A7 7 0 0 1 39.44 193Z" class="f1i"/>
+<rect x="39.44" y="66" width="349.12" height="134" rx="7" fill="none" class="s1b"/>
+<rect x="39.44" y="220" width="349.12" height="115" rx="7" class="f1h"/>
+<path d="M39.44 247V227A7 7 0 0 1 46.44 220H381.56A7 7 0 0 1 388.56 227V247Z" class="f1j"/>
+<line x1="39.44" y1="247" x2="388.56" y2="247" class="s1b"/>
+<rect x="48.44" y="224.5" width="141" height="18" rx="9" class="f2 s3"/>
+<rect x="39.44" y="247" width="349.12" height="22" class="f1h"/>
+<rect x="39.44" y="269" width="349.12" height="22" class="f1i"/>
+<rect x="39.44" y="291" width="349.12" height="19" class="f1j"/>
+<line x1="39.44" y1="291" x2="388.56" y2="291" class="s1b"/>
+<line x1="39.44" y1="310" x2="388.56" y2="310" class="s1a"/>
+<path d="M39.44 310H388.56V328A7 7 0 0 1 381.56 335H46.44A7 7 0 0 1 39.44 328Z" class="f1h"/>
+<rect x="39.44" y="220" width="349.12" height="115" rx="7" fill="none" class="s1b"/>
+<rect x="39.44" y="355" width="349.12" height="93" rx="7" class="f1h"/>
+<path d="M39.44 379V362A7 7 0 0 1 46.44 355H381.56A7 7 0 0 1 388.56 362V379Z" class="f1j"/>
+<line x1="39.44" y1="379" x2="388.56" y2="379" class="s1b"/>
+<rect x="39.44" y="379" width="349.12" height="22" class="f1h"/>
+<rect x="39.44" y="401" width="349.12" height="22" class="f1i"/>
+<path d="M39.44 423H388.56V441A7 7 0 0 1 381.56 448H46.44A7 7 0 0 1 39.44 441Z" class="f1h"/>
+<rect x="39.44" y="355" width="349.12" height="93" rx="7" fill="none" class="s1b"/>
+<rect x="39.44" y="468" width="349.12" height="41" rx="13" class="f2 s3"/>
+<circle cx="53.44" cy="481" r="8" class="f1"/>
+<rect x="39.44" y="529" width="349.12" height="93" rx="7" class="f1h"/>
+<path d="M39.44 553V536A7 7 0 0 1 46.44 529H381.56A7 7 0 0 1 388.56 536V553Z" class="f1j"/>
+<line x1="39.44" y1="553" x2="388.56" y2="553" class="s1b"/>
+<rect x="39.44" y="553" width="349.12" height="22" class="f1h"/>
+<rect x="39.44" y="575" width="349.12" height="22" class="f1i"/>
+<path d="M39.44 597H388.56V615A7 7 0 0 1 381.56 622H46.44A7 7 0 0 1 39.44 615Z" class="f1h"/>
+<rect x="39.44" y="529" width="349.12" height="93" rx="7" fill="none" class="s1b"/>
+<rect x="774.56" y="120" width="306" height="26" rx="13" class="f2 s3"/>
+<circle cx="788.56" cy="133" r="8" class="f1"/>
+<rect x="774.56" y="237.75" width="306" height="79.5" rx="7" class="f1g"/>
+<path d="M774.56 261.75V244.75A7 7 0 0 1 781.56 237.75H1073.56A7 7 0 0 1 1080.56 244.75V261.75Z" class="f1m"/>
+<line x1="774.56" y1="261.75" x2="1080.56" y2="261.75" class="s1b"/>
+<rect x="774.56" y="261.75" width="306" height="22" class="f1g"/>
+<rect x="1031.56" y="264.75" width="39" height="16" rx="4" class="f2 s3"/>
+<path d="M774.56 283.75H1080.56V310.25A7 7 0 0 1 1073.56 317.25H781.56A7 7 0 0 1 774.56 310.25Z" class="f1m"/>
+<line x1="774.56" y1="283.75" x2="1080.56" y2="283.75" class="s1b"/>
+<rect x="774.56" y="237.75" width="306" height="79.5" rx="7" fill="none" class="s1b"/>
+<rect x="774.56" y="373.5" width="306" height="56" rx="6" class="f1g s1b"/>
+<rect x="774.56" y="468" width="306" height="41" rx="6" class="f1g s1b"/>
+<rect x="774.56" y="551" width="306" height="49" rx="7" class="f1g"/>
+<path d="M774.56 575V558A7 7 0 0 1 781.56 551H1073.56A7 7 0 0 1 1080.56 558V575Z" class="f1m"/>
+<line x1="774.56" y1="575" x2="1080.56" y2="575" class="s1b"/>
+<path d="M774.56 575H1080.56V593A7 7 0 0 1 1073.56 600H781.56A7 7 0 0 1 774.56 593Z" class="f1g"/>
+<rect x="1031.56" y="578" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="774.56" y="551" width="306" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="301.56" y="662" width="560" height="50" rx="10" class="f1g s1b"/>
+<rect x="405.57" y="674" width="216" height="26" rx="13" class="fe sf"/>
+<circle cx="419.57" cy="687" r="8" class="fd"/>
+<rect x="629.56" y="674" width="216" height="26" rx="13" class="fe sf"/>
+<circle cx="643.56" cy="687" r="8" class="fd"/>
+<g fill="none" stroke-width="1.5">
+<path d="M388.56 488.5H418.56M736.56 133H766.56" class="s0"/>
+<path d="M388.56 133H418.56M388.56 277.5H418.56M388.56 401.5H418.56M388.56 575.5H418.56M736.56 277.5H766.56M736.56 401.5H766.56M736.56 488.5H766.56M736.56 575.5H766.56M581.56 632V654" class="s1d"/>
+</g>
+<path d="M425.56 488.5l-8 -5v10zM773.56 133l-8 -5v10z" class="f0"/>
+<path d="M425.56 133l-8 -5v10zM425.56 277.5l-8 -5v10zM425.56 401.5l-8 -5v10zM425.56 575.5l-8 -5v10zM581.56 661l-5 -8h10zM773.56 277.5l-8 -5v10zM773.56 401.5l-8 -5v10zM773.56 488.5l-8 -5v10zM773.56 575.5l-8 -5v10z" class="f1d"/>
+<circle cx="388.56" cy="133" r="3" class="f1d"/>
+<circle cx="388.56" cy="277.5" r="3" class="f1d"/>
+<circle cx="388.56" cy="401.5" r="3" class="f1d"/>
+<circle cx="388.56" cy="488.5" r="3" class="f0"/>
+<circle cx="388.56" cy="575.5" r="3" class="f1d"/>
+<circle cx="736.56" cy="133" r="3" class="f0"/>
+<circle cx="736.56" cy="277.5" r="3" class="f1d"/>
+<circle cx="736.56" cy="401.5" r="3" class="f1d"/>
+<circle cx="736.56" cy="488.5" r="3" class="f1d"/>
+<circle cx="736.56" cy="575.5" r="3" class="f1d"/>
+<circle cx="581.56" cy="632" r="3" class="f1d"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" text-anchor="end" class="f12"><text x="720.56" y="43">5 functions</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="440.56" y="137.5">1</text><text x="440.56" y="266">2</text><text x="440.56" y="406">3</text><text x="440.56" y="485">4</text><text x="440.56" y="580">5</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="39.44" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="774.56" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="378.56" y="81.5">2 req · 2 opt</text><text x="378.56" y="237">2 req · 1 opt</text><text x="378.56" y="370.5">3 req</text><text x="378.56" y="544.5">3 req</text><text x="1070.56" y="253.25">1 req</text><text x="1070.56" y="566.5">1 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="50.44" y="146.8">OPTIONAL (2)</text><text x="50.44" y="303.8">OPTIONAL (1)</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="53.44" y="484.5">C</text><text x="788.56" y="136.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="317.56" y="691">PROMPTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="419.57" y="690.5">P</text><text x="643.56" y="690.5">P</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="442.56" y="43">cli/key-helper-store</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="462.56" y="137.5">resolve_backend</text><text x="462.56" y="266">store_secret,</text><text x="462.56" y="282">with_secret_for_direct_dispatch,</text><text x="462.56" y="298">delete_secret</text><text x="462.56" y="406">generate_device_identity</text><text x="462.56" y="485">seal_pairing_envelope,</text><text x="462.56" y="501">open_pairing_envelope</text><text x="462.56" y="580">verify_ed25519_signature</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="50.44" y="105">platform</text><text x="50.44" y="127">require_tpm</text><text x="50.44" y="262">account_id</text><text x="50.44" y="284">provider</text><text x="50.44" y="394">device_id</text><text x="50.44" y="416">label</text><text x="50.44" y="438">platform</text><text x="50.44" y="568">pubkey_hex</text><text x="50.44" y="590">message</text><text x="50.44" y="612">signature_hex</text><text x="785.56" y="276.75">stored</text><text x="785.56" y="590">valid</text></g>
+<g font-size="10.3" class="f1c"><text x="50.44" y="168">tpm_device_path</text><text x="50.44" y="190">team_id</text><text x="50.44" y="325">secret</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f5"><text x="118.94" y="236.8">wrapped in Zeroizing</text></g>
+<g font-size="11.5" class="f5"><text x="67.44" y="485">Device identities, session ID, TTL, secret</text><text x="67.44" y="500">payload or PairingEnvelope</text><text x="802.56" y="137">KeyHelperBackend</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="1051.06" y="276.45">bool</text><text x="1051.06" y="589.7">bool</text></g>
+<g font-size="9.6" font-weight="700" class="f1c"><text x="785.56" y="297.25">or closure return value without exposing raw</text><text x="785.56" y="310.75">secret</text></g>
+<g font-size="11.5" class="f13"><text x="785.56" y="390.5">Enrolled public keys</text><text x="785.56" y="405.5">(Ed25519 + X25519) with</text><text x="785.56" y="420.5">private keys saved locally</text><text x="785.56" y="485">{ envelope, sas_code } or {</text><text x="785.56" y="500">sas_code, stored_locally: true }</text></g>
+<g font-size="11.5" class="fh"><text x="433.57" y="691">cli/key-helper</text><text x="657.56" y="691">cli/build-pinning</text></g>
+</g>
+</svg>
