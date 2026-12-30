@@ -49,6 +49,9 @@ jobs:
           node-version: '22'
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pdd-linux-debug
+          save-if: false
 
       - name: Run Parity Canary unit, formal, and sandbox self-tests
         run: node --test scripts/parity-canary/canary.test.mjs
@@ -106,6 +109,7 @@ jobs:
             ${{ runner.temp }}/canary-report.md
             ${{ runner.temp }}/proxy-trace.jsonl
           if-no-files-found: ignore
+          retention-days: 14
 
       - name: Open or update regression issue on failure
         if: always() && steps.run_canary.outputs.exit_code != '0'

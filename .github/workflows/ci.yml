@@ -25,7 +25,7 @@ concurrency:
 jobs:
   changes:
     name: changes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
       prompt_only: ${{ steps.detect.outputs.prompt_only }}
@@ -45,35 +45,50 @@ jobs:
           GITHUB_REF: ${{ github.ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
           HAS_RELEASE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'test:release') || inputs.release_set == true }}
         run: |
           set -euo pipefail
 
           release=false
-          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-            base_ver=$(git show HEAD^1:package.json 2>/dev/null | jq -r '.version // empty' || true)
+          ver_base_ref=""
+          if [[ "$EVENT_NAME" == push && -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] &&
+             git rev-parse --verify "${PUSH_BEFORE_SHA}^{commit}" >/dev/null 2>&1; then
+            ver_base_ref="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            ver_base_ref="HEAD^1"
+          fi
+          if [ -n "$ver_base_ref" ]; then
+            base_ver=$(git show "${ver_base_ref}:package.json" 2>/dev/null | jq -r '.version // empty' || true)
             head_ver=$(git show HEAD:package.json 2>/dev/null | jq -r '.version // empty' || true)
             if [ -n "$base_ver" ] && [ -n "$head_ver" ] && [ "$base_ver" != "$head_ver" ]; then
               release=true
             fi
           fi
 
-          release_set=false
-          if [ "$release" = "true" ] || [ "$HAS_RELEASE_LABEL" = "true" ] || { [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; }; then
-            release_set=true
-          fi
-
-          # Only verified, nonempty PR diffs can skip the code jobs. Disabling rename
-          # detection exposes the deleted path, which always requires full CI.
-          # skills/ stays on full CI because Rust embeds its contents.
+          # Only verified, nonempty diffs can skip the code jobs. Disabling rename
+          # detection exposes deleted paths, which always require full CI.
+          # skills/, runtime-jit/, and .github/workflows/* stay on full CI.
           prompt_only=false
           docs_only=false
           diff_file="$RUNNER_TEMP/ci-changed-paths"
-          if [[ "$EVENT_NAME" == pull_request && "$release_set" == false && -n "$PR_BASE_SHA" && -n "$PR_HEAD_SHA" ]] &&
+          can_classify=false
+          if [[ "$EVENT_NAME" == pull_request && "$release" == false && "$HAS_RELEASE_LABEL" != true && -n "$PR_BASE_SHA" && -n "$PR_HEAD_SHA" ]] &&
              [[ "$(git rev-parse --verify HEAD^2 2>/dev/null)" == "$PR_HEAD_SHA" ]] &&
              git merge-base --is-ancestor "$PR_BASE_SHA" HEAD^1 &&
              git diff --no-renames --ignore-submodules=none --name-status -z HEAD^1 HEAD > "$diff_file" &&
              [[ -s "$diff_file" ]]; then
+            can_classify=true
+          elif [[ "$EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/main" && "$release" == false && "$HAS_RELEASE_LABEL" != true && -n "$PUSH_BEFORE_SHA" ]] &&
+               [[ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] &&
+               git rev-parse --verify "${PUSH_BEFORE_SHA}^{commit}" >/dev/null 2>&1 &&
+               git merge-base --is-ancestor "$PUSH_BEFORE_SHA" HEAD &&
+               git diff --no-renames --ignore-submodules=none --name-status -z "$PUSH_BEFORE_SHA" HEAD > "$diff_file" &&
+               [[ -s "$diff_file" ]]; then
+            can_classify=true
+          fi
+
+          if [[ "$can_classify" == true ]]; then
             prompt_only=true
             while IFS= read -r -d '' status; do
               if ! IFS= read -r -d '' path; then
@@ -86,12 +101,22 @@ jobs:
                 [AM]:test/runtime/help-teaches-pdd.json|[AM]:user_stories/help-teaches-pdd.md|[AM]:test/runtime/new-command-names.json|[AM]:user_stories/new-command-names.md)
                   prompt_only=false; docs_only=false; break ;;
                 [AM]:prompts/*|[AM]:user_stories/*|[AM]:contracts/*|[AM]:product/*|[AM]:.pdd/cards/*|[AM]:test/runtime/*|[AM]:examples/*) ;;
-                # Mixed docs and prompt edits also need the docs test.
-                [AM]:README.md|[AM]:AGENTS.md|[AM]:CONTRIBUTING.md|[AM]:REVIEW.md|[AM]:WORKFLOW.md|[AM]:docs/*)
+                # Mixed docs/community metadata and prompt edits also need the docs test.
+                [AM]:README.md|[AM]:AGENTS.md|[AM]:CLAUDE.md|[AM]:CONTRIBUTING.md|[AM]:REVIEW.md|[AM]:WORKFLOW.md|[AM]:PRD.md|[AM]:SECURITY.md|[AM]:GOVERNANCE.md|[AM]:CODE_OF_CONDUCT.md|[AM]:LICENSE|[AM]:funding.json|[AM]:docs/*|[AM]:.github/ISSUE_TEMPLATE/*|[AM]:.github/PULL_REQUEST_TEMPLATE.md|[AM]:.github/CODEOWNERS|[AM]:.github/dependabot.yml)
                   prompt_only=false; docs_only=true ;;
                 *) prompt_only=false; docs_only=false; break ;;
               esac
             done < "$diff_file"
+          fi
+
+          fast_path=false
+          if [ "$prompt_only" = "true" ] || [ "$docs_only" = "true" ]; then
+            fast_path=true
+          fi
+
+          release_set=false
+          if [ "$release" = "true" ] || [ "$HAS_RELEASE_LABEL" = "true" ] || { [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$fast_path" = "false" ]; }; then
+            release_set=true
           fi
 
           {
@@ -119,7 +144,7 @@ jobs:
     name: package
     needs: changes
     if: needs.changes.outputs.fast_path != 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
@@ -155,12 +180,15 @@ jobs:
         run: rustup show active-toolchain
       - run: cargo fmt --all --check
 
-  # The 5 release-built native binaries; the npm evidence jobs install them with the npm tarball.
+  # Native release binaries: PRs build 4 platforms (all 3 OSes + both Linux arches) and skip the redundant
+  # darwin-x64 cross-compile on macos-latest; main, merge_group, and release_set PRs build all 5 platforms.
   native:
     name: native
     needs: [changes, fmt]
     if: needs.changes.outputs.fast_path != 'true'
     uses: ./.github/workflows/rust-matrix.yml
+    with:
+      full_matrix: ${{ needs.changes.outputs.release_set == 'true' || github.event_name == 'merge_group' }}
 
   evidence-public:
     name: evidence-public
@@ -451,7 +479,7 @@ jobs:
     name: main-gate
     if: ${{ always() }}
     needs: [changes, fmt, tooling, package, native, evidence-public, rust, docs-check, release-set, pdd-offline]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 1
     steps:
       - name: Require all active gate jobs to succeed
