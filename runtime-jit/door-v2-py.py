@@ -2735,6 +2735,9 @@ class DoorSession:
                             )
                         elif op_name not in assigned_db_shapes:
                             setattr(mod, op_name, wrap_maybe_async(_make_refused(op_name), op_name))
+                    if "execute" not in target_names and "execute" not in assigned_ops:
+                        assigned_ops["execute"] = ("database", resource)
+                        setattr(mod, "execute", wrap_maybe_async(_raw_execute, "execute"))
 
         if fallback_prompt is not None:
             if not hasattr(mod, "invoke"):
