@@ -73,6 +73,7 @@ fn is_forbidden_prefix(
                     | "/usr/local"
                     | "/opt"
                     | "/opt/homebrew"
+                    | "/opt/local"
                     | "/etc"
                     | "/private/etc"
             )
@@ -2264,11 +2265,15 @@ fn build_safe_sandbox_path(limit: &BuilderReadLimit) -> std::ffi::OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut push_dir = |dir: PathBuf| {
+        let parent_is_project = dir
+            .parent()
+            .filter(|p| *p != Path::new("/"))
+            .is_some_and(looks_like_project_root);
         if dir.is_absolute()
             && dir.is_dir()
             && !is_path_inside_repo(&dir, limit.real_repo_root.as_deref())
             && !looks_like_project_root(&dir)
-            && !dir.parent().is_some_and(looks_like_project_root)
+            && !parent_is_project
             && seen.insert(dir.clone())
         {
             dirs.push(dir);

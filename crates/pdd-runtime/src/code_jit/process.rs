@@ -1579,7 +1579,7 @@ fn collect_simulation_map_prompts(
     }
 }
 
-fn extract_scenario_direct_prompts(
+fn extract_scenario_entry_prompts(
     case: &pdd_core::discovery::MatchedTest,
     visible: &std::collections::HashSet<String>,
 ) -> BTreeSet<String> {
@@ -1587,9 +1587,11 @@ fn extract_scenario_direct_prompts(
     let Some(doc) = case.doc() else {
         return prompts;
     };
-    if let Some(p) = doc.get("prompt").and_then(Value::as_str) {
-        if let Some(norm) = normalize_prompt_ref(p, None, visible) {
-            prompts.insert(norm);
+    for key in ["entry_path", "prompt"] {
+        if let Some(p) = doc.get(key).and_then(Value::as_str) {
+            if let Some(norm) = normalize_prompt_ref(p, None, visible) {
+                prompts.insert(norm);
+            }
         }
     }
     if let Some(eps) = doc.get("entry_paths").and_then(Value::as_array) {
@@ -1599,12 +1601,13 @@ fn extract_scenario_direct_prompts(
             }
         }
     }
-    collect_simulation_map_prompts(doc.get("simulation"), visible, &mut prompts);
     if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
         for step in steps {
-            if let Some(p) = step.get("prompt").and_then(Value::as_str) {
-                if let Some(norm) = normalize_prompt_ref(p, None, visible) {
-                    prompts.insert(norm);
+            for key in ["entry_path", "prompt"] {
+                if let Some(p) = step.get(key).and_then(Value::as_str) {
+                    if let Some(norm) = normalize_prompt_ref(p, None, visible) {
+                        prompts.insert(norm);
+                    }
                 }
             }
             if let Some(eps) = step.get("entry_paths").and_then(Value::as_array) {
@@ -1614,11 +1617,49 @@ fn extract_scenario_direct_prompts(
                     }
                 }
             }
+        }
+    }
+    prompts
+}
+
+fn extract_scenario_direct_prompts(
+    case: &pdd_core::discovery::MatchedTest,
+    visible: &std::collections::HashSet<String>,
+) -> BTreeSet<String> {
+    let mut prompts = extract_scenario_entry_prompts(case, visible);
+    let Some(doc) = case.doc() else {
+        return prompts;
+    };
+    collect_simulation_map_prompts(doc.get("simulation"), visible, &mut prompts);
+    if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
+        for step in steps {
             collect_simulation_map_prompts(step.get("simulation"), visible, &mut prompts);
             collect_simulation_map_prompts(step.get("simulation_overrides"), visible, &mut prompts);
         }
     }
     prompts
+}
+
+fn prompt_glob_to_regex(pattern: &str) -> Option<regex::Regex> {
+    let mut out = String::from("^");
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            if chars.get(i + 1) == Some(&'*') {
+                out.push_str(".*");
+                i += 2;
+            } else {
+                out.push_str("[^/]*");
+                i += 1;
+            }
+        } else {
+            out.push_str(&regex::escape(&chars[i].to_string()));
+            i += 1;
+        }
+    }
+    out.push('$');
+    regex::Regex::new(&out).ok()
 }
 
 struct PromptDependencyGraph {
@@ -1715,15 +1756,11 @@ fn build_prompt_dependency_graph(
                 let re = if is_catch_all {
                     None
                 } else {
-                    Some(
-                        crate::compiled_test::binding::glob_to_regex(&caller_prompt).ok_or_else(
-                            || {
-                                io::Error::other(format!(
-                                    "pdd.json target with invokes has invalid glob key: {caller_prompt}"
-                                ))
-                            },
-                        )?,
-                    )
+                    Some(prompt_glob_to_regex(&caller_prompt).ok_or_else(|| {
+                        io::Error::other(format!(
+                            "pdd.json target with invokes has invalid glob key: {caller_prompt}"
+                        ))
+                    })?)
                 };
                 for p in found.visible() {
                     if !p.ends_with(".prompt.md") {
@@ -1760,22 +1797,8 @@ fn contains_on_path_boundary(haystack: &str, needle: &str) -> bool {
     while let Some(rel) = haystack[start..].find(needle) {
         let idx = start + rel;
         let before_ok = idx == 0
-            || matches!(
-                bytes[idx - 1],
-                b'/' | b'\\'
-                    | b'"'
-                    | b'\''
-                    | b'('
-                    | b'['
-                    | b'`'
-                    | b'<'
-                    | b' '
-                    | b'\t'
-                    | b'\n'
-                    | b'\r'
-                    | b':'
-                    | b','
-            );
+            || (!bytes[idx - 1].is_ascii_alphanumeric()
+                && !matches!(bytes[idx - 1], b'_' | b'-' | b'.'));
         let after_idx = idx + needle.len();
         let after_ok = after_idx == bytes.len()
             || (!bytes[after_idx].is_ascii_alphanumeric()
@@ -1786,6 +1809,12 @@ fn contains_on_path_boundary(haystack: &str, needle: &str) -> bool {
         start = idx + 1;
     }
     false
+}
+
+pub(crate) struct OwnerProofScope {
+    pub direct_scenarios: BTreeSet<String>,
+    pub expected_scenarios: BTreeSet<String>,
+    pub expected_stories: BTreeSet<String>,
 }
 
 fn raw_mentions_any_prompt(raw: &str, prompts: &BTreeSet<String>) -> bool {
@@ -1808,7 +1837,7 @@ pub(crate) fn collect_owner_reaching_proof_scope(
     root: &Path,
     found: &pdd_core::discovery::DiscoveredProject,
     owner: &str,
-) -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
+) -> io::Result<OwnerProofScope> {
     let PromptDependencyGraph {
         deps: prompt_deps,
         malformed_prompts,
@@ -1850,6 +1879,7 @@ pub(crate) fn collect_owner_reaching_proof_scope(
         }
     }
 
+    let mut direct_scenarios = BTreeSet::new();
     let mut expected_scenarios = BTreeSet::new();
     let mut expected_stories = BTreeSet::new();
     let mut malformed_cases: Vec<&pdd_core::discovery::MatchedTest> = Vec::new();
@@ -1857,6 +1887,10 @@ pub(crate) fn collect_owner_reaching_proof_scope(
         if case.doc().is_none() {
             malformed_cases.push(case);
             continue;
+        }
+        let entries = extract_scenario_entry_prompts(case, visible);
+        if entries.contains(owner) {
+            direct_scenarios.insert(case.path().to_owned());
         }
         let seeds = extract_scenario_direct_prompts(case, visible);
         if seeds.iter().any(|p| reaching_prompts.contains(p)) {
@@ -1916,7 +1950,11 @@ pub(crate) fn collect_owner_reaching_proof_scope(
         }
     }
 
-    Ok((expected_scenarios, expected_stories))
+    Ok(OwnerProofScope {
+        direct_scenarios,
+        expected_scenarios,
+        expected_stories,
+    })
 }
 
 fn parity_cache_matches_exact_scope(
@@ -2113,9 +2151,15 @@ impl Adapter for ProcessAdapter {
         // BEFORE running the build, without blocking on unrelated prompts that have no code yet.
         let found = pdd_core::discovery::discover_project(copy, true)
             .map_err(|e| io::Error::other(e.message().to_owned()))?;
-        let (expected_scenarios, expected_stories) =
-            collect_owner_reaching_proof_scope(copy, &found, owner)?;
-        if expected_scenarios.is_empty() || expected_stories.is_empty() {
+        let OwnerProofScope {
+            direct_scenarios,
+            expected_scenarios,
+            expected_stories,
+        } = collect_owner_reaching_proof_scope(copy, &found, owner)?;
+        if direct_scenarios.is_empty()
+            || expected_scenarios.is_empty()
+            || expected_stories.is_empty()
+        {
             return Err(io::Error::other(
                 "no complete Story proof for selected prompt",
             ));
@@ -2770,8 +2814,17 @@ mod tests {
         }
 
         let found = pdd_core::discovery::discover_project(root, true).unwrap();
-        let (scenarios, stories) =
-            collect_owner_reaching_proof_scope(root, &found, "prompts/a.prompt.md").unwrap();
+        let OwnerProofScope {
+            direct_scenarios,
+            expected_scenarios: scenarios,
+            expected_stories: stories,
+        } = collect_owner_reaching_proof_scope(root, &found, "prompts/a.prompt.md").unwrap();
+
+        assert_eq!(
+            direct_scenarios,
+            BTreeSet::from(["tests/a.json".to_owned()]),
+            "direct_scenarios must include only scenarios directly entering owner"
+        );
 
         assert!(
             scenarios.contains("tests/a.json"),
@@ -2849,8 +2902,9 @@ mod tests {
         )
         .unwrap();
         let found2 = pdd_core::discovery::discover_project(root, true).unwrap();
-        let (scenarios2, _) =
-            collect_owner_reaching_proof_scope(root, &found2, "prompts/a.prompt.md").unwrap();
+        let scenarios2 = collect_owner_reaching_proof_scope(root, &found2, "prompts/a.prompt.md")
+            .unwrap()
+            .expected_scenarios;
         assert!(
             scenarios2.contains("tests/a.extra.json"),
             "sibling scenario of reaching story a must be included: {scenarios2:?}"
@@ -2880,18 +2934,25 @@ mod tests {
         fs::remove_file(root.join("tests/broken.json")).unwrap();
         fs::remove_file(root.join("user_stories/broken.md")).unwrap();
 
-        // Malformed prompt mentioning owner ONLY via same-directory relative basename (`a.prompt.md`) MUST fail closed!
-        fs::write(
-            root.join("prompts/bad.prompt.md"),
-            "---\nkind: native-only\n---\n# Bad\n\nCalls ./a.prompt.md.\n",
-        )
-        .unwrap();
-        let found_bad_prompt = pdd_core::discovery::discover_project(root, true).unwrap();
-        assert!(
-            collect_owner_reaching_proof_scope(root, &found_bad_prompt, "prompts/a.prompt.md")
-                .is_err(),
-            "malformed prompt mentioning owner by basename MUST fail closed"
-        );
+        // Malformed prompt mentioning owner inside Markdown emphasis/table (`**a.prompt.md**`, `|a.prompt.md|`) MUST fail closed!
+        for snippet in [
+            "Calls ./a.prompt.md.\n",
+            "Calls **a.prompt.md**.\n",
+            "|a.prompt.md|\n",
+            "target=prompts/a.prompt.md\n",
+        ] {
+            fs::write(
+                root.join("prompts/bad.prompt.md"),
+                format!("---\nkind: native-only\n---\n# Bad\n\n{snippet}"),
+            )
+            .unwrap();
+            let found_bad_prompt = pdd_core::discovery::discover_project(root, true).unwrap();
+            assert!(
+                collect_owner_reaching_proof_scope(root, &found_bad_prompt, "prompts/a.prompt.md")
+                    .is_err(),
+                "malformed prompt with `{snippet}` MUST fail closed"
+            );
+        }
         // Path-boundary check: an unrelated malformed prompt mentioning `data.prompt.md` must NOT
         // falsely match `a.prompt.md`!
         fs::write(
@@ -2927,9 +2988,10 @@ mod tests {
         )
         .unwrap();
         let found_glob_key = pdd_core::discovery::discover_project(root, true).unwrap();
-        let (sc_glob_key, _) =
+        let sc_glob_key =
             collect_owner_reaching_proof_scope(root, &found_glob_key, "prompts/a.prompt.md")
-                .unwrap();
+                .unwrap()
+                .expected_scenarios;
         assert!(
             sc_glob_key.contains("tests/b.json"),
             "glob-keyed pdd.json target prompts/b*.prompt.md with invokes must include tests/b.json: {sc_glob_key:?}"
@@ -2954,9 +3016,10 @@ mod tests {
         )
         .unwrap();
         let found_rel_key = pdd_core::discovery::discover_project(root, true).unwrap();
-        let (sc_rel_key, _) =
+        let sc_rel_key =
             collect_owner_reaching_proof_scope(root, &found_rel_key, "prompts/a.prompt.md")
-                .unwrap();
+                .unwrap()
+                .expected_scenarios;
         assert!(
             sc_rel_key.contains("tests/e.json"),
             "non-canonical caller key ./prompts/e.prompt.md must normalize and include tests/e.json: {sc_rel_key:?}"
