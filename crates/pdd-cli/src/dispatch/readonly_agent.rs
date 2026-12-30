@@ -61,9 +61,36 @@ pub fn scrub_readonly_env(
     out
 }
 
+pub fn validate_readonly_effort(effort: &str) -> Result<&str, String> {
+    let trimmed = effort.trim();
+    if trimmed.is_empty()
+        || effort != trimmed
+        || trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || (c as u32) <= 0x1f || (c as u32) == 0x7f)
+    {
+        return Err(
+            "--effort must be a safe nonblank identifier without whitespace, control characters, or a leading dash."
+                .to_string(),
+        );
+    }
+    Ok(trimmed)
+}
+
 pub fn build_readonly_agent_args(
     provider: &str,
     model: Option<&str>,
+    disable_tools: bool,
+    output_file: Option<&Path>,
+) -> Result<(String, Vec<String>), String> {
+    build_readonly_agent_args_with_effort(provider, model, None, disable_tools, output_file)
+}
+
+pub fn build_readonly_agent_args_with_effort(
+    provider: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
     disable_tools: bool,
     output_file: Option<&Path>,
 ) -> Result<(String, Vec<String>), String> {
@@ -80,6 +107,10 @@ pub fn build_readonly_agent_args(
         }
     }
     let clean_model = model.filter(|s| !s.is_empty());
+    let clean_effort = match effort.filter(|s| !s.is_empty()) {
+        Some(e) => Some(validate_readonly_effort(e)?),
+        None => None,
+    };
 
     let args = match kind {
         "codex" => {
@@ -106,6 +137,10 @@ pub fn build_readonly_agent_args(
             if let Some(m) = clean_model {
                 a.push("--model".to_string());
                 a.push(m.to_string());
+            }
+            if let Some(e) = clean_effort {
+                a.push("-c".to_string());
+                a.push(format!("model_reasoning_effort={e}"));
             }
             if let Some(of) = output_file {
                 a.push("--output-last-message".to_string());
@@ -138,6 +173,10 @@ pub fn build_readonly_agent_args(
             if let Some(m) = clean_model {
                 a.push("--model".to_string());
                 a.push(m.to_string());
+            }
+            if let Some(e) = clean_effort {
+                a.push("--effort".to_string());
+                a.push(e.to_string());
             }
             a
         }

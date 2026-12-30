@@ -2,6 +2,7 @@
 
 //! Diff-scoped branch verification and proof receipts.
 
+use crate::blind_audit::sandbox::load_and_verify_cached_receipt;
 use crate::contrast::run_bug_contrast;
 pub use crate::detect::{
     detect_repo_test_command, detect_repo_test_command_with_env,
@@ -1380,7 +1381,17 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             status: c.status.as_str(),
         })
         .collect();
-    let proof_tiers = summarize_proof_tiers(test_tier_input.as_ref(), &check_tier_inputs);
+    let mut proof_tiers = summarize_proof_tiers(test_tier_input.as_ref(), &check_tier_inputs);
+    let blind_audit_status = head_sha
+        .as_deref()
+        .and_then(|sha| load_and_verify_cached_receipt(&root, sha));
+    if let Some(ref ba) = blind_audit_status {
+        if ba.verification.valid {
+            if let Some(ref sha) = ba.verification.manifest_sha256 {
+                proof_tiers = proof_tiers.with_blind_consumer_adversarial(sha);
+            }
+        }
+    }
 
     // 5c. Record modified `kind: native-only` boundaries and enforce real-host / required_tiers floors.
     let mut native_only_boundaries: Vec<Value> = Vec::new();
@@ -1531,6 +1542,26 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         "proofTiers".into(),
         serde_json::to_value(&proof_tiers).unwrap_or(Value::Null),
     );
+    if let Some(ref ba) = blind_audit_status {
+        let mut ba_obj = serde_json::Map::new();
+        ba_obj.insert("status".into(), json!(ba.verification.status));
+        if let Some(ref sha) = ba.verification.manifest_sha256 {
+            ba_obj.insert("manifestSha256".into(), json!(sha));
+        }
+        if let Some(fc) = ba.file_count {
+            ba_obj.insert("fileCount".into(), json!(fc));
+        }
+        if let Some(ref hs) = ba.head_sha {
+            ba_obj.insert("headSha".into(), json!(hs));
+        }
+        if let Some(ref out_s) = ba.outcome {
+            ba_obj.insert("outcome".into(), json!(out_s));
+        }
+        if let Some(ref reason) = ba.verification.reason {
+            ba_obj.insert("reason".into(), json!(reason));
+        }
+        rec.insert("blindAudit".into(), Value::Object(ba_obj));
+    }
     if !native_only_boundaries.is_empty() {
         rec.insert("nativeOnlyBoundaries".into(), json!(native_only_boundaries));
     }

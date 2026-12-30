@@ -56,6 +56,23 @@ erDiagram
         bool has_owns "Owns column declared"
         bool valid "zero DAG or ownership errors"
     }
+    BlindSurfaceManifest {
+        string schema_version "pdd.blind-surface-manifest.v1"
+        string sha256 PK "canonical sorted surface digest"
+        int file_count "admitted public files"
+        bool isolated_ok "zero internal files admitted"
+    }
+    BlindAuditFinding {
+        string id PK "sequential BA-NNN id"
+        string severity "critical high medium low info"
+        string category "canary-leak cold-start-sla surface-missing doc-cli-parity template-leak fixture-leak protocol-conformance security-invariant isolation-violation"
+    }
+    BlindAuditReport {
+        string schema_version "pdd.blind-audit.v1"
+        bool dry_run "true when AI reviewer skipped"
+        string outcome "Proved Failed Not proved"
+        int exit_code "0 Proved 1 Failed 2 Usage 3 Not proved"
+    }
 
     PromptSpine ||..o{ ScenarioSpec : "tested by steps"
     PromptSpine ||..o| PromptCardSvg : "renders SVG card"
@@ -66,6 +83,9 @@ erDiagram
     VerifyPath ||..o{ ProveReceipt : "executed in receipt"
     LintFinding ||..o{ ProveReceipt : "summarized in lint"
     ScreenCompareResult ||..o{ LintFinding : "compares rendered page"
+    BlindSurfaceManifest ||..|| BlindAuditReport : "pins isolated surface"
+    BlindAuditReport ||..o{ BlindAuditFinding : "reports consumer defects"
+    BlindAuditReport |o..o| ProveReceipt : "proves adversarial tier"
 ```
 
 ## Records
@@ -138,6 +158,7 @@ Writer: prompts/cli/prove.prompt.md. Deterministic JSON receipt (`pdd.prove.v2`)
 | liveTestRunbook | text | no | `.pdd/live-test.md` when the runbook exists. |
 | test | object | no | Selected test command, exit code, duration, and execution summary. |
 | lint | object | yes | Offline lint `{ ok, errors, warnings }` summarized from [LintFinding](#lintfinding). |
+| blindAudit | object | no | Verified blind-consumer audit summary `{ status, manifestSha256, fileCount, headSha, outcome }` from `.pdd/cache/blind-audit.json` ([BlindAuditReport](#blindauditreport)); promotes `proofTiers.adversarial` to `adversarial (blind-consumer)=Proved` only when non-dry-run, `HEAD` matches, and live manifest SHA-256 matches. |
 | notProvedReasons | array | yes | Coded reasons whenever `outcome` is `Not proved`. |
 
 ## Messages
@@ -264,3 +285,50 @@ Derived offline from `product/plan.md ## Runs` by `pdd lint` and `pdd status --s
 | waves | array | yes | Ordered 1-based `{ wave: int, slices: { run, part, slice, stories, needs, owns, contract_owns?, shared_surfaces, is_journey, line, weight, brief, verify_commands, split_from? }[] }` topological waves; empty when `present` or `valid` is false. |
 | rollup_commands | array | yes | Deterministic post-wave rollup commands (`["pdd draw", "pdd lint", "pdd test --no-open"]`, plus `"pdd test --journeys --no-open"` when any run has `is_journey: true`); empty when `present` or `valid` is false. |
 | findings | array | yes | Sorted [LintFinding](#lintfinding) errors (`slice-duplicate-run`, `slice-unknown-need`, `slice-dependency-cycle`, `slice-empty-owns`, `slice-invalid-owns-path`, `slice-claims-frozen-stage0`, `slice-owns-overlap`) and non-blocking warnings (`slice-overloaded`, `slice-stories-unparseable`). |
+
+### BlindSurfaceManifest
+Writer: prompts/cli/blind-audit.prompt.md. Deterministic manifest (`pdd.blind-surface-manifest.v1`) of the mechanically isolated consumer-visible workspace built by `pdd audit --blind`.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema_version | text | yes | `pdd.blind-surface-manifest.v1`. |
+| sha256 | text | yes | 64-char lowercase SHA-256 hex digest of canonically sorted `<path>\t<sha256>\t<size_bytes>\n` lines across `files` (empty string hashes to `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`). |
+| file_count | integer | yes | Exact count of admitted public consumer deliverables in `files`. |
+| total_bytes | integer | yes | Sum of `size_bytes` across `files`. |
+| files | array | yes | Path-sorted `{ path, sha256, size_bytes, surface }` rows where `surface` is `prd`, `readme`, `product-map`, `contract`, `docs`, `landing`, `openapi`, or `story` (only when `--include-stories` is set). |
+| excluded_counts | object | yes | Exact counts `{ internal_code, private_tests, prompts, user_stories, git_metadata, internal_state, build_artifact, secrets, symlinks, unsafe_paths, non_public }` of excluded candidates. |
+| excluded_symlinks | array | yes | Sorted repo-relative paths skipped because any component or target was a symlink. |
+| isolated_ok | bool | yes | True only when zero excluded, symlink, secret, internal-code, private-test, prompt, or `.git` files exist in the blind surface. |
+
+### BlindAuditFinding
+Emitted inside [BlindAuditReport](#blindauditreport) for one consumer-visible defect, security leak, SLA breach, or surface parity failure.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| id | text | yes | Deterministic sequential ID (`BA-001`, `BA-002`, ...) assigned after severity/category/source sorting. |
+| severity | text | yes | `critical`, `high`, `medium`, `low`, or `info`. `critical` and `high` admitted findings block (`exit 1`). |
+| category | text | yes | `canary-leak`, `cold-start-sla`, `surface-missing`, `doc-cli-parity`, `template-leak`, `fixture-leak`, `protocol-conformance`, `security-invariant`, or `isolation-violation`. |
+| title | text | yes | Single-line summary without raw secret or canary values. |
+| summary | text | yes | Concrete defect detail and observed values; canary tokens are replaced with `sha256:<first12>`. |
+| evidence | array | yes | Non-empty `{ source, line?, excerpt }` citations pointing strictly to blind-surface files or live probe targets. |
+| repro | object | yes | `{ status, command?, script_path?, exit_code? }` where `status` is `not-required`, `verified-fails-head`, `rejected-no-repro`, or `rejected-did-not-fail`. |
+| recommendation | text | yes | Concrete remediation action. |
+
+### BlindAuditReport
+Writer: prompts/cli/blind-audit.prompt.md. Structured JSON report and receipt (`pdd.blind-audit.v1`) emitted by `pdd audit --blind` and persisted to `.pdd/cache/blind-audit.json` on non-dry-run runs.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema_version | text | yes | `pdd.blind-audit.v1`. |
+| mode | text | yes | Always `blind-consumer`. |
+| dry_run | bool | yes | True when `--dry-run` skipped live AI oracle execution; dry-run receipts never satisfy `pdd prove`. |
+| include_stories | bool | no | True when `--include-stories` admitted `user_stories/**/*.md` into the manifest (default `false`); honored by `pdd prove` when recomputing the live manifest SHA-256. |
+| head_sha | text | no | 40-char Git `HEAD` SHA when inside a Git repository; `null` outside Git. |
+| base_ref | text | no | Pinned Git ref supplied via `--base REF` for anti-laundering surface grounding, or `null` for working tree. |
+| blind_surface_manifest | object | yes | Embedded [BlindSurfaceManifest](#blindsurfacemanifest). |
+| discovered_surfaces | object | yes | `{ endpoint?, mcp_url?, cli_bin?, cold_start_sla_ms, probes[] }` recording live black-box discovery metadata. |
+| oracle | object | yes | `{ mode, provider?, model?, effort?, status, warning? }` where `mode` is `offline-dry-run`, `deterministic-probes`, or `ai-blind-consumer`, and `status` is `skipped-dry-run`, `completed`, or `unavailable`. |
+| repro_gate | object | yes | `{ required, admitted, rejected_unreproduced }` summarizing `--require-repro` enforcement. |
+| summary | object | yes | `{ outcome, exit_code, critical, high, medium, low, info, total_findings }` counting admitted findings only (`0` Proved, `1` Failed, `2` Usage, `3` Not proved). |
+| findings | array | yes | Sorted [BlindAuditFinding](#blindauditfinding) entries. |
+| export_path | text | no | Exported inspection directory when `--export-bundle PATH` was requested. |

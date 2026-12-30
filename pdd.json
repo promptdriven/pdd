@@ -20,7 +20,10 @@
           "test/runtime/code-space-jit-promote*.json",
           "docs/cli.md"
         ],
-        "needs": ["cargo", "python3"],
+        "needs": [
+          "cargo",
+          "python3"
+        ],
         "run": "cargo test --locked -p pdd-runtime --test code_jit_promote && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 code_jit_promote"
       },
       {
@@ -54,7 +57,11 @@
           "user_stories/code-space-jit-routing.md",
           "test/runtime/code-space-jit-routing*.json"
         ],
-        "needs": ["cargo", "git", "python3"],
+        "needs": [
+          "cargo",
+          "git",
+          "python3"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 code_jit_router && cargo test --locked -p pdd-runtime --test code_jit_router && cargo test --locked -p pdd-cli --test docs"
       },
       {
@@ -83,7 +90,11 @@
           "prompts/cli/code-space-jit.prompt.md",
           "test/runtime/code-space-jit-*.json"
         ],
-        "needs": ["cargo", "node", "python3"],
+        "needs": [
+          "cargo",
+          "node",
+          "python3"
+        ],
         "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && cargo test --locked -p pdd-runtime --test code_jit_door_v2 --test code_jit_door_v2_adapters --test code_jit_door_v2_go --test code_jit_door_v2_cpp && node --test test/door-v2-js.test.mjs test/door-v2-py.test.mjs"
       },
       {
@@ -100,7 +111,12 @@
           "prompts/cli/code-space-jit.prompt.md",
           "test/runtime/code-space-jit-freshness.java-adapter.json"
         ],
-        "needs": ["cargo", "git", "javac", "java"],
+        "needs": [
+          "cargo",
+          "git",
+          "javac",
+          "java"
+        ],
         "run": "cargo test --locked -p pdd-runtime --test code_jit_door_v2_java && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 code_jit_java_door_cli"
       },
       {
@@ -120,7 +136,10 @@
           "prompts/cli/code-space-jit.prompt.md",
           "test/runtime/code-space-jit-freshness.csharp-adapter.json"
         ],
-        "needs": ["cargo", "dotnet"],
+        "needs": [
+          "cargo",
+          "dotnet"
+        ],
         "run": "cargo test --locked -p pdd-runtime --test code_jit_door_v2_csharp && cargo test --locked -p pdd-cli --test code_jit_csharp_cli"
       },
       {
@@ -138,7 +157,10 @@
           "crates/pdd-cli/tests/js_port_lint_cli/main.rs",
           "crates/pdd-cli/tests/js_port_lint_cli/sparse_checkout.rs"
         ],
-        "needs": ["cargo", "git"],
+        "needs": [
+          "cargo",
+          "git"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli sparse_checkout::"
       },
       {
@@ -157,7 +179,10 @@
           "user_stories/cli-auto-update.md",
           "test/runtime/cli-auto-update*.json"
         ],
-        "needs": ["cargo", "python3"],
+        "needs": [
+          "cargo",
+          "python3"
+        ],
         "run": "cargo test --locked -p pdd-setup --lib -- --test-threads=1 && cargo test --locked -p pdd-cli --test auto_update"
       },
       {
@@ -181,7 +206,9 @@
           "user_stories/update-dry-run-runtime-client.md",
           "test/runtime/update-dry-run-runtime-client.json"
         ],
-        "needs": ["cargo"],
+        "needs": [
+          "cargo"
+        ],
         "run": "cargo test --locked -p pdd-runtime --test manager_and_bridge && cargo test --locked -p pdd-setup --lib install::update::preview && cargo test --locked -p pdd-cli --test docs --test cli_dispatch --test auto_update"
       },
       {
@@ -210,7 +237,11 @@
           "test/runtime/verification-records.json",
           "user_stories/verification-records.md"
         ],
-        "needs": ["cargo", "node", "python3"],
+        "needs": [
+          "cargo",
+          "node",
+          "python3"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli verification_records && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 pd_lf_reruns_only_the_last_failed_story_and_refuses_fresh"
       },
       {
@@ -228,7 +259,12 @@
           "runtime-jit/runtime-runner.mjs",
           "test/affected-checks/**"
         ],
-        "needs": ["cargo", "git", "node", "npm"],
+        "needs": [
+          "cargo",
+          "git",
+          "node",
+          "npm"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli affected"
       },
       {
@@ -249,7 +285,11 @@
           "test/runtime-runner.test.mjs",
           "user_stories/scenario-only-split-story.md"
         ],
-        "needs": ["cargo", "node", "npm"],
+        "needs": [
+          "cargo",
+          "node",
+          "npm"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 scenario_only:: && node --test --test-name-pattern=scenario-only test/runtime-runner.test.mjs"
       },
       {
@@ -375,7 +415,10 @@
           "test/fixtures/**",
           "package*.json"
         ],
-        "needs": ["node", "npm"],
+        "needs": [
+          "node",
+          "npm"
+        ],
         "run": "npm run test:tooling"
       },
       {
@@ -389,7 +432,10 @@
           "prompts/cli/ui-screen-connectivity.prompt.md",
           "prompts/cli/repo-hygiene-lint.prompt.md"
         ],
-        "needs": ["cargo", "git"],
+        "needs": [
+          "cargo",
+          "git"
+        ],
         "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli ui_"
       },
       {
@@ -425,8 +471,33 @@
           "scripts/check-prompt-cards.mjs",
           "pdd.json"
         ],
-        "needs": ["cargo", "node"],
+        "needs": [
+          "cargo",
+          "node"
+        ],
         "run": "node scripts/check-prompt-cards.mjs"
+      },
+      {
+        "id": "blind-consumer-audit",
+        "name": "Mechanically isolated blind-consumer oracle (pdd audit --blind)",
+        "tier": "real-host",
+        "when": [
+          "crates/pdd-infra/src/blind_http.rs",
+          "crates/pdd-core/src/verify_paths/tiers.rs",
+          "crates/pdd-prove/src/blind_audit/**",
+          "crates/pdd-prove/src/runner.rs",
+          "crates/pdd-prove/tests/blind_audit.rs",
+          "crates/pdd-cli/src/dispatch/blind_audit.rs",
+          "crates/pdd-cli/tests/blind_audit_cli.rs",
+          "prompts/cli/blind-audit.prompt.md",
+          "user_stories/blind-consumer-audit.md",
+          "test/runtime/blind-consumer-audit.json"
+        ],
+        "needs": [
+          "cargo",
+          "git"
+        ],
+        "run": "cargo test --locked -p pdd-prove --test blind_audit && cargo test --locked -p pdd-cli --test blind_audit_cli"
       }
     ]
   }

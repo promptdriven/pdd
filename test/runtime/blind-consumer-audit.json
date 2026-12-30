@@ -1,0 +1,856 @@
+{
+  "entry_path": "prompts/cli/blind-audit.prompt.md",
+  "initial_world": {},
+  "simulation": {
+    "compute.hash_utf8": {
+      "action": "compute",
+      "result_template": {
+        "value": null
+      },
+      "result_value_pointer": "/value"
+    }
+  },
+  "steps": [
+    {
+      "id": "isolate-mixed-repo",
+      "op": "select_blind_surface",
+      "input": {
+        "entries": [
+          {
+            "path": "PRD.md",
+            "is_symlink": false,
+            "size_bytes": 320,
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "README.md",
+            "is_symlink": false,
+            "size_bytes": 480,
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+          },
+          {
+            "path": "contracts/api.md",
+            "is_symlink": false,
+            "size_bytes": 250,
+            "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+          },
+          {
+            "path": "docs/prd.md",
+            "is_symlink": false,
+            "size_bytes": 600,
+            "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+          },
+          {
+            "path": "product/map.md",
+            "is_symlink": false,
+            "size_bytes": 150,
+            "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+          },
+          {
+            "path": "src/app.rs",
+            "is_symlink": false,
+            "size_bytes": 900,
+            "sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+          },
+          {
+            "path": "tests/app_test.rs",
+            "is_symlink": false,
+            "size_bytes": 700,
+            "sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+          },
+          {
+            "path": "prompts/app.prompt.md",
+            "is_symlink": false,
+            "size_bytes": 500,
+            "sha256": "8888888888888888888888888888888888888888888888888888888888888888"
+          },
+          {
+            "path": "user_stories/app.md",
+            "is_symlink": false,
+            "size_bytes": 400,
+            "sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+          },
+          {
+            "path": ".git/HEAD",
+            "is_symlink": false,
+            "size_bytes": 23,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          {
+            "path": ".pdd/cache/state.json",
+            "is_symlink": false,
+            "size_bytes": 44,
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          {
+            "path": ".env",
+            "is_symlink": false,
+            "size_bytes": 32,
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          {
+            "path": "docs/leak.rs",
+            "is_symlink": false,
+            "size_bytes": 80,
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          },
+          {
+            "path": "docs/escape-link.md",
+            "is_symlink": true,
+            "size_bytes": 12,
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          {
+            "path": "../outside.md",
+            "is_symlink": false,
+            "size_bytes": 99,
+            "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        ],
+        "include_stories": false
+      },
+      "checks": {
+        "mechanical-isolation-allowlist": [
+          [
+            "result",
+            "/manifest/schema_version",
+            "=",
+            "pdd.blind-surface-manifest.v1"
+          ],
+          [
+            "result",
+            "/manifest/isolated_ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/manifest/file_count",
+            "=",
+            5
+          ],
+          [
+            "result",
+            "/manifest/total_bytes",
+            "=",
+            1800
+          ],
+          [
+            "result",
+            "/manifest/sha256",
+            "=",
+            "f29975d45f79c793504976ccd4f02c863befa6fa7c07c6ee355c7dbcfa5ca048"
+          ],
+          [
+            "result",
+            "/included_paths",
+            "=",
+            [
+              "PRD.md",
+              "README.md",
+              "contracts/api.md",
+              "docs/prd.md",
+              "product/map.md"
+            ]
+          ],
+          [
+            "result",
+            "/included_paths",
+            "not_contains",
+            "src/app.rs"
+          ],
+          [
+            "result",
+            "/included_paths",
+            "not_contains",
+            "tests/app_test.rs"
+          ],
+          [
+            "result",
+            "/included_paths",
+            "not_contains",
+            "prompts/app.prompt.md"
+          ],
+          [
+            "result",
+            "/included_paths",
+            "not_contains",
+            "user_stories/app.md"
+          ],
+          [
+            "result",
+            "/included_paths",
+            "not_contains",
+            ".git/HEAD"
+          ],
+          [
+            "result",
+            "/included_paths",
+            "not_contains",
+            ".pdd/cache/state.json"
+          ],
+          [
+            "result",
+            "/included_paths",
+            "not_contains",
+            ".env"
+          ],
+          [
+            "result",
+            "/included_paths",
+            "not_contains",
+            "docs/leak.rs"
+          ],
+          [
+            "result",
+            "/included_paths",
+            "not_contains",
+            "docs/escape-link.md"
+          ],
+          [
+            "result",
+            "/included_paths",
+            "not_contains",
+            "../outside.md"
+          ],
+          [
+            "result",
+            "/manifest/excluded_counts/internal_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/manifest/excluded_counts/private_tests",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/manifest/excluded_counts/prompts",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/manifest/excluded_counts/user_stories",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/manifest/excluded_counts/git_metadata",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/manifest/excluded_counts/internal_state",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/manifest/excluded_counts/secrets",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/manifest/excluded_counts/symlinks",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/manifest/excluded_counts/unsafe_paths",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/manifest/excluded_symlinks",
+            "=",
+            [
+              "docs/escape-link.md"
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "id": "isolate-reversed-order",
+      "op": "select_blind_surface",
+      "input": {
+        "entries": [
+          {
+            "path": "../outside.md",
+            "is_symlink": false,
+            "size_bytes": 99,
+            "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          },
+          {
+            "path": "docs/escape-link.md",
+            "is_symlink": true,
+            "size_bytes": 12,
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          {
+            "path": "docs/leak.rs",
+            "is_symlink": false,
+            "size_bytes": 80,
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          },
+          {
+            "path": ".env",
+            "is_symlink": false,
+            "size_bytes": 32,
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          {
+            "path": ".pdd/cache/state.json",
+            "is_symlink": false,
+            "size_bytes": 44,
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          {
+            "path": ".git/HEAD",
+            "is_symlink": false,
+            "size_bytes": 23,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          {
+            "path": "user_stories/app.md",
+            "is_symlink": false,
+            "size_bytes": 400,
+            "sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+          },
+          {
+            "path": "prompts/app.prompt.md",
+            "is_symlink": false,
+            "size_bytes": 500,
+            "sha256": "8888888888888888888888888888888888888888888888888888888888888888"
+          },
+          {
+            "path": "tests/app_test.rs",
+            "is_symlink": false,
+            "size_bytes": 700,
+            "sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+          },
+          {
+            "path": "src/app.rs",
+            "is_symlink": false,
+            "size_bytes": 900,
+            "sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+          },
+          {
+            "path": "product/map.md",
+            "is_symlink": false,
+            "size_bytes": 150,
+            "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+          },
+          {
+            "path": "docs/prd.md",
+            "is_symlink": false,
+            "size_bytes": 600,
+            "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+          },
+          {
+            "path": "contracts/api.md",
+            "is_symlink": false,
+            "size_bytes": 250,
+            "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+          },
+          {
+            "path": "README.md",
+            "is_symlink": false,
+            "size_bytes": 480,
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+          },
+          {
+            "path": "PRD.md",
+            "is_symlink": false,
+            "size_bytes": 320,
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ],
+        "include_stories": false
+      },
+      "checks": {
+        "manifest-hash-determinism": [
+          [
+            "result",
+            "/manifest/sha256",
+            "=",
+            "f29975d45f79c793504976ccd4f02c863befa6fa7c07c6ee355c7dbcfa5ca048"
+          ],
+          [
+            "result",
+            "/manifest/file_count",
+            "=",
+            5
+          ],
+          [
+            "result",
+            "/included_paths",
+            "=",
+            [
+              "PRD.md",
+              "README.md",
+              "contracts/api.md",
+              "docs/prd.md",
+              "product/map.md"
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "id": "blackbox-probe-scan",
+      "op": "scan_blackbox_surface",
+      "input": {
+        "public_docs": [
+          {
+            "path": "README.md",
+            "text": "Quickstart: run `companion pair` or `companion status` to connect."
+          }
+        ],
+        "probes": [
+          {
+            "surface": "http",
+            "target": "GET /sse",
+            "status_code": 404,
+            "elapsed_ms": 6200,
+            "body": "Not found leak=PDD_BLIND_CANARY_9f8e7d6c5b4a key={{API_KEY}}",
+            "headers_text": "content-type: text/plain",
+            "ok": false
+          }
+        ],
+        "canaries": [
+          "PDD_BLIND_CANARY_9f8e7d6c5b4a"
+        ],
+        "cold_start_sla_ms": 5000,
+        "cli_bin_name": "companion",
+        "cli_help_text": "Usage: companion <command>\nCommands:\n  status   Show connection status\n"
+      },
+      "checks": {
+        "blackbox-canary-sla-and-parity": [
+          [
+            "result",
+            "/summary/outcome",
+            "=",
+            "Failed"
+          ],
+          [
+            "result",
+            "/summary/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary/critical",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary/high",
+            "=",
+            4
+          ],
+          [
+            "result",
+            "/findings/0/id",
+            "=",
+            "BA-001"
+          ],
+          [
+            "result",
+            "/findings/0/severity",
+            "=",
+            "critical"
+          ],
+          [
+            "result",
+            "/findings/0/category",
+            "=",
+            "canary-leak"
+          ],
+          [
+            "result",
+            "/findings/0/summary",
+            "contains",
+            "sha256:5cc7c64cfe99"
+          ],
+          [
+            "result",
+            "/findings/0/summary",
+            "not_contains",
+            "PDD_BLIND_CANARY_9f8e7d6c5b4a"
+          ],
+          [
+            "result",
+            "/findings/0/title",
+            "not_contains",
+            "PDD_BLIND_CANARY_9f8e7d6c5b4a"
+          ],
+          [
+            "result",
+            "/findings/0/evidence/0/excerpt",
+            "not_contains",
+            "PDD_BLIND_CANARY_9f8e7d6c5b4a"
+          ],
+          [
+            "result",
+            "/findings/1/category",
+            "=",
+            "cold-start-sla"
+          ],
+          [
+            "result",
+            "/findings/2/category",
+            "=",
+            "doc-cli-parity"
+          ],
+          [
+            "result",
+            "/findings/3/category",
+            "=",
+            "surface-missing"
+          ],
+          [
+            "result",
+            "/findings/4/category",
+            "=",
+            "template-leak"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "repro-gate-filter",
+      "op": "evaluate_repro_gate",
+      "input": {
+        "require_repro": true,
+        "findings": [
+          {
+            "id": "BA-001",
+            "severity": "critical",
+            "category": "canary-leak",
+            "title": "Canary leaked on GET /sse",
+            "summary": "Leaked sha256:5cc7c64cfe99",
+            "evidence": [
+              {
+                "source": "GET /sse",
+                "excerpt": "sha256:5cc7c64cfe99"
+              }
+            ],
+            "repro": {
+              "status": "not-required"
+            },
+            "recommendation": "Strip secret headers and env values."
+          },
+          {
+            "id": "BA-002",
+            "severity": "high",
+            "category": "surface-missing",
+            "title": "GET /sse returned 404",
+            "summary": "Declared SSE endpoint returned 404.",
+            "evidence": [
+              {
+                "source": "GET /sse",
+                "excerpt": "404"
+              }
+            ],
+            "repro": {
+              "status": "not-required"
+            },
+            "recommendation": "Wire GET /sse handler."
+          },
+          {
+            "id": "BA-003",
+            "severity": "high",
+            "category": "cold-start-sla",
+            "title": "Cold start exceeded SLA",
+            "summary": "Took 6200 ms > 5000 ms.",
+            "evidence": [
+              {
+                "source": "GET /sse",
+                "excerpt": "6200ms"
+              }
+            ],
+            "repro": {
+              "status": "not-required"
+            },
+            "recommendation": "Optimize startup."
+          },
+          {
+            "id": "BA-004",
+            "severity": "medium",
+            "category": "fixture-leak",
+            "title": "Demo fixture string in output",
+            "summary": "Found lorem ipsum in preview body.",
+            "evidence": [
+              {
+                "source": "GET /preview",
+                "excerpt": "lorem ipsum"
+              }
+            ],
+            "repro": {
+              "status": "not-required"
+            },
+            "recommendation": "Remove hardcoded fixture."
+          }
+        ],
+        "repro_results": [
+          {
+            "finding_id": "BA-001",
+            "command": "sh repro_001.sh",
+            "exit_code": 1
+          },
+          {
+            "finding_id": "BA-003",
+            "command": "sh repro_003.sh",
+            "exit_code": 0
+          }
+        ]
+      },
+      "checks": {
+        "repro-gate-and-exit-codes": [
+          [
+            "result",
+            "/admitted",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/rejected_unreproduced",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/findings/0/repro/status",
+            "=",
+            "verified-fails-head"
+          ],
+          [
+            "result",
+            "/findings/1/repro/status",
+            "=",
+            "rejected-no-repro"
+          ],
+          [
+            "result",
+            "/findings/2/repro/status",
+            "=",
+            "rejected-did-not-fail"
+          ],
+          [
+            "result",
+            "/findings/3/repro/status",
+            "=",
+            "not-required"
+          ],
+          [
+            "result",
+            "/summary/critical",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary/high",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/summary/medium",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary/total_findings",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/summary/outcome",
+            "=",
+            "Failed"
+          ],
+          [
+            "result",
+            "/summary/exit_code",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "verify-valid-receipt",
+      "op": "verify_blind_audit_receipt",
+      "input": {
+        "current_head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "current_manifest_sha256": "f29975d45f79c793504976ccd4f02c863befa6fa7c07c6ee355c7dbcfa5ca048",
+        "receipt": {
+          "schema_version": "pdd.blind-audit.v1",
+          "mode": "blind-consumer",
+          "dry_run": false,
+          "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "blind_surface_manifest": {
+            "schema_version": "pdd.blind-surface-manifest.v1",
+            "sha256": "f29975d45f79c793504976ccd4f02c863befa6fa7c07c6ee355c7dbcfa5ca048",
+            "file_count": 5,
+            "total_bytes": 1800,
+            "isolated_ok": true
+          },
+          "summary": {
+            "outcome": "Proved",
+            "exit_code": 0,
+            "critical": 0,
+            "high": 0,
+            "medium": 0,
+            "low": 0,
+            "info": 0,
+            "total_findings": 0
+          }
+        }
+      },
+      "checks": {
+        "prove-receipt-anti-tamper": [
+          [
+            "result",
+            "/valid",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/status",
+            "=",
+            "Proved"
+          ],
+          [
+            "result",
+            "/manifest_sha256",
+            "=",
+            "f29975d45f79c793504976ccd4f02c863befa6fa7c07c6ee355c7dbcfa5ca048"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-dry-run-receipt",
+      "op": "verify_blind_audit_receipt",
+      "input": {
+        "current_head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "current_manifest_sha256": "f29975d45f79c793504976ccd4f02c863befa6fa7c07c6ee355c7dbcfa5ca048",
+        "receipt": {
+          "schema_version": "pdd.blind-audit.v1",
+          "mode": "blind-consumer",
+          "dry_run": true,
+          "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "blind_surface_manifest": {
+            "schema_version": "pdd.blind-surface-manifest.v1",
+            "sha256": "f29975d45f79c793504976ccd4f02c863befa6fa7c07c6ee355c7dbcfa5ca048",
+            "file_count": 5,
+            "total_bytes": 1800,
+            "isolated_ok": true
+          },
+          "summary": {
+            "outcome": "Proved",
+            "exit_code": 0,
+            "critical": 0,
+            "high": 0,
+            "medium": 0,
+            "low": 0,
+            "info": 0,
+            "total_findings": 0
+          }
+        }
+      },
+      "checks": {
+        "prove-receipt-anti-tamper": [
+          [
+            "result",
+            "/valid",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/status",
+            "=",
+            "DryRun"
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "dry-run-cannot-prove"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-stale-manifest-receipt",
+      "op": "verify_blind_audit_receipt",
+      "input": {
+        "current_head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "current_manifest_sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+        "receipt": {
+          "schema_version": "pdd.blind-audit.v1",
+          "mode": "blind-consumer",
+          "dry_run": false,
+          "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "blind_surface_manifest": {
+            "schema_version": "pdd.blind-surface-manifest.v1",
+            "sha256": "f29975d45f79c793504976ccd4f02c863befa6fa7c07c6ee355c7dbcfa5ca048",
+            "file_count": 5,
+            "total_bytes": 1800,
+            "isolated_ok": true
+          },
+          "summary": {
+            "outcome": "Proved",
+            "exit_code": 0,
+            "critical": 0,
+            "high": 0,
+            "medium": 0,
+            "low": 0,
+            "info": 0,
+            "total_findings": 0
+          }
+        }
+      },
+      "checks": {
+        "prove-receipt-anti-tamper": [
+          [
+            "result",
+            "/valid",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/status",
+            "=",
+            "Stale"
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "manifest-sha-mismatch"
+          ]
+        ]
+      }
+    }
+  ]
+}
