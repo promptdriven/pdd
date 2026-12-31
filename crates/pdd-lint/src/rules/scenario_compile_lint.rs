@@ -9,6 +9,9 @@ use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
 use pdd_core::discovery::preflight::extract_prose_operations;
 use pdd_core::discovery::story_plan::PlannedFile;
+use pdd_core::prompt_meta::{
+    scan_markdown_lines_and_fences, strip_prompt_metadata_preserving_lines,
+};
 use pdd_core::scenario::simulation::{
     is_valid_rfc6901_pointer, validate_scenario_simulation_with_context,
 };
@@ -18,8 +21,10 @@ use pdd_core::scenario::{
 use pdd_infra::path::{
     is_canonical_repo_path, is_secret_path, join_posix, normalize_posix_path, posix_dirname,
 };
+use regex::Regex;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum JsonPathSeg {
@@ -746,7 +751,7 @@ fn push_file_seed_findings<F>(
     }
 }
 
-struct SeedResolveError {
+pub(crate) struct SeedResolveError {
     code: &'static str,
     section: String,
     detail: String,
@@ -754,7 +759,7 @@ struct SeedResolveError {
     needle: Option<String>,
 }
 
-fn resolve_initial_world(
+pub(crate) fn resolve_initial_world(
     mut world: Value,
     mut read_seed: impl FnMut(&str) -> Option<String>,
 ) -> Result<Value, SeedResolveError> {
@@ -940,6 +945,278 @@ fn push_compiled_html_selector_findings(
     }
 }
 
+/// Extract a simple single-element `(lowercase_tag, id)` from a compiled or authored HTML selector.
+/// Returns `None` for selectors without `#id` or CSS selectors containing combinators/spaces/commas.
+pub(crate) fn extract_simple_html_tag_and_id(selector: &Value) -> Option<(String, String)> {
+    if let Some(obj) = selector.as_object() {
+        let tag = obj.get("tag")?.as_str()?.trim();
+        let id = obj
+            .get("attributes")?
+            .as_object()?
+            .get("id")?
+            .as_str()?
+            .trim();
+        if tag.is_empty() || id.is_empty() {
+            return None;
+        }
+        return Some((tag.to_ascii_lowercase(), id.to_string()));
+    }
+    let raw = selector.as_str()?.trim();
+    if raw.is_empty() || raw.contains(char::is_whitespace) || raw.contains([',', '>', '+', '~']) {
+        return None;
+    }
+    static SIMPLE_TAG_ID_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SIMPLE_TAG_ID_RE.get_or_init(|| {
+        Regex::new(r"^([A-Za-z][A-Za-z0-9-]*)#([A-Za-z0-9_:-]+)(?:$|[.\[])").expect("valid")
+    });
+    let caps = re.captures(raw)?;
+    Some((caps[1].to_ascii_lowercase(), caps[2].to_string()))
+}
+
+fn expand_tag_id_ranges_in_line(
+    line: &str,
+    line_no: usize,
+    out: &mut BTreeMap<String, (BTreeSet<String>, usize)>,
+) {
+    static RANGE_RE: OnceLock<Regex> = OnceLock::new();
+    let range_re = RANGE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[^A-Za-z0-9_./:-])`?([a-z][a-z0-9-]*)#([A-Za-z0-9_:-]*?)([0-9]+)`?\s*(?:\.\.\.?|[–—]|\bto\b)\s*`?([a-z][a-z0-9-]*)#([A-Za-z0-9_:-]*?)([0-9]+)`?",
+        )
+        .expect("valid")
+    });
+    for caps in range_re.captures_iter(line) {
+        let tag1 = caps[1].to_ascii_lowercase();
+        let prefix1 = &caps[2];
+        let start_str = &caps[3];
+        let tag2 = caps[4].to_ascii_lowercase();
+        let prefix2 = &caps[5];
+        let end_str = &caps[6];
+        if tag1 != tag2 || prefix1 != prefix2 {
+            continue;
+        }
+        let (Ok(start), Ok(end)) = (start_str.parse::<u32>(), end_str.parse::<u32>()) else {
+            continue;
+        };
+        if start > end || end - start > 256 {
+            continue;
+        }
+        let width = if start_str.starts_with('0') && start_str.len() > 1 {
+            start_str.len()
+        } else {
+            0
+        };
+        for n in start..=end {
+            let num = if width > 0 {
+                format!("{n:0width$}")
+            } else {
+                n.to_string()
+            };
+            let id = format!("{prefix1}{num}");
+            let entry = out.entry(id).or_insert_with(|| (BTreeSet::new(), line_no));
+            entry.0.insert(tag1.clone());
+            entry.1 = entry.1.min(line_no);
+        }
+    }
+}
+
+fn collect_tag_id_tokens_in_line(
+    line: &str,
+    line_no: usize,
+    out: &mut BTreeMap<String, (BTreeSet<String>, usize)>,
+) {
+    // Strip Markdown links `[label](target)` so contract/file anchors like `(orders.md#order)`
+    // are never mistaken for HTML `tag#id` declarations.
+    static MD_LINK_RE: OnceLock<Regex> = OnceLock::new();
+    let md_link_re = MD_LINK_RE.get_or_init(|| Regex::new(r"\[[^\]]*\]\([^)]*\)").expect("valid"));
+    let stripped = md_link_re.replace_all(line, " ");
+
+    expand_tag_id_ranges_in_line(&stripped, line_no, out);
+
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    let token_re = TOKEN_RE.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9_./:-])([a-z][a-z0-9-]*)#([A-Za-z0-9_:-]+)").expect("valid")
+    });
+    for caps in token_re.captures_iter(&stripped) {
+        let tag = caps[1].to_ascii_lowercase();
+        let id = caps[2].to_string();
+        let entry = out.entry(id).or_insert_with(|| (BTreeSet::new(), line_no));
+        entry.0.insert(tag);
+        entry.1 = entry.1.min(line_no);
+    }
+}
+
+/// Extract explicitly declared `Tag#id` tokens from a screen prompt's `## Controls` / `### Controls`
+/// section and any `Display-only:` lines (outside fenced code blocks).
+/// Maps `id -> (declared_lowercase_tags, first_line_no)`.
+pub(crate) type DeclaredHtmlIdTags = BTreeMap<String, (BTreeSet<String>, usize)>;
+
+pub(crate) fn extract_declared_html_id_tags(prompt_text: &str) -> DeclaredHtmlIdTags {
+    static HEADING_RE: OnceLock<Regex> = OnceLock::new();
+    static DISPLAY_ONLY_RE: OnceLock<Regex> = OnceLock::new();
+    static DETAILS_END_RE: OnceLock<Regex> = OnceLock::new();
+    let heading_re = HEADING_RE
+        .get_or_init(|| Regex::new(r"^ {0,3}(#{1,3})[ \t]+(.+?)[ \t]*#*$").expect("valid"));
+    let display_only_re = DISPLAY_ONLY_RE.get_or_init(|| {
+        Regex::new(r"(?i)^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?display-only(?:\*\*)?[ \t]*:")
+            .expect("valid")
+    });
+    let details_end_re =
+        DETAILS_END_RE.get_or_init(|| Regex::new(r"(?i)^ {0,3}</details\b").expect("valid"));
+
+    let cleaned = strip_prompt_metadata_preserving_lines(prompt_text);
+    let scan = scan_markdown_lines_and_fences(&cleaned);
+    let mut out: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
+    let mut in_controls_level: Option<usize> = None;
+
+    for numbered in scan.prose_lines() {
+        let line_no = numbered.line_no();
+        let line = numbered.text().trim_end_matches('\r');
+        if details_end_re.is_match(line) {
+            in_controls_level = None;
+            continue;
+        }
+        if let Some(caps) = heading_re.captures(line) {
+            let level = caps[1].len();
+            let title = caps[2].trim();
+            if (level == 2 || level == 3) && title.eq_ignore_ascii_case("controls") {
+                in_controls_level = Some(level);
+            } else if in_controls_level.is_some_and(|lvl| level <= lvl) {
+                in_controls_level = None;
+            }
+            continue;
+        }
+        let is_display_only = display_only_re.is_match(line);
+        if in_controls_level.is_none() && !is_display_only {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with('|') {
+            let cells: Vec<&str> = trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            // Skip Markdown table separator rows (`|---|---|`) and header rows (`| Control | Tag#id | ... |`).
+            let is_sep = !cells.is_empty()
+                && cells.iter().all(|c| {
+                    !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ' | '\t'))
+                });
+            let is_header = cells.iter().any(|c| c.eq_ignore_ascii_case("tag#id"));
+            if is_sep || is_header {
+                continue;
+            }
+        }
+        collect_tag_id_tokens_in_line(line, line_no, &mut out);
+    }
+
+    out
+}
+
+fn push_selector_tag_conflict_findings<F>(
+    doc: &Value,
+    line_map: Option<&JsonLineMap>,
+    rel_path: &str,
+    visible_set: &HashSet<String>,
+    read_file: &mut F,
+    findings: &mut Vec<RawFinding>,
+) where
+    F: FnMut(&str) -> Option<String>,
+{
+    let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
+        return;
+    };
+    let top_entry = doc.get("entry_path").and_then(Value::as_str);
+    let mut prompt_cache: HashMap<String, Option<DeclaredHtmlIdTags>> = HashMap::new();
+
+    for (step_idx, step) in steps.iter().enumerate() {
+        let Some(checks) = step.get("checks").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(entry_path) = step
+            .get("entry_path")
+            .and_then(Value::as_str)
+            .or(top_entry)
+            .filter(|p| !p.trim().is_empty())
+        else {
+            continue;
+        };
+        for (check_idx, check) in checks.iter().enumerate() {
+            let Some(selector) = check.get("html").and_then(|html| html.get("selector")) else {
+                continue;
+            };
+            if validate_html_selector(selector).is_err() {
+                continue;
+            }
+            let Some((checked_tag, checked_id)) = extract_simple_html_tag_and_id(selector) else {
+                continue;
+            };
+            let declared_opt = prompt_cache
+                .entry(entry_path.to_string())
+                .or_insert_with(|| {
+                    if !visible_set.is_empty() && !visible_set.contains(entry_path) {
+                        return None;
+                    }
+                    let text = read_file(entry_path)?;
+                    Some(extract_declared_html_id_tags(&text))
+                });
+            let Some(declared) = declared_opt.as_ref() else {
+                continue;
+            };
+            // Fact-only (#4401): undeclared #ids emit ZERO findings.
+            let Some((declared_tags, decl_line)) = declared.get(&checked_id) else {
+                continue;
+            };
+            if declared_tags.contains(&checked_tag) {
+                continue;
+            }
+            let sec = format!("steps[{step_idx}].checks[{check_idx}].html.selector");
+            let needle = format!("{checked_tag}#{checked_id}");
+            let line = line_map.map_or(1, |m| {
+                m.line_for_section(&sec, selector.as_str().or(Some(needle.as_str())))
+            });
+            let (detail, fix) = if declared_tags.len() == 1 {
+                let decl_tag = declared_tags.iter().next().expect("single tag");
+                (
+                    format!(
+                        "({sec}) Check targets \"{checked_tag}#{checked_id}\", but {entry_path}:{decl_line} declares \"{decl_tag}#{checked_id}\"."
+                    ),
+                    format!(
+                        "Use \"{decl_tag}#{checked_id}\" (or run \"pdd lint --fix\") to match {entry_path}:{decl_line}."
+                    ),
+                )
+            } else {
+                let list = declared_tags
+                    .iter()
+                    .map(|t| format!("\"{t}#{checked_id}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    format!(
+                        "({sec}) Check targets \"{checked_tag}#{checked_id}\", but {entry_path}:{decl_line} declares {list}."
+                    ),
+                    format!(
+                        "Use one of the declared tags ({list}) from {entry_path}:{decl_line}."
+                    ),
+                )
+            };
+            findings.push(
+                RawFinding::new(
+                    rel_path,
+                    line,
+                    10,
+                    "selector-tag-conflict",
+                    "scenario",
+                    "error",
+                    detail,
+                    Some(fix),
+                )
+                .with_rerun("pdd lint"),
+            );
+        }
+    }
+}
+
 pub(crate) const ADVISORY_STORY_STEP_LIMIT: usize = 15;
 pub(crate) const ADVISORY_STORY_LINE_LIMIT: usize = 1000;
 
@@ -1062,6 +1339,14 @@ pub(crate) fn collect_planned_scenario_findings(
             &mut findings,
         );
         push_compiled_html_selector_findings(&doc, line_map.as_ref(), path, &mut findings);
+        push_selector_tag_conflict_findings(
+            &doc,
+            line_map.as_ref(),
+            path,
+            visible,
+            &mut read_file,
+            &mut findings,
+        );
         let step_count = doc
             .get("steps")
             .and_then(Value::as_array)

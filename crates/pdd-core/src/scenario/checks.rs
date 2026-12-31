@@ -30,9 +30,16 @@ fn default_refusal_hint(code: &str, section: &str) -> String {
         "invalid-pointer" => format!(
             "Use a valid RFC 6901 JSON Pointer starting with \"/\" (escape \"~\" as \"~0\" and \"/\" as \"~1\"){at}."
         ),
-        "invalid-simulation-binding" => format!(
-            "Update the simulation binding{at} to use a supported action and required fields (see story-harnesses.md)."
-        ),
+        "invalid-simulation-binding" => {
+            if section == "initial_world.clock" {
+                "Set initial_world.clock to {\"now\": \"2026-01-01T00:00:00Z\"} (or {\"now\": <epoch seconds>})."
+                    .to_string()
+            } else {
+                format!(
+                    "Update the simulation binding{at} to use a supported action and required fields (see story-harnesses.md)."
+                )
+            }
+        }
         "invalid-check" => format!(
             "Update the check assertion{at} to use a valid target, JSON Pointer, operator, and expected value."
         ),

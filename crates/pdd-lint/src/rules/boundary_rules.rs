@@ -11,6 +11,7 @@ use pdd_core::discovery::slice_plan::story_token_is_authored;
 use pdd_core::graph::product::{parse_map_stories, MAP_PATH, PLAN_PATH, WORLD_PATH};
 use pdd_core::graph::{derive_arch_graph, ArchGraph};
 use pdd_core::markdown::{find_section_lines, is_separator_row, table_cells, SHARED_SURFACE_COLS};
+use pdd_core::scenario::{criterion_name, extract_story_criteria};
 use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::format_teaching_detail;
 use regex::Regex;
@@ -538,4 +539,451 @@ pub fn collect_map_missing_core_story_findings(
             "Create the missing CORE Story file(s) under user_stories/ (with paired tests/) or mark deferred rows LATER in {MAP_PATH}"
         ),
     )]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RequirementRef {
+    StoryCriterion {
+        raw: String,
+        story: String,
+        criterion: String,
+    },
+    VerifyCheck {
+        raw: String,
+        id: String,
+    },
+}
+
+fn is_requirement_evidence_column(header: &str) -> bool {
+    let lower = header.trim().to_ascii_lowercase();
+    [
+        "story",
+        "stories",
+        "criterion",
+        "criteria",
+        "verif",
+        "proof",
+        "evidence",
+        "check",
+        "test",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_valid_kebab_criterion_token(token: &str) -> bool {
+    static CRIT_RE: OnceLock<Regex> = OnceLock::new();
+    let re =
+        CRIT_RE.get_or_init(|| Regex::new(r"^(?:[a-z][a-z0-9-]*|AC[1-9][0-9]*)$").expect("valid"));
+    re.is_match(token)
+}
+
+fn is_ignored_colon_prefix(prefix: &str) -> bool {
+    matches!(
+        prefix.to_ascii_lowercase().as_str(),
+        "verify"
+            | "http"
+            | "https"
+            | "mailto"
+            | "file"
+            | "later"
+            | "deferred"
+            | "deferred-native"
+            | "simulated"
+            | "native"
+            | "note"
+            | "notes"
+            | "reason"
+            | "todo"
+            | "tbd"
+            | "na"
+            | "n/a"
+            | "none"
+            | "prompt"
+            | "prompts"
+            | "contract"
+            | "contracts"
+            | "docs"
+            | "product"
+    )
+}
+
+fn is_story_ref_stem_or_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("contracts/")
+        || lower.starts_with("prompts/")
+        || lower.starts_with("product/")
+        || lower.ends_with(".prompt.md")
+        || lower.ends_with(".ui.svg")
+        || lower.ends_with(".json")
+    {
+        return false;
+    }
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        && s.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+fn strip_md_link_wrapper(token: &str) -> &str {
+    let t = token.trim().trim_matches('`').trim();
+    if let (Some(open), Some(close)) = (t.find("]("), t.rfind(')')) {
+        if open + 2 < close {
+            return t[open + 2..close].trim();
+        }
+    }
+    t
+}
+
+fn parse_requirement_refs_from_cell(cell: &str) -> Vec<RequirementRef> {
+    let mut refs = Vec::new();
+    let trimmed = cell.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "-" | "—" | "–" | "none" | "n/a" | "na" | "later" | "tbd"
+        )
+    {
+        return refs;
+    }
+
+    // Split top-level groups by `;` or newline; within each group handle `story: a, b`,
+    // `story#criterion`, and `verify:<id>`.
+    for group in trimmed.split(';') {
+        let g = group.trim();
+        if g.is_empty() {
+            continue;
+        }
+        // Check `story: crit1, crit2` pattern when group starts with `<story>:` (excluding `verify:`).
+        let unquoted = strip_md_link_wrapper(g);
+        if let Some((left_raw, right_raw)) = unquoted.split_once(':') {
+            let left = left_raw.trim().trim_matches('`').trim();
+            let right = right_raw.trim();
+            if left.eq_ignore_ascii_case("verify") {
+                for part in right.split(',') {
+                    let id = part.trim().trim_matches('`').trim();
+                    if !id.is_empty()
+                        && id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    {
+                        refs.push(RequirementRef::VerifyCheck {
+                            raw: format!("verify:{id}"),
+                            id: id.to_string(),
+                        });
+                    }
+                }
+                continue;
+            }
+            if !left.contains('#')
+                && !left.contains(',')
+                && !is_ignored_colon_prefix(left)
+                && is_story_ref_stem_or_path(left)
+            {
+                let mut parsed_any = false;
+                let mut all_valid = true;
+                let mut crits = Vec::new();
+                for part in right.split(',') {
+                    let p = part.trim().trim_matches('`').trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    if p.contains('#') || p.contains(':') {
+                        all_valid = false;
+                        break;
+                    }
+                    if is_valid_kebab_criterion_token(p) {
+                        crits.push(p.to_string());
+                        parsed_any = true;
+                    } else {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                if parsed_any && all_valid {
+                    for crit in crits {
+                        refs.push(RequirementRef::StoryCriterion {
+                            raw: format!("{left}:{crit}"),
+                            story: left.to_string(),
+                            criterion: crit,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Otherwise split by `,` and parse individual explicit tokens (`verify:<id>`, `story#criterion`, `story:criterion`).
+        for part in g.split(',') {
+            let tok = strip_md_link_wrapper(part);
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(id) = tok
+                .strip_prefix("verify:")
+                .or_else(|| tok.strip_prefix("VERIFY:"))
+            {
+                let id = id.trim().trim_matches('`').trim();
+                if !id.is_empty()
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                {
+                    refs.push(RequirementRef::VerifyCheck {
+                        raw: format!("verify:{id}"),
+                        id: id.to_string(),
+                    });
+                }
+                continue;
+            }
+            if let Some((story_raw, crit_raw)) = tok.split_once('#') {
+                let story = story_raw
+                    .trim()
+                    .trim_start_matches("../")
+                    .trim_start_matches("./");
+                let crit = crit_raw.trim().trim_matches('`').trim();
+                if is_story_ref_stem_or_path(story) && is_valid_kebab_criterion_token(crit) {
+                    refs.push(RequirementRef::StoryCriterion {
+                        raw: format!("{story}#{crit}"),
+                        story: story.to_string(),
+                        criterion: crit.to_string(),
+                    });
+                }
+                continue;
+            }
+            if let Some((story_raw, crit_raw)) = tok.split_once(':') {
+                let story = story_raw.trim().trim_matches('`').trim();
+                let crit = crit_raw.trim().trim_matches('`').trim();
+                if !is_ignored_colon_prefix(story)
+                    && is_story_ref_stem_or_path(story)
+                    && is_valid_kebab_criterion_token(crit)
+                {
+                    refs.push(RequirementRef::StoryCriterion {
+                        raw: format!("{story}:{crit}"),
+                        story: story.to_string(),
+                        criterion: crit.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    refs
+}
+
+fn resolve_story_ref<'a>(story_ref: &str, stories: &'a [String]) -> Option<&'a str> {
+    let cleaned = story_ref
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches("../");
+    let no_ext = cleaned.strip_suffix(".md").unwrap_or(cleaned);
+
+    // 1. Exact path match (e.g. `user_stories/play.md` or `user_stories/journeys/J1-flow.md`).
+    if let Some(found) = stories.iter().find(|p| p.as_str() == cleaned) {
+        return Some(found.as_str());
+    }
+    // 2. Relative under `user_stories/` with or without `.md`.
+    let candidate_with_dir = if no_ext.starts_with("user_stories/") {
+        format!("{no_ext}.md")
+    } else {
+        format!("user_stories/{no_ext}.md")
+    };
+    if let Some(found) = stories.iter().find(|p| p.as_str() == candidate_with_dir) {
+        return Some(found.as_str());
+    }
+    // 3. Exact file stem match anywhere under `user_stories/**` (including `journeys/`).
+    let stem_matches: Vec<&str> = stories
+        .iter()
+        .filter(|p| {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            let stem = base.strip_suffix(".md").unwrap_or(base);
+            stem == no_ext
+        })
+        .map(String::as_str)
+        .collect();
+    if stem_matches.len() == 1 {
+        return Some(stem_matches[0]);
+    }
+    // 4. Case-insensitive stem fallback only if unique.
+    let ci_matches: Vec<&str> = stories
+        .iter()
+        .filter(|p| {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            let stem = base.strip_suffix(".md").unwrap_or(base);
+            stem.eq_ignore_ascii_case(no_ext)
+        })
+        .map(String::as_str)
+        .collect();
+    if ci_matches.len() == 1 {
+        return Some(ci_matches[0]);
+    }
+    None
+}
+
+/// Fact-only requirement-chain reference resolution for `product/map.md ## Requirements`
+/// and `product/plan.md ## Traceability`.
+///
+/// Validates explicit `story#criterion`, `story:criterion`, and `verify:<id>` references
+/// against real Stories under `user_stories/**` (including `journeys/`) and `pdd.json`
+/// `verify.checks[].id`. Emits `requirement-link-broken` with exact source location.
+pub fn collect_requirement_link_findings<F>(
+    doc_path: &str,
+    doc_text: &str,
+    default_severity: &str,
+    existing_stories: &[String],
+    mut read_story: F,
+    verify_check_ids: &HashSet<String>,
+) -> Vec<RawFinding>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let section_name = if doc_path == MAP_PATH {
+        "Requirements"
+    } else if doc_path == PLAN_PATH {
+        "Traceability"
+    } else {
+        return Vec::new();
+    };
+    let Some(block) = find_section_lines(doc_text, section_name, true) else {
+        return Vec::new();
+    };
+    let authored_stories: Vec<String> = existing_stories
+        .iter()
+        .filter(|p| !pdd_core::graph::facts::is_fixture_dir(p))
+        .cloned()
+        .collect();
+
+    let mut story_criteria_cache: HashMap<String, (BTreeSet<String>, usize)> = HashMap::new();
+    let mut out = Vec::new();
+
+    // Support one or more Markdown tables inside the section.
+    let mut idx = 0usize;
+    let lines = block.lines();
+    while idx < lines.len() {
+        if !lines[idx].text().trim_start().starts_with('|') {
+            idx += 1;
+            continue;
+        }
+        let header_cells = table_cells(lines[idx].text());
+        let evidence_cols: Vec<usize> = header_cells
+            .iter()
+            .enumerate()
+            .filter_map(|(col, h)| is_requirement_evidence_column(h).then_some(col))
+            .collect();
+        idx += 1;
+        while idx < lines.len() && lines[idx].text().trim_start().starts_with('|') {
+            let line = &lines[idx];
+            idx += 1;
+            let cells = table_cells(line.text());
+            if is_separator_row(&cells) || evidence_cols.is_empty() {
+                continue;
+            }
+            for &col in &evidence_cols {
+                let Some(cell) = cells.get(col) else {
+                    continue;
+                };
+                for r in parse_requirement_refs_from_cell(cell) {
+                    match r {
+                        RequirementRef::VerifyCheck { raw, id } => {
+                            if !verify_check_ids.contains(&id) {
+                                out.push(
+                                    RawFinding::with_fix(
+                                        doc_path,
+                                        line.line_no(),
+                                        4,
+                                        "requirement-link-broken",
+                                        "requirement traceability",
+                                        default_severity,
+                                        format!(
+                                            "Requirement reference \"{raw}\" in {doc_path}:{} names verify check \"{id}\", which is not declared in pdd.json verify.checks[].id.",
+                                            line.line_no()
+                                        ),
+                                        format!(
+                                            "Add a verify.checks entry with id \"{id}\" to pdd.json or update \"{raw}\" at {doc_path}:{}.",
+                                            line.line_no()
+                                        ),
+                                    )
+                                    .with_rerun("pdd lint"),
+                                );
+                            }
+                        }
+                        RequirementRef::StoryCriterion {
+                            raw,
+                            story,
+                            criterion,
+                        } => {
+                            let Some(matched_story) = resolve_story_ref(&story, &authored_stories)
+                            else {
+                                out.push(
+                                    RawFinding::with_fix(
+                                        doc_path,
+                                        line.line_no(),
+                                        4,
+                                        "requirement-link-broken",
+                                        "requirement traceability",
+                                        default_severity,
+                                        format!(
+                                            "Requirement reference \"{raw}\" in {doc_path}:{} names Story \"{story}\", which does not match any Story file under user_stories/.",
+                                            line.line_no()
+                                        ),
+                                        format!(
+                                            "Create the Story under user_stories/ (or user_stories/journeys/) or fix \"{raw}\" at {doc_path}:{}.",
+                                            line.line_no()
+                                        ),
+                                    )
+                                    .with_rerun("pdd lint"),
+                                );
+                                continue;
+                            };
+                            let (names, total_criteria) = story_criteria_cache
+                                .entry(matched_story.to_string())
+                                .or_insert_with(|| {
+                                    let text = read_story(matched_story).unwrap_or_default();
+                                    let items = extract_story_criteria(Some(&text));
+                                    let mut names = BTreeSet::new();
+                                    for item in &items {
+                                        if let Some(name) = criterion_name(item) {
+                                            names.insert(name.to_string());
+                                        }
+                                    }
+                                    (names, items.len())
+                                });
+                            let matched_ac = criterion
+                                .strip_prefix("AC")
+                                .and_then(|n| n.parse::<usize>().ok())
+                                .is_some_and(|n| n >= 1 && n <= *total_criteria);
+                            if !names.contains(&criterion) && !matched_ac {
+                                out.push(
+                                    RawFinding::with_fix(
+                                        doc_path,
+                                        line.line_no(),
+                                        4,
+                                        "requirement-link-broken",
+                                        "requirement traceability",
+                                        default_severity,
+                                        format!(
+                                            "Requirement reference \"{raw}\" in {doc_path}:{} names criterion \"{criterion}\", which does not exist in {matched_story} ## Acceptance criteria.",
+                                            line.line_no()
+                                        ),
+                                        format!(
+                                            "Add bold kebab criterion \"**{criterion}**\" to {matched_story} or update \"{raw}\" at {doc_path}:{}.",
+                                            line.line_no()
+                                        ),
+                                    )
+                                    .with_rerun("pdd lint"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }

@@ -1,31 +1,35 @@
 # Ports, CLI boundaries, and native code
 
-Read this guide when a module touches outside effects, exposes a CLI, or adopts part of an existing codebase. Start with the [prompt layout and ownership rules](prompting.md).
+Read when a module touches outside effects, exposes a CLI, wraps native-only OS or hardware behavior, or adopts existing code. Start with [Prompting](prompting.md).
 
 ## External effects
 
-Declare effects such as a database, filesystem, HTTP service, clock, random values, IDs, and subprocesses as inputs or `<port>.<op>` operations under `## External ports`. List which operation calls them in its `Calls` cell. Provide native bindings in an adapter and use the [Story harness](story-harnesses.md) to mock ports in Prompt Space. Non-behavioral logs, metrics, and traces need no mock unless their output is part of the user contract.
+Declare outside dependencies — databases, filesystems, HTTP/RPC services, clocks, randomness, IDs, queues, subprocesses, or sensors — as inputs or `<port>.<op>` operations under `## External ports`, listed in the calling operation's `Calls` cell. Implement real bindings in a native adapter and simulate ports in Prompt Space via [Story harnesses](story-harnesses.md). Non-behavioral logs, metrics, and traces need no mock unless part of the public contract.
 
-For example, a reservation handler uses `stock.get`, `stock.put`, and `audit.emit`. Its prompt states the response, stock change, and audit effect. The HTTP socket wrapper owns transport. Exercise the handler directly with the [API scenario](story-harnesses.md#api-example).
+For example, an order handler calls `stock.get`, `stock.put`, and `audit.emit`; its prompt defines reply, stock change, and audit event, while a transport adapter owns sockets or framing ([API example](story-harnesses.md#api-example)).
 
 ## Checkable CLIs
 
-Use `# <cmd>`, avoiding `pdd`, `node`, `gh`, and `git` for the command name. Put `` Entry: `main({ argv, stdin? })` `` below `## Commands` and above the table. Return `{ exit_code, stdout, stderr }`, end output lines with `\n`, and never use exit `125`. Use the real command in the Story and drive `main` with `argv` in Prompt Space — for a single headless probe, run `pdd prompts/<cmd>.prompt.md --call main --input '{"argv":[...]}' --json` (or `pdd prompts/<cmd>.prompt.md -- <args...>` when forwarding flags such as `--help`). The [CLI example](story-harnesses.md#cli-example) checks output, exit status, and writes.
+Title the prompt `# <cmd>` (avoiding colliding tools like `pdd`, `node`, `gh`, `git`). Put `` Entry: `main({ argv, stdin? })` `` below `## Commands` and above the table. Return `{ exit_code, stdout, stderr }`, end output lines with `\n`, and avoid exit `125`.
+
+`main({ argv, stdin? })` and `{ exit_code, stdout, stderr }` are Prompt-Space protocol in every language; the real binary keeps its native entry point (`fn main`, `func main`, `static void main`, `@main`, `int main`, etc.) and is verified natively ([Verification §3](verification.md#3-native-test-strategy-by-work-kind)).
+
+Write the Story using the real CLI command and drive `main` with `argv` in Prompt Space. Probe headlessly with `pdd prompts/<cmd>.prompt.md --call main --input '{"argv":[...]}' --json` or `pdd prompts/<cmd>.prompt.md -- <args...>` ([CLI example](story-harnesses.md#cli-example)).
 
 ## Native-only adapters
 
-Use YAML frontmatter for physical or OS effects that bound ports cannot reproduce, such as live sockets, fsync, OS signals, subprocess TTYs, or native cryptography. Set `kind: native-only` and a `reason:` that names the effect. An adapter has zero Stories. Put behavioral decisions in a checkable domain prompt and link it from the adapter, following the [dependency rules](prompting.md#3-dependency-declarations-and-kind-native-only).
+Use YAML frontmatter (`kind: native-only` and `reason:` naming the effect) for physical, OS, or runtime mechanics simulated ports cannot reproduce: live sockets/TLS, fsync and crash durability, OS signals, subprocess TTYs, hardware registers/sensors, native UI toolkits, or native cryptography. Adapters carry zero Stories.
 
-For repository artifacts without code headers, declare exact repo-relative paths in YAML frontmatter `owns:` (a single path or list), an `` Own `path` `` body line, or a relative Markdown link to the artifact. Use exact case, and prefer frontmatter `owns:` (or a `./` prefix) for root dotfiles or uncommon extensions. Reserve `## Dependencies` for prompts and contracts the module uses; bare output paths in tables and URLs do not declare ownership.
+**Decision twin principle:** keep behavioral decisions in a checkable domain prompt and give every native-only boundary rule a deterministic decision twin — for example, "stores no plaintext" (unchanged `world`), "outbound-only" (`["calls", "<inbound_port>", "=", 0]`), or "keeps credentials out of payloads" (`not_contains` on a synthetic sentinel). Prompt Space proves the decision twin; real-host checks prove the mechanism. Link the domain prompt from the adapter ([Prompting §3](prompting.md#3-dependency-declarations-and-kind-native-only)).
 
-Keep the same page and plain domain headings. Give enough detail to build the adapter from its prompt alone.
+For headerless artifacts (manifests, unit files, linker scripts, dotfiles), declare exact repo-relative paths via frontmatter `owns:` (single path or list; preferred for dotfiles or uncommon extensions), an `` Own `path` `` line, or a relative link. Reserve `## Dependencies` for prompts and contracts.
 
-1. Follow one person through a real run using actual commands, times, and IDs. Give exact wire formats, DDL or SQL, files, locking, and timings where each matters and explain what it is for. Add rules the run does not show.
-2. Use one failure table with `What goes wrong | What the person or caller sees | What the adapter does next`.
-3. Finish with a short numbered list of real-machine checks that names what to run and what it must show. Use the actual boundary. [Native verification](verification.md#3-native-test-strategy-by-work-kind)
+Use the standard layout and domain headings so the adapter can be built from its prompt alone:
+
+1. Walk through one real run with exact commands, wire formats, DDL/SQL, paths, locking, and timings, then state rules the run does not show.
+2. Add one failure table: `What goes wrong | What the person or caller sees | What the adapter does next`.
+3. End with numbered real-machine checks naming what to run and what it must show ([Verification §3](verification.md#3-native-test-strategy-by-work-kind)).
 
 ## Brownfield adoption
 
-Adopt a clean module with at most 3 ports and no direct ORM or SDK singletons, extract a pure decision core into its own prompt-owned file, or make a surgical code fix with a failing-first test. Keep 100% ownership for each adopted code file and leave unrelated files in place.
-
-A hybrid PR can combine prompt-owned modules with small edits to unowned wiring, routes, ORM adapters, or migrations. Verify the unowned changes natively. Preserve the intended [replacement semantics](prompting.md#4-behavioral-preservation-and-numerical-meaning) and apply the [brownfield review rules](review.md#5-brownfield-convergence-guardrails) when auditing an existing codebase.
+Adopt a cohesive module (at most 3 ports, no direct ORM/SDK singletons), extract a pure decision core into a prompt-owned file, or apply a surgical test-first fix. Keep 100% ownership on adopted files and leave unrelated files untouched. Hybrid PRs may pair prompt-owned modules with small natively verified edits to unowned wiring, routes, adapters, or migrations. Preserve [replacement semantics](prompting.md#4-behavioral-preservation-and-numerical-meaning) and follow [brownfield guardrails](review.md#5-brownfield-convergence-guardrails).

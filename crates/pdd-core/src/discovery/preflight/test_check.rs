@@ -241,6 +241,55 @@ pub fn has_authored_coverage(doc: &Value) -> bool {
             .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
 }
 
+fn is_valid_check_exemption(exemption: &Map<String, Value>) -> bool {
+    let Some(reason) = exemption
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|r| !r.trim().is_empty())
+    else {
+        return false;
+    };
+    if !exemption
+        .get("criterion_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return false;
+    }
+    match exemption.len() {
+        // Legacy authored form: { criterion_id, reason }
+        2 => true,
+        // Wire / hosted form: { criterion_id, reason, detail }
+        3 => {
+            matches!(reason, "out-of-scope" | "live-nondeterministic-value")
+                && exemption
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| !d.trim().is_empty())
+        }
+        // Wire / hosted prompt-defect form: { criterion_id, reason, detail, ambiguity_ids }
+        4 => {
+            reason == "prompt-defect"
+                && exemption
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| !d.trim().is_empty())
+                && exemption
+                    .get("ambiguity_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| {
+                        let mut uniq = HashSet::new();
+                        !ids.is_empty()
+                            && ids.iter().all(|v| {
+                                v.as_str()
+                                    .is_some_and(|s| !s.trim().is_empty() && uniq.insert(s))
+                            })
+                    })
+        }
+        _ => false,
+    }
+}
+
 fn coverage_references<'a>(
     doc: &'a Map<String, Value>,
     key: &str,
@@ -274,13 +323,7 @@ fn coverage_references<'a>(
             item.as_str()
         } else {
             item.as_object()
-                .filter(|exemption| {
-                    exemption.len() == 2
-                        && exemption
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .is_some_and(|reason| !reason.trim().is_empty())
-                })
+                .filter(|exemption| is_valid_check_exemption(exemption))
                 .and_then(|exemption| exemption.get("criterion_id"))
                 .and_then(Value::as_str)
         };
@@ -1196,7 +1239,19 @@ fn check_test_inner(
             }
         };
         let lazy_missing = allow_missing_interfaces && prompt.error() == Some("interface-missing");
-        if (!local_lint && !lazy_missing) || prompt.error() == Some("entry-missing") {
+        let structural_prompt_error = matches!(
+            prompt.error(),
+            Some(
+                "entry-missing"
+                    | "source-missing"
+                    | "pdd-two-interfaces"
+                    | "interface-duplicate"
+                    | "invalid-json"
+                    | "interface-invalid-json"
+                    | "interface-invalid"
+            )
+        );
+        if (!local_lint && !lazy_missing) || structural_prompt_error {
             if let Some(broken) = prompt_refusal(&prompt, &section) {
                 return vec![broken.with_path(test_path).with_step(step_num)];
             }
@@ -1265,7 +1320,8 @@ fn check_test_inner(
             }
         }
 
-        let entry = if local_lint || lazy_missing {
+        let has_compiled_interface = !lazy_missing && prompt.interface_obj().is_some();
+        let entry = if !has_compiled_interface {
             None
         } else {
             prompt
@@ -1278,7 +1334,10 @@ fn check_test_inner(
                     })
                 })
         };
-        if !local_lint && !lazy_missing && entry.is_none() && !native {
+        if ((has_compiled_interface && entry.is_none())
+            || (!local_lint && !lazy_missing && entry.is_none()))
+            && !native
+        {
             return vec![PreflightProblem::new(
                 test_path,
                 "entry-operation-missing",
@@ -1504,11 +1563,12 @@ fn check_test_inner(
                         .get("criterion_id")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    if !exact.contains(cid) && !(local_lint && exemptions.contains(&cid)) {
-                        if local_lint {
-                            supplemental.insert(cid);
-                        } else if !ordinary_inexact_check(chk) {
+                    if !exact.contains(cid) {
+                        if !ordinary_inexact_check(chk) {
                             return vec![exact_problem(test_path, cid)];
+                        }
+                        if local_lint && !exemptions.contains(&cid) {
+                            supplemental.insert(cid);
                         }
                     }
                 }

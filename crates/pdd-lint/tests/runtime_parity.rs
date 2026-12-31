@@ -1207,3 +1207,419 @@ fn offline_lint_checks_authored_story_line_counts_from_root_and_subdir() {
         "{msg_both}"
     );
 }
+
+fn lint_with_fix(root: &Path, fix: bool, contracts_only: bool) -> (i32, Value) {
+    use pdd_lint::runner::{run_local_lint_buffered_with_opts, LocalLintOptions};
+    let mut request = LocalLintRequest::new(root, &[]);
+    request.json = true;
+    let opts = LocalLintOptions {
+        fix,
+        no_fix: !fix,
+        contracts_only,
+        ci: Some(false),
+        ..LocalLintOptions::default()
+    };
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    let status = run_local_lint_buffered_with_opts(&request, opts, &mut stdout, &mut stderr);
+    let output = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("parse lint output: {err}\n{stdout}\n{stderr}"));
+    (status, output)
+}
+
+#[test]
+fn local_lint_parity_for_wire_check_exemptions_and_compiled_interface_errors() {
+    // 1. Hosted 3-key wire check_exemptions `{ criterion_id, reason, detail }` is accepted offline.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let c1 = criterion_content_id("Alpha holds.", STORY_PATH);
+    let c2 = criterion_content_id("Beta holds.", STORY_PATH);
+    write(root, PROMPT_PATH, PROMPT);
+    write(
+        root,
+        STORY_PATH,
+        "# Board\n\n## Acceptance criteria\n\n1. Alpha holds.\n2. Beta holds.\n",
+    );
+    write(
+        root,
+        TEST_PATH,
+        &json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": STORY_PATH,
+            "initial_world": {},
+            "criteria": [
+                {"id": c1, "text": "Alpha holds."},
+                {"id": c2, "text": "Beta holds."}
+            ],
+            "check_exemptions": [
+                {
+                    "criterion_id": c2,
+                    "reason": "out-of-scope",
+                    "detail": "covered by companion scenario"
+                }
+            ],
+            "steps": [{
+                "step_id": "s1",
+                "entry_path": PROMPT_PATH,
+                "operation": "render",
+                "input": {},
+                "checks": [{
+                    "criterion_id": c1,
+                    "target": "result",
+                    "path": "/ok",
+                    "op": "equals",
+                    "value": true
+                }]
+            }]
+        })
+        .to_string(),
+    );
+    assert_finding(
+        "wire 3-key exemption",
+        &lint(root),
+        Some(("legacy-criteria", "warn")),
+    );
+
+    // 2. Compiled Runtime interface missing the step operation refuses entry-operation-missing in local lint.
+    let dir2 = tempfile::tempdir().unwrap();
+    let root2 = dir2.path();
+    let compiled_prompt = "# Board\n\n<details>\n<summary>Runtime interface</summary>\n\n```json\n{\"schema_version\":\"prompt-runtime.interface.v1\",\"status\":\"approved\",\"entries\":[{\"operation\":\"render\",\"input_schema\":{\"type\":\"object\"},\"output_schema\":{\"type\":\"object\"}}]}\n```\n</details>\n";
+    let mut bad_op = short_scenario(json!(["result", "/ok", "=", true]));
+    bad_op["steps"][0]["op"] = json!("missing_op");
+    board(root2, compiled_prompt, &bad_op);
+    assert_finding(
+        "compiled entry-operation-missing",
+        &lint(root2),
+        Some(("entry-operation-missing", "error")),
+    );
+
+    // 3. Duplicate Runtime interface blocks refuse pdd-two-interfaces in local lint.
+    let dir3 = tempfile::tempdir().unwrap();
+    let root3 = dir3.path();
+    let dup_prompt = format!(
+        "{compiled_prompt}\n<details>\n<summary>Runtime interface</summary>\n\n```json\n{{\"schema_version\":\"prompt-runtime.interface.v1\",\"status\":\"approved\",\"entries\":[]}}\n```\n</details>\n"
+    );
+    board(
+        root3,
+        &dup_prompt,
+        &short_scenario(json!(["result", "/ok", "=", true])),
+    );
+    assert_finding(
+        "duplicate runtime interface",
+        &lint(root3),
+        Some(("pdd-two-interfaces", "error")),
+    );
+}
+
+#[test]
+fn seed_pointer_and_clock_diagnostics_and_safe_autofix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let prompt = "# App\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `run` | Object | Object | `clock.now` |\n\n## External ports\n\n- `clock.now`\n";
+    write(root, PROMPT_PATH, prompt);
+    write(
+        root,
+        STORY_PATH,
+        "# Clock story\n\n## Acceptance criteria\n\n1. **reads-clock** Reads the seeded clock.\n",
+    );
+    write(
+        root,
+        "fixtures/seed.json",
+        "{\n  \"workspace\": { \"name\": \"demo\" }\n}\n",
+    );
+
+    // Combined M4 (missing leading `/`) + M5 (bare ISO-8601 timestamp under `set["clock"]`) + exact float token `1.0`.
+    let authored = "{\n  \"entry_path\": \"prompts/board.prompt.md\",\n  \"initial_world\": {\n    \"$seed\": \"fixtures/seed.json\",\n    \"set\": {\n      \"clock\": \"2026-01-01T00:00:00Z\",\n      \"ratio\": 1.0\n    }\n  },\n  \"simulation\": {\n    \"clock.now\": \"clock.now(result=/now)\"\n  },\n  \"steps\": [\n    {\n      \"id\": \"s1\",\n      \"op\": \"run\",\n      \"input\": {},\n      \"checks\": {\n        \"reads-clock\": [[\"result\", \"/ok\", \"=\", true]]\n      }\n    }\n  ]\n}\n";
+    write(root, TEST_PATH, authored);
+
+    // Default read-only lint must NOT mutate scenario JSON and must emit invalid-pointer.
+    let (rc0, doc0) = lint_with_fix(root, false, false);
+    assert_eq!(rc0, 1, "{doc0}");
+    assert_eq!(fs::read_to_string(root.join(TEST_PATH)).unwrap(), authored);
+    assert!(
+        doc0["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "invalid-pointer"),
+        "{doc0}"
+    );
+
+    // Explicit `--fix` repairs BOTH M4 (`"clock"` -> `"/clock"`, `"ratio"` -> `"/ratio"`) and M5 (`{"now": ...}`) in one pass!
+    let (rc1, doc1) = lint_with_fix(root, true, false);
+    assert_eq!(rc1, 0, "{doc1}");
+    let after = fs::read_to_string(root.join(TEST_PATH)).unwrap();
+    assert!(
+        after.contains("\"/clock\": {\"now\": \"2026-01-01T00:00:00Z\"}"),
+        "{after}"
+    );
+    assert!(
+        after.contains("\"/ratio\": 1.0"),
+        "numeric token 1.0 must be preserved: {after}"
+    );
+
+    // Second `--fix` is 100% idempotent (0 bytes changed).
+    let (rc2, doc2) = lint_with_fix(root, true, false);
+    assert_eq!(rc2, 0, "{doc2}");
+    assert_eq!(fs::read_to_string(root.join(TEST_PATH)).unwrap(), after);
+
+    // Direct `initial_world.clock` bare epoch seconds diagnostic reports `initial_world.clock` (NOT `simulation.clock.now.clock`) + self-contained hint.
+    let direct_clock = "{\n  \"entry_path\": \"prompts/board.prompt.md\",\n  \"initial_world\": {\n    \"clock\": 1767225600\n  },\n  \"simulation\": {\n    \"clock.now\": \"clock.now(result=/now)\"\n  },\n  \"steps\": [\n    {\n      \"id\": \"s1\",\n      \"op\": \"run\",\n      \"input\": {},\n      \"checks\": {\n        \"reads-clock\": [[\"result\", \"/ok\", \"=\", true]]\n      }\n    }\n  ]\n}\n";
+    write(root, TEST_PATH, direct_clock);
+    let (rc_clk, doc_clk) = lint_with_fix(root, false, false);
+    assert_eq!(rc_clk, 1, "{doc_clk}");
+    let clk_finding = doc_clk["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "invalid-simulation-binding")
+        .expect("expected clock finding");
+    let rendered = clk_finding.to_string();
+    assert!(rendered.contains("(initial_world.clock)"), "{rendered}");
+    assert!(
+        !rendered.contains("simulation.clock.now.clock"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r#"Set initial_world.clock to {\"now\": \"2026-01-01T00:00:00Z\"} (or {\"now\": <epoch seconds>})"#),
+        "{rendered}"
+    );
+
+    // `--fix` wraps bare epoch number into `{"now": 1767225600}`.
+    let (rc_clk_fix, doc_clk_fix) = lint_with_fix(root, true, false);
+    assert_eq!(rc_clk_fix, 0, "{doc_clk_fix}");
+    let after_clk = fs::read_to_string(root.join(TEST_PATH)).unwrap();
+    assert!(
+        after_clk.contains("\"clock\": {\"now\": 1767225600}"),
+        "{after_clk}"
+    );
+
+    // Safety guardrails: colliding keys, keys with `/` or `~`, missing seed, and invalid clock strings are NEVER rewritten.
+    let unsafe_doc = "{\n  \"entry_path\": \"prompts/board.prompt.md\",\n  \"initial_world\": {\n    \"$seed\": \"fixtures/seed.json\",\n    \"set\": {\n      \"workspace\": {},\n      \"/workspace\": {},\n      \"a/b\": 1,\n      \"c~d\": 2,\n      \"/clock\": \"not-a-timestamp\"\n    }\n  },\n  \"simulation\": {\n    \"clock.now\": \"clock.now(result=/now)\"\n  },\n  \"steps\": [\n    {\n      \"id\": \"s1\",\n      \"op\": \"run\",\n      \"input\": {},\n      \"checks\": {\n        \"reads-clock\": [[\"result\", \"/ok\", \"=\", true]]\n      }\n    }\n  ]\n}\n";
+    write(root, TEST_PATH, unsafe_doc);
+    let (rc_unsafe, _) = lint_with_fix(root, true, false);
+    assert_eq!(rc_unsafe, 1);
+    assert_eq!(
+        fs::read_to_string(root.join(TEST_PATH)).unwrap(),
+        unsafe_doc
+    );
+}
+
+#[test]
+fn selector_tag_conflict_is_fact_only_and_autofixes_unambiguous_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let screen_prompt = "\
+# Game
+
+## Controls
+
+| Control | Tag#id | Takes | Returns | Calls |
+|---|---|---|---|---|
+| Board squares | `button#cell-0` .. `button#cell-8` | `click` | `state.board` | — |
+| Ambiguous | `span#ambig`, `div#ambig` | `click` | `state.x` | — |
+
+Display-only: score `span#score`, status `span#status`.
+";
+    write(root, PROMPT_PATH, screen_prompt);
+    write(
+        root,
+        STORY_PATH,
+        "# Play\n\n## Acceptance criteria\n\n1. **show-status** Shows Ready and cell 4 and undeclared banner.\n",
+    );
+
+    // 1. Undeclared `#undeclared-banner` must emit ZERO findings (#4401 fact-only).
+    write(
+        root,
+        TEST_PATH,
+        &json!({
+            "entry_path": PROMPT_PATH,
+            "steps": [{
+                "id": "open",
+                "op": "render",
+                "input": {},
+                "checks": {
+                    "show-status": [
+                        ["html_text", "span#status", "=", "Ready"],
+                        ["html_exists", "button#cell-4"],
+                        ["html_exists", "div#undeclared-banner"]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    );
+    assert_finding("undeclared #id stays silent", &lint(root), None);
+
+    // 2. Conflicting tags (`text#status`, `div#cell-4.active`, object selector `p#score`) emit selector-tag-conflict and autofix cleanly.
+    let conflicting = "{\n  \"entry_path\": \"prompts/board.prompt.md\",\n  \"steps\": [\n    {\n      \"id\": \"open\",\n      \"op\": \"render\",\n      \"input\": {},\n      \"checks\": {\n        \"show-status\": [\n          [\"html_text\", \"text#status\", \"=\", \"Ready\"],\n          [\"html_exists\", \"div#cell-4.active\"],\n          [\"html_text\", {\"tag\": \"p\", \"attributes\": {\"id\": \"score\"}}, \"=\", \"0\"],\n          [\"html_exists\", \"div#undeclared-banner\"]\n        ]\n      }\n    }\n  ]\n}\n";
+    write(root, TEST_PATH, conflicting);
+    let (rc_err, doc_err) = lint_with_fix(root, false, false);
+    assert_eq!(rc_err, 1, "{doc_err}");
+    let conflicts: Vec<_> = doc_err["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "selector-tag-conflict")
+        .collect();
+    assert_eq!(conflicts.len(), 3, "{doc_err}");
+    assert!(conflicts
+        .iter()
+        .any(|f| f["message"].as_str().unwrap().contains("span#status")));
+    assert!(conflicts
+        .iter()
+        .any(|f| f["message"].as_str().unwrap().contains("button#cell-4")));
+    assert!(conflicts
+        .iter()
+        .any(|f| f["message"].as_str().unwrap().contains("span#score")));
+
+    let (rc_fixed, doc_fixed) = lint_with_fix(root, true, false);
+    assert_eq!(rc_fixed, 0, "{doc_fixed}");
+    let after = fs::read_to_string(root.join(TEST_PATH)).unwrap();
+    assert!(after.contains("\"span#status\""), "{after}");
+    assert!(after.contains("\"button#cell-4.active\""), "{after}");
+    assert!(
+        after.contains("{\"tag\": \"span\", \"attributes\": {\"id\": \"score\"}}"),
+        "{after}"
+    );
+    assert!(after.contains("\"div#undeclared-banner\""), "{after}");
+
+    // 3. Ambiguous multi-tag declaration (`span#ambig`, `div#ambig`) flags `p#ambig` and refuses auto-rewrite.
+    let ambig = "{\n  \"entry_path\": \"prompts/board.prompt.md\",\n  \"steps\": [\n    {\n      \"id\": \"open\",\n      \"op\": \"render\",\n      \"input\": {},\n      \"checks\": {\n        \"show-status\": [[\"html_exists\", \"p#ambig\"]]\n      }\n    }\n  ]\n}\n";
+    write(root, TEST_PATH, ambig);
+    let (rc_ambig, doc_ambig) = lint_with_fix(root, true, false);
+    assert_eq!(rc_ambig, 1, "{doc_ambig}");
+    assert!(
+        doc_ambig["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "selector-tag-conflict"),
+        "{doc_ambig}"
+    );
+    assert_eq!(fs::read_to_string(root.join(TEST_PATH)).unwrap(), ambig);
+}
+
+#[test]
+fn requirement_link_resolution_validates_stories_journeys_and_verify_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, PROMPT_PATH, PROMPT);
+    write(
+        root,
+        "pdd.json",
+        r#"{"verify":{"checks":[{"id":"unit-tests","run":"echo ok","when":["src/**"]}]}}"#,
+    );
+    write(
+        root,
+        "user_stories/play.md",
+        "# Play\n\n## Acceptance criteria\n\n1. **win-row** Wins a row.\n",
+    );
+    write(
+        root,
+        "tests/play.json",
+        &json!({
+            "entry_path": PROMPT_PATH,
+            "steps": [{
+                "id": "s1",
+                "op": "render",
+                "input": {},
+                "checks": {"win-row": [["result", "/ok", "=", true]]}
+            }]
+        })
+        .to_string(),
+    );
+    write(
+        root,
+        "user_stories/journeys/J1-checkout.md",
+        "# Checkout journey\n\n## Acceptance criteria\n\n1. **paid-order** Pays order.\n",
+    );
+    write(
+        root,
+        "tests/J1-checkout.json",
+        &json!({
+            "entry_path": PROMPT_PATH,
+            "steps": [{
+                "id": "s1",
+                "op": "render",
+                "input": {},
+                "checks": {"paid-order": [["result", "/ok", "=", true]]}
+            }]
+        })
+        .to_string(),
+    );
+    write(
+        root,
+        "product/map.md",
+        "\
+# Demo: map
+
+## Requirements
+
+| Id | Requirement | Verified By |
+|---|---|---|
+| R1 | Win row | `play#win-row` |
+| R2 | Journey | `J1-checkout#paid-order` |
+| R3 | Native check | `verify:unit-tests` |
+| R4 | Broken criterion | `play#ghost-criterion` |
+| R5 | Broken story | `missing-story#foo` |
+| R6 | Broken verify | `verify:no-such-check` |
+| R7 | Deferred | LATER: phase 2 only |
+",
+    );
+    write(
+        root,
+        "product/plan.md",
+        "\
+# Demo: plan
+
+## Traceability
+
+| Clause | Priority | Story:Criterion | Level |
+|---|---|---|---|
+| C1 | must | `play: win-row, ghost-crit` | Simulated |
+| C2 | should | `Deferred-native: host firewall` | Deferred-native |
+",
+    );
+
+    let (rc, doc) = lint_with_fix(root, false, false);
+    assert_eq!(rc, 1, "{doc}");
+    let broken: Vec<_> = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "requirement-link-broken")
+        .collect();
+    assert_eq!(
+        broken.len(),
+        4,
+        "expected 3 map errors + 1 plan warning: {doc}"
+    );
+    assert_eq!(
+        broken
+            .iter()
+            .filter(|f| f["path"] == "product/map.md" && f["severity"] == "error")
+            .count(),
+        3,
+        "{broken:?}"
+    );
+    assert_eq!(
+        broken
+            .iter()
+            .filter(|f| f["path"] == "product/plan.md" && f["severity"] == "warn")
+            .count(),
+        1,
+        "{broken:?}"
+    );
+
+    // Stage 0 `--contracts` mode suppresses requirement-link-broken before Stories exist.
+    let (rc_contracts, doc_contracts) = lint_with_fix(root, false, true);
+    assert_eq!(rc_contracts, 0, "{doc_contracts}");
+    assert!(
+        !doc_contracts["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "requirement-link-broken"),
+        "{doc_contracts}"
+    );
+}

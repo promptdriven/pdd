@@ -1,63 +1,61 @@
 # Prompting guide
 
-Give each owned module one `.prompt.md` a person can read in 30 seconds and test word for word. Write behavior in short, plain sentences. Use exact math or values where clearer. State what the module promises and what must stay true. Leave implementation to the builder.
+Read when writing or editing any `.prompt.md`. Give each cohesive module one prompt whose first screen reads in 30 seconds and full page reads in a few minutes (~3–10 KB; split along state, lifecycle, or screen boundaries when it grows past one responsibility). State promises in short, plain sentences; leave implementation to Code Space.
 
 ## 1. The page: a fixed top and a plain body
 
-1. Start with `# Title`, one self-contained sentence about the module, then one or two unlabelled sentences about the harm its rules prevent. Explain unfamiliar parts in place. Keep `Own` declarations out of the opening prose.
-2. Add `**In short**` with three bullets for the trigger, numbered limits, and the visible failure. Screen prompts put visible `## Appearance` here with a Fidelity line and `.ui.svg` views. [UI and screens](ui-and-screens.md)
-3. Let `pdd lint --fix` or `pdd draw` generate the card SVG under `.pdd/cards/` (mirroring the prompt folder) and insert or repair the relative card link automatically — do not hand-write `.pdd/cards/` paths. Put one `<details>` with `<summary>Inputs, outputs &amp; dependencies</summary>` directly below it. Leave a blank line after the summary and before `</details>`. Helpers without a table omit the block.
-4. Put names, shapes, and links in the block. Use one table headed `## Interface` for a checkable module, `## Commands` for a CLI, `## Controls` for a screen, or `## Routes` or `## Port bindings` for a native adapter. The first column is `Operation`, `Command`, `Control`, `Route`, `Port`, `Trigger`, or `Function`. Put names in backticks and use visible labels for controls. Add `Takes`, `Returns`, `Errors`, and `Calls` for input and output shapes, error codes, and port or peer operations. Link contract records in the cells.
-5. After the table put applicable sections in order: `## Screen state` (HTML IDs and starting values), `## Shared state` (keys, `reads` or `r/w`, record links), `## External ports`, adapter `## Port bindings` (bullets or a `Port` table), and `## Dependencies`. Omit empty sections. [Ports and native code](ports-and-native.md)
+1. Start with `# Title`, one sentence on what the module owns, and one or two sentences on the harm its rules prevent.
+2. Add `**In short**` with three bullets: trigger, numbered limits, and visible failure. Screen prompts place `## Appearance` below `**In short**` ([UI and screens](ui-and-screens.md)).
+3. Add `<details>` with `<summary>Inputs, outputs &amp; dependencies</summary>` (blank line after `<summary>` and before `</details>`). `pdd lint --fix` links the card SVG above it; helpers without a table omit `<details>`.
+4. Inside `<details>`, put one interface table for the part type: names in backticks (visible labels for controls), `Takes`, `Returns`, `Errors`, and `Calls` columns, linking contract records in cells.
 
-When editing, bring the whole prompt into this layout. A topic contract owns field meanings, types, allowed and starting values, and formats. Link it once in the body. Keep wiring in the block and decisions in the body. Repeat headline limits so the body stands alone.
+| Part type | Table | First col | Prompt Interpreter call shape |
+|---|---|---|---|
+| Screen app | `## Controls` | `Control` | `render`, `handle_event` |
+| CLI | `## Commands` | `Command` | `main({ argv, stdin? })` → `{ exit_code, stdout, stderr }` |
+| Service / API | `## Interface` / `## Routes` | `Operation` / `Route` | one op per row |
+| Library / SDK | `## Interface` | `Function` | one function per row, JSON in/out |
+| Worker / daemon / pipeline | `## Interface` | `Trigger` | one trigger (schedule, message, file) per row |
+| Native adapter | `## Port bindings` | `Port` | none (`kind: native-only`) |
+
+These shapes are Prompt-Space protocol in every language; real code keeps its native entry point (`fn main`, `func main`, `static void main`, `@main`, `int main`, framework handler, or exported API).
+
+5. Follow with applicable sections in order: `## Screen state` (fields, first values, read-only selectors, pinned text), `## Shared state` (keys, `reads`/`r/w`, links), `## External ports`, `## Port bindings`, and `## Dependencies`. Omit empty sections.
+
+Topic contracts own shared types, allowed values, and formats; link exact sections under `## Dependencies` (and cells) while repeating headline limits so body prose stands alone.
 
 ### Write the body for a new teammate
 
-- Start with a domain `##` heading and one short successful run. Follow a named person through concrete values in 4 to 8 short sentences. Choose chapters that fit the module. Split a chapter into its own prompt when it has its own state and reason to exist.
-- Keep `Domain decisions` and plumbing headings out of the body: Operations, Interface, API, Commands, Functions, Methods, Handlers, Ports, External ports, Port bindings, Resources, Tools, Calls, Dependencies, and Appearance, including with the prefix `Public`.
-- Give every operation that `pdd test` can run its own heading, exactly `` ### `op_name` `` using the table name in lowercase letters, digits, and underscores. Open each operation with who acts and what they get on success. Put one whole-sentence takeaway in bold per section.
-- Spell out who may act, boundaries, what changes, and what stays true. State shared refusal behavior once. Give each `Errors` code a case on its own line (`case → code`). Use a top-to-bottom table when order matters or refusal changes state. Explain surprising rules and use one concrete example near a numerical or ordered rule per operation or screen state.
-- Put every code, visible string, number, and unit a Story checks in backticks, even when linked from a contract. Distinguish missing, `null`, empty, `0`, and `false`, trimmed and raw values, and values below and at a boundary. Name a field when needed to disambiguate. Use consistent terms, explain special words and apparent rule conflicts, and describe the domain fact in place of plan labels and bookkeeping.
+- Open with a domain `##` heading and a 4–8 sentence run following a named actor through concrete values.
+- Use domain headings (`## Reserving stock`). Reserve structural headings (`Interface`, `Operations`, `Commands`, `Controls`, `Routes`, `Ports`, `External ports`, `Port bindings`, `Dependencies`, `Appearance`, `Domain decisions`) for `<details>` and top blocks.
+- Non-screen checkable prompts give each `pdd test` op a `` ### `op_name` `` heading (lowercase, digits, underscores) opening with actor, success, and one bold takeaway sentence. Screen prompts omit op headings and keep selectors/`state.*` inside `<details>` ([UI and screens](ui-and-screens.md)).
+- Spell out permissions, limits, state changes, and unchanged invariants. State shared refusals once, list every `Errors` code (`condition → code`, or a top-to-bottom table when order matters or refusal alters state), and put one concrete example near each numerical or ordered rule.
+- Put checked codes, visible strings, numbers, and units in backticks verbatim; for composite text, write the exact template (e.g., `` `Sent to {email}` ``). Distinguish missing, `null`, empty, `0`, and `false`, trimmed vs raw text, and below vs at a limit.
 
 ### Show decisions with a diagram
 
-For a non-UI module with 3+ states, fallback or multi-tier routing, or 4+ ordered checks, put one Mermaid `flowchart TD` after the main operation's bold sentence. Use 4–10 boxes, short IDs other than `end`, quoted punctuation, grouped checks, and short arrow labels like `Yes` or `No`. Use plain words or state names in boxes. Omit codes, numbers, field names, and styling. Use prose for simpler helpers and mockups for screens.
+For a non-UI module with 3+ states, fallback, or 4+ ordered checks, add one Mermaid `flowchart TD` after the main takeaway: 4–10 plain-word boxes, short IDs other than `end`, quoted punctuation, short arrow labels (`Yes`/`No`), no codes or styling (`pdd lint` checks syntax).
 
-### Read the draft four ways
+### Check the draft
 
-1. Scan headings, bold rules, diagrams, and first sentences for what the module does and forbids.
-2. Read as a stranger who has only the body. Move the good path up and cut details that do not help them approve it.
-3. Derive every expected value from this page and its linked sections. Replace vague cases with exact answers.
-4. Read for duplicates across the body, block, and contracts. Merge thin repeated sections and give hard decisions room.
+Scan headings, bold rules, and diagrams; read as a newcomer seeing only the body; confirm expected values follow from this page and linked contracts; trim duplicates.
 
 ## 2. 100% Truth Rule, top-of-file headers, and Hybrid Brownfield PRs
 
-A prompt owns 100% of each file it owns. Put the sole code ownership header in the first 4 KiB, after any shebang, directive, build tag, or license, followed by a blank line.
+Each prompt owns 100% of linked source files. Put the sole header `Prompt: prompts/<name>.prompt.md` in the first 4 KiB after any shebang, directive, build tag, or license, followed by a blank line.
 
-- JS, TS, Go, Rust, C, Java: `// Prompt: prompts/<name>.prompt.md`
-- CSS: `/* Prompt: prompts/<name>.prompt.md */`
-- Python, shell, Ruby, YAML, TOML, Caddyfile, systemd services and timers: `# Prompt: prompts/<name>.prompt.md`
-- HTML, Markdown, XML: `<!-- Prompt: prompts/<name>.prompt.md -->`. MDX and JSX: `{/* Prompt: prompts/<name>.prompt.md */}`.
+Use the file's comment syntax: `//` (C, C++, C#, Go, Java, JS/TS, Kotlin, Rust, Swift, Dart, PHP), `#` (Python, Ruby, shell, YAML, TOML, Dockerfile, systemd), `--` (SQL, Lua, Haskell), `;` (INI, Lisp, asm), `%` (Erlang, Prolog, TeX), `/* ... */` (CSS), `<!-- ... -->` (HTML, XML, Markdown), or `{/* ... */}` (JSX/MDX).
 
-Keep JSON, plain text, CSV, binary files, tests (`test/`, `tests/`, `*.test.*`), fixtures, CI configs, manifests, and docs unowned by code headers. For brownfield adoption, hybrid PRs, and native artifact declarations (`Own`, `owns:`), read [Ports and native code](ports-and-native.md).
+Keep JSON, text, CSV, binaries, standalone tests, fixtures, CI, manifests, lockfiles, and docs unowned; inline unit tests inside an owned file belong to it. For brownfield adoption, hybrid PRs, and `owns:` on headerless artifacts, see [Ports and native code](ports-and-native.md).
 
 ## 3. Dependency declarations and `kind: native-only`
 
-Document what the module uses under `## Dependencies`. Link required peers and exact contract sections with relative paths such as `[Order](../../contracts/orders.md#order)`. A link without an anchor loads the entire contract. All contract links anywhere in the prompt count toward `64 KiB` (`referenced-contract-cap-exceeded`). Split contracts by topic to fit and keep JSON and schemas readable. [Topic contracts](product.md#4-topic-contracts)
-
-Checkable prompts use shared contracts and checkable peers. When a native adapter uses a checkable domain module, the adapter links the module. When writing an adapter, CLI, or external port contract, read [Ports and native code](ports-and-native.md). To bind ports or seed a Story, read [Story harnesses](story-harnesses.md).
+Link peers and exact contract sections under `## Dependencies` via relative anchors like `[Order](../../contracts/orders.md#order)` (unanchored links load the whole file). Linked contracts count toward `64 KiB`; split by topic ([Topic contracts](product.md#4-topic-contracts)). Checkable prompts link contracts and peers; adapters link checkable domain prompts they call.
 
 ## 4. Behavioral preservation and numerical meaning
 
-Behavioral refinement preserves named behavior and public interfaces with explicit allowed variation. Use it when working from source alone. A drop-in replacement also preserves invocation forms, representation, identity, and side-effect order.
-
-Preserve domains, units, defaults, ties, duplicates, ordering, mutability, serialization, publication time, source identity, and nonfinite and overflow behavior. Flag gaps in evidence. Specify money in integer minor units with explicit rounding. Pure math, pricing, and analytical operations take and return JSON without state.
+Distinguish behavioral refinement (preserves named behavior and public interface with stated variation) from drop-in replacement (also preserves invocation, representation, identity, and side-effect order). Preserve domains, units, defaults, ties, duplicates, ordering, mutability, serialization, timestamps, and overflow/saturation or non-finite behavior. State money in integer minor units with rounding; for other non-integer results (scores, ratios, fixed-point, floats), state unit, rounding, and tolerance. Pure math ops take and return JSON without state.
 
 ## 5. Expected values, approvals, and merges
 
-Derive expected values from the Story and person. Never copy observed code or Interpreter output into the oracle or silently alter a check to get a pass.
-
-Share changed prompts and Stories with real check and live run results in chat or GitHub PR review. Get the person's approval for Code Space as described in [Step 3](../SKILL.md#3-prove-and-review-in-prompt-space). A question, change request, or earlier message does not grant approval. Never invent the person's decision.
-
-PDD has no merge command. Merge only on explicit human request after required checks pass.
+Derive expected values from the request, requirements doc, or contract; copying code or Interpreter output into checks, or weakening a check, invalidates evidence. Share changed prompts, Stories, and test results before Code Space; questions, change requests, or earlier unrelated messages do not grant approval. Merge only on explicit human request after required checks pass.

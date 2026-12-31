@@ -51,6 +51,10 @@ pub struct SliceWaveEntry {
     pub weight: usize,
     pub brief: String,
     pub verify_commands: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub author_checks: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub coordinator_checks: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_from: Option<String>,
 }
@@ -947,6 +951,19 @@ fn build_verify_commands(
     cmds
 }
 
+fn split_verify_commands(verify_commands: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut author_checks = Vec::new();
+    let mut coordinator_checks = Vec::new();
+    for cmd in verify_commands {
+        if cmd.starts_with("pdd test") {
+            coordinator_checks.push(cmd.clone());
+        } else {
+            author_checks.push(cmd.clone());
+        }
+    }
+    (author_checks, coordinator_checks)
+}
+
 fn build_worker_brief(
     run: &str,
     part: &str,
@@ -971,16 +988,22 @@ fn build_worker_brief(
             contract_owns.join(", ")
         ));
     }
-    let lint_cmd = verify_commands
-        .iter()
-        .find(|c| c.starts_with("pdd lint"))
+    let (author_checks, coordinator_checks) = split_verify_commands(verify_commands);
+    let lint_cmd = author_checks
+        .first()
         .map(String::as_str)
         .unwrap_or("pdd lint --contracts");
     parts.push(format!(
-        "Workflow: draft prompts + views -> run `{lint_cmd}` until clean -> draft Stories + tests from PRD/contracts (never copy guesses from prompts) -> run slice verify commands. Never spawn subagents (`depth <= 1`) or edit outside `Owns` / Stage 0 contracts."
+        "Workflow: draft prompts + views -> run `{lint_cmd}` until clean -> draft Stories + tests from PRD/contracts (never copy guesses from prompts) -> re-run `{lint_cmd}` until clean (coordinator runs hosted `pdd test` after the slice lands unless explicitly delegated). Never spawn subagents (`depth <= 1`) or edit outside `Owns` / Stage 0 contracts."
     ));
-    if !verify_commands.is_empty() {
-        parts.push(format!("Verify: `{}`.", verify_commands.join(" && ")));
+    if !author_checks.is_empty() {
+        parts.push(format!("Author checks: `{}`.", author_checks.join(" && ")));
+    }
+    if !coordinator_checks.is_empty() {
+        parts.push(format!(
+            "Coordinator checks: `{}`.",
+            coordinator_checks.join(" && ")
+        ));
     }
     parts.join(" ")
 }
@@ -1388,6 +1411,8 @@ fn maybe_split_heavy_wave1(
             &group_b.contract_owns,
             &vc_b,
         );
+        let (author_a, coordinator_a) = split_verify_commands(&vc_a);
+        let (author_b, coordinator_b) = split_verify_commands(&vc_b);
         let entry_a = SliceWaveEntry {
             run: run_a,
             part: orig.part.clone(),
@@ -1402,6 +1427,8 @@ fn maybe_split_heavy_wave1(
             weight: w_a,
             brief: brief_a,
             verify_commands: vc_a,
+            author_checks: author_a,
+            coordinator_checks: coordinator_a,
             split_from: Some(orig.run.clone()),
         };
         let entry_b = SliceWaveEntry {
@@ -1418,6 +1445,8 @@ fn maybe_split_heavy_wave1(
             weight: w_b,
             brief: brief_b,
             verify_commands: vc_b,
+            author_checks: author_b,
+            coordinator_checks: coordinator_b,
             split_from: Some(orig.run),
         };
         wave1.insert(idx, entry_b);
@@ -2021,6 +2050,7 @@ pub fn plan_slices_with_options(
                 let verify_commands =
                     build_verify_commands(&row.owns, &row.stories, has_owns, row.is_journey_only);
                 let weight = estimate_weight(&row.stories, &row.owns);
+                let (author_checks, coordinator_checks) = split_verify_commands(&verify_commands);
                 let brief = build_worker_brief(
                     &row.run,
                     &row.part,
@@ -2044,6 +2074,8 @@ pub fn plan_slices_with_options(
                     weight,
                     brief,
                     verify_commands,
+                    author_checks,
+                    coordinator_checks,
                     split_from: None,
                 }
             })
@@ -2675,5 +2707,51 @@ mod tests {
                 "18 stories"
             ]
         );
+    }
+
+    #[test]
+    fn slice_entries_separate_author_and_coordinator_checks_while_keeping_verify_commands() {
+        let plan = "\
+# Plan
+
+## Runs
+
+| Run | Part | Slice | Stories | Needs | Owns |
+| --- | --- | --- | --- | --- | --- |
+| R1-core | core | 1 | S01, S02 | — | `prompts/core.prompt.md`, `user_stories/S01.md`, `tests/S01.json` |
+| R2-journey | all | 2 | J1 | R1-core | `user_stories/journeys/J1.md`, `tests/J1.json` |
+";
+        let res = plan_slices(Some(plan), Some("product/plan.md"));
+        assert!(res.valid, "{:?}", res.findings);
+        let r1 = &res.waves[0].slices[0];
+        assert_eq!(r1.author_checks, vec!["pdd lint prompts/core.prompt.md"]);
+        assert_eq!(
+            r1.coordinator_checks,
+            vec!["pdd test --no-open tests/S01.json"]
+        );
+        assert_eq!(
+            r1.verify_commands,
+            vec![
+                "pdd lint prompts/core.prompt.md",
+                "pdd test --no-open tests/S01.json"
+            ]
+        );
+        assert!(r1
+            .brief
+            .contains("Author checks: `pdd lint prompts/core.prompt.md`"));
+        assert!(r1
+            .brief
+            .contains("Coordinator checks: `pdd test --no-open tests/S01.json`"));
+        assert!(r1
+            .brief
+            .contains("coordinator runs hosted `pdd test` after the slice lands"));
+
+        let r2 = &res.waves[1].slices[0];
+        assert_eq!(
+            r2.author_checks,
+            vec!["pdd lint user_stories/journeys/J1.md tests/J1.json"]
+        );
+        assert_eq!(r2.coordinator_checks, vec!["pdd test --journeys --no-open"]);
+        assert!(r2.brief.contains(&r2.verify_commands[0]));
     }
 }

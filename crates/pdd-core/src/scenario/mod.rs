@@ -30,8 +30,8 @@ use simulation::{
     simulation_needs_normalization_val,
 };
 pub use simulation::{
-    is_valid_rfc6901_pointer, normalize_port_write_binding, validate_scenario_simulation,
-    validate_scenario_simulation_with_files, STATE_FIELDS,
+    is_valid_clock_instant, is_valid_rfc6901_pointer, normalize_port_write_binding,
+    validate_scenario_simulation, validate_scenario_simulation_with_files, STATE_FIELDS,
 };
 use std::collections::{HashMap, HashSet};
 use step_target::parse_step_target;
