@@ -1,21 +1,21 @@
 # Verification, native tests, property checks, and `pdd prove`
 
-Prompt checks (`pdd test`) prove the **prompt**. Code-Space readiness requires proving the **real user path** against real code in the repository's own test runner and local environment.
+Read only in Code Space (or for a pure code bug). Prompt checks (`pdd test`) prove the prompt. Code Space proves the real user path against real code in the repository's own build system, test runner, and runtime environment.
 
-## 1. Real user path & Feature Map (`pdd.json`)
+## 1. Real user path and Feature Map (`pdd.json`)
 
-Every behavior change must exercise the real user-facing surface — real CLI invocation, local server/browser flow, or real integration boundary — never mocked-only stubs. Maintain the repository **Feature Map** in `pdd.json` under `verify`:
+Exercise the real public surface — real CLI binary, real server/API/RPC endpoint, real library API, or real browser/native UI — rather than mocked-only stubs. Maintain the Feature Map in `pdd.json` under `verify`:
 
 ```json
 {
   "verify": {
-    "test": "npm test",
+    "test": "<repository test command>",
     "checks": [
       {
-        "id": "orders-cli",
-        "name": "Orders CLI end-to-end flow",
-        "when": ["src/orders/**", "bin/orders.mjs"],
-        "run": "node scripts/verify-orders.mjs",
+        "id": "orders-e2e",
+        "name": "Orders end-to-end flow",
+        "when": ["src/orders/**"],
+        "run": "scripts/verify-orders.sh",
         "needs": []
       }
     ]
@@ -23,47 +23,46 @@ Every behavior change must exercise the real user-facing surface — real CLI in
 }
 ```
 
-- `when`: path globs covering files that affect that user path.
-- `run`: repo-native verification command (reference verification scripts by repo-relative path).
-- `needs`: capability strings (`tty`, `browser`, `docker`, `ios-simulator`, custom).
-- Update `verify.checks` when adding or changing a user-facing surface. Proofs use merge-base configuration and `verify.trust_files` by default. Use `--trust-worktree` only to try trusted local changes.
+Typical `verify.test` commands: `cargo test`, `go test ./...`, `pytest`, `npm test`, `mvn test` / `gradle test`, `dotnet test`, `swift test`, `ctest`, `bundle exec rspec`.
+
+- `when`: repo-relative globs covering files that affect that path; `run`: repo-native verification command; `needs`: capability tags (`tty`, `browser`, `docker`, `ios-simulator`, `qemu-arm`, `gpu`, or custom).
+- Update `verify.checks` whenever a public surface changes. Proofs use merge-base config (`--trust-base`) by default; use `--trust-worktree` only for trusted local changes.
 
 ## 2. Single exit command: `pdd prove`
 
-- **General exit check:** `pdd prove [--base REF] [--trust-base | --trust-worktree] [--focused [CMD]] [--isolated] [--require-clean] [--timeout MIN] [--json]` runs diff-scoped offline lint, diff hygiene, matched `verify.checks` recipes, and the selected repository test command. Wall-clock `--timeout` uses `verify.timeout_minutes` or defaults to **10 minutes** per step (`1..120` minutes). Reports **`Proved`** (exit 0), **`Failed`** (exit 1), or **`Not proved`** (exit 3).
-- **Bug-contrast proof:** `pdd prove contrast --base REF --test CMD --expect TEXT [--overlay GLOB] [--setup CMD] [--timeout MIN] [--json]` verifies the regression test fails with the defect symptom on unpatched base code and passes on head code.
+- **General exit check:** `pdd prove [--base REF] [--trust-base | --trust-worktree] [--focused [CMD]] [--isolated] [--require-clean] [--timeout MIN] [--json]` runs diff-scoped offline lint, diff hygiene, matched `verify.checks`, and the repository test command (default timeout 10 min per step, `1..120`). `pdd prove` exits `0` (`Proved`), `1` (`Failed`), `2` (`Usage`), or `3` (`Not proved`).
+- **Bug-contrast proof:** `pdd prove contrast --base REF --test CMD --expect TEXT [--overlay GLOB] [--setup CMD] [--timeout MIN] [--json]` proves the regression test fails with the defect symptom on base code and passes on head code.
+- **Cross-space scenarios:** edit paired `tests/<slug>.json` in place (avoid `.delta.json` forks). Code PRs run `pdd test --target code --affected` when declared; mark a step `"target": "prompt"` only temporarily ahead of code and remove it once implemented. `pdd lint --diff` rejects silent removal of negative probes (`dropped-negative-probes`).
 
 ## 3. Native test strategy by work kind
 
 | Work kind | Required native verification |
 |---|---|
-| **Feature** | Interface and integration tests in the repo's native runner translating every approved Story acceptance criterion **1-to-1**, with unchanged-state / `0`-write assertions on negative rules. |
-| **Bug fix** | **Red→Green TDD:** write the failing regression test first against unpatched code → observe the real defect failure → state `Defect:` and `Not caught because:` → apply root fix → observe pass (verify with `pdd prove contrast --base ... --test ... --expect ...`). |
-| **Invariants & stateful rules** | Code-bound property/formal checks (§4 below) against real production code. |
-| **`kind: native-only` / OS boundaries** | Non-mocked real-host probes exercising the actual boundary: real binaries, DB/transport drivers, local servers, live auth/CSRF/path-traversal checks, sockets, and filesystem/OS boundaries. Mocked-only shells never prove OS or transport boundaries. |
-| **CLI apps** | Native integration tests spawning the real entry binary (plus optional `pdd test --target code` configured under `pdd.json` `"code": {"commands": {"prompts/<cmd>.prompt.md": "node bin/<cmd>.mjs"}}`). |
+| **Feature** | Native runner tests covering every approved Story criterion 1-to-1 (including parameterized tests or journeys), with unchanged-state and zero-write assertions on negative rules. |
+| **Bug fix** | Red→Green TDD: failing regression test first against unpatched code, observe real defect, record `Defect:` and `Not caught because:`, apply root fix, confirm pass (`pdd prove contrast`). |
+| **Invariants & stateful rules** | Code-bound property checks (§4) against real production code. |
+| **`kind: native-only` / OS boundaries** | Unmocked real-host probes on real binaries, DB/transport drivers, local servers, live auth/CSRF/path-traversal boundaries, sockets, and filesystem or hardware interfaces. |
+| **CLI apps** | Native integration tests spawning the real binary (plus optional `pdd test --target code` under `pdd.json` `"code": {"commands": {"prompts/<cmd>.prompt.md": "<command>"}}`). |
+
+**UI selectors in native code:** map each Prompt-Space `Tag#id` to the platform test hook — `data-testid` or `id` (web), `accessibilityIdentifier` (SwiftUI/UIKit), `testTag` or resource ID (Android/Kotlin), `AutomationId` (.NET MAUI/WPF), or widget `objectName` (Qt) — so native UI tests verify the same criteria.
 
 ## 4. Code-bound property and formal checks
 
-Run code-bound property checks whenever a PR touches real invariants: state transitions, parsers/validators/serializers, auth/permissions/trust boundaries, money/counts/metrics/math, locking/dedup/scheduling, `## Rules to check`, or modules with existing formal tests. Skip as **`not-applicable`** on docs, copy/layout/UI, pure glue/config, or simple CRUD with no invariants.
+Run property checks whenever changes touch real invariants: state transitions, parsers/codecs/serializers, auth/permissions/trust boundaries, money/fixed-point/math, locking/dedup/scheduling, invariant requirement rows, or modules with existing formal tests. Skip as `not-applicable` on docs, copy/layout, pure glue/config, or simple CRUD.
 
-- **Tier-1 zero-install default:** Use the repo's installed property library (`fast-check`, `Hypothesis`, `proptest`, `rapid`) if present; otherwise write a deterministic seeded PRNG fuzz loop (200+ generated worlds) or finite small-domain grid directly against real production code.
-- **Where property tests live:** Place them in the repo's native test suite (e.g., `test/*.formal.test.{mjs,js,ts}`, `tests/test_formal_*.py`, `*_formal_test.go`, `tests/*formal*.rs`) or wire a dedicated command via a `verify.checks` recipe in `pdd.json` so `pdd prove` runs it automatically.
-- **Code-bound rule:** Formal checks must import and execute real production code — never standalone spec models (`proved_spec_model` never satisfies code verification). When using an opt-in solver (CrossHair, Kani, Z3, Quint/TLA+ replay), isolate solver contexts and timeouts per test.
-- **Formal mutation control & vector export:** Mutate 1–3 logic conditions in production code, run the formal suite to confirm at least 1 assertion fails (syntax errors don't count), revert, and re-verify green. Export shrunk counterexamples or boundary grids to compact scenario JSON with `pdd vector export --help`.
-- **Anti-tautology oracle independence:** Derive format, protocol, and security invariants from the PRD, external RFCs/standards, and `base` security posture — never solely from newly amended `HEAD` prompts or contracts.
-- **Hostile negative probes:** Pair positive tests with malformed inputs, isolation/injection checks, unauthenticated or cross-domain calls, lifecycle/revocation races, and forged receipt payloads. Keep auth and callback verifiers unmocked, assert non-tautological receipt fields, and preserve baseline negative probes.
+- **Multi-language default:** use the repo's property library — `proptest` (Rust), `rapid` / `gopter` (Go), `Hypothesis` (Python), `fast-check` (JS/TS), `jqwik` (Java), `Kotest` (Kotlin), `FsCheck` (C#), `SwiftCheck` (Swift), `RapidCheck` (C++), `PropCheck` / `rantly` (Ruby) — or a deterministic seeded generator loop (200+ cases) or small-domain grid against real code.
+- **Placement and code-bound rule:** place property tests in the native test layout (any `*formal*` test discovered by the runner) or wire them via `verify.checks` in `pdd.json`. Formal checks execute real production code, not standalone spec models; isolate timeouts/contexts for opt-in solvers (CrossHair, Kani, Z3, Quint/TLA+ replay).
+- **Mutation control, oracle independence, and hostile probes:** verify assertions catch defects via the Deliberate-Break Probe (§5), export shrunk counterexamples with `pdd vector export --help`, derive invariants from requirements and external standards ([rules](prompting.md#5-expected-values-approvals-and-merges)), and include malformed inputs, isolation/injection, unauthenticated/cross-domain calls, revocation races, and forged payloads with unmocked verifiers.
 
 ## 5. Independent verification, Deliberate-Break Probe, and honest disclosure
 
-- **Lint & local smoke:** Run `pdd lint --diff` (plus optional advisory `pdd lint --ai --diff` when requested), safe local live checks (ask before touching personal credentials), and the native test suite.
-- **Writable Fresh Verifier + Deliberate-Break Probe:** On non-trivial changes, run a fresh writable Verifier (clean file paths only — prompt, Story, `git diff`, harness outputs, zero Builder chat history). Temporarily flip 1–3 changed logic conditions or return values in production code, run the PR's tests, confirm at least 1 assertion fails, then revert and re-verify green.
-- **Blind Read-Only Reviewer:** Hand clean file paths and the Verifier's result to a strictly read-only reviewer following [review.md](review.md).
-- **Honest `Not proved:` disclosure:** Report exact commands run and real outputs. Explicitly list anything not verified live under `Not proved: <item> (<reason>)` — never imply a simulated or mocked check proved live runtime behavior.
+- Run `pdd lint --diff`, safe local live checks (ask before using personal credentials), the native test suite, and `pdd prove`.
+- **Deliberate-Break Probe (Fresh Verifier):** on non-trivial changes, give a fresh writable verifier clean file paths only (prompt, Story, `git diff`, test outputs — zero builder chat). Flip 1–3 changed logic conditions or return values in production code, run the tests (including formal tests) to confirm at least 1 assertion fails (syntax errors do not count), revert, and re-verify green.
+- **Blind Read-Only Reviewer:** pass clean paths and the probe result to a read-only reviewer ([Review §4](review.md#4-blind-read-only-reviewer-brief-step-4)).
+- **Honest `Not proved:` disclosure:** report exact commands run and real outputs. List every unverified item under `Not proved: <item> (<reason>)` — a simulated or mocked check does not prove a live runtime boundary.
 
 ## 6. Live testing
 
-1. Put safe local live tests in `verify.checks[]` or the native suite. Use loopback services and temporary state or `HOME`. These checks can run unattended without personal credentials or external spend.
-2. Run heavy emulators, specialized hardware, and OS matrices in CI or configure opt-in checks with explicit `needs` capabilities. A matched check missing a capability reports `Not proved`.
-3. Keep credentialed, staging, and paid tests in `.pdd/live-test.md`, or declare `test-api` (connected via `pdd connect <need>` with proxy key-swap and caps) and `real` (`--real <need>` with passkey approval) in `pdd.json`.
-4. Use `pdd auto-approve on --owner <owner>` and `pdd approvals` for passkey-signed skip mode, and `--sandbox vm` for untrusted repos. Standard sandboxing contains PDD-run checks, not an outer agent shell — pair with branch protection and non-admin tokens unless using `--agent-sandbox`.
+1. Put safe unattended local live tests (loopback services, temp state/`HOME`, zero credentials or spend) in `verify.checks[]` or the native suite.
+2. Run hardware, emulator, and OS-matrix checks in CI or gate with `needs`; missing capabilities report `Not proved`.
+3. Keep credentialed, staging, or paid tests in `.pdd/live-test.md`, or declare `test-api` (`pdd connect <need>`) and `real` (`--real <need>`) in `pdd.json` (see `pdd test --help --all`).

@@ -63,12 +63,14 @@ fn lint_warning_limit_replays_story_on_the_cli() {
     }
 
     // Story criterion 5 allows a clean run even in strict mode.
-    for path in ["prompts/a.ui.svg", "prompts/b.ui.svg"] {
-        s.write(
-            path,
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" />\n",
-        );
-    }
+    s.write(
+        "prompts/a.ui.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" />\n",
+    );
+    s.write(
+        "prompts/b.ui.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\" />\n",
+    );
     let out = s.run(&["lint", "--fail-on-warning", "--json"]);
     assert_eq!(out.code, 0, "{out:?}");
     assert_eq!(out.json()["warnings"], json!([]), "{out:?}");

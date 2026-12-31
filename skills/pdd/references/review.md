@@ -1,54 +1,52 @@
 # Review: reader check, AI lint, premise challenge, and blind review
 
-Use this reference during Step 3 (Prompt Space review) and Step 4 (independent read-only review).
+Read for high-stakes Prompt-Space premise challenges, Code-Space independent blind review, or brownfield prompt audits. The quick newcomer check runs inline in [SKILL.md §2](../SKILL.md#2-prompt-space).
 
-## 1. 30-second human reader check (Step 3)
+## 1. 30-second human reader check
 
-Before asking for approval, read each changed `.prompt.md` as a newcomer and verify five things:
+Read each changed `.prompt.md` as a newcomer and verify five things:
 
-1. **Why & scope:** Can a new reader tell why this module exists and what it owns on the first screen?
-2. **Inputs & outputs:** Are public operations, inputs, outputs, and linked contract types visible without digging through prose?
-3. **Exact contract:** Are exact operation names, non-contract field names, units, error codes, and visible strings explicit?
-4. **What, not how:** Is the prompt free of pseudocode (`===`, `if`/`else`), storage-driver plumbing, and duplicated contract field blobs?
-5. **Clarity at scale:** Do multi-state lifecycles or 4+ branches use a compact diagram or table rather than a wall of prose?
+1. Purpose and scope: the first screen states why the module exists and what it owns.
+2. Public contract: operations, inputs, outputs, and linked contracts are visible without digging.
+3. Exact values: operation names, non-contract fields, units, error codes, and visible strings are explicit.
+4. Behavior, not code: free of pseudocode, driver plumbing, and duplicated contract tables.
+5. Clarity at scale: multi-state lifecycles or 4+ branches use a compact diagram or table.
 
 ## 2. Advisory AI lint (`pdd lint --ai`)
 
-- `pdd lint --ai` is a recommended advisory review. During normal authoring, always run offline `pdd lint --fix` first, and pair multi-prompt or multi-part work with one read-only review pass (`contracts`, `coverage`, `security`).
-- Three streamlined built-in checklists are compiled into `pdd` and selected automatically: `contracts` (internal soundness, cross-file interfaces, and boundaries), `coverage` (Story/scenario alignment, negative probes, and secondary UI/round-trip paths), and `security` (authz, masking, abuse, and `base -> head` security deltas).
-- AI lint is strictly advisory (exits `0` on warnings when offline checks pass). Inside subagent hosts, use `--ai-emit-pack`, `--ai-emit-verify`, and `--ai-apply` with a fresh read-only subagent to avoid nested CLI spawns.
+Run offline `pdd lint --fix` first; for multi-prompt or multi-part work, pair it with one advisory `pdd lint --ai` pass covering `contracts`, `coverage`, and `security` (exits `0` on warnings when offline lint passes; see `pdd lint --help` for subagent flags).
 
-## 3. External-premise challenge (Step 3, high-stakes prompts only)
+## 3. External-premise challenge (high-stakes prompts)
 
-`pdd test` proves internal consistency, not whether external premises hold. Run a clean-context challenger pass **before codegen** when a prompt encodes pricing/billing/quotas/allocation, auth/trust/multi-tenant/escrow, benchmark/economic claims over a baseline, or stateful multi-party protocols. Skip as `not-applicable` on docs, UI copy/layout, simple CRUD, or internal refactors.
+`pdd test` proves internal consistency, not external premises. Run a clean-context challenger before Code Space when a prompt encodes pricing, billing, quotas, allocation, auth, trust, multi-tenancy, escrow, baseline claims, or multi-party protocols. Skip as `not-applicable` on docs, copy/layout, simple CRUD, or internal refactors.
 
-Give a fresh challenger only the prompt, Stories, linked contracts, and cited sources (zero author chat history) and check four things:
+Give a fresh challenger only the prompt, Stories, linked contracts, and cited sources (zero author chat) and test four questions:
 
-1. **Abuse & arbitrage:** Can a caller game rules by relabeling, splitting, batching, reordering, or replaying inputs, or break isolation/conservation in multi-step sequences? Pair static review with live unhappy-path Prompt Interpreter probing.
-2. **Naive baseline fairness:** Does any claimed improvement survive comparison against the simplest static baseline (e.g., fixed threshold or static schedule)?
-3. **Pinned constants & hidden premises:** Every external figure (prices, quotas, rates) must cite a pinned source artifact rather than model memory. Enumerate hidden environment assumptions (cross-host clock skew, OS/filesystem differences, unanchored patterns, cross-layer caller/session checks).
-4. **Falsification / kill criteria:** Record at least one concrete real-world measurement or threshold that would invalidate the design before investing in full code build.
+1. Abuse and arbitrage: can callers game rules via relabeling, splitting, batching, reordering, or replay, or break isolation/conservation across steps? Pair with unhappy-path Interpreter probes.
+2. Naive baseline fairness: does any claimed gain hold against the simplest static baseline (fixed threshold or schedule)?
+3. Pinned constants and hidden premises: external figures cite pinned sources rather than memory; surface hidden environment assumptions (clock skew, OS/filesystem differences, unanchored patterns, cross-layer checks).
+4. Falsification criteria: record at least one concrete real-world threshold that invalidates the design before coding.
 
 ## 4. Blind read-only reviewer brief (Step 4)
 
-For non-trivial Code Space changes, give a strictly read-only reviewer only clean file paths (`git diff`, owning prompts/Stories, harness outputs, and the Fresh Verifier's Deliberate-Break Probe result — zero Builder chat history). The reviewer never edits files; it inspects every changed Story in full (flagging leaked implementation code or internal plumbing while allowing exact user-visible values and short examples), verifies AC1 exercises the real user surface with 1-to-1 criterion coverage, and checks whether an empty stub or weakened test could pass.
+For non-trivial Code Space changes, give a strictly read-only reviewer clean file paths only (`git diff`, owning prompts/Stories, test outputs, and the Deliberate-Break Probe result — zero builder chat). The reviewer edits nothing, inspects changed Stories in full (flagging leaked code/plumbing while allowing exact user-visible values), verifies 1-to-1 criterion coverage on the real surface, and checks whether a stub or weakened test could pass.
 
-### Security-posture delta & boundary checks
+### Security-posture delta and boundary checks
 
-Apply the compiled `security` checklist criteria from `pdd lint --ai` (`base -> head` prompt-amendment laundering, confused-deputy / IPC privilege separation, fail-open scanners, lifecycle/revocation races, mocked-away verification boundaries, and erased negative probes) against the full diff before approving Code Space changes.
+Audit the full diff against the `security` checklist (`base -> head` prompt-amendment laundering, confused-deputy/IPC privilege separation, fail-open checks, lifecycle/revocation races, mocked-away boundaries, erased negative probes) before approving Code Space changes.
 
 ### Production entrypoint reachability
 
-- Trace each new module from a real production caller. A module exercised solely by tests needs production wiring or removal.
-- Follow optional dependencies through the production constructor. Check that defaults such as `None` and fallback paths leave the feature reachable.
-- Follow the native adapter on a real host. An emulator stub or Robolectric bypass cannot supply evidence for an OS boundary.
-- Trace telemetry fields back to runtime measurements or events. A hardcoded value cannot demonstrate that the feature ran.
+- Trace each new module from a real production caller; test-only code needs wiring or removal.
+- Follow optional dependencies and default/null values through constructors so fallbacks stay reachable.
+- Follow native adapters on a real host; emulator stubs or mocked platform layers cannot prove OS boundaries.
+- Trace telemetry fields back to live runtime measurements or events rather than hardcoded constants.
 
 ## 5. Brownfield convergence guardrails
 
-Applies when auditing prompts for an existing codebase whose code is not regenerated yet:
+When auditing prompts for an existing codebase whose code is not regenerated yet:
 
-- **Link-1 vs. Link-2 boundary:** Prompt-space audits (Link 1, PRD to prompts) target observable PRD requirements, security/trust boundaries, external premises, and cross-module contracts. Do not diff prose against untouched legacy code for signatures, slots, private helpers, or internal representations — compilers, code-bound tests, and `pdd prove` check those in Link 2 (prompts to code).
-- **Freeze `Low` findings:** While closing Critical, High, and Medium findings, do not edit prompts for `Low` or style items; log them separately and fix after convergence.
-- **Lock slices monotonically:** Blocking means Critical, High, or Medium. Once an independent slice has 0 blocking findings and `pdd test` passes, lock it; re-audit only if one of its files or a shared contract changes (at most one final holistic confirmation pass).
-- **Plateau stop rule:** After the initial remediation pass, stop prose-only rounds when `pdd test` is green, Critical is 0, and the blocking count did not fall across 2 consecutive rounds. Triage remaining findings as churn vs. novel Link-1 gaps, fix novel gaps once, confirm `pdd test` stays green, and move on to Link-2 codegen and `pdd prove`.
+- Observable boundary first: audit observable requirements, trust boundaries, external premises, and shared contracts in Prompt Space; leave private helpers, internal layouts, and legacy signatures to compilers, native tests, and `pdd prove`.
+- Freeze `Low` findings: defer low-severity style items until Critical, High, and Medium findings close.
+- Lock clean slices: once a slice has zero blocking findings (Critical/High/Medium) and green tests, lock it and re-audit only when its files or a shared contract change.
+- Stop at a plateau: after initial remediation, stop prose-only rounds when tests pass, Critical is 0, and blocking findings do not fall across two consecutive rounds; fix novel gaps once, confirm green, and move to Code Space.

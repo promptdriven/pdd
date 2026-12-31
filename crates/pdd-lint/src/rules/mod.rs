@@ -13,7 +13,7 @@ pub mod scope;
 
 use crate::rules::boundary_rules::{
     collect_map_missing_core_story_findings, collect_plan_missing_prompt_findings,
-    collect_product_boundary_findings, is_boundary_graph_input,
+    collect_product_boundary_findings, collect_requirement_link_findings, is_boundary_graph_input,
 };
 use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
@@ -1075,12 +1075,33 @@ pub(crate) fn lint_repo_project_with_options(
             .cloned()
             .collect(),
     };
+    let verify_check_ids: HashSet<String> =
+        read_safe_utf8(&real_root, "pdd.json", DEFAULT_MAX_FILE_BYTES)
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|doc| {
+                doc.get("verify")?.get("checks")?.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.get("id").and_then(Value::as_str).map(str::to_string)
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
     if run_product_audit && !filter_plan_by_prompt && scoped_set.contains(MAP_PATH) {
         if let Some(map_text) = read_safe_utf8(&real_root, MAP_PATH, DEFAULT_MAX_FILE_BYTES) {
             if !map_text.trim().is_empty() {
                 raw_findings.extend(collect_map_missing_core_story_findings(
                     &map_text,
                     &existing_stories_for_product,
+                ));
+                raw_findings.extend(collect_requirement_link_findings(
+                    MAP_PATH,
+                    &map_text,
+                    "error",
+                    &existing_stories_for_product,
+                    |p| caches.get_full(&real_root, p),
+                    &verify_check_ids,
                 ));
             }
         }
@@ -1137,6 +1158,16 @@ pub(crate) fn lint_repo_project_with_options(
                     {
                         raw_findings.push(item.raw);
                     }
+                }
+                if !filter_plan_by_prompt {
+                    raw_findings.extend(collect_requirement_link_findings(
+                        PLAN_PATH,
+                        &plan_text,
+                        "warn",
+                        &existing_stories_for_product,
+                        |p| caches.get_full(&real_root, p),
+                        &verify_check_ids,
+                    ));
                 }
             }
         }

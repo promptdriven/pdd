@@ -16,6 +16,7 @@ use crate::rules::{
     lint_repo_project_with_svg, LintFinding, ProjectLintCounts, ProjectLintRequest,
     ProjectLintResult, PromptMetrics, SparseCardFilter,
 };
+use crate::story::is_candidate_scenario_json;
 use pdd_core::discovery::preflight::{standalone_prompt_problems, PreflightCache};
 use pdd_core::discovery::story_plan::{plan_for_lint, PlanOptions, NAMED_CRITERIA_WARNING};
 use pdd_core::discovery::{
@@ -559,7 +560,7 @@ fn run_lint(
                     let lint_policy = lint_config.effective_policy(None);
                     let include_fixtures = !scope.is_full_repo()
                         && scope.direct_files().iter().any(|path| is_fixture_dir(path));
-                    let target_prompts: Vec<String> = if scope.is_full_repo() {
+                    let mut target_fix_paths: Vec<String> = if scope.is_full_repo() {
                         scope
                             .allowed_files()
                             .iter()
@@ -574,10 +575,34 @@ fn run_lint(
                             .cloned()
                             .collect()
                     };
+                    if fix {
+                        let scenario_targets: BTreeSet<String> = if scope.is_full_repo() {
+                            scope
+                                .allowed_files()
+                                .iter()
+                                .filter(|p| is_candidate_scenario_json(p) && !is_fixture_dir(p))
+                                .cloned()
+                                .collect()
+                        } else {
+                            scope
+                                .scenarios()
+                                .iter()
+                                .chain(
+                                    scope
+                                        .direct_files()
+                                        .iter()
+                                        .filter(|p| is_candidate_scenario_json(p)),
+                                )
+                                .filter(|p| include_fixtures || !is_fixture_dir(p))
+                                .cloned()
+                                .collect()
+                        };
+                        target_fix_paths.extend(scenario_targets);
+                    }
                     let sync_prompt_cards = !scoped_slice_worker;
                     match apply_safe_lint_fixes(
                         &root,
-                        &target_prompts,
+                        &target_fix_paths,
                         scope.allowed_files(),
                         &lint_policy,
                         &workspace_policy,
@@ -800,7 +825,12 @@ fn run_lint(
         }
     }
 
-    let mut problems = project.errors().to_vec();
+    let mut problems: Vec<String> = project
+        .errors()
+        .iter()
+        .filter(|e| !(contracts_only && e.contains("[requirement-link-broken]")))
+        .cloned()
+        .collect();
     problems.extend(diff_problems);
 
     let mut warnings = Vec::new();
@@ -808,7 +838,8 @@ fn run_lint(
     for w in project.warnings().iter().cloned().chain(diff_warnings) {
         if contracts_only
             && (w.contains("[product-prompt-inventory-drift]")
-                || w.contains("[product-map-missing-core-stories]"))
+                || w.contains("[product-map-missing-core-stories]")
+                || w.contains("[requirement-link-broken]"))
         {
             continue;
         }
@@ -842,7 +873,9 @@ fn run_lint(
             !(contracts_only
                 && matches!(
                     f.code(),
-                    "product-prompt-inventory-drift" | "product-map-missing-core-stories"
+                    "product-prompt-inventory-drift"
+                        | "product-map-missing-core-stories"
+                        | "requirement-link-broken"
                 ))
         })
         .collect();

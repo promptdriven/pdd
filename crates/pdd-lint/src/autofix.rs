@@ -7,24 +7,35 @@
 //! `SparseCardFilter`, trailing newlines preserving LF/CRLF, and unambiguous relative
 //! link path/case normalization when `unique_case_match` finds a single exact file).
 //! Explicit `--fix` (`explicit_fix: true`) additionally inserts missing `product/design.md`
-//! dependency links on UI screen prompts and rewrites unambiguous repo-root links.
-//! Never weakens lint rules or touches Stories, scenario tests, contracts, `pdd.json`,
-//! or source code.
+//! dependency links on UI screen prompts, rewrites unambiguous repo-root links, and applies
+//! strictly deterministic formatting-preserving JSON repairs on targeted scenario files
+//! (missing leading `/` on unambiguous `initial_world.set` seed pointers, bare timestamp/epoch
+//! `initial_world.clock` wrapping into `{"now": value}`, and unambiguous `selector-tag-conflict`
+//! tag substitution when the step's entry screen prompt declares exactly one tag for `#id`).
+//! Never weakens lint rules or touches Stories, contracts, `pdd.json`, or source code.
 
 use crate::rules::config::LintPolicy;
 use crate::rules::diff_spotlight::find_conflict_markers;
 use crate::rules::prompt_rules::{find_exact_case_on_disk, relative_posix_path};
+use crate::rules::scenario_compile_lint::{
+    extract_declared_html_id_tags, extract_simple_html_tag_and_id, resolve_initial_world,
+    DeclaredHtmlIdTags,
+};
+use crate::rules::scope::is_fixture_dir;
 use crate::rules::SparseCardFilter;
+use crate::story::is_candidate_scenario_json;
 use pdd_core::prompt_meta::{
     extract_relative_markdown_links, scan_markdown_lines_and_fences,
     strip_frontmatter_preserving_lines,
 };
+use pdd_core::scenario::{is_valid_clock_instant, is_valid_rfc6901_pointer};
 use pdd_core::workspace::WorkspacePolicy;
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions};
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::path::{is_canonical_repo_path, is_secret_path, join_posix, posix_dirname};
 use regex::Regex;
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -425,9 +436,676 @@ pub(crate) fn apply_safe_lint_fixes(
         }
     }
 
+    // 5. Strictly scoped, formatting-preserving scenario JSON repairs (explicit `--fix` only).
+    if explicit_fix {
+        let sorted_scenarios: BTreeSet<&str> = target_prompts
+            .iter()
+            .map(String::as_str)
+            .filter(|p| is_candidate_scenario_json(p))
+            .collect();
+        let mut prompt_controls_cache: HashMap<String, Option<DeclaredHtmlIdTags>> = HashMap::new();
+        for scenario_path in sorted_scenarios {
+            if !is_canonical_repo_path(scenario_path)
+                || is_secret_path(scenario_path)
+                || lint_policy.ignores(scenario_path)
+                || !workspace_policy.allows(scenario_path)
+                || !is_regular_non_symlink(&real_root, scenario_path)
+            {
+                continue;
+            }
+            let Some(original) = read_safe_utf8(&real_root, scenario_path, DEFAULT_MAX_FILE_BYTES)
+            else {
+                continue;
+            };
+            if !find_conflict_markers(&original, scenario_path).is_empty() {
+                continue;
+            }
+            if let Some((updated, scenario_fixes)) = apply_safe_scenario_json_fixes(
+                &real_root,
+                scenario_path,
+                &original,
+                &index,
+                workspace_policy,
+                &mut prompt_controls_cache,
+            ) {
+                if updated != original && serde_json::from_str::<Value>(&updated).is_ok() {
+                    atomic_write_regular_file(&real_root, scenario_path, &updated)?;
+                    applied.extend(scenario_fixes);
+                }
+            }
+        }
+    }
+
     applied.sort();
     applied.dedup();
     Ok(applied)
+}
+
+#[derive(Debug, Clone)]
+struct JsonObjEntry {
+    key: String,
+    key_span: (usize, usize),
+    value: JsonSpanNode,
+}
+
+#[derive(Debug, Clone)]
+enum JsonSpanNode {
+    Object {
+        span: (usize, usize),
+        entries: Vec<JsonObjEntry>,
+    },
+    Array {
+        span: (usize, usize),
+        items: Vec<JsonSpanNode>,
+    },
+    Str {
+        span: (usize, usize),
+        decoded: String,
+    },
+    Scalar {
+        span: (usize, usize),
+    },
+}
+
+impl JsonSpanNode {
+    fn span(&self) -> (usize, usize) {
+        match self {
+            Self::Object { span, .. }
+            | Self::Array { span, .. }
+            | Self::Str { span, .. }
+            | Self::Scalar { span } => *span,
+        }
+    }
+
+    fn as_object(&self) -> Option<&[JsonObjEntry]> {
+        match self {
+            Self::Object { entries, .. } => Some(entries),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonSpanNode]> {
+        match self {
+            Self::Array { items, .. } => Some(items),
+            _ => None,
+        }
+    }
+
+    fn get_entry(&self, key: &str) -> Option<&JsonObjEntry> {
+        self.as_object()?.iter().find(|e| e.key == key)
+    }
+}
+
+struct JsonSpanParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonSpanParser<'a> {
+    fn new(src: &'a str) -> Self {
+        let pos = if src.starts_with('\u{feff}') { 3 } else { 0 };
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_root(mut self) -> Option<JsonSpanNode> {
+        self.skip_ws();
+        let node = self.parse_value(0)?;
+        self.skip_ws();
+        (self.pos == self.bytes.len()).then_some(node)
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<JsonSpanNode> {
+        if depth > 128 {
+            return None;
+        }
+        self.skip_ws();
+        let &b = self.bytes.get(self.pos)?;
+        match b {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => {
+                let (span, decoded) = self.parse_string()?;
+                Some(JsonSpanNode::Str { span, decoded })
+            }
+            b't' => self.parse_literal(b"true"),
+            b'f' => self.parse_literal(b"false"),
+            b'n' => self.parse_literal(b"null"),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => None,
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<JsonSpanNode> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) != Some(&b'{') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Some(JsonSpanNode::Object {
+                span: (start, self.pos),
+                entries,
+            });
+        }
+        loop {
+            self.skip_ws();
+            let (key_span, key) = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return None;
+            }
+            self.pos += 1;
+            let value = self.parse_value(depth)?;
+            entries.push(JsonObjEntry {
+                key,
+                key_span,
+                value,
+            });
+            self.skip_ws();
+            match self.bytes.get(self.pos)? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b'}' => {
+                    self.pos += 1;
+                    return Some(JsonSpanNode::Object {
+                        span: (start, self.pos),
+                        entries,
+                    });
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<JsonSpanNode> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) != Some(&b'[') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Some(JsonSpanNode::Array {
+                span: (start, self.pos),
+                items,
+            });
+        }
+        loop {
+            let item = self.parse_value(depth)?;
+            items.push(item);
+            self.skip_ws();
+            match self.bytes.get(self.pos)? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Some(JsonSpanNode::Array {
+                        span: (start, self.pos),
+                        items,
+                    });
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<((usize, usize), String)> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    self.pos += 1;
+                    let raw = &self.src[start..self.pos];
+                    let decoded: String = serde_json::from_str(raw).ok()?;
+                    return Some(((start, self.pos), decoded));
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    if self.pos >= self.bytes.len() {
+                        return None;
+                    }
+                    self.pos += 1;
+                }
+                0x00..=0x1f => return None,
+                _ => self.pos += 1,
+            }
+        }
+        None
+    }
+
+    fn parse_literal(&mut self, lit: &[u8]) -> Option<JsonSpanNode> {
+        let start = self.pos;
+        if self.bytes.get(start..start + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(JsonSpanNode::Scalar {
+                span: (start, self.pos),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn parse_number(&mut self) -> Option<JsonSpanNode> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos)? {
+            b'0' => self.pos += 1,
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        Some(JsonSpanNode::Scalar {
+            span: (start, self.pos),
+        })
+    }
+}
+
+fn parse_json_spans(src: &str) -> Option<JsonSpanNode> {
+    JsonSpanParser::new(src).parse_root()
+}
+
+struct JsonSpanEdit {
+    start: usize,
+    end: usize,
+    replacement: String,
+    code: &'static str,
+    description: String,
+}
+
+fn collect_selector_fix_for_node(
+    sel_node: &JsonSpanNode,
+    src: &str,
+    entry_path: &str,
+    declared: &DeclaredHtmlIdTags,
+    edits: &mut Vec<JsonSpanEdit>,
+) {
+    let raw_sel = &src[sel_node.span().0..sel_node.span().1];
+    let Ok(sel_val) = serde_json::from_str::<Value>(raw_sel) else {
+        return;
+    };
+    let Some((checked_tag, checked_id)) = extract_simple_html_tag_and_id(&sel_val) else {
+        return;
+    };
+    let Some((declared_tags, _)) = declared.get(&checked_id) else {
+        return;
+    };
+    if declared_tags.len() != 1 || declared_tags.contains(&checked_tag) {
+        return;
+    }
+    let decl_tag = declared_tags.iter().next().expect("single declared tag");
+
+    match sel_node {
+        JsonSpanNode::Str { span, decoded } => {
+            let lead_ws = decoded.len() - decoded.trim_start().len();
+            let trimmed = &decoded[lead_ws..];
+            if trimmed.len() >= checked_tag.len()
+                && trimmed[..checked_tag.len()].eq_ignore_ascii_case(&checked_tag)
+            {
+                let mut rewritten = String::with_capacity(decoded.len() + decl_tag.len());
+                rewritten.push_str(&decoded[..lead_ws]);
+                rewritten.push_str(decl_tag);
+                rewritten.push_str(&trimmed[checked_tag.len()..]);
+                if let Ok(encoded) = serde_json::to_string(&rewritten) {
+                    edits.push(JsonSpanEdit {
+                        start: span.0,
+                        end: span.1,
+                        replacement: encoded,
+                        code: "selector-tag-conflict",
+                        description: format!(
+                            "Rewrote selector \"{checked_tag}#{checked_id}\" to \"{decl_tag}#{checked_id}\" matching {entry_path}"
+                        ),
+                    });
+                }
+            }
+        }
+        JsonSpanNode::Object { .. } => {
+            if let Some(tag_entry) = sel_node.get_entry("tag") {
+                if let JsonSpanNode::Str { span, .. } = &tag_entry.value {
+                    if let Ok(encoded) = serde_json::to_string(decl_tag) {
+                        edits.push(JsonSpanEdit {
+                            start: span.0,
+                            end: span.1,
+                            replacement: encoded,
+                            code: "selector-tag-conflict",
+                            description: format!(
+                                "Rewrote selector tag \"{checked_tag}\" to \"{decl_tag}\" for \"#{checked_id}\" matching {entry_path}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_step_selector_fixes(
+    step_node: &JsonSpanNode,
+    src: &str,
+    entry_path: &str,
+    declared: &DeclaredHtmlIdTags,
+    edits: &mut Vec<JsonSpanEdit>,
+) {
+    let Some(checks_entry) = step_node.get_entry("checks") else {
+        return;
+    };
+    let handle_tuple = |tuple_items: &[JsonSpanNode], edits: &mut Vec<JsonSpanEdit>| {
+        let Some(JsonSpanNode::Str { decoded: head, .. }) = tuple_items.first() else {
+            return;
+        };
+        if matches!(
+            head.as_str(),
+            "html_exists" | "html_text" | "html_attr" | "html_count"
+        ) {
+            if let Some(sel_node) = tuple_items.get(1) {
+                collect_selector_fix_for_node(sel_node, src, entry_path, declared, edits);
+            }
+        }
+    };
+    match &checks_entry.value {
+        JsonSpanNode::Object { entries, .. } => {
+            for crit_entry in entries {
+                if let Some(tuples) = crit_entry.value.as_array() {
+                    for tuple in tuples {
+                        if let Some(items) = tuple.as_array() {
+                            handle_tuple(items, edits);
+                        }
+                    }
+                }
+            }
+        }
+        JsonSpanNode::Array { items, .. } => {
+            for chk in items {
+                match chk {
+                    JsonSpanNode::Array {
+                        items: tuple_items, ..
+                    } => handle_tuple(tuple_items, edits),
+                    JsonSpanNode::Object { .. } => {
+                        if let Some(html_entry) = chk.get_entry("html") {
+                            if let Some(sel_entry) = html_entry.value.get_entry("selector") {
+                                collect_selector_fix_for_node(
+                                    &sel_entry.value,
+                                    src,
+                                    entry_path,
+                                    declared,
+                                    edits,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_safe_scenario_json_fixes(
+    real_root: &Path,
+    scenario_path: &str,
+    original: &str,
+    index: &RepoIndex<'_>,
+    workspace_policy: &WorkspacePolicy,
+    prompt_controls_cache: &mut HashMap<String, Option<DeclaredHtmlIdTags>>,
+) -> Option<(String, Vec<LintFixApplied>)> {
+    let doc_val: Value = serde_json::from_str(original).ok()?;
+    let doc_obj = doc_val.as_object()?;
+    let ast = parse_json_spans(original)?;
+    let _root_entries = ast.as_object()?;
+
+    let mut edits: Vec<JsonSpanEdit> = Vec::new();
+    let is_short_json = !doc_obj.contains_key("schema_version");
+
+    // 1 & 2. M4 (missing leading `/` in `initial_world.set`) and M5 (bare `initial_world.clock` / `set["/clock"]`).
+    if let (Some(world_val), Some(world_entry)) = (
+        doc_obj.get("initial_world").and_then(Value::as_object),
+        ast.get_entry("initial_world"),
+    ) {
+        if let Some(seed_path) = world_val.get("$seed").and_then(Value::as_str) {
+            let wrapper_keys_valid = world_val.keys().all(|k| k == "$seed" || k == "set");
+            let mut clock_key_fixed = false;
+
+            // M4: Short JSON `initial_world.set` missing leading `/` pointer repair.
+            if is_short_json && wrapper_keys_valid {
+                if let (Some(set_val), Some(set_entry)) = (
+                    world_val.get("set").and_then(Value::as_object),
+                    world_entry.value.get_entry("set"),
+                ) {
+                    if let Some(set_ast_entries) = set_entry.value.as_object() {
+                        // Ensure no duplicate raw keys inside `set` before mutating.
+                        let unique_keys: HashSet<&str> =
+                            set_ast_entries.iter().map(|e| e.key.as_str()).collect();
+                        if unique_keys.len() == set_ast_entries.len() {
+                            let resolved_seed =
+                                resolve_initial_world(json!({ "$seed": seed_path }), |raw| {
+                                    if !is_canonical_repo_path(raw)
+                                        || is_secret_path(raw)
+                                        || !workspace_policy.allows(raw)
+                                        || !is_regular_non_symlink(real_root, raw)
+                                    {
+                                        return None;
+                                    }
+                                    if !index.file_set.is_empty()
+                                        && !is_fixture_dir(raw)
+                                        && !index.file_set.contains(raw)
+                                    {
+                                        return None;
+                                    }
+                                    read_safe_utf8(real_root, raw, DEFAULT_MAX_FILE_BYTES)
+                                });
+                            if let Ok(seed_base) = resolved_seed {
+                                if seed_base.pointer("").is_some_and(Value::is_object) {
+                                    for entry in set_ast_entries {
+                                        let k = entry.key.as_str();
+                                        if !k.is_empty()
+                                            && !k.starts_with('/')
+                                            && !k.contains('/')
+                                            && !k.contains('~')
+                                        {
+                                            let fixed = format!("/{k}");
+                                            if is_valid_rfc6901_pointer(&fixed)
+                                                && !set_val.contains_key(&fixed)
+                                            {
+                                                if let Ok(encoded) = serde_json::to_string(&fixed) {
+                                                    if k == "clock" {
+                                                        clock_key_fixed = true;
+                                                    }
+                                                    edits.push(JsonSpanEdit {
+                                                        start: entry.key_span.0,
+                                                        end: entry.key_span.1,
+                                                        replacement: encoded,
+                                                        code: "invalid-pointer",
+                                                        description: format!(
+                                                            "Prefixed initial_world.set key \"{k}\" to \"{fixed}\""
+                                                        ),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // M5 (seed variant): wrap bare ISO-8601 string or finite epoch number at `initial_world.set["/clock"]`
+            // (or at `initial_world.set["clock"]` when M4 is simultaneously prefixing it to `"/clock"`).
+            if let (Some(set_val), Some(set_entry)) = (
+                world_val.get("set").and_then(Value::as_object),
+                world_entry.value.get_entry("set"),
+            ) {
+                let clock_key = if set_val.contains_key("/clock") {
+                    Some("/clock")
+                } else if clock_key_fixed && set_val.contains_key("clock") {
+                    Some("clock")
+                } else {
+                    None
+                };
+                if let Some(key_name) = clock_key {
+                    if let (Some(val), Some(ast_entry)) =
+                        (set_val.get(key_name), set_entry.value.get_entry(key_name))
+                    {
+                        if is_valid_clock_instant(val) {
+                            let (v_start, v_end) = ast_entry.value.span();
+                            let raw_val = &original[v_start..v_end];
+                            edits.push(JsonSpanEdit {
+                                start: v_start,
+                                end: v_end,
+                                replacement: format!("{{\"now\": {raw_val}}}"),
+                                code: "invalid-simulation-binding",
+                                description:
+                                    "Wrapped initial_world.set[\"/clock\"] into {\"now\": ...}"
+                                        .to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        } else if let (Some(clock_val), Some(clock_entry)) =
+            (world_val.get("clock"), world_entry.value.get_entry("clock"))
+        {
+            // M5 (direct variant): wrap bare ISO-8601 string or finite epoch number at `initial_world.clock`.
+            if is_valid_clock_instant(clock_val) {
+                let (v_start, v_end) = clock_entry.value.span();
+                let raw_val = &original[v_start..v_end];
+                edits.push(JsonSpanEdit {
+                    start: v_start,
+                    end: v_end,
+                    replacement: format!("{{\"now\": {raw_val}}}"),
+                    code: "invalid-simulation-binding",
+                    description: "Wrapped initial_world.clock into {\"now\": ...}".to_string(),
+                });
+            }
+        }
+    }
+
+    // 3. M6: unambiguous `selector-tag-conflict` tag substitution for `html_*` checks.
+    if let (Some(steps_val), Some(steps_ast)) = (
+        doc_obj.get("steps").and_then(Value::as_array),
+        ast.get_entry("steps").and_then(|e| e.value.as_array()),
+    ) {
+        let top_entry = doc_obj.get("entry_path").and_then(Value::as_str);
+        let entry_paths_map = doc_obj.get("entry_paths").and_then(Value::as_object);
+        for (step_val, step_ast) in steps_val.iter().zip(steps_ast.iter()) {
+            let entry_path = step_val
+                .get("entry_path")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    let alias = step_val.get("entry").and_then(Value::as_str)?;
+                    entry_paths_map?.get(alias)?.as_str()
+                })
+                .or(top_entry)
+                .filter(|p| !p.trim().is_empty());
+            let Some(entry_path) = entry_path else {
+                continue;
+            };
+            let declared_opt = prompt_controls_cache
+                .entry(entry_path.to_string())
+                .or_insert_with(|| {
+                    if !is_canonical_repo_path(entry_path)
+                        || is_secret_path(entry_path)
+                        || !workspace_policy.allows(entry_path)
+                        || !is_regular_non_symlink(real_root, entry_path)
+                    {
+                        return None;
+                    }
+                    if !index.file_set.is_empty() && !index.file_set.contains(entry_path) {
+                        return None;
+                    }
+                    let text = read_safe_utf8(real_root, entry_path, DEFAULT_MAX_FILE_BYTES)?;
+                    Some(extract_declared_html_id_tags(&text))
+                });
+            if let Some(declared) = declared_opt.as_ref() {
+                collect_step_selector_fixes(step_ast, original, entry_path, declared, &mut edits);
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return None;
+    }
+
+    // Sort by byte offset and apply strictly disjoint edits in reverse order.
+    edits.sort_by_key(|e| (e.start, e.end));
+    let mut disjoint: Vec<JsonSpanEdit> = Vec::with_capacity(edits.len());
+    let mut last_end = 0usize;
+    for edit in edits {
+        if edit.start < edit.end && edit.start >= last_end && edit.end <= original.len() {
+            last_end = edit.end;
+            disjoint.push(edit);
+        }
+    }
+    if disjoint.is_empty() {
+        return None;
+    }
+
+    let mut updated = original.to_string();
+    let mut fixes = Vec::with_capacity(disjoint.len());
+    for edit in disjoint.into_iter().rev() {
+        updated.replace_range(edit.start..edit.end, &edit.replacement);
+        fixes.push(LintFixApplied::new(
+            scenario_path,
+            edit.code,
+            edit.description,
+        ));
+    }
+    fixes.reverse();
+    Some((updated, fixes))
 }
 
 fn is_safe_to_edit_markdown(content: &str, path: &str) -> bool {

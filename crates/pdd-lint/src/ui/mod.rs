@@ -337,10 +337,57 @@ pub(crate) fn collect_svg_layout_findings_with_drawings(
         }
     }
 
+    // Fact-only duplicate visual check: flag distinct valid `.ui.svg` views whose
+    // whitespace-normalized SVG content is byte-identical.
+    let mut seen_svg_content: HashMap<String, String> = HashMap::new();
+    for drawing in &validated_drawings {
+        if excluded(drawing) || !allowed_set.contains(drawing) {
+            continue;
+        }
+        if matches!(check_cache.get(drawing), Some(DrawingCheck::Err(_))) {
+            continue;
+        }
+        let Ok(raw_svg) = read_repo_file(drawing, &policy) else {
+            continue;
+        };
+        if validate_svg_xml_all(&raw_svg).is_err() {
+            continue;
+        }
+        let normalized = normalize_svg_whitespace(&raw_svg);
+        if normalized.is_empty() {
+            continue;
+        }
+        if let Some(first_drawing) = seen_svg_content.get(&normalized) {
+            findings.push(SvgLayoutFinding::new(
+                drawing,
+                1,
+                5,
+                "duplicate-visual-reference",
+                "svg layout",
+                "warn",
+                format!(
+                    "Two distinct views share identical SVG content ({drawing} matches {first_drawing}) — draw each screen/state's actual layout instead of copying a placeholder"
+                ),
+                format!(
+                    "Draw the distinct layout for {drawing} instead of duplicating {first_drawing}"
+                ),
+            ));
+        } else {
+            seen_svg_content.insert(normalized, drawing.clone());
+        }
+    }
+
     if let Some(st) = stats_out {
         st.drawings = validated_drawings.len();
     }
     findings
+}
+
+fn normalize_svg_whitespace(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("> <", "><")
 }
 
 fn drawing_finding(
@@ -637,5 +684,92 @@ mod tests {
             None,
         );
         assert!(findings2.is_empty(), "{findings2:?}");
+    }
+
+    #[test]
+    fn duplicate_visual_reference_flags_identical_distinct_views_and_allows_shared_or_distinct() {
+        let svg_a = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 300\">\n  <rect x=\"10\" y=\"10\" width=\"380\" height=\"60\"/>\n  <text x=\"24\" y=\"48\">Home</text>\n</svg>\n";
+        let svg_a_reformatted = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 300\"><rect x=\"10\" y=\"10\" width=\"380\" height=\"60\"/><text x=\"24\" y=\"48\">Home</text></svg>";
+        let svg_b = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 300\">\n  <rect x=\"10\" y=\"10\" width=\"380\" height=\"60\"/>\n  <text x=\"24\" y=\"48\">Settings</text>\n</svg>\n";
+
+        // 1. Two distinct views with whitespace-normalized identical SVG content -> warning.
+        let (tmp, files) = make_repo(&[
+            ("prompts/views/home.ui.svg", svg_a),
+            ("prompts/views/settings.ui.svg", svg_a_reformatted),
+            (
+                "prompts/home.prompt.md",
+                "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n",
+            ),
+            (
+                "prompts/settings.prompt.md",
+                "# Settings\n\n## Appearance\n\n![Settings](views/settings.ui.svg)\n",
+            ),
+        ]);
+        let findings = collect_svg_layout_findings(
+            &SvgLayoutRequest {
+                root: tmp.path(),
+                files: &files,
+                prompt_paths: None,
+                skip_missing_drawing: false,
+            },
+            None,
+            None,
+        );
+        let dups: Vec<_> = findings
+            .iter()
+            .filter(|f| f.code() == "duplicate-visual-reference")
+            .collect();
+        assert_eq!(dups.len(), 1, "{findings:?}");
+        assert!(dups[0].detail().contains("prompts/views/settings.ui.svg"));
+        assert!(dups[0].detail().contains("prompts/views/home.ui.svg"));
+
+        // 2. Two screens legitimately referencing the exact SAME .ui.svg path -> 0 findings.
+        let (tmp_shared, files_shared) = make_repo(&[
+            ("prompts/views/shared.ui.svg", svg_a),
+            (
+                "prompts/a.prompt.md",
+                "# A\n\n## Appearance\n\n![A](views/shared.ui.svg)\n",
+            ),
+            (
+                "prompts/b.prompt.md",
+                "# B\n\n## Appearance\n\n![B](views/shared.ui.svg)\n",
+            ),
+        ]);
+        let shared_findings = collect_svg_layout_findings(
+            &SvgLayoutRequest {
+                root: tmp_shared.path(),
+                files: &files_shared,
+                prompt_paths: None,
+                skip_missing_drawing: false,
+            },
+            None,
+            None,
+        );
+        assert!(shared_findings.is_empty(), "{shared_findings:?}");
+
+        // 3. Two distinct views with genuinely distinct content -> 0 findings.
+        let (tmp_diff, files_diff) = make_repo(&[
+            ("prompts/views/home.ui.svg", svg_a),
+            ("prompts/views/settings.ui.svg", svg_b),
+            (
+                "prompts/home.prompt.md",
+                "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n",
+            ),
+            (
+                "prompts/settings.prompt.md",
+                "# Settings\n\n## Appearance\n\n![Settings](views/settings.ui.svg)\n",
+            ),
+        ]);
+        let diff_findings = collect_svg_layout_findings(
+            &SvgLayoutRequest {
+                root: tmp_diff.path(),
+                files: &files_diff,
+                prompt_paths: None,
+                skip_missing_drawing: false,
+            },
+            None,
+            None,
+        );
+        assert!(diff_findings.is_empty(), "{diff_findings:?}");
     }
 }

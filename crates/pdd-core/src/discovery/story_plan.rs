@@ -4,7 +4,7 @@ use super::preflight::{PreflightCache, StoryCoverage};
 use super::{DiscoveredProject, MatchedTest, PreflightProblem, StreamedTestInspection};
 use crate::scenario::exact_json::{
     parse_exact_json, parse_scenario_exact_json, stringify_scenario_exact_json, ExactJson,
-    ExactValue,
+    ExactObj, ExactValue,
 };
 use crate::scenario::{criterion_name, extract_story_criteria};
 use serde::Serialize;
@@ -123,6 +123,98 @@ fn scope_wire_document(wire: &str) -> Option<String> {
     ))
 }
 
+fn synthesize_companion_exemptions(
+    compiled: &str,
+    names_by_id: &BTreeMap<String, String>,
+    self_covered: &BTreeSet<&str>,
+    sibling_covered: &BTreeSet<&str>,
+    exclude_self_step_refs: bool,
+) -> Option<String> {
+    let ExactJson::Object(mut doc) = parse_scenario_exact_json(compiled).ok()? else {
+        return None;
+    };
+    let self_referenced_ids: BTreeSet<String> = if exclude_self_step_refs {
+        doc.get("steps")
+            .and_then(ExactJson::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|step| {
+                step.get("checks")
+                    .and_then(ExactJson::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter_map(|chk| {
+                chk.get("criterion_id")
+                    .and_then(ExactJson::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    let criteria_ids: Vec<String> = doc
+        .get("criteria")
+        .and_then(ExactJson::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            row.get("id")
+                .and_then(ExactJson::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+
+    let mut exemptions: Vec<ExactJson> = match doc.get("check_exemptions") {
+        Some(ExactJson::Array(items)) => items.clone(),
+        Some(_) => return None,
+        None => Vec::new(),
+    };
+    let mut existing_exempt_ids: BTreeSet<String> = exemptions
+        .iter()
+        .filter_map(|item| {
+            item.get("criterion_id")
+                .and_then(ExactJson::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+
+    let mut added = false;
+    for cid in criteria_ids {
+        if existing_exempt_ids.contains(&cid) || self_referenced_ids.contains(&cid) {
+            continue;
+        }
+        let Some(name) = names_by_id.get(&cid).map(String::as_str) else {
+            continue;
+        };
+        if self_covered.contains(name) || !sibling_covered.contains(name) {
+            continue;
+        }
+        let mut entry = ExactObj::new();
+        entry.insert("criterion_id".to_string(), ExactJson::Str(cid.clone()));
+        entry.insert(
+            "reason".to_string(),
+            ExactJson::Str("out-of-scope".to_string()),
+        );
+        entry.insert(
+            "detail".to_string(),
+            ExactJson::Str("covered by companion scenario".to_string()),
+        );
+        exemptions.push(ExactJson::Object(entry));
+        existing_exempt_ids.insert(cid);
+        added = true;
+    }
+    if !added {
+        return None;
+    }
+    doc.insert("check_exemptions".to_string(), ExactJson::Array(exemptions));
+    Some(format!(
+        "{}\n",
+        stringify_scenario_exact_json(&ExactJson::Object(doc), Some(2))
+    ))
+}
+
 pub struct PlannedStory {
     pub members: Vec<String>,
     pub coverage: Option<StoryCoverage>,
@@ -161,6 +253,65 @@ impl StoryPlan<'_> {
             return None;
         }
         story_plan.coverage.as_ref()?.unchecked(story)
+    }
+
+    /// Build the save-mode (`for_save` / MCP) compiled document for `path`.
+    ///
+    /// Keeps full Story `criteria` (required by `try_save_case`) while synthesizing
+    /// `out-of-scope` `check_exemptions` for criteria covered by sibling companion
+    /// scenarios so `/v1/try` and `/v1/check` never falsely refuse companion files
+    /// with `unchecked-criteria`. Preserves any existing `check_exemptions` without
+    /// duplicating criterion IDs.
+    pub fn save_document(&self, path: &str) -> Option<String> {
+        let file = self.files.get(path)?;
+        if file.legacy() {
+            return file.hosted_document();
+        }
+        let compiled = file.compiled.as_deref()?;
+        let Some(story_path) = file.test.story_path() else {
+            return Some(compiled.to_string());
+        };
+        let Some(story) = self.stories.get(story_path) else {
+            return Some(compiled.to_string());
+        };
+        if story.members.len() <= 1 {
+            return Some(compiled.to_string());
+        }
+        let mut sibling_covered: BTreeSet<&str> = BTreeSet::new();
+        for member in &story.members {
+            if member == path {
+                continue;
+            }
+            if let Some(cov) = self
+                .files
+                .get(member)
+                .and_then(|other| other.inspection.coverage())
+            {
+                for (name, covered) in cov.names() {
+                    if covered {
+                        sibling_covered.insert(name);
+                    }
+                }
+            }
+        }
+        if sibling_covered.is_empty() {
+            return Some(compiled.to_string());
+        }
+        let self_covered: BTreeSet<&str> = file
+            .inspection
+            .coverage()
+            .into_iter()
+            .flat_map(|cov| cov.names().filter_map(|(name, ok)| ok.then_some(name)))
+            .collect();
+
+        synthesize_companion_exemptions(
+            compiled,
+            &file.names_by_id,
+            &self_covered,
+            &sibling_covered,
+            file.inspection.coverage().is_none(),
+        )
+        .or_else(|| Some(compiled.to_string()))
     }
 }
 
@@ -518,5 +669,41 @@ mod tests {
             scoped["steps"][0]["simulation_overrides"][0]["criterion_id"],
             ids[1]
         );
+    }
+
+    #[test]
+    fn synthesize_companion_exemptions_preserves_existing_without_duplicating() {
+        let doc = json!({
+            "criteria": [
+                {"id": "c-alpha", "text": "**alpha** A"},
+                {"id": "c-beta", "text": "**beta** B"},
+                {"id": "c-gamma", "text": "**gamma** G"},
+                {"id": "c-uncovered", "text": "**uncovered** U"}
+            ],
+            "check_exemptions": [
+                {"criterion_id": "c-beta", "reason": "out-of-scope", "detail": "kept existing"}
+            ],
+            "steps": [{"checks": [{"criterion_id": "c-alpha"}]}]
+        });
+        let names = BTreeMap::from([
+            ("c-alpha".to_string(), "alpha".to_string()),
+            ("c-beta".to_string(), "beta".to_string()),
+            ("c-gamma".to_string(), "gamma".to_string()),
+            ("c-uncovered".to_string(), "uncovered".to_string()),
+        ]);
+        let self_cov = BTreeSet::from(["alpha"]);
+        let sib_cov = BTreeSet::from(["beta", "gamma"]);
+        let out =
+            synthesize_companion_exemptions(&doc.to_string(), &names, &self_cov, &sib_cov, false)
+                .expect("should synthesize gamma exemption");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["criteria"].as_array().unwrap().len(), 4);
+        let ex = parsed["check_exemptions"].as_array().unwrap();
+        assert_eq!(ex.len(), 2, "{ex:?}");
+        assert_eq!(ex[0]["criterion_id"], "c-beta");
+        assert_eq!(ex[0]["detail"], "kept existing");
+        assert_eq!(ex[1]["criterion_id"], "c-gamma");
+        assert_eq!(ex[1]["reason"], "out-of-scope");
+        assert_eq!(ex[1]["detail"], "covered by companion scenario");
     }
 }

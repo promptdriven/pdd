@@ -222,7 +222,7 @@ pub(crate) fn collect_scenario_overlay_for_root(root: &Path, for_save: bool) -> 
     );
     let mut documents = Map::new();
     let mut authored_line_counts = Map::new();
-    for (path, file) in plan.files {
+    for (path, file) in &plan.files {
         let lines = file
             .authored
             .as_deref()
@@ -230,14 +230,14 @@ pub(crate) fn collect_scenario_overlay_for_root(root: &Path, for_save: bool) -> 
             .unwrap_or_else(|| file.test.raw_line_count());
         authored_line_counts.insert(path.clone(), Value::from(lines));
         let compiled = if for_save && !file.legacy() {
-            file.compiled.clone()
+            plan.save_document(path)
         } else {
             file.hosted_document()
         };
         if let Some(compiled) = compiled {
             if Some(compiled.as_str()) != file.authored.as_deref() {
                 documents.insert(
-                    root.join(&path).to_string_lossy().into_owned(),
+                    root.join(path).to_string_lossy().into_owned(),
                     Value::String(compiled),
                 );
             }
@@ -525,5 +525,161 @@ mod tests {
             pdd_core::discovery::count_text_lines(compiled) > 1300,
             "compiled overlay should exceed 1300 lines"
         );
+    }
+
+    #[test]
+    fn save_overlay_synthesizes_companion_exemptions_preserving_full_criteria_and_existing() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::create_dir_all(root.join("user_stories")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+
+        fs::write(
+            root.join("prompts/app.prompt.md"),
+            "# App\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `run` | Object | Object |\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("user_stories/split.md"),
+            "# Split story\n\n## Acceptance criteria\n\n1. **alpha** Alpha holds.\n2. **beta** Beta holds.\n3. **gamma** Gamma holds.\n4. **uncovered** Uncovered waits for a check.\n",
+        )
+        .unwrap();
+
+        let part_a = json!({
+            "entry_path": "prompts/app.prompt.md",
+            "steps": [{
+                "id": "s1",
+                "op": "run",
+                "input": {},
+                "checks": { "alpha": [["result", "/a", "=", 1]] }
+            }]
+        });
+        let part_b = json!({
+            "entry_path": "prompts/app.prompt.md",
+            "steps": [{
+                "id": "s1",
+                "op": "run",
+                "input": {},
+                "checks": {
+                    "beta": [["result", "/b", "=", 2]],
+                    "gamma": [["result", "/g", "=", 3]]
+                }
+            }]
+        });
+        fs::write(
+            root.join("tests/split.json"),
+            serde_json::to_string_pretty(&part_a).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/split.extra.json"),
+            serde_json::to_string_pretty(&part_b).unwrap(),
+        )
+        .unwrap();
+
+        let real_root = fs::canonicalize(root).unwrap();
+        let save_overlay = collect_scenario_overlay_for_root(root, true);
+        let key_a = real_root
+            .join("tests/split.json")
+            .to_string_lossy()
+            .into_owned();
+        let key_b = real_root
+            .join("tests/split.extra.json")
+            .to_string_lossy()
+            .into_owned();
+
+        let doc_a: Value = serde_json::from_str(
+            save_overlay
+                .compiled_scenarios
+                .get(&key_a)
+                .and_then(Value::as_str)
+                .expect("for_save overlay must include split.json"),
+        )
+        .unwrap();
+        // Full Story criteria preserved for try_save_case
+        let crit_a = doc_a["criteria"].as_array().unwrap();
+        assert_eq!(crit_a.len(), 4, "full criteria must remain: {doc_a}");
+        let id_by_substr = |needle: &str| -> String {
+            crit_a
+                .iter()
+                .find(|row| row["text"].as_str().unwrap().contains(needle))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let alpha_id = id_by_substr("Alpha holds");
+        let beta_id = id_by_substr("Beta holds");
+        let gamma_id = id_by_substr("Gamma holds");
+        let uncovered_id = id_by_substr("Uncovered waits");
+
+        let ex_a = doc_a["check_exemptions"].as_array().unwrap();
+        assert_eq!(ex_a.len(), 2, "expected beta + gamma: {ex_a:?}");
+        for covered_by_sibling in [&beta_id, &gamma_id] {
+            assert!(
+                ex_a.iter().any(|e| {
+                    e["criterion_id"] == *covered_by_sibling
+                        && e["reason"] == "out-of-scope"
+                        && e["detail"] == "covered by companion scenario"
+                }),
+                "missing synthesized companion exemption for {covered_by_sibling}: {ex_a:?}"
+            );
+        }
+        assert!(
+            !ex_a.iter().any(|e| e["criterion_id"] == alpha_id),
+            "must not exempt own checked criterion: {ex_a:?}"
+        );
+        assert!(
+            !ex_a.iter().any(|e| e["criterion_id"] == uncovered_id),
+            "must not exempt criterion uncovered by any sibling: {ex_a:?}"
+        );
+
+        let doc_b: Value = serde_json::from_str(
+            save_overlay
+                .compiled_scenarios
+                .get(&key_b)
+                .and_then(Value::as_str)
+                .expect("for_save overlay must include split.extra.json"),
+        )
+        .unwrap();
+        assert_eq!(doc_b["criteria"].as_array().unwrap().len(), 4);
+        let ex_b = doc_b["check_exemptions"].as_array().unwrap();
+        assert!(
+            ex_b.iter().any(|e| {
+                e["criterion_id"] == alpha_id
+                    && e["reason"] == "out-of-scope"
+                    && e["detail"] == "covered by companion scenario"
+            }),
+            "split.extra.json should exempt alpha covered by split.json: {ex_b:?}"
+        );
+        assert!(
+            !ex_b
+                .iter()
+                .any(|e| e["criterion_id"] == beta_id || e["criterion_id"] == gamma_id),
+            "split.extra.json must not exempt its own criteria: {ex_b:?}"
+        );
+        assert!(
+            !ex_b.iter().any(|e| e["criterion_id"] == uncovered_id),
+            "split.extra.json must not exempt uncovered criterion: {ex_b:?}"
+        );
+
+        // Non-save overlay still scopes companion criteria via hosted_document()
+        let hosted_overlay = collect_scenario_overlay_for_root(root, false);
+        let hosted_b: Value = serde_json::from_str(
+            hosted_overlay
+                .compiled_scenarios
+                .get(&key_b)
+                .and_then(Value::as_str)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hosted_b["criteria"].as_array().unwrap().len(), 2);
     }
 }

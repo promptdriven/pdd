@@ -82,7 +82,7 @@ fn validate_binding_fields(
     ))
 }
 
-fn is_valid_clock_instant(value: &Value) -> bool {
+pub fn is_valid_clock_instant(value: &Value) -> bool {
     if let Some(text) = value.as_str() {
         static UTC_RE: OnceLock<Regex> = OnceLock::new();
         let re = UTC_RE.get_or_init(|| {
@@ -445,9 +445,9 @@ fn validate_structural_binding_offline(
                 if !valid_clock {
                     return Err(ScenarioRefusal::new(
                         "invalid-simulation-binding",
-                        format!("{section}.clock"),
+                        "initial_world.clock",
                         "initial_world.clock must be an object whose optional \"now\" is an ISO-8601 UTC timestamp string or finite epoch seconds.",
-                        None,
+                        Some("Set initial_world.clock to {\"now\": \"2026-01-01T00:00:00Z\"} (or {\"now\": <epoch seconds>}).".to_string()),
                         step,
                     ));
                 }
