@@ -7,7 +7,7 @@ use crate::rules::scenario_parity::collect_scenario_parity_findings_with_lines;
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
-use pdd_core::discovery::preflight::extract_prose_operations;
+use pdd_core::discovery::preflight::{extract_prose_operations, parse_plain_markdown_calls};
 use pdd_core::discovery::story_plan::PlannedFile;
 use pdd_core::prompt_meta::{
     scan_markdown_lines_and_fences, strip_prompt_metadata_preserving_lines,
@@ -1120,11 +1120,13 @@ fn push_selector_tag_conflict_findings<F>(
     visible_set: &HashSet<String>,
     read_file: &mut F,
     findings: &mut Vec<RawFinding>,
-) where
+) -> HashSet<(usize, usize)>
+where
     F: FnMut(&str) -> Option<String>,
 {
+    let mut conflicted = HashSet::new();
     let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
-        return;
+        return conflicted;
     };
     let top_entry = doc.get("entry_path").and_then(Value::as_str);
     let mut prompt_cache: HashMap<String, Option<DeclaredHtmlIdTags>> = HashMap::new();
@@ -1200,6 +1202,7 @@ fn push_selector_tag_conflict_findings<F>(
                     ),
                 )
             };
+            conflicted.insert((step_idx, check_idx));
             findings.push(
                 RawFinding::new(
                     rel_path,
@@ -1214,6 +1217,489 @@ fn push_selector_tag_conflict_findings<F>(
                 .with_rerun("pdd lint"),
             );
         }
+    }
+    conflicted
+}
+
+pub(crate) const CODE_SVG_TAG_IN_HTML_SELECTOR: &str = "svg-tag-in-html-selector";
+pub(crate) const CODE_LARGE_STORY_CLOSURE: &str = "large-story-closure";
+pub(crate) const ADVISORY_STORY_CLOSURE_LIMIT: usize = 6;
+
+fn scenario_suppresses_code(authored_doc: Option<&Value>, code: &str) -> bool {
+    let Some(doc) = authored_doc else {
+        return false;
+    };
+    for key in ["lint_suppress", "pdd_lint_suppress"] {
+        if let Some(arr) = doc.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if s.eq_ignore_ascii_case(code) || s.eq_ignore_ascii_case("all") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn prompt_suppresses_code(prompt_text: &str, code: &str) -> bool {
+    for line in prompt_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("<!--") {
+            if let Some(inner) = rest.strip_suffix("-->") {
+                if let Some(codes) = inner.trim().strip_prefix("pdd-lint-disable") {
+                    for tok in codes.split(|c: char| c.is_whitespace() || c == ',' || c == ':') {
+                        if tok.eq_ignore_ascii_case(code) || tok.eq_ignore_ascii_case("all") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_html_selector_tag_and_id(selector: &Value) -> Option<(String, Option<String>)> {
+    if let Some(obj) = selector.as_object() {
+        let tag = obj.get("tag")?.as_str()?.trim();
+        if tag.is_empty() {
+            return None;
+        }
+        let id = obj
+            .get("attributes")
+            .and_then(Value::as_object)
+            .and_then(|attrs| attrs.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return Some((tag.to_ascii_lowercase(), id));
+    }
+    let raw = selector.as_str()?.trim();
+    if raw.is_empty() || raw.contains(char::is_whitespace) || raw.contains([',', '>', '+', '~']) {
+        return None;
+    }
+    static TAG_ONLY_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TAG_ONLY_RE.get_or_init(|| {
+        Regex::new(r"^([A-Za-z][A-Za-z0-9-]*)(?:#([A-Za-z0-9_:-]+))?(?:$|[.\[])").expect("valid")
+    });
+    let caps = re.captures(raw)?;
+    let tag = caps[1].to_ascii_lowercase();
+    let id = caps.get(2).map(|m| m.as_str().to_string());
+    Some((tag, id))
+}
+
+fn push_svg_tag_in_html_selector_findings(
+    doc: &Value,
+    authored_doc: Option<&Value>,
+    line_map: Option<&JsonLineMap>,
+    rel_path: &str,
+    conflicted_checks: &HashSet<(usize, usize)>,
+    findings: &mut Vec<RawFinding>,
+) {
+    if scenario_suppresses_code(authored_doc, CODE_SVG_TAG_IN_HTML_SELECTOR) {
+        return;
+    }
+    let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
+        return;
+    };
+    for (step_idx, step) in steps.iter().enumerate() {
+        let Some(checks) = step.get("checks").and_then(Value::as_array) else {
+            continue;
+        };
+        for (check_idx, check) in checks.iter().enumerate() {
+            if conflicted_checks.contains(&(step_idx, check_idx)) {
+                continue;
+            }
+            let Some(selector) = check.get("html").and_then(|html| html.get("selector")) else {
+                continue;
+            };
+            if validate_html_selector(selector).is_err() {
+                continue;
+            }
+            let Some((tag, opt_id)) = extract_html_selector_tag_and_id(selector) else {
+                continue;
+            };
+            if !matches!(tag.as_str(), "text" | "tspan") {
+                continue;
+            }
+            let sec = format!("steps[{step_idx}].checks[{check_idx}].html.selector");
+            let display_sel = selector
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| match opt_id.as_deref() {
+                    Some(id) => format!("{tag}#{id}"),
+                    None => tag.clone(),
+                });
+            let line = line_map.map_or(1, |m| {
+                m.line_for_section(&sec, selector.as_str().or(Some(display_sel.as_str())))
+            });
+            let example = match opt_id.as_deref() {
+                Some(id) => format!("p#{id} or span#{id}"),
+                None => "p or span".to_string(),
+            };
+            findings.push(
+                RawFinding::new(
+                    rel_path,
+                    line,
+                    10,
+                    CODE_SVG_TAG_IN_HTML_SELECTOR,
+                    "scenario",
+                    "error",
+                    format!(
+                        "({sec}) HTML selector \"{display_sel}\" uses SVG-only tag <{tag}>, which is not a rendered HTML element."
+                    ),
+                    Some(format!(
+                        "Declare and assert a rendered HTML element (such as {example}) in the screen prompt and scenario instead of copying <{tag}> from a .ui.svg drawing."
+                    )),
+                )
+                .with_rerun("pdd lint"),
+            );
+        }
+    }
+}
+
+fn extract_story_pdd_boundary_prompts(story_text: &str) -> Option<BTreeSet<String>> {
+    let mut in_boundary = false;
+    let mut fence_char = '`';
+    let mut fence_len = 0usize;
+    let mut found_block = false;
+    let mut prompts = BTreeSet::new();
+
+    for raw_line in story_text.lines() {
+        let trimmed = raw_line.trim();
+        if !in_boundary {
+            let fc = trimmed.chars().next();
+            if matches!(fc, Some('`') | Some('~')) {
+                let ch = fc.unwrap();
+                let count = trimmed.chars().take_while(|&c| c == ch).count();
+                if count >= 3 {
+                    let info = trimmed[count..].trim();
+                    if info.eq_ignore_ascii_case("pdd-boundary") {
+                        in_boundary = true;
+                        found_block = true;
+                        fence_char = ch;
+                        fence_len = count;
+                        continue;
+                    }
+                }
+            }
+        } else {
+            let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+            if count >= fence_len && trimmed[count..].trim().is_empty() {
+                in_boundary = false;
+                continue;
+            }
+            let entry = trimmed.strip_prefix("./").unwrap_or(trimmed);
+            if !entry.is_empty() && entry.ends_with(".prompt.md") {
+                prompts.insert(normalize_posix_path(entry));
+            }
+        }
+    }
+
+    found_block.then_some(prompts)
+}
+
+fn extract_step_sim_info(
+    sim: &Value,
+    prompt_targets: &mut Vec<(String, String)>,
+    mocked_keys: &mut HashSet<String>,
+) {
+    let Some(map) = sim.as_object() else {
+        return;
+    };
+    for (port_key, val) in map {
+        if val.is_null() {
+            continue;
+        }
+        let raw_target = if let Some(s) = val.as_str() {
+            let trimmed = s.trim();
+            if let Some((head, rest)) = trimmed.split_once('(') {
+                if matches!(head.trim(), "port.prompt" | "fake.prompt" | "http.prompt") {
+                    rest.trim_end_matches(')')
+                        .split(',')
+                        .next()
+                        .map(|t| t.trim().trim_matches('"').trim_matches('\'').trim())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if let Some(obj) = val.as_object() {
+            let action = obj
+                .get("action")
+                .or_else(|| obj.get("kind"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if matches!(action, Some("port.prompt" | "fake.prompt" | "http.prompt")) {
+                obj.get("target")
+                    .or_else(|| obj.get("prompt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(target) = raw_target {
+            let (prompt_part, op_part) = target
+                .split_once('#')
+                .map_or((target, ""), |(p, o)| (p.trim(), o.trim()));
+            let norm = normalize_posix_path(prompt_part.strip_prefix("./").unwrap_or(prompt_part));
+            if norm.ends_with(".prompt.md") {
+                prompt_targets.push((norm, op_part.to_string()));
+            }
+        } else {
+            mocked_keys.insert(port_key.trim().to_ascii_lowercase());
+            if let Some((m, _)) = port_key.trim().split_once('.') {
+                mocked_keys.insert(m.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+fn norm_module_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn resolve_call_module_to_prompt(
+    module_name: &str,
+    caller_path: &str,
+    linked_prompts: &[String],
+    visible_set: &HashSet<String>,
+) -> Option<String> {
+    let cleaned = module_name.trim().replace('\\', "/");
+    if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.split('/').any(|p| p == "..") {
+        return None;
+    }
+    let caller_dir = posix_dirname(caller_path);
+    let mut variants = vec![cleaned.clone()];
+    let dashed = cleaned.replace('_', "-");
+    if dashed != cleaned {
+        variants.push(dashed);
+    }
+    let underscored = cleaned.replace('-', "_");
+    if underscored != cleaned && !variants.contains(&underscored) {
+        variants.push(underscored);
+    }
+    for variant in &variants {
+        let mut candidates = vec![variant.clone()];
+        if !variant.ends_with(".prompt.md") {
+            candidates.push(format!("{variant}.prompt.md"));
+        }
+        if !caller_dir.is_empty() && caller_dir != "." {
+            candidates.push(format!("{caller_dir}/{variant}"));
+            if !variant.ends_with(".prompt.md") {
+                candidates.push(format!("{caller_dir}/{variant}.prompt.md"));
+            }
+        }
+        candidates.push(format!("prompts/{variant}"));
+        if !variant.ends_with(".prompt.md") {
+            candidates.push(format!("prompts/{variant}.prompt.md"));
+        }
+        for cand in candidates {
+            let norm = normalize_posix_path(&cand);
+            if visible_set.contains(&norm) && norm.ends_with(".prompt.md") {
+                return Some(norm);
+            }
+        }
+    }
+    let cleaned_key = norm_module_key(cleaned.strip_suffix(".prompt.md").unwrap_or(&cleaned));
+    for target in linked_prompts {
+        let base = target
+            .rsplit('/')
+            .next()
+            .unwrap_or(target.as_str())
+            .strip_suffix(".prompt.md")
+            .unwrap_or(target.as_str());
+        if norm_module_key(base) == cleaned_key {
+            return Some(target.clone());
+        }
+    }
+    None
+}
+
+fn push_large_story_closure_finding<F>(
+    doc: &Value,
+    authored_doc: Option<&Value>,
+    rel_path: &str,
+    story_path: Option<&str>,
+    visible_set: &HashSet<String>,
+    read_file: &mut F,
+    findings: &mut Vec<RawFinding>,
+) where
+    F: FnMut(&str) -> Option<String>,
+{
+    if scenario_suppresses_code(authored_doc, CODE_LARGE_STORY_CLOSURE) {
+        return;
+    }
+    let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
+        return;
+    };
+    if steps.is_empty() {
+        return;
+    }
+
+    let boundary: Option<BTreeSet<String>> = story_path
+        .and_then(&mut *read_file)
+        .and_then(|txt| extract_story_pdd_boundary_prompts(&txt))
+        .filter(|b| !b.is_empty());
+
+    let top_entry = doc
+        .get("entry_path")
+        .or_else(|| authored_doc.and_then(|d| d.get("entry_path")))
+        .and_then(Value::as_str);
+
+    let mut prompt_text_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut story_prompts: BTreeSet<String> = BTreeSet::new();
+
+    for (step_idx, step) in steps.iter().enumerate() {
+        let raw_entry = step
+            .get("entry_path")
+            .and_then(Value::as_str)
+            .or(top_entry)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(entry_str) = raw_entry else {
+            continue;
+        };
+        let step_entry = normalize_posix_path(entry_str.strip_prefix("./").unwrap_or(entry_str));
+        if !step_entry.ends_with(".prompt.md") {
+            continue;
+        }
+        let step_op = step
+            .get("operation")
+            .or_else(|| step.get("op"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+
+        let mut sim_targets: Vec<(String, String)> = Vec::new();
+        let mut mocked_keys: HashSet<String> = HashSet::new();
+        for src_doc in [Some(doc), authored_doc].into_iter().flatten() {
+            if let Some(sim) = src_doc.get("simulation") {
+                extract_step_sim_info(sim, &mut sim_targets, &mut mocked_keys);
+            }
+        }
+        for key in ["simulation", "simulation_overrides"] {
+            if let Some(sim) = step.get(key) {
+                extract_step_sim_info(sim, &mut sim_targets, &mut mocked_keys);
+            }
+        }
+        if let Some(auth_step) = authored_doc
+            .and_then(|d| d.get("steps"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(step_idx))
+        {
+            for key in ["simulation", "simulation_overrides"] {
+                if let Some(sim) = auth_step.get(key) {
+                    extract_step_sim_info(sim, &mut sim_targets, &mut mocked_keys);
+                }
+            }
+        }
+
+        let mut step_seen: HashSet<(String, String)> = HashSet::new();
+        let mut queue: VecDeque<(String, String)> = VecDeque::new();
+        if step_seen.insert((step_entry.clone(), step_op.clone())) {
+            queue.push_back((step_entry.clone(), step_op));
+        }
+        for (tp, to) in sim_targets {
+            if step_seen.insert((tp.clone(), to.clone())) {
+                queue.push_back((tp, to));
+            }
+        }
+
+        while let Some((cur_prompt, cur_op)) = queue.pop_front() {
+            if let Some(ref b) = boundary {
+                if !b.contains(&cur_prompt) && cur_prompt != step_entry {
+                    continue;
+                }
+            }
+            story_prompts.insert(cur_prompt.clone());
+            if !visible_set.is_empty() && !visible_set.contains(&cur_prompt) {
+                continue;
+            }
+            let text_opt = prompt_text_cache
+                .entry(cur_prompt.clone())
+                .or_insert_with(|| read_file(&cur_prompt));
+            let Some(text) = text_opt.as_deref() else {
+                continue;
+            };
+            if cur_prompt == step_entry && prompt_suppresses_code(text, CODE_LARGE_STORY_CLOSURE) {
+                return;
+            }
+            let linked_prompts: Vec<String> =
+                markdown_context_paths(text, &cur_prompt, visible_set)
+                    .into_iter()
+                    .filter(|p| p.ends_with(".prompt.md"))
+                    .collect();
+            let calls = parse_plain_markdown_calls(text);
+            let op_lower = cur_op.to_ascii_lowercase();
+            let has_scoped_calls = !op_lower.is_empty()
+                && calls.iter().any(|c| {
+                    c.source_operation()
+                        .is_some_and(|so| so.eq_ignore_ascii_case(&op_lower))
+                });
+            for call in &calls {
+                if !call.valid {
+                    continue;
+                }
+                if !op_lower.is_empty() {
+                    if let Some(src_op) = call.source_operation() {
+                        if !src_op.eq_ignore_ascii_case(&op_lower) {
+                            continue;
+                        }
+                    } else if has_scoped_calls {
+                        continue;
+                    }
+                }
+                let full_lower = call.full.to_ascii_lowercase();
+                let mod_lower = call.module.to_ascii_lowercase();
+                if mocked_keys.contains(&full_lower) || mocked_keys.contains(&mod_lower) {
+                    continue;
+                }
+                if let Some(target_prompt) = resolve_call_module_to_prompt(
+                    &call.module,
+                    &cur_prompt,
+                    &linked_prompts,
+                    visible_set,
+                ) {
+                    if let Some(ref b) = boundary {
+                        if !b.contains(&target_prompt) {
+                            continue;
+                        }
+                    }
+                    let next_key = (target_prompt, call.operation.clone());
+                    if step_seen.insert(next_key.clone()) {
+                        queue.push_back(next_key);
+                    }
+                }
+            }
+        }
+    }
+
+    if story_prompts.len() > ADVISORY_STORY_CLOSURE_LIMIT {
+        findings.push(
+            RawFinding::with_fix(
+                rel_path,
+                1,
+                12,
+                CODE_LARGE_STORY_CLOSURE,
+                "scenario",
+                "warn",
+                format!(
+                    "Scenario {rel_path} reaches {} prompts in closure (advisory limit: {ADVISORY_STORY_CLOSURE_LIMIT}).",
+                    story_prompts.len()
+                ),
+                "Split monolithic coordinator/hub prompts along cohesive responsibilities, or add a ```pdd-boundary``` block in the owning Story to narrow the runtime closure to <= 6 prompts.",
+            )
+            .with_rerun("pdd lint"),
+        );
     }
 }
 
@@ -1339,10 +1825,27 @@ pub(crate) fn collect_planned_scenario_findings(
             &mut findings,
         );
         push_compiled_html_selector_findings(&doc, line_map.as_ref(), path, &mut findings);
-        push_selector_tag_conflict_findings(
+        let conflicted_checks = push_selector_tag_conflict_findings(
             &doc,
             line_map.as_ref(),
             path,
+            visible,
+            &mut read_file,
+            &mut findings,
+        );
+        push_svg_tag_in_html_selector_findings(
+            &doc,
+            authored_doc.as_ref(),
+            line_map.as_ref(),
+            path,
+            &conflicted_checks,
+            &mut findings,
+        );
+        push_large_story_closure_finding(
+            &doc,
+            authored_doc.as_ref(),
+            path,
+            file.test.story_path(),
             visible,
             &mut read_file,
             &mut findings,
@@ -1597,6 +2100,172 @@ mod tests {
         assert!(
             missing.iter().any(|f| f.code == "seed-file-missing"),
             "missing fixtures/$seed must report seed-file-missing: {missing:?}"
+        );
+    }
+    #[test]
+    fn svg_tag_in_html_selector_errors_for_text_and_tspan_without_double_reporting_conflicts() {
+        let story_md = "# Board\n\n## Acceptance criteria\n\n1. Shows status.\n";
+        let prompt_undeclared = "# Board\n\nShows status.\n";
+        let bad_json = r#"{
+            "entry_path": "prompts/board.prompt.md",
+            "steps": [{
+                "id": "open",
+                "op": "render",
+                "input": {"state": {}},
+                "checks": {
+                    "1": [
+                        ["html_text", "text#status", "=", "Ready"],
+                        ["html_exists", "tspan.label"]
+                    ]
+                }
+            }]
+        }"#;
+        let findings = collect_scenario_compile_findings(
+            &["tests/board.json".to_string()],
+            &[
+                "tests/board.json".to_string(),
+                "user_stories/board.md".to_string(),
+                "prompts/board.prompt.md".to_string(),
+            ],
+            |p| match p {
+                "tests/board.json" => Some(bad_json.to_string()),
+                "user_stories/board.md" => Some(story_md.to_string()),
+                "prompts/board.prompt.md" => Some(prompt_undeclared.to_string()),
+                _ => None,
+            },
+        );
+        let svg_hits: Vec<_> = findings
+            .iter()
+            .filter(|f| f.code == CODE_SVG_TAG_IN_HTML_SELECTOR)
+            .collect();
+        assert_eq!(svg_hits.len(), 2, "expected 2 svg-tag errors: {findings:?}");
+        assert!(svg_hits.iter().all(|f| f.default_severity == "error"));
+
+        // When prompt declares p#status, selector-tag-conflict fires and svg-tag-in-html-selector does not double-report.
+        let prompt_declared =
+            "# Board\n\n<details>\n\n## Controls\n\nDisplay-only: `p#status`.\n\n</details>\n";
+        let conflict_json = r#"{
+            "entry_path": "prompts/board.prompt.md",
+            "steps": [{
+                "id": "open",
+                "op": "render",
+                "input": {"state": {}},
+                "checks": { "1": [["html_text", "text#status", "=", "Ready"]] }
+            }]
+        }"#;
+        let conflict_findings = collect_scenario_compile_findings(
+            &["tests/board.json".to_string()],
+            &[
+                "tests/board.json".to_string(),
+                "user_stories/board.md".to_string(),
+                "prompts/board.prompt.md".to_string(),
+            ],
+            |p| match p {
+                "tests/board.json" => Some(conflict_json.to_string()),
+                "user_stories/board.md" => Some(story_md.to_string()),
+                "prompts/board.prompt.md" => Some(prompt_declared.to_string()),
+                _ => None,
+            },
+        );
+        assert!(conflict_findings
+            .iter()
+            .any(|f| f.code == "selector-tag-conflict"));
+        assert!(!conflict_findings
+            .iter()
+            .any(|f| f.code == CODE_SVG_TAG_IN_HTML_SELECTOR));
+
+        // Explicit lint_suppress silences svg-tag-in-html-selector.
+        let suppressed_json = r#"{
+            "entry_path": "prompts/board.prompt.md",
+            "lint_suppress": ["svg-tag-in-html-selector"],
+            "steps": [{
+                "id": "open",
+                "op": "render",
+                "input": {"state": {}},
+                "checks": { "1": [["html_text", "text#status", "=", "Ready"]] }
+            }]
+        }"#;
+        let suppressed_findings = collect_scenario_compile_findings(
+            &["tests/board.json".to_string()],
+            &[
+                "tests/board.json".to_string(),
+                "user_stories/board.md".to_string(),
+                "prompts/board.prompt.md".to_string(),
+            ],
+            |p| match p {
+                "tests/board.json" => Some(suppressed_json.to_string()),
+                "user_stories/board.md" => Some(story_md.to_string()),
+                "prompts/board.prompt.md" => Some(prompt_undeclared.to_string()),
+                _ => None,
+            },
+        );
+        assert!(!suppressed_findings
+            .iter()
+            .any(|f| f.code == CODE_SVG_TAG_IN_HTML_SELECTOR));
+    }
+
+    #[test]
+    fn large_story_closure_warns_above_six_prompts_and_honors_pdd_boundary() {
+        let story_unbounded = "# Flow\n\n## Acceptance criteria\n\n1. Runs flow.\n";
+        let story_bounded = "# Flow\n\n```pdd-boundary\nprompts/hub.prompt.md\nprompts/p1.prompt.md\n```\n\n## Acceptance criteria\n\n1. Runs flow.\n";
+        let hub_md = "# Hub\n\n<details>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `exec` | `{}` | `{ ok: bool }` | — | `p1.run`, `p2.run`, `p3.run`, `p4.run`, `p5.run`, `p6.run` |\n| `ping` | `{}` | `{ ok: bool }` | — | — |\n\n## Dependencies\n\n- [P1](p1.prompt.md)\n- [P2](p2.prompt.md)\n- [P3](p3.prompt.md)\n- [P4](p4.prompt.md)\n- [P5](p5.prompt.md)\n- [P6](p6.prompt.md)\n\n</details>\n";
+        let sc_json = r#"{
+            "entry_path": "prompts/hub.prompt.md",
+            "steps": [{
+                "id": "run",
+                "op": "exec",
+                "input": {},
+                "checks": { "1": [["result", "/ok", "=", true]] }
+            }]
+        }"#;
+        let files = vec![
+            "tests/flow.json".to_string(),
+            "user_stories/flow.md".to_string(),
+            "prompts/hub.prompt.md".to_string(),
+            "prompts/p1.prompt.md".to_string(),
+            "prompts/p2.prompt.md".to_string(),
+            "prompts/p3.prompt.md".to_string(),
+            "prompts/p4.prompt.md".to_string(),
+            "prompts/p5.prompt.md".to_string(),
+            "prompts/p6.prompt.md".to_string(),
+        ];
+        let unbounded_findings = collect_scenario_compile_findings(
+            &["tests/flow.json".to_string()],
+            &files,
+            |p| match p {
+                "tests/flow.json" => Some(sc_json.to_string()),
+                "user_stories/flow.md" => Some(story_unbounded.to_string()),
+                "prompts/hub.prompt.md" => Some(hub_md.to_string()),
+                _ => Some("# Leaf\n".to_string()),
+            },
+        );
+        let closure_warns: Vec<_> = unbounded_findings
+            .iter()
+            .filter(|f| f.code == CODE_LARGE_STORY_CLOSURE)
+            .collect();
+        assert_eq!(
+            closure_warns.len(),
+            1,
+            "expected 1 large-story-closure warn: {unbounded_findings:?}"
+        );
+        assert_eq!(closure_warns[0].default_severity, "warn");
+        assert!(closure_warns[0].detail.contains("7 prompts"));
+
+        let bounded_findings = collect_scenario_compile_findings(
+            &["tests/flow.json".to_string()],
+            &files,
+            |p| match p {
+                "tests/flow.json" => Some(sc_json.to_string()),
+                "user_stories/flow.md" => Some(story_bounded.to_string()),
+                "prompts/hub.prompt.md" => Some(hub_md.to_string()),
+                _ => Some("# Leaf\n".to_string()),
+            },
+        );
+        assert!(
+            !bounded_findings
+                .iter()
+                .any(|f| f.code == CODE_LARGE_STORY_CLOSURE),
+            "pdd-boundary should narrow closure and suppress warning: {bounded_findings:?}"
         );
     }
 }

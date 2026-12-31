@@ -37,6 +37,12 @@ pub struct PlainMarkdownCall {
     pub(crate) operation_section: bool,
 }
 
+impl PlainMarkdownCall {
+    pub fn source_operation(&self) -> Option<&str> {
+        self.source_operation.as_deref()
+    }
+}
+
 fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
         return true;
