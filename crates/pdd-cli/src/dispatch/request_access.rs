@@ -1300,11 +1300,13 @@ mod tests {
         }
     }
 
+    type RecordedRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
     fn spawn_scripted_server(
         responses: Vec<(&'static str, &'static str)>,
     ) -> (
         std::net::SocketAddr,
-        std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        RecordedRequests,
         std::thread::JoinHandle<()>,
     ) {
         use std::io::{Read, Write};

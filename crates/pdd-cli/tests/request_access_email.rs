@@ -26,13 +26,11 @@ fn run_pdd(args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     cmd.output().unwrap()
 }
 
+type RecordedRequests = Arc<Mutex<Vec<(String, String)>>>;
+
 fn spawn_mock_accounts(
     responses: Vec<(&'static str, &'static str)>,
-) -> (
-    SocketAddr,
-    Arc<Mutex<Vec<(String, String)>>>,
-    thread::JoinHandle<()>,
-) {
+) -> (SocketAddr, RecordedRequests, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
