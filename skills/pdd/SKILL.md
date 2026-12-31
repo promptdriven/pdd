@@ -2,7 +2,7 @@
 name: pdd
 description: Prompt-driven development for any language. Use for new apps, products, features, bugs, or unowned changes in PDD repos.
 metadata:
-  pdd-skills: 0.2.14
+  pdd-skills: 0.2.15
 ---
 
 # PDD
