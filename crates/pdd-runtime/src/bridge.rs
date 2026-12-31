@@ -2082,6 +2082,109 @@ pub fn run_try_ext(
     )
 }
 
+/// A spawned `@promptdriven/runtime-client` `mcp` child process with piped stdio,
+/// keeping any temporary payload file alive for the lifetime of the child.
+pub struct SpawnedMcpChild {
+    pub child: std::process::Child,
+    _payload_guard: Option<PayloadTempFile>,
+    _payload_sender: Option<thread::JoinHandle<io::Result<()>>>,
+}
+
+/// Fail-closed runtime policy preflight for `pdd mcp` before reading stdio frames.
+/// Rejects symlinked or invalid `pdd.json` with exit code 4 (`runtime-config-unsafe`).
+pub fn preflight_mcp_runtime_policy(cwd: &Path) -> Result<(), i32> {
+    match load_runtime_policy_for_cwd(cwd) {
+        Ok(_) => Ok(()),
+        Err(err) => Err(write_runtime_scope_error(&err, false)),
+    }
+}
+
+/// Spawn the downstream `@promptdriven/runtime-client` `mcp` server with piped stdin/stdout
+/// so the native Rust MCP multiplexer can relay `try_*` tool calls while serving `pdd_*`
+/// tools natively.
+pub fn spawn_mcp_child(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<SpawnedMcpChild, (i32, String)> {
+    let (_, runtime_policy) = load_runtime_policy_for_cwd(cwd).map_err(|err| {
+        let msg = format!("{}: {}", err.code(), err.message());
+        (4, msg)
+    })?;
+    let root = git_root(cwd);
+    let overlay = root
+        .as_deref()
+        .map(|path| collect_scenario_overlay_for_root(path, true))
+        .unwrap_or_default();
+    let bridge = prepare_bridge(cwd, env, true, true, false)?;
+    let repo_metadata = resolve_repo_metadata(cwd, env, false);
+    let mut payload = json!({
+        "cwd": cwd.to_string_lossy(),
+        "snapshot_executable": std::env::current_exe().ok(),
+        "root": root,
+        "words": [],
+        "client_version": CLIENT_VERSION,
+        "compiled_scenarios": overlay.compiled_scenarios,
+        "authored_line_counts": overlay.authored_line_counts,
+        "runtime_scope": runtime_policy.to_json(),
+        "repo_metadata": repo_metadata,
+        "interpreter_only": true,
+    });
+    let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let mut cmd = Command::new(&bridge.node);
+    cmd.arg(&bridge.runner)
+        .arg("mcp")
+        .env_clear()
+        .envs(&bridge.child_env)
+        .current_dir(cwd);
+    for key in [
+        "PDD_RUNTIME_PAYLOAD_FD",
+        "PDD_RUNTIME_PAYLOAD_STDIN",
+        "PDD_RUNTIME_PAYLOAD_FILE",
+        "PDD_RUNTIME_PAYLOAD",
+    ] {
+        cmd.env_remove(key);
+    }
+    #[cfg(unix)]
+    let (payload_reader, payload_writer) = match attach_payload_pipe(&mut cmd) {
+        Ok((reader, writer)) => (Some(reader), Some(writer)),
+        Err(err) => {
+            return Err((
+                5,
+                format!("Could not allocate hosted scenario transport: {err}"),
+            ));
+        }
+    };
+    #[cfg(not(unix))]
+    let (payload_reader, payload_writer): (Option<io::PipeReader>, Option<io::PipeWriter>) =
+        (None, None);
+    let payload_guard = if payload_writer.is_none() {
+        attach_payload_env(&mut cmd, &bridge.child_env, payload_str.clone())
+    } else {
+        None
+    };
+    let _ = &mut payload;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let child = cmd.spawn().map_err(|err| {
+        (
+            5,
+            format!(
+                "Could not start PDD runtime bridge: {}",
+                redact_secrets(&err.to_string(), &[])
+            ),
+        )
+    })?;
+    drop(payload_reader);
+    let payload_sender = payload_writer
+        .map(|mut pipe| thread::spawn(move || pipe.write_all(payload_str.as_bytes())));
+    Ok(SpawnedMcpChild {
+        child,
+        _payload_guard: payload_guard,
+        _payload_sender: payload_sender,
+    })
+}
+
 pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
     let (_, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
         Ok(loaded) => loaded,

@@ -303,6 +303,16 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
         )
         .unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"try_state","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"pdd_billing_auto_reload_set","arguments":{{"enabled":true}}}}}}"#
+        )
+        .unwrap();
     }
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0));
@@ -310,7 +320,7 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "pdd-try");
     let names: Vec<&str> = lines[1]["result"]["tools"]
         .as_array()
@@ -326,9 +336,30 @@ fn cli_binary_version_help_and_m1_m2_m3_offline_commands() {
             "try_run",
             "try_observe",
             "try_check",
-            "try_save_case"
+            "try_save_case",
+            "pdd_billing_status",
+            "pdd_billing_packs",
+            "pdd_billing_history",
+            "pdd_billing_receipt",
+            "pdd_billing_claim_starter",
+            "pdd_billing_checkout",
+            "pdd_billing_setup_card",
+            "pdd_accounts_list",
+            "pdd_access_status",
         ]
     );
+    // Downstream try_* tool call is forwarded cleanly (does not return -32601 unknown tool).
+    assert_ne!(
+        lines[2]
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64),
+        Some(-32601),
+        "try_state must forward to downstream runtime-client: {:?}",
+        lines[2]
+    );
+    // Tier 3 billing mutator is structurally blocked with -32601 even when downstream is live.
+    assert_eq!(lines[3]["error"]["code"], -32601);
 }
 
 #[test]

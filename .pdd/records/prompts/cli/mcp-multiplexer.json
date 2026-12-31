@@ -1,0 +1,24 @@
+{
+  "prompt": "prompts/cli/mcp-multiplexer.prompt.md",
+  "prompt_verification": {
+    "code_files": {},
+    "config_files": {
+      "pdd.json": "f24fd1acf94d4a0559cb7c04441b41641c446169cc7eaabc33e49e519bbaea8b"
+    },
+    "contracts": {
+      "contracts/billing.md": "13d8ce67682337905e4f4e934da0bf20c9aca04d0e6afe41ad40238a06f4ac37"
+    },
+    "dependency_prompts": {
+      "prompts/cli/billing.prompt.md": "9fd617e5f92ba8a5bef62a26375057e7fd4ce50fcfe730e13ac2e861eda4fd3e"
+    },
+    "prompt_sha256": "7c6e328127d0cb31a1e18c88fcaaed95f90a124323dbac82ae0071fccdbc1bd9",
+    "scenarios": {
+      "test/runtime/mcp-billing-cloud-tools.json": "83f432c8c9f20e905aa810485f200be2a243d9e56a0bb536825cd9e47ee6c931"
+    },
+    "stories": {
+      "user_stories/mcp-billing-cloud-tools.md": "435850aef2a8b2bffd7cbe3ea782fbbb83fbcbfd48c93ecce0558c9659bc7ee3"
+    },
+    "verification_scope": "prompt"
+  },
+  "schema_version": 1
+}
