@@ -1,0 +1,441 @@
+{
+  "entry_path": "prompts/cli/request-access.prompt.md",
+  "initial_world": {
+    "cloud_calls": 0,
+    "tty_calls": 0
+  },
+  "simulation": {
+    "cloud.request": {
+      "action": "fixture.lookup",
+      "world_pointer": "/cloud_calls",
+      "cases": [
+        {
+          "args": {
+            "method": "GET",
+            "path": "/v1/accounts/request-access"
+          },
+          "call_index": 1,
+          "result": {
+            "status": 200,
+            "body": {
+              "status": "not_requested",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": false
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/request-access",
+            "body": {
+              "accept_terms": true,
+              "terms_version": "2026-01",
+              "use_case": "personal",
+              "contact_email": "alice@example.org"
+            }
+          },
+          "call_index": 2,
+          "result": {
+            "status": 201,
+            "body": {
+              "status": "pending",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": true
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "path": "/v1/accounts/request-access"
+          },
+          "call_index": 3,
+          "result": {
+            "status": 200,
+            "body": {
+              "status": "not_requested",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": false
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/request-access",
+            "body": {
+              "accept_terms": true,
+              "terms_version": "2026-01",
+              "use_case": "personal"
+            }
+          },
+          "call_index": 4,
+          "result": {
+            "status": 201,
+            "body": {
+              "status": "pending",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": false
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/request-access",
+            "body": {
+              "contact_email": "alice@example.org"
+            }
+          },
+          "call_index": 5,
+          "result": {
+            "status": 200,
+            "body": {
+              "status": "pending",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": true
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "path": "/v1/accounts/request-access"
+          },
+          "call_index": 6,
+          "result": {
+            "status": 200,
+            "body": {
+              "status": "pending",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": false
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "path": "/v1/accounts/request-access"
+          },
+          "call_index": 7,
+          "result": {
+            "status": 200,
+            "body": {
+              "status": "not_requested",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": false
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/request-access",
+            "body": {
+              "accept_terms": true,
+              "terms_version": "2026-01",
+              "use_case": "personal"
+            }
+          },
+          "call_index": 8,
+          "result": {
+            "status": 201,
+            "body": {
+              "status": "pending",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": false
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "path": "/v1/accounts/request-access"
+          },
+          "call_index": 9,
+          "result": {
+            "status": 200,
+            "body": {
+              "status": "not_requested",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": false
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/request-access",
+            "body": {
+              "accept_terms": true,
+              "terms_version": "2026-01",
+              "use_case": "personal"
+            }
+          },
+          "call_index": 10,
+          "result": {
+            "status": 201,
+            "body": {
+              "status": "pending",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": false
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "path": "/v1/accounts/request-access"
+          },
+          "call_index": 11,
+          "result": {
+            "status": 200,
+            "body": {
+              "status": "pending",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": false
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/request-access",
+            "body": {
+              "contact_email": "alice@example.org"
+            }
+          },
+          "call_index": 12,
+          "result": {
+            "status": 200,
+            "body": {
+              "status": "pending",
+              "current_terms_version": "2026-01",
+              "github_login": "alice",
+              "has_contact_email": true
+            }
+          }
+        }
+      ]
+    },
+    "tty.ask": {
+      "action": "fixture.lookup",
+      "world_pointer": "/tty_calls",
+      "cases": [
+        {
+          "args": {
+            "prompt": "Contact email for approval notifications (Enter to skip): "
+          },
+          "call_index": 1,
+          "result": {
+            "answer": "alice@example.org"
+          }
+        },
+        {
+          "args": {
+            "prompt": "Contact email for approval notifications (Enter to skip): "
+          },
+          "call_index": 2,
+          "result": {
+            "answer": ""
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "submit-with-email",
+      "op": "run_request_access",
+      "input": {
+        "accept_terms": true,
+        "use_case": "personal",
+        "email": "Alice@Example.org",
+        "interactive": false
+      },
+      "checks": {
+        "email-flag-submits-contact-email": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "Status: pending review"],
+          ["result", "/stdout", "not_contains", "No contact email on file"],
+          ["calls", "cloud.request", "=", 2],
+          ["calls", "tty.ask", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-noreply-email",
+      "op": "run_request_access",
+      "input": {
+        "accept_terms": true,
+        "use_case": "personal",
+        "email": "42+alice@users.noreply.github.com",
+        "interactive": false
+      },
+      "checks": {
+        "reject-invalid-and-noreply-email": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "noreply"],
+          ["calls", "cloud.request", "=", 0],
+          ["calls", "tty.ask", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-malformed-email",
+      "op": "run_request_access",
+      "input": {
+        "accept_terms": true,
+        "use_case": "personal",
+        "email": "not-an-email",
+        "interactive": false
+      },
+      "checks": {
+        "reject-invalid-and-noreply-email": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "valid email"],
+          ["calls", "cloud.request", "=", 0],
+          ["calls", "tty.ask", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-email-with-status",
+      "op": "run_request_access",
+      "input": {
+        "status_only": true,
+        "email": "alice@example.org",
+        "interactive": false
+      },
+      "checks": {
+        "reject-email-with-status-or-wait": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "--status"],
+          ["calls", "cloud.request", "=", 0],
+          ["calls", "tty.ask", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "interactive-followup-saves-email",
+      "op": "run_request_access",
+      "input": {
+        "accept_terms": true,
+        "use_case": "personal",
+        "interactive": true,
+        "json": false
+      },
+      "checks": {
+        "interactive-prompts-when-missing-email": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "Contact email saved"],
+          ["calls", "cloud.request", "=", 3],
+          ["calls", "tty.ask", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "interactive-blank-skips-cleanly",
+      "op": "run_request_access",
+      "input": {
+        "interactive": true,
+        "json": false
+      },
+      "checks": {
+        "interactive-prompts-when-missing-email": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "pdd request-access --email"],
+          ["calls", "cloud.request", "=", 1],
+          ["calls", "tty.ask", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "json-never-prompts",
+      "op": "run_request_access",
+      "input": {
+        "accept_terms": true,
+        "use_case": "personal",
+        "json": true,
+        "interactive": true
+      },
+      "checks": {
+        "json-and-ci-never-prompt": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/status", "=", "pending"],
+          ["result", "/stdout#json:/has_contact_email", "=", false],
+          ["calls", "cloud.request", "=", 2],
+          ["calls", "tty.ask", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "ci-noninteractive-prints-tip-without-prompt",
+      "op": "run_request_access",
+      "input": {
+        "accept_terms": true,
+        "use_case": "personal",
+        "interactive": true,
+        "ci": true
+      },
+      "checks": {
+        "json-and-ci-never-prompt": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "pdd request-access --email"],
+          ["calls", "cloud.request", "=", 2],
+          ["calls", "tty.ask", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "pending-backfill-with-email",
+      "op": "run_request_access",
+      "input": {
+        "email": "alice@example.org",
+        "interactive": false
+      },
+      "checks": {
+        "email-flag-backfills-pending": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "Contact email saved"],
+          ["calls", "cloud.request", "=", 2],
+          ["calls", "tty.ask", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "validate-noreply-short-domain",
+      "op": "validate_contact_email",
+      "input": {
+        "email": "dev@noreply.github.com"
+      },
+      "checks": {
+        "reject-invalid-and-noreply-email": [
+          ["result", "/valid", "=", false],
+          ["result", "/error", "contains", "noreply"]
+        ]
+      }
+    }
+  ]
+}

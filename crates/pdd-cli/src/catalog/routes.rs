@@ -497,8 +497,21 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[],
-        options: &[OptionSpec::flag("--status"), OptionSpec::flag("--wait"), OptionSpec::flag("--accept-terms"), OptionSpec::text_with_choices("--use-case", &["personal", "business", "research", "enterprise"])],
-        forms: &[HelpForm { form: "pdd request-access [--accept-terms --use-case CASE | --status | --wait]", description: "Request PDD Cloud access, check waitlist status, or wait for review." }],
+        options: &[
+            OptionSpec::flag("--status"),
+            OptionSpec::flag("--wait"),
+            OptionSpec::flag("--accept-terms"),
+            OptionSpec::text_with_choices(
+                "--use-case",
+                &["personal", "business", "research", "enterprise"],
+            ),
+            OptionSpec::text("--email"),
+            OptionSpec::flag("--json"),
+        ],
+        forms: &[HelpForm {
+            form: "pdd request-access [--accept-terms --use-case CASE] [--email EMAIL] [--json] | --status [--json] | --wait [--json]",
+            description: "Request PDD Cloud access, supply a deliverable contact email for approval notices, check waitlist status, or wait for review.",
+        }],
         hidden_forms: &[],
     },
     RouteSpec {
