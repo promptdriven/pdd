@@ -1,0 +1,21 @@
+{
+  "prompt": "prompts/cli/request-access.prompt.md",
+  "prompt_verification": {
+    "code_files": {},
+    "config_files": {
+      "pdd.json": "028a5bb580501f9b6afe9fe139a201f993a4974d3702b03a1065779c331b4dc2"
+    },
+    "contracts": {
+      "contracts/cli.md": "89d7b3cb50fda38ba86a1ae8df856ddf2c06d44343c10ba318e2b4b751b4ff96"
+    },
+    "prompt_sha256": "01960dc413000541d9f9813084229ce6c4d5516709dbac0967c69eb2fb43f4b4",
+    "scenarios": {
+      "test/runtime/request-access-email.json": "40d14b064915aa6c68248e114c61d64981ac0de7b503d968a24326fa343820b3"
+    },
+    "stories": {
+      "user_stories/request-access-email.md": "e25132c9da87063b121d9dd68a98ed3626d5e68c93c425e4c45499c7cbd511e5"
+    },
+    "verification_scope": "prompt"
+  },
+  "schema_version": 1
+}
