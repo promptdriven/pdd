@@ -200,6 +200,7 @@ const SKIP_SKILL_SYNC_ROUTES: &[&str] = &[
     "uninstall",
     "request-access",
     "telemetry",
+    "billing",
     "doctor",
     "update",
 ];
@@ -766,6 +767,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "uninstall" => dispatch_uninstall(&plan, opts),
         "request-access" => request_access::run(&plan.options, opts),
         "telemetry" => telemetry::dispatch_telemetry(&plan, opts),
+        "billing" => crate::billing::dispatch_billing(&plan, opts),
         "init" => dispatch_init(opts),
         "doctor" => dispatch_doctor(&plan, opts),
         "update" => dispatch_update(&plan, opts),

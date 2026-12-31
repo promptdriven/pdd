@@ -492,7 +492,17 @@ pub fn cloud_accounts_request(
     path: &str,
     opts: &CloudRequestOptions<'_>,
 ) -> Result<Value, CloudAccountsError> {
-    cloud_accounts_request_with_status(method, path, opts).map(|(_, body)| body)
+    cloud_accounts_request_with_status_and_headers(method, path, opts, &[]).map(|(_, body)| body)
+}
+
+pub fn cloud_accounts_request_with_headers(
+    method: &str,
+    path: &str,
+    opts: &CloudRequestOptions<'_>,
+    extra_headers: &[(&str, &str)],
+) -> Result<Value, CloudAccountsError> {
+    cloud_accounts_request_with_status_and_headers(method, path, opts, extra_headers)
+        .map(|(_, body)| body)
 }
 
 enum BoundedReadError {
@@ -688,6 +698,15 @@ pub(crate) fn cloud_accounts_request_with_status(
     path: &str,
     opts: &CloudRequestOptions<'_>,
 ) -> Result<(u16, Value), CloudAccountsError> {
+    cloud_accounts_request_with_status_and_headers(method, path, opts, &[])
+}
+
+fn cloud_accounts_request_with_status_and_headers(
+    method: &str,
+    path: &str,
+    opts: &CloudRequestOptions<'_>,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, Value), CloudAccountsError> {
     let upper_method = method.to_ascii_uppercase();
     let normalized_path = if path.starts_with('/') {
         path.to_string()
@@ -784,6 +803,9 @@ pub(crate) fn cloud_accounts_request_with_status(
             .header("Authorization", format!("Bearer {}", resolved_token.token))
             .header("X-PDD-Machine-Id", identity.machine_id())
             .header("Accept", "application/json");
+        for (hdr_name, hdr_val) in extra_headers {
+            req = req.header(*hdr_name, *hdr_val);
+        }
         if let Some(ref payload) = serialized_body {
             req = req
                 .header("Content-Type", "application/json")

@@ -119,21 +119,49 @@ fn hanoi_ten_live_terminal_moves_and_freshness() {
         &runner,
         r#"
 import fs from 'node:fs';
+import readline from 'node:readline';
 const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
 if (process.argv[2] !== 'mcp' || !payload.interpreter_only) process.exit(1);
-console.log('Interpreter MCP');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const req = JSON.parse(line);
+  if (req.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'pdd-try', version: 'test' } } }));
+  } else if (req.method === 'tools/list') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'try_open', description: 'Interpreter MCP', inputSchema: { type: 'object', properties: {} } }] } }));
+  }
+}
 "#,
     )
     .unwrap();
     let check_mcp = || {
-        let out = process(BIN)
+        use std::io::Write;
+        let mut child = process(BIN)
             .arg("mcp")
             .envs(mock_lint::HOSTED_TEST_ENV)
             .env("PDD_RUNTIME_RUNNER_PATH", &runner)
-            .output()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"router-test","version":"1.0"}}}}}}"#
+            )
+            .unwrap();
+            writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
         passed(&out);
-        assert_eq!(out.stdout, b"Interpreter MCP\n");
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout_str.contains("Interpreter MCP") && stdout_str.contains("pdd_billing_status"),
+            "expected merged interpreter + native MCP tools, got: {stdout_str}"
+        );
         assert!(!stderr(&out).contains("local code"));
     };
     check_mcp();

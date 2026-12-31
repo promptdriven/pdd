@@ -1,0 +1,307 @@
+{
+  "entry_path": "prompts/cli/billing.prompt.md",
+  "initial_world": {
+    "files": {},
+    "opened_urls": [],
+    "cloud_calls": 0,
+    "uuid_calls": 0
+  },
+  "simulation": {
+    "fs.read": "blob.read(/files)",
+    "fs.write": "blob.write(/files)",
+    "browser.open": {
+      "action": "port.write",
+      "world_pointer": "/opened_urls",
+      "result_template": { "opened": true }
+    },
+    "ids.uuid": {
+      "action": "fixture.lookup",
+      "world_pointer": "/uuid_calls",
+      "cases": []
+    },
+    "cloud.request": {
+      "action": "fixture.lookup",
+      "world_pointer": "/cloud_calls",
+      "cases": [
+        {
+          "args": {
+            "method": "GET",
+            "url": "https://accounts.promptdriven.ai/v2/billing/wallet",
+            "token": "tok_billing_test_42"
+          },
+          "call_index": 1,
+          "result": {
+            "status": 200,
+            "body": {
+              "wallet": { "github_id": "42", "balance_pddc": 12000, "starter_granted": true, "auto_reload_enabled": false, "approved": true },
+              "buy_credits_per_usd": 1000,
+              "starter_grant_pddc": 3000,
+              "packs": [],
+              "auto_reload": {
+                "enabled": false,
+                "consent_epoch": 3,
+                "threshold_pddc": 2000,
+                "amount_pddc": 10000,
+                "authorized_usd_cents": 1000,
+                "card": { "brand": "visa", "last4": "4242" },
+                "status": "idle"
+              },
+              "recent_ledger": []
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "PUT",
+            "url": "https://accounts.promptdriven.ai/v2/billing/auto-reload",
+            "token": "tok_billing_test_42",
+            "body": {
+              "enabled": true,
+              "threshold_pddc": 2000,
+              "amount_pddc": 10000,
+              "authorized_usd_cents": 1000,
+              "consent_epoch": 3,
+              "authorized_max_gross_usd_cents": 1200,
+              "tax_consent_accepted": true,
+              "use_tax_disclosure_accepted": true
+            }
+          },
+          "call_index": 2,
+          "result": {
+            "status": 200,
+            "body": {
+              "auto_reload": {
+                "enabled": true,
+                "consent_epoch": 3,
+                "threshold_pddc": 2000,
+                "amount_pddc": 10000,
+                "authorized_usd_cents": 1000,
+                "card": { "brand": "visa", "last4": "4242" },
+                "status": "idle"
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "DELETE",
+            "url": "https://accounts.promptdriven.ai/v2/billing/auto-reload/card",
+            "token": "tok_billing_test_42"
+          },
+          "call_index": 3,
+          "result": {
+            "status": 200,
+            "body": {
+              "auto_reload": {
+                "enabled": false,
+                "consent_epoch": 4,
+                "threshold_pddc": 2000,
+                "amount_pddc": 10000,
+                "card": null,
+                "status": "idle"
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "PUT",
+            "url": "https://accounts.promptdriven.ai/v2/billing/seats/seat-1/reserve",
+            "token": "tok_billing_test_42",
+            "body": { "reserve_percent": 20 }
+          },
+          "call_index": 4,
+          "result": {
+            "status": 200,
+            "body": { "seat_id": "seat-1", "reserve_percent": 20 }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "url": "https://accounts.promptdriven.ai/v2/billing/wallet",
+            "token": "tok_billing_test_42"
+          },
+          "call_index": 5,
+          "result": {
+            "status": 500,
+            "body": {
+              "error": "internal_error",
+              "detail": "Upstream failed with bearer tok_billing_test_42 and card pm_raw_test_99"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "auto-reload-set-requires-confirmation",
+      "op": "run_billing_command",
+      "input": {
+        "action": "auto-reload",
+        "args": ["set"],
+        "options": {
+          "--on": true,
+          "--threshold": "2000",
+          "--amount": "10000"
+        },
+        "env": {},
+        "home": "maya",
+        "stdin_is_tty": false,
+        "stdout_is_tty": false,
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "auto-reload-confirmation-guard": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "auto-reload-set-confirmed-succeeds",
+      "op": "run_billing_command",
+      "input": {
+        "action": "auto-reload",
+        "args": ["set"],
+        "options": {
+          "--on": true,
+          "--threshold": "2000",
+          "--amount": "10000",
+          "--max-gross": "12",
+          "--confirm-tax-consent": true,
+          "--yes": true,
+          "--json": true
+        },
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "auto-reload-confirmation-guard": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/auto_reload/enabled", "=", true],
+          ["calls", "cloud.request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "auto-reload-remove-card-requires-confirmation",
+      "op": "run_billing_command",
+      "input": {
+        "action": "auto-reload",
+        "args": ["remove-card"],
+        "options": {},
+        "env": {},
+        "home": "maya",
+        "stdin_is_tty": false,
+        "stdout_is_tty": false,
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "auto-reload-confirmation-guard": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "auto-reload-remove-card-confirmed",
+      "op": "run_billing_command",
+      "input": {
+        "action": "auto-reload",
+        "args": ["remove-card"],
+        "options": { "--yes": true, "--json": true },
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "auto-reload-confirmation-guard": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/auto_reload/card", "=", null],
+          ["calls", "cloud.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "reserve-rejects-out-of-bounds",
+      "op": "run_billing_command",
+      "input": {
+        "action": "reserve",
+        "args": ["seat-1", "0"],
+        "options": {},
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "seat-reserve-bounds-and-warning": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stderr", "contains", "1 to 99"],
+          ["calls", "cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reserve-rejects-100",
+      "op": "run_billing_command",
+      "input": {
+        "action": "reserve",
+        "args": ["seat-1", "100"],
+        "options": {},
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "seat-reserve-bounds-and-warning": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stderr", "contains", "1 to 99"],
+          ["calls", "cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reserve-below-30-warns-and-saves",
+      "op": "run_billing_command",
+      "input": {
+        "action": "reserve",
+        "args": ["seat-1", "20"],
+        "options": { "--json": true },
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "seat-reserve-bounds-and-warning": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/seat_id", "=", "seat-1"],
+          ["result", "/stdout#json:/reserve_percent", "=", 20],
+          ["result", "/stdout#json:/warning", "contains", "below 30%"],
+          ["calls", "cloud.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "error-redacts-bearer-and-payment-method",
+      "op": "run_billing_command",
+      "input": {
+        "action": "status",
+        "options": {},
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "secret-redaction-on-errors": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "not_contains", "tok_billing_test_42"],
+          ["result", "/stderr", "not_contains", "pm_raw_test_99"],
+          ["result", "/stdout", "=", ""]
+        ]
+      }
+    }
+  ]
+}

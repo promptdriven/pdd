@@ -29,7 +29,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
 | [Prompt Interpreter MCP tools](#prompt-interpreter-mcp-tools) | `pdd mcp` |
 | [Other commands](#other-commands) | `pdd help`, `pdd --version`, `pdd completion`, `pdd jobs`, `pdd vector export` |
-| [Advanced](#advanced) | `pdd accounts` |
+| [Advanced](#advanced) | `pdd accounts`, `pdd billing` |
 
 ## Set up your machine and repo
 
@@ -199,10 +199,10 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 <!-- BEGIN GENERATED: cli-commands:mcp -->
 | Command | What it does |
 |---|---|
-| `pdd mcp` | Serve approved local MCP code or Prompt Interpreter tools. --no-jit and --interpreter-only force the Interpreter. |
+| `pdd mcp` | Serve approved local MCP code or Prompt Interpreter try_* tools plus native read-only and browser-gated billing, accounts, and access tools. --no-jit and --interpreter-only force the Interpreter. |
 <!-- END GENERATED: cli-commands:mcp -->
 
-`pdd setup` offers to connect these tools to your agent. Your agent then opens and runs the live preview for you. The tools are `try_open`, `try_state`, `try_run`, `try_observe`, `try_check` and `try_save_case`. More detail: [Prompt Interpreter MCP tools](cli-internals.md#prompt-interpreter-mcp-tools).
+`pdd setup` offers to connect these tools to your agent. Your agent then opens and runs the live preview for you and can inspect PDD Cloud billing, accounts, and access safely. The Prompt Interpreter tools are `try_open`, `try_state`, `try_run`, `try_observe`, `try_check` and `try_save_case`; the native read-only and browser-gated PDD Cloud tools are `pdd_billing_status`, `pdd_billing_packs`, `pdd_billing_history`, `pdd_billing_receipt`, `pdd_billing_claim_starter`, `pdd_billing_checkout`, `pdd_billing_setup_card`, `pdd_accounts_list` and `pdd_access_status`. More detail: [Prompt Interpreter MCP tools](cli-internals.md#prompt-interpreter-mcp-tools).
 
 ## Other commands
 
@@ -239,7 +239,7 @@ More detail: [Version details](cli-internals.md#version-details), [Formal-to-vec
 
 Client JIT compiles prompt operations into small local artifacts. A Check can then run them on your machine instead of on the interpreter, so it uses fewer AI calls. Each artifact must pass your approved cases before pdd keeps it.
 
-- Native Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd prove`, `pdd doctor`, `pdd setup`, `pdd accounts`) run without Node. Hosted Prompt Interpreter, live preview, `pdd mcp`, and Client JIT commands (`pdd jit status|compile|invalidate`, `pdd test --jit`) require Node.js >= 22.16.0.
+- Native Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd prove`, `pdd doctor`, `pdd setup`, `pdd accounts`, `pdd billing`, and native `pdd_*` tools in `pdd mcp`) run without Node. Hosted Prompt Interpreter, live preview, `try_*` tools in `pdd mcp`, and Client JIT commands (`pdd jit status|compile|invalidate`, `pdd test --jit`) require Node.js >= 22.16.0.
 - `pdd test --jit` runs steps that have a validated local artifact on your machine. Other steps run on the PDD interpreter with your gh login, and the interpreter's compile hints build new local artifacts.
 - `pdd test --jit --offline` runs only local artifacts and makes no network call. `--offline` works only with `--jit`.
 - Plain `pdd test` uses approved ready local code offline when available and runs on the Prompt Interpreter otherwise; `pdd test --no-jit` and `pdd test --interpreter-only` always force the ordinary Prompt Interpreter Check.
@@ -290,6 +290,19 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts leave LABEL [--provider codex\|claude\|agy]` | Leave a shared Cloud account (direct or org/team share) without affecting the owner. |
 | `pdd accounts remove LABEL [--provider codex\|claude\|agy]` | Delete an owned seat from PDD Cloud and revoke active leases (use leave for shared seats). |
 | `pdd accounts log LABEL [--provider codex\|claude\|agy] [--json]` | Show the lease and sharing audit log for LABEL. |
+| `pdd billing [--json]` | Show PDD Cloud credit wallet balances, spend rate, auto-reload status, and shared seat reserves. |
+| `pdd billing status [--json]` | Show PDD Cloud credit wallet balances, spend rate, auto-reload status, and shared seat reserves. |
+| `pdd billing history [--limit N] [--raw] [--json]` | Show recent grouped PDD Cloud billing activity or raw ledger entries (limit 1..200). |
+| `pdd billing packs [--json]` | List published PDD Cloud credit packs and custom top-up limits. |
+| `pdd billing claim-starter [--json]` | Claim your one-time eligible PDD Cloud starter credit grant. |
+| `pdd billing buy <PACK \| --usd N \| --credits N> [--country CC --state ST --zip ZIP] [--no-open] [--wait] [--json]` | Create a human-gated Stripe Checkout link with CA SB 122 tax quote for a credit pack or custom top-up; validates https://checkout.stripe.com/ and optionally waits for settlement. |
+| `pdd billing receipt <PAYMENT_REF> [--json]` | Show an owner-scoped private payment and tax receipt by payment reference. |
+| `pdd billing auto-reload [status] [--json]` | Show saved card (brand and last4 only) and auto-reload status. |
+| `pdd billing auto-reload status [--json]` | Show saved card (brand and last4 only) and auto-reload status. |
+| `pdd billing auto-reload setup [--threshold N] [--amount N] [--no-open] [--json]` | Create a $0 Stripe Setup Checkout link to save or replace a card without enabling auto-reload. |
+| `pdd billing auto-reload set --on\|--off [--threshold N] [--amount N] [--max-gross USD] [--confirm-tax-consent] [--yes] [--json]` | Enable, update, or disable automatic reload with explicit max-gross cap and CA SB 122 tax consent confirmation (CLI-only). |
+| `pdd billing auto-reload remove-card [--yes] [--json]` | Remove the saved auto-reload card and disable auto-reload after confirmation (CLI-only). |
+| `pdd billing reserve <LABEL\|SEAT_ID> <PERCENT> [--json]` | Set the Share-to-Earn capacity reserve percentage (1..99, warns below 30%) for an owned shared seat (CLI-only). |
 <!-- END GENERATED: cli-commands:accounts -->
 
 `pdd accounts show LABEL` displays the owner's sign-in email when Cloud supplies it. The sign-in guidance includes that email when the account needs re-authentication. Owned accounts without a recorded email show `unavailable` until a successful sign-in supplies one. Cloud returns `provider_email: null` for borrowed accounts. The `show`, `list`, and `status` JSON forms include `provider_email` from Cloud.

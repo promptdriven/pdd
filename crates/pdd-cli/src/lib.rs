@@ -1,7 +1,9 @@
+pub mod billing;
 pub mod catalog;
 pub mod completion;
 pub mod dispatch;
 pub mod live_local;
+pub mod mcp_mux;
 pub mod parser;
 
 #[cfg(all(test, unix))]

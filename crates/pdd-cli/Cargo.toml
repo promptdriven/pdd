@@ -26,6 +26,8 @@ sha2.workspace = true
 hex.workspace = true
 chrono.workspace = true
 tempfile.workspace = true
+url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 roxmltree.workspace = true

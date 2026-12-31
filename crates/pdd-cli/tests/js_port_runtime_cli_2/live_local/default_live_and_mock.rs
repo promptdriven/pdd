@@ -976,7 +976,7 @@ fn p1_8_and_p2_1_selection_aware_mock_reporting_plain_json_and_try() {
     fs::create_dir_all(&state).unwrap();
     write_fake_runtime_client(&fake_client, &log_file);
 
-    // Unapproved repo with `billing` (Live-local) and `display` (Simulated).
+    // Unapproved repo with `checkout` (Live-local) and `display` (Simulated).
     let repo = tmp.path().join("mock-repo");
     init_git(&repo);
     fs::write(
@@ -985,23 +985,23 @@ fn p1_8_and_p2_1_selection_aware_mock_reporting_plain_json_and_try() {
   "needs": {"sh": {"kind": "tool", "binary": "sh"}},
   "runtime_parts": ["app"],
   "proof_clauses": {
-    "billing": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]},
+    "checkout": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]},
     "display": {"parts": ["app"], "level": "Simulated"}
   }
 }"#,
     )
     .unwrap();
-    add_story(&repo, "billing", "billing", false);
+    add_story(&repo, "checkout", "checkout", false);
     add_story(&repo, "display", "display", false);
     commit_all(&repo, "init mock repo");
 
-    // 1. P2-1 + P1-8: `pdd test billing --mock` (NO `--files`!) bypasses sandbox/approval and emits hint.
+    // 1. P2-1 + P1-8: `pdd test checkout --mock` (NO `--files`!) bypasses sandbox/approval and emits hint.
     let (c_plain, o_plain, e_plain) = run_pdd(
         &repo,
         &home,
         &state,
         Some(&fake_client),
-        &["test", "billing", "--mock"],
+        &["test", "checkout", "--mock"],
         &[],
     );
     assert_eq!(c_plain, 0, "{o_plain}{e_plain}");
@@ -1010,13 +1010,13 @@ fn p1_8_and_p2_1_selection_aware_mock_reporting_plain_json_and_try() {
         "{o_plain}"
     );
 
-    // 2. P1-8: `pdd test billing --mock --json` includes BOTH hosted Check fields AND `live_local` Simulated report + hint!
+    // 2. P1-8: `pdd test checkout --mock --json` includes BOTH hosted Check fields AND `live_local` Simulated report + hint!
     let (c_json, o_json, e_json) = run_pdd(
         &repo,
         &home,
         &state,
         Some(&fake_client),
-        &["test", "billing", "--mock", "--json"],
+        &["test", "checkout", "--mock", "--json"],
         &[],
     );
     assert_eq!(c_json, 0, "{o_json}{e_json}");
@@ -1024,7 +1024,7 @@ fn p1_8_and_p2_1_selection_aware_mock_reporting_plain_json_and_try() {
     assert_eq!(j["batch_id"], "20261224-040000-fake");
     assert_eq!(j["live_local"]["outcome"], "Simulated");
     assert_eq!(
-        j["live_local"]["coverage"]["billing"]["status"],
+        j["live_local"]["coverage"]["checkout"]["status"],
         "Simulated"
     );
     assert_eq!(j["live_local"]["hint"], "Run pdd test for local proof.");
@@ -1056,16 +1056,16 @@ fn p1_8_and_p2_1_selection_aware_mock_reporting_plain_json_and_try() {
     let jd: Value = serde_json::from_str(o_dj.trim()).expect("valid JSON");
     assert_eq!(jd["live_local"]["outcome"], "Simulated");
     assert!(jd["live_local"]["hint"].is_null());
-    assert!(jd["live_local"]["coverage"].get("billing").is_none());
+    assert!(jd["live_local"]["coverage"].get("checkout").is_none());
 
-    // 4. P1-8 + P2-1: Direct mocked Try `pdd billing --mock` (NO `--files`!) emits hint;
+    // 4. P1-8 + P2-1: Direct mocked Try `pdd checkout --mock` (NO `--files`!) emits hint;
     //    `pdd display --mock` does NOT!
     let (c_tb, o_tb, e_tb) = run_pdd(
         &repo,
         &home,
         &state,
         Some(&fake_client),
-        &["billing", "--mock"],
+        &["checkout", "--mock"],
         &[],
     );
     assert_eq!(c_tb, 0, "{o_tb}{e_tb}");

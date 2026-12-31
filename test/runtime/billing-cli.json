@@ -1,0 +1,424 @@
+{
+  "entry_path": "prompts/cli/billing.prompt.md",
+  "initial_world": {
+    "files": {},
+    "opened_urls": [],
+    "cloud_calls": 0,
+    "uuid_calls": 0
+  },
+  "simulation": {
+    "fs.read": "blob.read(/files)",
+    "fs.write": "blob.write(/files)",
+    "browser.open": {
+      "action": "port.write",
+      "world_pointer": "/opened_urls",
+      "result_template": { "opened": true }
+    },
+    "ids.uuid": {
+      "action": "fixture.lookup",
+      "world_pointer": "/uuid_calls",
+      "cases": [
+        { "args": {}, "call_index": 1, "result": "11111111-2222-4333-8444-555555555555" },
+        { "args": {}, "call_index": 2, "result": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" }
+      ]
+    },
+    "cloud.request": {
+      "action": "fixture.lookup",
+      "world_pointer": "/cloud_calls",
+      "cases": [
+        {
+          "args": {
+            "method": "GET",
+            "url": "https://accounts.promptdriven.ai/v2/billing/wallet",
+            "token": "tok_billing_test_42"
+          },
+          "call_index": 1,
+          "result": {
+            "status": 200,
+            "body": {
+              "wallet": {
+                "github_id": "42",
+                "balance_pddc": 12000,
+                "balance_credits": 12000,
+                "gift_credits": 3000,
+                "earned_credits": 2000,
+                "paid_credits": 7000,
+                "pending_earn_credits": 500,
+                "starter_granted": true,
+                "auto_reload_enabled": false,
+                "approved": true,
+                "api_usd": 99.99
+              },
+              "pricing_model": "api_credit_v2",
+              "buy_credits_per_usd": 1000,
+              "spend_multiplier": "1.00",
+              "starter_grant_pddc": 3000,
+              "packs": [
+                { "pack_id": "starter", "usd_cents": 1000, "base_pddc": 10000, "bonus_bps": 0, "bonus_pddc": 0, "total_pddc": 10000 }
+              ],
+              "custom_topup": { "min_usd_cents": 500, "max_usd_cents": 10000, "step_usd_cents": 100, "remaining_usd_cents": 9000, "min_pddc": 5000, "max_pddc": 100000, "step_pddc": 1000 },
+              "auto_reload": {
+                "enabled": false,
+                "consent_epoch": 3,
+                "threshold_pddc": 2000,
+                "amount_pddc": 10000,
+                "authorized_usd_cents": 1000,
+                "card": { "brand": "visa", "last4": "4242" },
+                "stripe_payment_method_id": "pm_raw_test_99",
+                "status": "idle"
+              },
+              "shared_seats": [{ "seat_id": "seat-1", "reserve_percent": 50 }],
+              "recent_ledger": [],
+              "recent_activity": []
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "url": "https://accounts.promptdriven.ai/v2/billing/wallet",
+            "token": "tok_billing_test_42"
+          },
+          "call_index": 2,
+          "result": {
+            "status": 200,
+            "body": {
+              "wallet": { "github_id": "42", "balance_pddc": 12000, "starter_granted": true, "auto_reload_enabled": false, "approved": true },
+              "buy_credits_per_usd": 1000,
+              "starter_grant_pddc": 3000,
+              "packs": [
+                { "pack_id": "starter", "usd_cents": 1000, "base_pddc": 10000, "bonus_bps": 0, "bonus_pddc": 0, "total_pddc": 10000 }
+              ],
+              "custom_topup": { "min_usd_cents": 500, "max_usd_cents": 10000, "step_usd_cents": 100, "remaining_usd_cents": 9000, "min_pddc": 5000, "max_pddc": 100000, "step_pddc": 1000 }
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "url": "https://accounts.promptdriven.ai/v2/billing/wallet?limit=10",
+            "token": "tok_billing_test_42"
+          },
+          "call_index": 3,
+          "result": {
+            "status": 200,
+            "body": {
+              "wallet": { "github_id": "42", "balance_pddc": 12000, "starter_granted": true, "auto_reload_enabled": false, "approved": true },
+              "starter_grant_pddc": 3000,
+              "packs": [],
+              "recent_ledger": [{ "entry_id": "e1", "kind": "purchase", "delta_pddc": 10000, "balance_after_pddc": 12000, "created_at": "2026-12-30T10:00:00Z" }],
+              "recent_activity": [{ "activity_id": "a1", "kind": "purchase", "calls": 0, "models": [], "delta_pddc": 10000, "balance_after_pddc": 12000, "created_at": "2026-12-30T10:00:00Z" }]
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "url": "https://accounts.promptdriven.ai/v2/billing/wallet/starter-grant",
+            "token": "tok_billing_test_42"
+          },
+          "call_index": 4,
+          "result": {
+            "status": 200,
+            "body": { "credited_pddc": 3000, "already_granted": false, "balance_pddc": 15000 }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "url": "https://accounts.promptdriven.ai/v2/billing/receipts/pi_test_123",
+            "token": "tok_billing_test_42"
+          },
+          "call_index": 5,
+          "result": {
+            "status": 200,
+            "body": {
+              "receipt": {
+                "receipt_id": "rcpt_pi_test_123",
+                "transaction_ref": "pi_test_123",
+                "issued_at": "2026-12-30T12:00:00Z",
+                "item_description": "PDD hosted AI software access (10,000 credits)",
+                "units_pddc": 10000,
+                "currency": "usd",
+                "sale_price_cents": 1000,
+                "discount_cents": 0,
+                "tax_collected_cents": 86,
+                "gross_total_cents": 1086,
+                "tax_type": "ca_use_tax",
+                "tax_mode": "exclusive",
+                "jurisdiction": "US-CA",
+                "district_code": "SF",
+                "rate_bps": 863,
+                "statutory_notice": "California use tax separately stated."
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "url": "https://accounts.promptdriven.ai/v2/billing/checkout",
+            "token": "tok_billing_test_42",
+            "headers": { "Idempotency-Key": "11111111-2222-4333-8444-555555555555" },
+            "body": {
+              "pack_id": "starter",
+              "sourcing": {
+                "first_use_address": {
+                  "country": "US",
+                  "state": "CA",
+                  "postal_code": "94105"
+                }
+              },
+              "use": "personal",
+              "requested_tax_mode": "exclusive"
+            }
+          },
+          "call_index": 6,
+          "result": {
+            "status": 200,
+            "body": {
+              "session_id": "cs_test_1",
+              "checkout_url": "https://checkout.stripe.com/c/pay/cs_test_1",
+              "pack_id": "starter",
+              "usd_cents": 1000,
+              "base_pddc": 10000,
+              "bonus_pddc": 0,
+              "total_pddc": 10000,
+              "tax_quote": {
+                "quote_id": "q1",
+                "base_usd_cents": 1000,
+                "discount_cents": 0,
+                "discounted_base_cents": 1000,
+                "taxable_base_cents": 1000,
+                "tax_cents": 86,
+                "expected_gross_cents": 1086,
+                "currency": "usd",
+                "units_pddc": 10000,
+                "tax_mode": "exclusive",
+                "tax_type": "ca_use_tax",
+                "jurisdiction": "US-CA",
+                "district_code": "SF",
+                "effective_rate_bps": 863,
+                "tax_decision": "taxable"
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "url": "https://accounts.promptdriven.ai/v2/billing/checkout",
+            "token": "tok_billing_test_42",
+            "headers": { "Idempotency-Key": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" },
+            "body": {
+              "pack_id": "starter",
+              "sourcing": {
+                "first_use_address": {
+                  "country": "US",
+                  "state": "CA",
+                  "postal_code": "94105"
+                }
+              },
+              "use": "personal",
+              "requested_tax_mode": "exclusive"
+            }
+          },
+          "call_index": 7,
+          "result": {
+            "status": 200,
+            "body": {
+              "session_id": "cs_evil",
+              "checkout_url": "https://checkout.stripe.com.evil.example/pay",
+              "pack_id": "starter",
+              "usd_cents": 1000,
+              "base_pddc": 10000,
+              "bonus_pddc": 0,
+              "total_pddc": 10000
+            }
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "wallet-status-scrubs-internal-fields",
+      "op": "run_billing_command",
+      "input": {
+        "action": "status",
+        "options": { "--json": true },
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "wallet-packs-and-history": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/ok", "=", true],
+          ["result", "/stdout#json:/wallet/balance_pddc", "=", 12000],
+          ["result", "/stdout#json:/auto_reload/card/last4", "=", "4242"],
+          ["result", "/stdout", "not_contains", "api_usd"],
+          ["result", "/stdout", "not_contains", "pm_raw_test_99"],
+          ["calls", "cloud.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "packs-lists-catalog-and-custom-topup",
+      "op": "run_billing_command",
+      "input": {
+        "action": "packs",
+        "options": { "--json": true },
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "wallet-packs-and-history": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/ok", "=", true],
+          ["result", "/stdout#json:/packs/0/pack_id", "=", "starter"],
+          ["result", "/stdout#json:/custom_topup/min_usd_cents", "=", 500],
+          ["calls", "cloud.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "history-limit-10",
+      "op": "run_billing_command",
+      "input": {
+        "action": "history",
+        "options": { "--limit": "10", "--json": true },
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "wallet-packs-and-history": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/ok", "=", true],
+          ["result", "/stdout#json:/limit", "=", 10],
+          ["result", "/stdout#json:/items/0/kind", "=", "purchase"],
+          ["calls", "cloud.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "claim-starter-grant",
+      "op": "run_billing_command",
+      "input": {
+        "action": "claim-starter",
+        "options": { "--json": true },
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "starter-grant-and-receipt": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/credited_pddc", "=", 3000],
+          ["result", "/stdout#json:/balance_pddc", "=", 15000],
+          ["calls", "cloud.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "fetch-private-receipt",
+      "op": "run_billing_command",
+      "input": {
+        "action": "receipt",
+        "args": ["pi_test_123"],
+        "options": { "--json": true },
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "starter-grant-and-receipt": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/receipt/sale_price_cents", "=", 1000],
+          ["result", "/stdout#json:/receipt/tax_collected_cents", "=", 86],
+          ["result", "/stdout#json:/receipt/gross_total_cents", "=", 1086],
+          ["calls", "cloud.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "buy-missing-sourcing-fails-closed",
+      "op": "run_billing_command",
+      "input": {
+        "action": "buy",
+        "args": ["starter"],
+        "options": { "--no-open": true, "--json": true },
+        "env": {},
+        "home": "maya",
+        "stdin_is_tty": false,
+        "stdout_is_tty": false,
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "buy-sourcing-and-stripe-guard": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/stdout#json:/ok", "=", false],
+          ["result", "/stdout#json:/error", "=", "sourcing_address_required"],
+          ["calls", "cloud.request", "=", 0],
+          ["calls", "browser.open", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "buy-with-ca-sourcing-ok",
+      "op": "run_billing_command",
+      "input": {
+        "action": "buy",
+        "args": ["starter"],
+        "options": {
+          "--country": "US",
+          "--state": "CA",
+          "--zip": "94105",
+          "--no-open": true,
+          "--json": true
+        },
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "buy-sourcing-and-stripe-guard": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/checkout_url", "=", "https://checkout.stripe.com/c/pay/cs_test_1"],
+          ["result", "/stdout#json:/tax_quote/tax_cents", "=", 86],
+          ["result", "/stdout#json:/tax_quote/expected_gross_cents", "=", 1086],
+          ["result", "/stdout#json:/idempotency_key", "=", "11111111-2222-4333-8444-555555555555"],
+          ["calls", "cloud.request", "=", 1],
+          ["calls", "browser.open", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "buy-rejects-untrusted-checkout-url",
+      "op": "run_billing_command",
+      "input": {
+        "action": "buy",
+        "args": ["starter"],
+        "options": {
+          "--country": "US",
+          "--state": "CA",
+          "--zip": "94105"
+        },
+        "env": {},
+        "home": "maya",
+        "token": "tok_billing_test_42"
+      },
+      "checks": {
+        "buy-sourcing-and-stripe-guard": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "contains", "https://checkout.stripe.com/"],
+          ["result", "/stdout", "=", ""],
+          ["calls", "browser.open", "=", 0]
+        ]
+      }
+    }
+  ]
+}

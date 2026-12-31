@@ -1,0 +1,22 @@
+{
+  "prompt": "prompts/cli/billing.prompt.md",
+  "prompt_verification": {
+    "code_files": {},
+    "config_files": {
+      "pdd.json": "f24fd1acf94d4a0559cb7c04441b41641c446169cc7eaabc33e49e519bbaea8b"
+    },
+    "contracts": {
+      "contracts/billing.md": "13d8ce67682337905e4f4e934da0bf20c9aca04d0e6afe41ad40238a06f4ac37"
+    },
+    "prompt_sha256": "9fd617e5f92ba8a5bef62a26375057e7fd4ce50fcfe730e13ac2e861eda4fd3e",
+    "scenarios": {
+      "test/runtime/billing-cli.guards.json": "a5ae91b432e8af34697e4608f8bfba769b09ec33a5c1fedf0ed310050165d056",
+      "test/runtime/billing-cli.json": "4579440452a54de09bd36d367d6f6658d3c5048c4024e03b2cd55bd3e9d242e3"
+    },
+    "stories": {
+      "user_stories/billing-cli.md": "5a1724d31a8f59521a4373313cdd9ecf7cd9539fe85d2029670fefee78d0acd0"
+    },
+    "verification_scope": "prompt"
+  },
+  "schema_version": 1
+}

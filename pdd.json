@@ -500,6 +500,32 @@
           "git"
         ],
         "run": "cargo test --locked -p pdd-prove --test blind_audit && cargo test --locked -p pdd-cli --test blind_audit_cli"
+      },
+      {
+        "id": "billing-cli-and-mcp",
+        "name": "PDD Cloud Billing v2 CLI and native Rust MCP stdio multiplexer",
+        "tier": "real-host",
+        "when": [
+          "crates/pdd-accounts/src/cloud/client.rs",
+          "crates/pdd-runtime/src/bridge.rs",
+          "crates/pdd-cli/src/billing/**",
+          "crates/pdd-cli/src/mcp_mux/**",
+          "crates/pdd-cli/src/catalog/**",
+          "crates/pdd-cli/src/dispatch/ecosystem.rs",
+          "crates/pdd-cli/src/dispatch/mod.rs",
+          "crates/pdd-cli/tests/billing_cli_and_mcp.rs",
+          "contracts/billing.md",
+          "prompts/cli/billing.prompt.md",
+          "prompts/cli/mcp-multiplexer.prompt.md",
+          "user_stories/billing-cli.md",
+          "user_stories/mcp-billing-cloud-tools.md",
+          "test/runtime/billing-cli*.json",
+          "test/runtime/mcp-billing-cloud-tools.json"
+        ],
+        "needs": [
+          "cargo"
+        ],
+        "run": "cargo test --locked -p pdd-cli --test billing_cli_and_mcp --test docs --test js_port_help_cli"
       }
     ]
   }

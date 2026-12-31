@@ -20,7 +20,7 @@ use pdd_runtime::manager::{
     refresh_managed_runtime_client, resolve_runtime_client, update_managed_runtime_client,
     RefreshOutcome, ResolveOptions, RUNTIME_CLIENT_NO_INSTALL_ENV,
 };
-use pdd_runtime::{run_jobs, run_mcp};
+use pdd_runtime::run_jobs;
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::tool::{run_install_tool_with_stdin, InstallToolOptions};
@@ -931,7 +931,8 @@ pub(crate) fn dispatch_mcp(opts: &RunCliOptions<'_>) -> i32 {
         );
         return 2;
     }
-    run_mcp(opts.cwd, opts.env)
+    let version = current_version(opts.package_root);
+    crate::mcp_mux::run_mcp_multiplexer(opts, &version)
 }
 
 pub(crate) fn dispatch_accounts(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {

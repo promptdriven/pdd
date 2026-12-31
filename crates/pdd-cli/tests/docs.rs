@@ -30,7 +30,14 @@ fn route_group(route: &RouteSpec) -> &'static str {
         "autopilot" | "metrics" => "autopilot",
         "mcp" => "mcp",
         _ if id.starts_with("autopilot.") => "autopilot",
-        _ if route.local == "tool" || id == "accounts" || id.starts_with("accounts.") => "accounts",
+        _ if route.local == "tool"
+            || id == "accounts"
+            || id.starts_with("accounts.")
+            || id == "billing"
+            || id.starts_with("billing.") =>
+        {
+            "accounts"
+        }
         _ => "other",
     }
 }

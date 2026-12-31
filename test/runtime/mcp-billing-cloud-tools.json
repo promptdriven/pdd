@@ -1,0 +1,355 @@
+{
+  "entry_path": "prompts/cli/mcp-multiplexer.prompt.md",
+  "initial_world": {
+    "files": {},
+    "opened_urls": [],
+    "uuid_calls": 0,
+    "downstream_calls": 0
+  },
+  "simulation": {
+    "billing.run_billing_command": "fake.prompt(prompts/cli/billing.prompt.md#run_billing_command)",
+    "fs.read": "blob.read(/files)",
+    "fs.write": "blob.write(/files)",
+    "browser.open": {
+      "action": "port.write",
+      "world_pointer": "/opened_urls",
+      "result_template": { "opened": true }
+    },
+    "ids.uuid": {
+      "action": "fixture.lookup",
+      "world_pointer": "/uuid_calls",
+      "cases": [
+        { "args": {}, "call_index": 1, "result": "22222222-3333-4444-8555-666666666666" }
+      ]
+    },
+    "downstream.forward": {
+      "action": "fixture.lookup",
+      "world_pointer": "/downstream_calls",
+      "cases": [
+        {
+          "args": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "try_open", "arguments": { "target": "prompts/app.prompt.md" } }
+          },
+          "call_index": 1,
+          "result": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "result": {
+              "content": [{ "type": "text", "text": "{\"try_id\":\"try_1\"}" }],
+              "structuredContent": { "try_id": "try_1" }
+            }
+          }
+        }
+      ]
+    },
+    "cloud.request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "method": "POST",
+            "url": "https://accounts.promptdriven.ai/v2/billing/checkout",
+            "token": "tok_mcp_test_42",
+            "headers": { "Idempotency-Key": "22222222-3333-4444-8555-666666666666" },
+            "body": {
+              "pack_id": "starter",
+              "sourcing": {
+                "first_use_address": {
+                  "country": "US",
+                  "state": "CA",
+                  "postal_code": "94105"
+                }
+              },
+              "use": "personal",
+              "requested_tax_mode": "exclusive"
+            }
+          },
+          "result": {
+            "status": 200,
+            "body": {
+              "session_id": "cs_mcp_1",
+              "checkout_url": "https://checkout.stripe.com/c/pay/cs_mcp_1",
+              "pack_id": "starter",
+              "usd_cents": 1000,
+              "base_pddc": 10000,
+              "bonus_pddc": 0,
+              "total_pddc": 10000,
+              "tax_quote": {
+                "quote_id": "qm1",
+                "base_usd_cents": 1000,
+                "discount_cents": 0,
+                "discounted_base_cents": 1000,
+                "taxable_base_cents": 1000,
+                "tax_cents": 86,
+                "expected_gross_cents": 1086,
+                "currency": "usd",
+                "units_pddc": 10000,
+                "tax_mode": "exclusive",
+                "tax_type": "ca_use_tax",
+                "jurisdiction": "US-CA",
+                "district_code": "SF",
+                "effective_rate_bps": 863,
+                "tax_decision": "taxable"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "accounts_api.request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "method": "GET",
+            "url": "https://accounts.promptdriven.ai/v1/accounts",
+            "token": "tok_mcp_test_42"
+          },
+          "result": {
+            "status": 200,
+            "body": {
+              "accounts": [
+                {
+                  "account_id": "acc_live_1",
+                  "label": "work-codex",
+                  "provider": "codex",
+                  "state": "ready",
+                  "is_owner": true,
+                  "owner_login": "maya",
+                  "shared": false,
+                  "five_hour_left_percent": 90,
+                  "five_hour_used_percent": 10,
+                  "weekly_left_percent": 75,
+                  "weekly_used_percent": 25,
+                  "raw_credential": "synthetic-oauth-sentinel-99"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "url": "https://accounts.promptdriven.ai/v1/accounts/request-access",
+            "token": "tok_mcp_test_42"
+          },
+          "result": {
+            "status": 200,
+            "body": {
+              "status": "approved",
+              "reviewed_at": "2026-07-27T22:13:08Z",
+              "current_terms_version": "2026-01",
+              "github_login": "maya"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "tools-list-has-try-and-9-pdd-tools",
+      "op": "handle_mcp_message",
+      "input": {
+        "message": { "jsonrpc": "2.0", "id": 1, "method": "tools/list" },
+        "downstream_tools": [
+          { "name": "try_open", "description": "Open try", "inputSchema": { "type": "object" } },
+          { "name": "try_state", "description": "Try state", "inputSchema": { "type": "object" } },
+          { "name": "try_run", "description": "Try run", "inputSchema": { "type": "object" } },
+          { "name": "try_observe", "description": "Try observe", "inputSchema": { "type": "object" } },
+          { "name": "try_check", "description": "Try check", "inputSchema": { "type": "object" } },
+          { "name": "try_save_case", "description": "Try save", "inputSchema": { "type": "object" } }
+        ],
+        "env": {},
+        "home": "maya",
+        "token": "tok_mcp_test_42"
+      },
+      "checks": {
+        "tools-list-merges-try-and-safe-pdd-tools": [
+          ["result", "/response/result/tools", "count", 15],
+          ["result", "/response/result/tools/0/name", "=", "try_open"],
+          ["result", "/response/result/tools/5/name", "=", "try_save_case"],
+          ["result", "/response/result/tools/6/name", "=", "pdd_billing_status"],
+          ["result", "/response/result/tools/14/name", "=", "pdd_access_status"],
+          ["result", "/response/result/tools", "not_contains", "pdd_billing_auto_reload_set"],
+          ["result", "/response/result/tools", "not_contains", "pdd_billing_reserve"],
+          ["calls", "accounts_api.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "checkout-missing-sourcing-fails-closed",
+      "op": "handle_mcp_message",
+      "input": {
+        "message": {
+          "jsonrpc": "2.0",
+          "id": 2,
+          "method": "tools/call",
+          "params": { "name": "pdd_billing_checkout", "arguments": { "pack_id": "starter" } }
+        },
+        "env": {},
+        "home": "maya",
+        "token": "tok_mcp_test_42"
+      },
+      "checks": {
+        "billing-checkout-browser-handoff": [
+          ["result", "/forwarded", "=", false],
+          ["result", "/response/result/isError", "=", true],
+          ["result", "/response/result/content/0/text", "contains", "country"],
+          ["calls", "billing.cloud.request", "=", 0],
+          ["calls", "downstream.forward", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "checkout-returns-stripe-url-and-tax-quote",
+      "op": "handle_mcp_message",
+      "input": {
+        "message": {
+          "jsonrpc": "2.0",
+          "id": 3,
+          "method": "tools/call",
+          "params": {
+            "name": "pdd_billing_checkout",
+            "arguments": {
+              "pack_id": "starter",
+              "country": "US",
+              "state": "CA",
+              "postal_code": "94105"
+            }
+          }
+        },
+        "env": {},
+        "home": "maya",
+        "token": "tok_mcp_test_42"
+      },
+      "checks": {
+        "billing-checkout-browser-handoff": [
+          ["result", "/forwarded", "=", false],
+          ["result", "/response/result/structuredContent/checkout_url", "=", "https://checkout.stripe.com/c/pay/cs_mcp_1"],
+          ["result", "/response/result/structuredContent/tax_quote/expected_gross_cents", "=", 1086],
+          ["calls", "billing.browser.open", "=", 0],
+          ["calls", "downstream.forward", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "try-open-forwards-to-downstream",
+      "op": "handle_mcp_message",
+      "input": {
+        "message": {
+          "jsonrpc": "2.0",
+          "id": 4,
+          "method": "tools/call",
+          "params": { "name": "try_open", "arguments": { "target": "prompts/app.prompt.md" } }
+        },
+        "env": {},
+        "home": "maya",
+        "token": "tok_mcp_test_42"
+      },
+      "checks": {
+        "try-tools-forward-unchanged": [
+          ["result", "/forwarded", "=", true],
+          ["result", "/response/result/structuredContent/try_id", "=", "try_1"],
+          ["calls", "downstream.forward", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "accounts-list-strips-secrets",
+      "op": "handle_mcp_message",
+      "input": {
+        "message": {
+          "jsonrpc": "2.0",
+          "id": 5,
+          "method": "tools/call",
+          "params": { "name": "pdd_accounts_list", "arguments": {} }
+        },
+        "env": {},
+        "home": "maya",
+        "token": "tok_mcp_test_42"
+      },
+      "checks": {
+        "accounts-and-access-secret-free": [
+          ["result", "/forwarded", "=", false],
+          ["result", "/response/result/structuredContent/accounts/0/account_id", "=", "acc_live_1"],
+          ["result", "/response/result/structuredContent/accounts/0/label", "=", "work-codex"],
+          ["result", "/response/result/structuredContent/accounts/0/state", "=", "ready"],
+          ["result", "/response/result/content/0/text", "not_contains", "synthetic-oauth-sentinel-99"],
+          ["calls", "accounts_api.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "access-status-read-only",
+      "op": "handle_mcp_message",
+      "input": {
+        "message": {
+          "jsonrpc": "2.0",
+          "id": 6,
+          "method": "tools/call",
+          "params": { "name": "pdd_access_status", "arguments": {} }
+        },
+        "env": {},
+        "home": "maya",
+        "token": "tok_mcp_test_42"
+      },
+      "checks": {
+        "accounts-and-access-secret-free": [
+          ["result", "/forwarded", "=", false],
+          ["result", "/response/result/structuredContent/status", "=", "approved"],
+          ["calls", "accounts_api.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "reject-tier3-auto-reload-set",
+      "op": "handle_mcp_message",
+      "input": {
+        "message": {
+          "jsonrpc": "2.0",
+          "id": 7,
+          "method": "tools/call",
+          "params": { "name": "pdd_billing_auto_reload_set", "arguments": { "enabled": true } }
+        },
+        "env": {},
+        "home": "maya",
+        "token": "tok_mcp_test_42"
+      },
+      "checks": {
+        "tier3-mutators-rejected": [
+          ["result", "/forwarded", "=", false],
+          ["result", "/response/error/code", "=", -32601],
+          ["calls", "accounts_api.request", "=", 0],
+          ["calls", "downstream.forward", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-tier3-reserve",
+      "op": "handle_mcp_message",
+      "input": {
+        "message": {
+          "jsonrpc": "2.0",
+          "id": 8,
+          "method": "tools/call",
+          "params": { "name": "pdd_billing_reserve", "arguments": { "seat_id": "seat-1", "reserve_percent": 50 } }
+        },
+        "env": {},
+        "home": "maya",
+        "token": "tok_mcp_test_42"
+      },
+      "checks": {
+        "tier3-mutators-rejected": [
+          ["result", "/forwarded", "=", false],
+          ["result", "/response/error/code", "=", -32601],
+          ["calls", "accounts_api.request", "=", 0],
+          ["calls", "downstream.forward", "=", 0]
+        ]
+      }
+    }
+  ]
+}
