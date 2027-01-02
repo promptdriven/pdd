@@ -34,7 +34,9 @@ pub use super::codex_identity::{
     build_codex_synthetic_id_token_claims, build_gateway_auth_json,
     build_gateway_auth_json_for_seat, build_synthetic_gateway_id_token,
     build_synthetic_gateway_id_token_for_seat, codex_refresh_url_for_scope,
-    codex_seat_scoped_ids_enabled, SyntheticCodexIdTokenClaims,
+    codex_runtime_auth_matches_lease, codex_seat_scoped_ids_enabled,
+    extract_codex_id_token_chatgpt_account_id, SyntheticCodexIdTokenClaims,
+    CODEX_GATEWAY_SYNTHETIC_ACCOUNT_ID,
 };
 use url::Url;
 use uuid::Uuid;

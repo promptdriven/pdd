@@ -638,7 +638,12 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         let refresh_url = launch_policy
             .refresh_token_url_override
             .as_deref()
-            .map(|url| codex_refresh_url_for_scope(url, session.seat_scoped_ids()));
+            .map(|url| {
+                codex_refresh_url_for_scope(
+                    url,
+                    !session.auto_rotate() && session.seat_scoped_ids(),
+                )
+            });
         let mut child_env = build_clean_codex_child_env_with_refresh(
             env,
             home,

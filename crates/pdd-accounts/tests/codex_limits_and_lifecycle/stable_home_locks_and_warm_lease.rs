@@ -257,43 +257,47 @@ fn replays_wave2_prompt_space_pure_steps_1_to_1() {
         .unwrap()
         .parent()
         .unwrap();
-    let raw =
-        fs::read_to_string(root.join("test/runtime/codex-stable-home-locks-and-warm-lease.json"))
-            .unwrap();
-    let doc: Value = serde_json::from_str(&raw).unwrap();
     let mut verified = 0usize;
-    for step in doc["steps"].as_array().unwrap() {
-        let op = step["op"].as_str().unwrap();
-        let out_val = match op {
-            "plan_codex_runtime_home_hygiene" => {
-                let inp: PlanCodexRuntimeHomeHygieneInput =
-                    serde_json::from_value(step["input"].clone()).unwrap();
-                serde_json::to_value(plan_codex_runtime_home_hygiene(&inp)).unwrap()
-            }
-            "build_codex_synthetic_id_token_claims" => {
-                let i = &step["input"];
-                serde_json::to_value(build_codex_synthetic_id_token_claims(
-                    i.get("account_id").and_then(Value::as_str),
-                    i.get("account_id_hash12").and_then(Value::as_str),
-                    i.get("label").and_then(Value::as_str),
-                    i.get("plan_type").and_then(Value::as_str),
-                    i.get("seat_scoped_ids").and_then(Value::as_bool) == Some(true),
-                ))
-                .unwrap()
-            }
-            _ => continue,
-        };
-        verified += 1;
-        for assertions in step["checks"].as_object().unwrap().values() {
-            for a in assertions.as_array().unwrap() {
-                let ptr = a[1].as_str().unwrap();
-                let expected = &a[3];
-                let actual = out_val.pointer(ptr).unwrap_or(&Value::Null);
-                assert_eq!(actual, expected, "step {} pointer {ptr}", step["id"]);
+    for scenario in [
+        "test/runtime/codex-stable-home-locks-and-warm-lease.json",
+        "test/runtime/codex-stable-home-locks-and-warm-lease.identity.json",
+    ] {
+        let raw = fs::read_to_string(root.join(scenario)).unwrap();
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        for step in doc["steps"].as_array().unwrap() {
+            let op = step["op"].as_str().unwrap();
+            let out_val = match op {
+                "plan_codex_runtime_home_hygiene" => {
+                    let inp: PlanCodexRuntimeHomeHygieneInput =
+                        serde_json::from_value(step["input"].clone()).unwrap();
+                    serde_json::to_value(plan_codex_runtime_home_hygiene(&inp)).unwrap()
+                }
+                "build_codex_synthetic_id_token_claims" => {
+                    let i = &step["input"];
+                    serde_json::to_value(build_codex_synthetic_id_token_claims(
+                        i.get("account_id").and_then(Value::as_str),
+                        i.get("account_id_hash12").and_then(Value::as_str),
+                        i.get("label").and_then(Value::as_str),
+                        i.get("plan_type").and_then(Value::as_str),
+                        i.get("seat_scoped_ids").and_then(Value::as_bool) == Some(true),
+                        i.get("auto_rotate").and_then(Value::as_bool),
+                    ))
+                    .unwrap()
+                }
+                _ => continue,
+            };
+            verified += 1;
+            for assertions in step["checks"].as_object().unwrap().values() {
+                for a in assertions.as_array().unwrap() {
+                    let ptr = a[1].as_str().unwrap();
+                    let expected = &a[3];
+                    let actual = out_val.pointer(ptr).unwrap_or(&Value::Null);
+                    assert_eq!(actual, expected, "step {} pointer {ptr}", step["id"]);
+                }
             }
         }
     }
-    assert_eq!(verified, 6);
+    assert_eq!(verified, 8);
 }
 
 #[test]
@@ -631,7 +635,7 @@ exit 0
     );
 
     // 2. First unpinned exec acquires 1 lease, keeps warm lease on clean exit (0 releases),
-    //    and writes aligned seat-scoped synthetic id_token claims!
+    //    and keeps rotation-invariant acct_pdd_gateway claims even when gateway advertises codex_seat_scoped_ids!
     let r1 = Command::new(pdd_codex_bin)
         .args(["exec", "first"])
         .current_dir(tmp.path())
@@ -647,30 +651,25 @@ exit 0
         "clean exit should enter 120s warm lease grace instead of releasing"
     );
 
-    // Verify aligned synthetic id_token JWT claims from auth.json!
+    // Verify rotation-invariant gateway synthetic id_token JWT claims for auto_rotate=true!
     let auth_line = out1.lines().find(|l| l.starts_with("AUTH_JSON=")).unwrap();
     let auth_val: Value = serde_json::from_str(auth_line.trim_start_matches("AUTH_JSON=")).unwrap();
-    let mut hasher = Sha256::new();
-    hasher.update(b"acc_cx6");
-    let expected_h = &format!("{:x}", hasher.finalize())[..12];
-    let expected_acct = format!("acct_pdd_{expected_h}");
-    let expected_user = format!("user_pdd_{expected_h}");
-    assert_eq!(auth_val["tokens"]["account_id"], expected_acct);
+    assert_eq!(auth_val["tokens"]["account_id"], "acct_pdd_gateway");
     let jwt = auth_val["tokens"]["id_token"].as_str().unwrap();
     let jwt_parts: Vec<&str> = jwt.split('.').collect();
     let payload_bytes = base64url_decode(jwt_parts[1]).unwrap();
     let payload: Value = serde_json::from_slice(&payload_bytes).unwrap();
     assert_eq!(payload["exp"], 4_102_444_800i64);
     assert_eq!(payload["iat"], 1_700_000_000i64);
-    assert_eq!(payload["sub"], expected_user);
-    assert_eq!(payload["email"], "team-cx-6@pdd.local");
+    assert_eq!(payload["sub"], "user_pdd_gateway");
+    assert!(payload.get("email").is_none());
     assert_eq!(
         payload["https://api.openai.com/auth"]["chatgpt_account_id"],
-        expected_acct
+        "acct_pdd_gateway"
     );
     assert_eq!(
         payload["https://api.openai.com/auth"]["chatgpt_user_id"],
-        expected_user
+        "user_pdd_gateway"
     );
     assert_eq!(
         payload["https://api.openai.com/auth"]["chatgpt_plan_type"],
@@ -681,8 +680,8 @@ exit 0
         .find_map(|l| l.strip_prefix("REFRESH_URL="))
         .unwrap_or_default();
     assert!(
-        refresh1.is_empty() || refresh1.ends_with("codex_seat_scoped_ids=1"),
-        "seat-scoped lease must opt the refresh URL into seat-scoped claims: {refresh1}"
+        !refresh1.contains("codex_seat_scoped_ids="),
+        "auto_rotate lease must omit codex_seat_scoped_ids=1 on refresh URL: {refresh1}"
     );
 
     // 3. Second rapid sequential exec REUSES warm lease (still 1 total Cloud lease call!).
@@ -838,6 +837,38 @@ exit 0
         .trim_start_matches("ROLLOUT_PATH=")
         .to_string();
     assert!(pin_home_1.contains("pdd-codex-pin-"), "{pin_home_1}");
+    // Pinned (`--account beta`, auto_rotate=false) MUST keep seat-scoped acct_pdd_<hash12>
+    // and opt the refresh URL into `codex_seat_scoped_ids=1`!
+    let pin_auth_line = p1_out
+        .lines()
+        .find(|l| l.starts_with("AUTH_JSON="))
+        .unwrap();
+    let pin_auth: Value =
+        serde_json::from_str(pin_auth_line.trim_start_matches("AUTH_JSON=")).unwrap();
+    let mut beta_hasher = Sha256::new();
+    beta_hasher.update(b"acc_beta");
+    let beta_h = &format!("{:x}", beta_hasher.finalize())[..12];
+    let expected_beta_acct = format!("acct_pdd_{beta_h}");
+    let expected_beta_user = format!("user_pdd_{beta_h}");
+    assert_eq!(pin_auth["tokens"]["account_id"], expected_beta_acct);
+    let pin_jwt = pin_auth["tokens"]["id_token"].as_str().unwrap();
+    let pin_payload: Value =
+        serde_json::from_slice(&base64url_decode(pin_jwt.split('.').nth(1).unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(pin_payload["sub"], expected_beta_user);
+    assert_eq!(pin_payload["email"], "beta@pdd.local");
+    assert_eq!(
+        pin_payload["https://api.openai.com/auth"]["chatgpt_account_id"],
+        expected_beta_acct
+    );
+    let pin_refresh = p1_out
+        .lines()
+        .find_map(|l| l.strip_prefix("REFRESH_URL="))
+        .unwrap_or_default();
+    assert!(
+        pin_refresh.ends_with("codex_seat_scoped_ids=1"),
+        "pinned seat-scoped lease must opt the refresh URL into seat-scoped claims: {pin_refresh}"
+    );
     assert!(
         Path::new(&rollout_path).exists(),
         "pinned rollout_path must STILL resolve after pinned exit!"
@@ -1062,14 +1093,289 @@ fn codex_refresh_url_scope_and_capability_flag_detection() {
     );
     let already = format!("{base}?codex_seat_scoped_ids=1");
     assert_eq!(codex_refresh_url_for_scope(&already, true), already);
+    // Explicitly pinned (auto_rotate: false) with codex_seat_scoped_ids: true -> enabled.
     assert!(codex_seat_scoped_ids_enabled(
-        &json!({"codex_seat_scoped_ids": true})
+        &json!({"codex_seat_scoped_ids": true, "auto_rotate": false})
     ));
     assert!(codex_seat_scoped_ids_enabled(
+        &json!({"codex_seat_scoped_ids": true, "lease": {"auto_rotate": false}})
+    ));
+    assert!(codex_seat_scoped_ids_enabled(
+        &json!({"lease": {"codex_seat_scoped_ids": true, "auto_rotate": false}})
+    ));
+    // Auto-rotating or unspecified/null auto_rotate -> fail closed!
+    assert!(!codex_seat_scoped_ids_enabled(
+        &json!({"codex_seat_scoped_ids": true})
+    ));
+    assert!(!codex_seat_scoped_ids_enabled(
         &json!({"lease": {"codex_seat_scoped_ids": true}})
     ));
     assert!(!codex_seat_scoped_ids_enabled(
-        &json!({"codex_seat_scoped_ids": "true"})
+        &json!({"codex_seat_scoped_ids": true, "auto_rotate": true})
     ));
-    assert!(!codex_seat_scoped_ids_enabled(&json!({"lease": {}})));
+    assert!(!codex_seat_scoped_ids_enabled(
+        &json!({"codex_seat_scoped_ids": true, "lease": {"auto_rotate": true}})
+    ));
+    assert!(!codex_seat_scoped_ids_enabled(
+        &json!({"codex_seat_scoped_ids": true, "lease": {"auto_rotate": null}})
+    ));
+    assert!(!codex_seat_scoped_ids_enabled(
+        &json!({"auto_rotate": true, "lease": {"codex_seat_scoped_ids": true, "auto_rotate": false}})
+    ));
+    assert!(!codex_seat_scoped_ids_enabled(
+        &json!({"codex_seat_scoped_ids": "true", "auto_rotate": false})
+    ));
+    assert!(!codex_seat_scoped_ids_enabled(
+        &json!({"lease": {"auto_rotate": false}})
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_auto_rotate_survives_server_seat_rotation_and_recovers_drifted_dir() {
+    use pdd_accounts::wrappers::codex::apply_codex_heartbeat_refresh;
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = MockParityCloud::start(vec![
+        json!({
+            "account_id": "acc_seat_a",
+            "label": "seat-a",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "plan_type": "Business"
+        }),
+        json!({
+            "account_id": "acc_seat_b",
+            "label": "seat-b",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "plan_type": "pro"
+        }),
+    ]);
+    // Even if an older gateway returns codex_seat_scoped_ids: true on auto_rotate leases,
+    // the CLI must keep auto_rotate on acct_pdd_gateway while pinned stays seat-scoped.
+    server.state.lock().unwrap().seat_scoped_ids = true;
+
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let rt_root = tmp.path().join("rt");
+
+    let ready_marker = tmp.path().join("sibling-ready");
+    let exit_marker = tmp.path().join("sibling-exit");
+    let fake_codex = write_script(
+        tmp.path(),
+        "fake-codex",
+        &format!(
+            r#"#!/bin/sh
+echo "AUTH_JSON=$(cat "$CODEX_HOME/auth.json" | tr -d '\n')"
+echo "LEASE_JSON=$(cat "$CODEX_HOME/lease.json" | tr -d '\n')"
+echo "REFRESH_URL=${{CODEX_REFRESH_TOKEN_URL_OVERRIDE:-}}"
+if [ "${{HOLD_SIBLING:-0}}" = "1" ]; then
+  touch "{}"
+  while [ ! -f "{}" ]; do sleep 0.02; done
+fi
+exit 0
+"#,
+            ready_marker.display(),
+            exit_marker.display(),
+        ),
+    );
+
+    let env = base_env(&home, &state, &rt_root, &server.origin, &fake_codex);
+    let pdd_codex_bin = env!("CARGO_BIN_EXE_pdd-codex");
+
+    // 1. Start sibling #1 (unpinned, auto_rotate: true) on seat-a.
+    let mut env_sib1 = env.clone();
+    env_sib1.insert("HOLD_SIBLING".into(), "1".into());
+    let sib1 = Command::new(pdd_codex_bin)
+        .args(["exec", "hold-sibling"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env_sib1)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready_marker.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready_marker.exists(), "sibling #1 did not start in time");
+    assert_eq!(server.state.lock().unwrap().lease_calls, 1);
+
+    let shared_dir = shared_codex_runtime_dir_path(&env, None, None);
+    let lease_before: Value =
+        serde_json::from_str(&fs::read_to_string(shared_dir.join("lease.json")).unwrap()).unwrap();
+    let auth_before: Value =
+        serde_json::from_str(&fs::read_to_string(shared_dir.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(lease_before["account_id"], "acc_seat_a");
+    assert_eq!(lease_before["codex_seat_scoped_ids"], false);
+    assert_eq!(auth_before["tokens"]["account_id"], "acct_pdd_gateway");
+
+    // 2. Simulate server-side auto-rotation via heartbeat: seat-a -> seat-b.
+    apply_codex_heartbeat_refresh(
+        &shared_dir.join("lease.json"),
+        lease_before["lease_id"].as_str().unwrap(),
+        &json!({
+            "expires_at": "2030-01-02T00:00:00.000Z",
+            "codex_seat_scoped_ids": true,
+            "account": {
+                "account_id": "acc_seat_b",
+                "label": "seat-b",
+                "is_owner": true
+            }
+        }),
+        1_750_000_060_000,
+    );
+
+    // 3. Launch sibling #2 while sibling #1 is still alive:
+    //    MUST reuse the shared lease (still 1 lease call!), see seat-b in lease.json,
+    //    keep auth.json on acct_pdd_gateway, and omit codex_seat_scoped_ids=1!
+    let sib2 = Command::new(pdd_codex_bin)
+        .args(["exec", "sibling-after-rotation"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(
+        sib2.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&sib2.stderr)
+    );
+    assert_eq!(
+        server.state.lock().unwrap().lease_calls,
+        1,
+        "sibling #2 must reuse rotated auto_rotate lease without extra Cloud lease call"
+    );
+    let sib2_out = String::from_utf8_lossy(&sib2.stdout);
+    let sib2_auth: Value = serde_json::from_str(
+        sib2_out
+            .lines()
+            .find_map(|l| l.strip_prefix("AUTH_JSON="))
+            .unwrap(),
+    )
+    .unwrap();
+    let sib2_lease: Value = serde_json::from_str(
+        sib2_out
+            .lines()
+            .find_map(|l| l.strip_prefix("LEASE_JSON="))
+            .unwrap(),
+    )
+    .unwrap();
+    let sib2_refresh = sib2_out
+        .lines()
+        .find_map(|l| l.strip_prefix("REFRESH_URL="))
+        .unwrap_or_default();
+    assert_eq!(sib2_lease["account_id"], "acc_seat_b");
+    assert_eq!(sib2_lease["codex_seat_scoped_ids"], false);
+    assert_eq!(sib2_auth["tokens"]["account_id"], "acct_pdd_gateway");
+    assert!(!sib2_refresh.contains("codex_seat_scoped_ids="));
+
+    // 4. Simulate pre-fix 0.2.15 drifted runtime dir while sibling #1 is STILL alive:
+    //    lease.json rotated to seat-b with codex_seat_scoped_ids: true, while auth.json
+    //    carries seat-a's seat-scoped acct_pdd_<hash12>.
+    let drifted_auth = build_gateway_auth_json_for_seat(
+        "pddg_lse_1_seat_tok",
+        Some("Business"),
+        Some("acc_seat_a"),
+        Some("seat-a"),
+        true,
+        Some(1_750_000_000_000),
+    );
+    fs::write(shared_dir.join("auth.json"), drifted_auth.to_string()).unwrap();
+    fs::set_permissions(
+        shared_dir.join("auth.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let mut drifted_lease = sib2_lease.clone();
+    drifted_lease["codex_seat_scoped_ids"] = json!(true);
+    fs::write(shared_dir.join("lease.json"), drifted_lease.to_string()).unwrap();
+    fs::set_permissions(
+        shared_dir.join("lease.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    // Launch sibling #3: MUST refuse the drifted runtime dir, request a fresh Cloud lease
+    // (lease_calls becomes 2), and recover auth.json to acct_pdd_gateway!
+    let sib3 = Command::new(pdd_codex_bin)
+        .args(["exec", "recover-drifted"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(
+        sib3.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&sib3.stderr)
+    );
+    assert_eq!(
+        server.state.lock().unwrap().lease_calls,
+        2,
+        "drifted pre-fix dir must be rejected and replaced with a fresh Cloud lease"
+    );
+    let sib3_out = String::from_utf8_lossy(&sib3.stdout);
+    let sib3_auth: Value = serde_json::from_str(
+        sib3_out
+            .lines()
+            .find_map(|l| l.strip_prefix("AUTH_JSON="))
+            .unwrap(),
+    )
+    .unwrap();
+    let sib3_lease: Value = serde_json::from_str(
+        sib3_out
+            .lines()
+            .find_map(|l| l.strip_prefix("LEASE_JSON="))
+            .unwrap(),
+    )
+    .unwrap();
+    let sib3_refresh = sib3_out
+        .lines()
+        .find_map(|l| l.strip_prefix("REFRESH_URL="))
+        .unwrap_or_default();
+    assert_eq!(sib3_auth["tokens"]["account_id"], "acct_pdd_gateway");
+    assert_eq!(sib3_lease["codex_seat_scoped_ids"], false);
+    assert!(!sib3_refresh.contains("codex_seat_scoped_ids="));
+
+    // Cleanly stop sibling #1.
+    fs::write(&exit_marker, b"done").unwrap();
+    let sib1_out = sib1.wait_with_output().unwrap();
+    assert_eq!(sib1_out.status.code(), Some(0));
+
+    // 5. Control: pinned `--account seat-b` STILL uses seat-scoped acct_pdd_<hash12>
+    //    and `?codex_seat_scoped_ids=1`!
+    let pinned = Command::new(pdd_codex_bin)
+        .args(["--account", "seat-b", "exec", "pinned-check"])
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(pinned.status.code(), Some(0));
+    let pin_out = String::from_utf8_lossy(&pinned.stdout);
+    let pin_auth: Value = serde_json::from_str(
+        pin_out
+            .lines()
+            .find_map(|l| l.strip_prefix("AUTH_JSON="))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut sb_hasher = Sha256::new();
+    sb_hasher.update(b"acc_seat_b");
+    let expected_sb = format!("acct_pdd_{}", &format!("{:x}", sb_hasher.finalize())[..12]);
+    assert_eq!(pin_auth["tokens"]["account_id"], expected_sb);
+    let pin_refresh = pin_out
+        .lines()
+        .find_map(|l| l.strip_prefix("REFRESH_URL="))
+        .unwrap_or_default();
+    assert!(pin_refresh.ends_with("codex_seat_scoped_ids=1"));
 }
