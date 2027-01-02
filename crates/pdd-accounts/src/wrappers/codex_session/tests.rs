@@ -329,3 +329,269 @@ fn activate_stable_herdr_hooks_handles_malformed_and_upgrades_legacy_personal_ho
     );
     deactivate_stable_herdr_hooks(&session);
 }
+
+#[test]
+fn write_codex_lease_files_auto_rotate_uses_gateway_identity_and_pinned_uses_seat_scoped() {
+    use crate::config::codex_gateway::{
+        build_codex_synthetic_id_token_claims, extract_codex_id_token_chatgpt_account_id,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let now_ms = 1_750_000_000_000i64;
+
+    // 1. auto_rotate=true ignores codex_seat_scoped_ids: true (even from an older gateway).
+    let shared_dir = tmp.path().join("shared");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let rotating_reply = json!({
+        "state": "leased",
+        "codex_seat_scoped_ids": true,
+        "account": {
+            "account_id": "acc_seat_a",
+            "label": "seat-a",
+            "is_owner": true,
+            "plan_type": "Business"
+        },
+        "lease": {
+            "lease_id": "lse_rot_1",
+            "delivery_mode": "gateway_grant",
+            "codex_gateway_token": "pddg_rot_1_tok",
+            "codex_gateway_url": "https://gw.example/v1/codex-gateway/lse_rot_1",
+            "codex_backend_api_url": "https://gw.example/v1/codex-gateway/backend-api",
+            "expires_at": "2030-01-01T23:59:59.000Z",
+            "auto_rotate": true,
+            "codex_seat_scoped_ids": true,
+            "plan_type": "Business"
+        }
+    });
+    let info = write_codex_lease_files(
+        &shared_dir,
+        &rotating_reply,
+        true,
+        now_ms,
+        None,
+        None,
+        Some(Some("acc_seat_a")),
+    )
+    .unwrap();
+    assert!(!info.seat_scoped_ids);
+    let auth: Value =
+        serde_json::from_str(&fs::read_to_string(shared_dir.join("auth.json")).unwrap()).unwrap();
+    let lease: Value =
+        serde_json::from_str(&fs::read_to_string(shared_dir.join("lease.json")).unwrap()).unwrap();
+    assert_eq!(auth["tokens"]["account_id"], "acct_pdd_gateway");
+    assert_eq!(
+        extract_codex_id_token_chatgpt_account_id(auth["tokens"]["id_token"].as_str().unwrap())
+            .as_deref(),
+        Some("acct_pdd_gateway")
+    );
+    assert_eq!(lease["codex_seat_scoped_ids"], false);
+    assert_eq!(lease["auto_rotate"], true);
+
+    // 2. Pinned (auto_rotate=false) with lease.auto_rotate=false and codex_seat_scoped_ids=true
+    //    keeps seat-scoped acct_pdd_<hash12>.
+    let pin_dir = tmp.path().join("pinned");
+    fs::create_dir_all(&pin_dir).unwrap();
+    let pinned_reply = json!({
+        "state": "leased",
+        "codex_seat_scoped_ids": true,
+        "account": {
+            "account_id": "acc_seat_a",
+            "label": "seat-a",
+            "is_owner": true,
+            "plan_type": "Business"
+        },
+        "lease": {
+            "lease_id": "lse_pin_1",
+            "delivery_mode": "gateway_grant",
+            "codex_gateway_token": "pddg_pin_1_tok",
+            "codex_gateway_url": "https://gw.example/v1/codex-gateway/lse_pin_1",
+            "codex_backend_api_url": "https://gw.example/v1/codex-gateway/backend-api",
+            "expires_at": "2030-01-01T23:59:59.000Z",
+            "auto_rotate": false,
+            "plan_type": "Business"
+        }
+    });
+    let expected_pinned = build_codex_synthetic_id_token_claims(
+        Some("acc_seat_a"),
+        None,
+        Some("seat-a"),
+        Some("Business"),
+        true,
+        Some(false),
+    );
+    let pin_info = write_codex_lease_files(
+        &pin_dir,
+        &pinned_reply,
+        false,
+        now_ms,
+        Some(1234),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(pin_info.seat_scoped_ids);
+    let pin_auth: Value =
+        serde_json::from_str(&fs::read_to_string(pin_dir.join("auth.json")).unwrap()).unwrap();
+    let pin_lease: Value =
+        serde_json::from_str(&fs::read_to_string(pin_dir.join("lease.json")).unwrap()).unwrap();
+    assert_eq!(
+        pin_auth["tokens"]["account_id"],
+        expected_pinned.tokens_account_id
+    );
+    assert_eq!(
+        extract_codex_id_token_chatgpt_account_id(pin_auth["tokens"]["id_token"].as_str().unwrap())
+            .as_deref(),
+        Some(expected_pinned.chatgpt_account_id.as_str())
+    );
+    assert_eq!(pin_lease["codex_seat_scoped_ids"], true);
+
+    // 3. Pinned reply omitting auto_rotate fails closed to acct_pdd_gateway.
+    let pin_omitted_dir = tmp.path().join("pinned-omitted");
+    fs::create_dir_all(&pin_omitted_dir).unwrap();
+    let mut omitted_reply = pinned_reply.clone();
+    omitted_reply["lease"]
+        .as_object_mut()
+        .unwrap()
+        .remove("auto_rotate");
+    let omitted_info = write_codex_lease_files(
+        &pin_omitted_dir,
+        &omitted_reply,
+        false,
+        now_ms,
+        Some(1234),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!omitted_info.seat_scoped_ids);
+    let omitted_auth: Value =
+        serde_json::from_str(&fs::read_to_string(pin_omitted_dir.join("auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(omitted_auth["tokens"]["account_id"], "acct_pdd_gateway");
+}
+
+#[test]
+fn heartbeat_rotation_preserves_reusability_and_guard_rejects_drifted_runtime_dirs() {
+    use crate::config::codex_gateway::{
+        build_gateway_auth_json_for_seat, codex_runtime_auth_matches_lease,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let now_ms = 1_750_000_000_000i64;
+    let uid = Some(super::current_uid());
+
+    // 1. Healthy auto_rotate=true dir stays reusable after server-side heartbeat rotation seat-a -> seat-b.
+    let healthy_dir = tmp.path().join("healthy");
+    fs::create_dir_all(&healthy_dir).unwrap();
+    let reply_a = json!({
+        "state": "leased",
+        "codex_seat_scoped_ids": true,
+        "account": { "account_id": "acc_seat_a", "label": "seat-a", "is_owner": true, "plan_type": "pro" },
+        "lease": {
+            "lease_id": "lse_shared_rot",
+            "delivery_mode": "gateway_grant",
+            "codex_gateway_token": "pddg_shared_rot_tok",
+            "codex_gateway_url": "https://gw.example/v1/codex-gateway/lse_shared_rot",
+            "codex_backend_api_url": "https://gw.example/v1/codex-gateway/backend-api",
+            "expires_at": "2030-01-01T23:59:59.000Z",
+            "auto_rotate": true
+        }
+    });
+    write_codex_lease_files(&healthy_dir, &reply_a, true, now_ms, None, None, None).unwrap();
+    apply_codex_heartbeat_refresh(
+        &healthy_dir.join("lease.json"),
+        "lse_shared_rot",
+        &json!({
+            "expires_at": "2030-01-02T00:30:00.000Z",
+            "codex_seat_scoped_ids": true,
+            "account": { "account_id": "acc_seat_b", "label": "seat-b", "is_owner": true }
+        }),
+        now_ms + 30_000,
+    );
+    let reused = read_reusable_runtime_lease(&healthy_dir, now_ms + 60_000, None, uid)
+        .expect("rotated auto_rotate lease on acct_pdd_gateway must remain reusable");
+    assert_eq!(reused.account_id.as_deref(), Some("acc_seat_b"));
+    assert_eq!(reused.label.as_deref(), Some("seat-b"));
+    assert!(!reused.seat_scoped_ids);
+
+    // 2. Drifted pre-fix 0.2.15 dir: lease.json rotated to seat-b (codex_seat_scoped_ids: true)
+    //    while auth.json holds seat-a's acct_pdd_<hash12> -> MUST be refused.
+    let drifted_dir = tmp.path().join("drifted-0215");
+    fs::create_dir_all(&drifted_dir).unwrap();
+    let seat_a_auth = build_gateway_auth_json_for_seat(
+        "pddg_drifted_tok",
+        Some("pro"),
+        Some("acc_seat_a"),
+        Some("seat-a"),
+        true,
+        Some(now_ms),
+    );
+    fs::write(drifted_dir.join("auth.json"), seat_a_auth.to_string()).unwrap();
+    fs::write(
+        drifted_dir.join("lease.json"),
+        json!({
+            "lease_id": "lse_drifted",
+            "account_id": "acc_seat_b",
+            "label": "seat-b",
+            "backend_api_url": "https://gw.example/v1/codex-gateway/backend-api",
+            "expires_at": "2030-01-01T23:59:59.000Z",
+            "auto_rotate": true,
+            "codex_seat_scoped_ids": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        read_reusable_runtime_lease(&drifted_dir, now_ms + 60_000, None, uid).is_none(),
+        "drifted pre-fix dir (seat-b lease + seat-a auth) must be rejected"
+    );
+
+    // 3. Even if lease.json has codex_seat_scoped_ids: false, stale seat-scoped auth.json is rejected.
+    fs::write(
+        drifted_dir.join("lease.json"),
+        json!({
+            "lease_id": "lse_drifted",
+            "account_id": "acc_seat_a",
+            "label": "seat-a",
+            "backend_api_url": "https://gw.example/v1/codex-gateway/backend-api",
+            "expires_at": "2030-01-01T23:59:59.000Z",
+            "auto_rotate": true,
+            "codex_seat_scoped_ids": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        read_reusable_runtime_lease(&drifted_dir, now_ms + 60_000, None, uid).is_none(),
+        "auto_rotate dir whose auth.json carries seat-scoped acct_pdd_<hash12> must be rejected"
+    );
+
+    // 4. Internal mismatch: tokens.account_id is acct_pdd_gateway but JWT chatgpt_account_id is seat-scoped.
+    let mut mixed_auth = seat_a_auth.clone();
+    mixed_auth["tokens"]["account_id"] = json!("acct_pdd_gateway");
+    fs::write(drifted_dir.join("auth.json"), mixed_auth.to_string()).unwrap();
+    assert!(
+        read_reusable_runtime_lease(&drifted_dir, now_ms + 60_000, None, uid).is_none(),
+        "auto_rotate dir whose JWT chatgpt_account_id is seat-scoped must be rejected"
+    );
+
+    // 5. Direct codex_runtime_auth_matches_lease check for pinned (auto_rotate: false) seat-scoped leases.
+    let pinned_meta_a = json!({
+        "account_id": "acc_seat_a",
+        "auto_rotate": false,
+        "codex_seat_scoped_ids": true
+    });
+    let pinned_meta_b = json!({
+        "account_id": "acc_seat_b",
+        "auto_rotate": false,
+        "codex_seat_scoped_ids": true
+    });
+    assert!(codex_runtime_auth_matches_lease(
+        pinned_meta_a.as_object().unwrap(),
+        seat_a_auth.as_object().unwrap()
+    ));
+    assert!(!codex_runtime_auth_matches_lease(
+        pinned_meta_b.as_object().unwrap(),
+        seat_a_auth.as_object().unwrap()
+    ));
+}

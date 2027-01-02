@@ -1,14 +1,18 @@
 // Prompt: prompts/cli/pdd-codex.prompt.md
 
-//! Synthetic Codex `auth.json` identity: seat-scoped pseudonymous `id_token` claims that
-//! PDD Cloud opts into with `codex_seat_scoped_ids`, and the legacy gateway identity otherwise.
+//! Synthetic Codex `auth.json` identity: seat-scoped pseudonymous `id_token` claims for
+//! explicitly pinned (`auto_rotate: false`) leases when PDD Cloud advertises
+//! `codex_seat_scoped_ids`, and the rotation-invariant gateway identity (`acct_pdd_gateway`)
+//! for all auto-rotating or legacy leases.
 
-use crate::core::types::{base64url_encode, iso_from_epoch_ms, now_epoch_ms};
+use crate::core::types::{base64url_decode, base64url_encode, iso_from_epoch_ms, now_epoch_ms};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
+
+pub const CODEX_GATEWAY_SYNTHETIC_ACCOUNT_ID: &str = "acct_pdd_gateway";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntheticCodexIdTokenClaims {
@@ -84,16 +88,118 @@ fn is_valid_hash12(s: &str) -> bool {
     s.len() == 12 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// PDD Cloud opts a Codex lease into seat-scoped synthetic identities with
-/// `codex_seat_scoped_ids: true` (top level or inside `lease`). Without it the
-/// client keeps the legacy gateway identity that older PDD Cloud routing expects.
+/// PDD Cloud opts an explicitly pinned (`auto_rotate: false`) Codex lease into
+/// seat-scoped synthetic identities with `codex_seat_scoped_ids: true` (top level
+/// or inside `lease`). Auto-rotating or unspecified leases (`auto_rotate` is
+/// `true`, `null`, or omitted) always fail closed to the rotation-invariant
+/// gateway identity (`acct_pdd_gateway`).
 pub fn codex_seat_scoped_ids_enabled(reply: &Value) -> bool {
     let flag = |v: &Value| v.get("codex_seat_scoped_ids").and_then(Value::as_bool) == Some(true);
-    flag(reply) || reply.get("lease").is_some_and(flag)
+    if !(flag(reply) || reply.get("lease").is_some_and(flag)) {
+        return false;
+    }
+    let top_auto_rotate = reply.get("auto_rotate");
+    let lease_auto_rotate = reply.get("lease").and_then(|l| l.get("auto_rotate"));
+    if top_auto_rotate.and_then(Value::as_bool) == Some(true)
+        || lease_auto_rotate.and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    let effective = lease_auto_rotate.or(top_auto_rotate);
+    effective.and_then(Value::as_bool) == Some(false)
+}
+
+/// Extract `https://api.openai.com/auth.chatgpt_account_id` from a JWT `id_token`.
+/// Returns `None` if malformed, non-JSON, or missing the claim.
+pub fn extract_codex_id_token_chatgpt_account_id(id_token: &str) -> Option<String> {
+    let mut parts = id_token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() || payload_b64.is_empty() {
+        return None;
+    }
+    let payload_bytes = base64url_decode(payload_b64)?;
+    let payload: Value = serde_json::from_slice(&payload_bytes).ok()?;
+    payload
+        .get("https://api.openai.com/auth")
+        .and_then(|a| a.get("chatgpt_account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Verify that runtime `auth.json` matches the expected synthetic identity for `lease.json`.
+///
+/// - Rotating or unspecified leases (`auto_rotate != Some(false)`) must NOT have
+///   `codex_seat_scoped_ids: true`, and any `tokens.account_id` or JWT `chatgpt_account_id`
+///   present in `auth.json` must equal `"acct_pdd_gateway"`.
+/// - Explicitly pinned leases (`auto_rotate == Some(false)`) with `codex_seat_scoped_ids: true`
+///   require both `tokens.account_id` and JWT `chatgpt_account_id` to equal the seat's
+///   deterministic synthetic account ID (`acct_pdd_<hash12>` or `"acct_pdd_gateway"` if blank).
+pub fn codex_runtime_auth_matches_lease(
+    meta: &Map<String, Value>,
+    auth: &Map<String, Value>,
+) -> bool {
+    let auto_rotate = meta.get("auto_rotate").and_then(Value::as_bool);
+    let meta_seat_scoped = meta.get("codex_seat_scoped_ids").and_then(Value::as_bool) == Some(true);
+    let is_pinned = auto_rotate == Some(false);
+    if !is_pinned && meta_seat_scoped {
+        return false;
+    }
+    let expected_account_id = if is_pinned && meta_seat_scoped {
+        let seat_id = meta.get("account_id").and_then(Value::as_str);
+        build_codex_synthetic_id_token_claims(seat_id, None, None, None, true, Some(false))
+            .tokens_account_id
+    } else {
+        CODEX_GATEWAY_SYNTHETIC_ACCOUNT_ID.to_string()
+    };
+
+    let Some(tokens) = auth.get("tokens").and_then(Value::as_object) else {
+        return false;
+    };
+
+    match tokens.get("account_id") {
+        Some(val) => {
+            let Some(actual) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if actual != expected_account_id {
+                return false;
+            }
+        }
+        None => {
+            if is_pinned && meta_seat_scoped {
+                return false;
+            }
+        }
+    }
+
+    match tokens.get("id_token") {
+        Some(val) => {
+            let Some(jwt) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            let Some(jwt_acct) = extract_codex_id_token_chatgpt_account_id(jwt) else {
+                return false;
+            };
+            if jwt_acct != expected_account_id {
+                return false;
+            }
+        }
+        None => {
+            if is_pinned && meta_seat_scoped {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 /// Refresh URL that asks PDD Cloud to mint the same identity scope the
-/// runtime `auth.json` uses. Legacy scope leaves the URL unchanged.
+/// runtime `auth.json` uses. Legacy or auto-rotating scope leaves the URL unchanged.
 pub fn codex_refresh_url_for_scope(url: &str, seat_scoped_ids: bool) -> String {
     if !seat_scoped_ids || url.contains("codex_seat_scoped_ids=") {
         return url.to_string();
@@ -108,8 +214,10 @@ pub fn build_codex_synthetic_id_token_claims(
     label: Option<&str>,
     plan_type: Option<&str>,
     seat_scoped_ids: bool,
+    auto_rotate: Option<bool>,
 ) -> SyntheticCodexIdTokenClaims {
-    let (account_id, label) = if seat_scoped_ids {
+    let effective_seat_scoped = seat_scoped_ids && auto_rotate == Some(false);
+    let (account_id, label) = if effective_seat_scoped {
         (account_id, label)
     } else {
         (None, None)
@@ -152,8 +260,14 @@ pub fn build_synthetic_gateway_id_token_for_seat(
     label: Option<&str>,
     seat_scoped_ids: bool,
 ) -> String {
-    let claims =
-        build_codex_synthetic_id_token_claims(account_id, None, label, plan_type, seat_scoped_ids);
+    let claims = build_codex_synthetic_id_token_claims(
+        account_id,
+        None,
+        label,
+        plan_type,
+        seat_scoped_ids,
+        seat_scoped_ids.then_some(false),
+    );
     let header = base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
     let mut payload_map = Map::new();
     payload_map.insert("exp".to_string(), json!(claims.exp));
@@ -187,8 +301,14 @@ pub fn build_gateway_auth_json_for_seat(
     seat_scoped_ids: bool,
     now_ms: Option<i64>,
 ) -> Value {
-    let claims =
-        build_codex_synthetic_id_token_claims(account_id, None, label, plan_type, seat_scoped_ids);
+    let claims = build_codex_synthetic_id_token_claims(
+        account_id,
+        None,
+        label,
+        plan_type,
+        seat_scoped_ids,
+        seat_scoped_ids.then_some(false),
+    );
     json!({
         "auth_mode": "chatgpt",
         "OPENAI_API_KEY": null,

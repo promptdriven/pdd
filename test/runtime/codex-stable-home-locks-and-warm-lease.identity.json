@@ -1,0 +1,221 @@
+{
+  "entry_path": "prompts/cli/pdd-codex.prompt.md",
+  "initial_world": {
+    "lease_requests": [],
+    "shared_leases": {},
+    "unlinks": [],
+    "writes": [],
+    "lock_calls": [],
+    "materialized": []
+  },
+  "simulation": {
+    "login-pool.lease_cloud_account": {
+      "action": "port.write",
+      "world_pointer": "/lease_requests",
+      "result_template": {
+        "ok": true,
+        "state": "leased",
+        "account": {
+          "account_id": "fixture-b",
+          "label": "cx7",
+          "provider": "codex",
+          "state": "ready",
+          "is_owner": true
+        },
+        "lease": {
+          "lease_id": "fixture-lease-fresh",
+          "account_id": "fixture-b",
+          "label": "cx7",
+          "provider": "codex",
+          "expires_at": "2030-01-01T00:30:00Z",
+          "auto_rotate": true,
+          "pinned": false,
+          "holder_id": "pdd-codex",
+          "isolated_home": "/fixture/runtime/pdd-codex-501",
+          "gateway_bearer_token": "pddg_synthetic_fresh_grant_b"
+        }
+      }
+    },
+    "login-pool.materialize_local_codex_auth": {
+      "action": "port.write",
+      "world_pointer": "/materialized",
+      "result_template": {
+        "ok": true,
+        "codex_home": "/fixture/runtime/pdd-codex-501",
+        "auth_path": "/fixture/runtime/pdd-codex-501/auth.json",
+        "config_path": "/fixture/runtime/pdd-codex-501/config.toml"
+      }
+    },
+    "fs.lock": {
+      "action": "port.write",
+      "world_pointer": "/lock_calls",
+      "result_template": {"ok": true}
+    },
+    "fs.unlink": {
+      "action": "port.write",
+      "world_pointer": "/unlinks",
+      "result_template": {"ok": true}
+    },
+    "fs.write": {
+      "action": "port.write",
+      "world_pointer": "/writes",
+      "result_template": {"ok": true}
+    },
+    "fs.read_shared_lease": "kv.get(/shared_leases, key=/provider)",
+    "fs.write_shared_lease": "kv.put(/shared_leases, key=/provider, value=/value)"
+  },
+  "steps": [
+    {
+      "id": "seat-scoped-synthetic-id-token",
+      "op": "build_codex_synthetic_id_token_claims",
+      "input": {
+        "account_id": "acc_cx6",
+        "account_id_hash12": "a1b2c3d4e5f6",
+        "label": "Team CX / 6!",
+        "plan_type": "Business",
+        "seat_scoped_ids": true,
+        "auto_rotate": false
+      },
+      "checks": {
+        "aligned-synthetic-id-token": [
+          ["result", "/exp", "=", 4102444800],
+          ["result", "/iat", "=", 1700000000],
+          ["result", "/sub", "=", "user_pdd_a1b2c3d4e5f6"],
+          ["result", "/email", "=", "team-cx-6@pdd.local"],
+          ["result", "/chatgpt_account_id", "=", "acct_pdd_a1b2c3d4e5f6"],
+          ["result", "/chatgpt_user_id", "=", "user_pdd_a1b2c3d4e5f6"],
+          ["result", "/chatgpt_plan_type", "=", "team"],
+          ["result", "/tokens_account_id", "=", "acct_pdd_a1b2c3d4e5f6"]
+        ]
+      }
+    },
+    {
+      "id": "fallback-synthetic-id-token",
+      "op": "build_codex_synthetic_id_token_claims",
+      "input": {
+        "account_id": "   ",
+        "account_id_hash12": "a1b2c3d4e5f6",
+        "label": "!!!",
+        "plan_type": "bad plan!",
+        "seat_scoped_ids": true,
+        "auto_rotate": false
+      },
+      "checks": {
+        "aligned-synthetic-id-token": [
+          ["result", "/exp", "=", 4102444800],
+          ["result", "/iat", "=", 1700000000],
+          ["result", "/sub", "=", "user_pdd_gateway"],
+          ["result", "/email", "=", null],
+          ["result", "/chatgpt_account_id", "=", "acct_pdd_gateway"],
+          ["result", "/chatgpt_user_id", "=", "user_pdd_gateway"],
+          ["result", "/chatgpt_plan_type", "=", "pro"],
+          ["result", "/tokens_account_id", "=", "acct_pdd_gateway"]
+        ]
+      }
+    },
+    {
+      "id": "auto-rotate-keeps-gateway-id-token",
+      "op": "build_codex_synthetic_id_token_claims",
+      "input": {
+        "account_id": "acc_cx6",
+        "account_id_hash12": "a1b2c3d4e5f6",
+        "label": "Team CX / 6!",
+        "plan_type": "Business",
+        "seat_scoped_ids": true,
+        "auto_rotate": true
+      },
+      "checks": {
+        "aligned-synthetic-id-token": [
+          ["result", "/exp", "=", 4102444800],
+          ["result", "/iat", "=", 1700000000],
+          ["result", "/sub", "=", "user_pdd_gateway"],
+          ["result", "/email", "=", null],
+          ["result", "/chatgpt_account_id", "=", "acct_pdd_gateway"],
+          ["result", "/chatgpt_user_id", "=", "user_pdd_gateway"],
+          ["result", "/chatgpt_plan_type", "=", "team"],
+          ["result", "/tokens_account_id", "=", "acct_pdd_gateway"]
+        ]
+      }
+    },
+    {
+      "id": "omitted-auto-rotate-fails-closed-to-gateway-id",
+      "op": "build_codex_synthetic_id_token_claims",
+      "input": {
+        "account_id": "acc_cx6",
+        "account_id_hash12": "a1b2c3d4e5f6",
+        "label": "Team CX / 6!",
+        "plan_type": "Business",
+        "seat_scoped_ids": true
+      },
+      "checks": {
+        "aligned-synthetic-id-token": [
+          ["result", "/exp", "=", 4102444800],
+          ["result", "/iat", "=", 1700000000],
+          ["result", "/sub", "=", "user_pdd_gateway"],
+          ["result", "/email", "=", null],
+          ["result", "/chatgpt_account_id", "=", "acct_pdd_gateway"],
+          ["result", "/chatgpt_user_id", "=", "user_pdd_gateway"],
+          ["result", "/chatgpt_plan_type", "=", "team"],
+          ["result", "/tokens_account_id", "=", "acct_pdd_gateway"]
+        ]
+      }
+    },
+    {
+      "id": "legacy-cloud-keeps-gateway-id-token",
+      "op": "build_codex_synthetic_id_token_claims",
+      "input": {
+        "account_id": "acc_cx6",
+        "account_id_hash12": "a1b2c3d4e5f6",
+        "label": "Team CX / 6!",
+        "plan_type": "Business",
+        "auto_rotate": false
+      },
+      "checks": {
+        "aligned-synthetic-id-token": [
+          ["result", "/exp", "=", 4102444800],
+          ["result", "/iat", "=", 1700000000],
+          ["result", "/sub", "=", "user_pdd_gateway"],
+          ["result", "/email", "=", null],
+          ["result", "/chatgpt_account_id", "=", "acct_pdd_gateway"],
+          ["result", "/chatgpt_user_id", "=", "user_pdd_gateway"],
+          ["result", "/chatgpt_plan_type", "=", "team"],
+          ["result", "/tokens_account_id", "=", "acct_pdd_gateway"]
+        ]
+      }
+    },
+    {
+      "id": "drifted-seat-scoped-shared-lease-refused",
+      "op": "acquire_shared_runtime_session",
+      "input": {
+        "env": {},
+        "cwd": "/fixture",
+        "now": "2030-01-01T00:00:30Z",
+        "cached_lease": {
+          "lease_id": "fixture-lease-drifted",
+          "account_id": "fixture-b",
+          "label": "cx7",
+          "provider": "codex",
+          "expires_at": "2030-01-01T00:20:00Z",
+          "auto_rotate": true,
+          "codex_seat_scoped_ids": true,
+          "pinned": false,
+          "holder_id": "pdd-codex",
+          "isolated_home": "/fixture/runtime/pdd-codex-501",
+          "gateway_bearer_token": "pddg_synthetic_drifted_a",
+          "selected_account_id": "fixture-a"
+        },
+        "cached_auth_account_id": "acct_pdd_a1b2c3d4e5f6",
+        "live_lease_ids": ["fixture-lease-drifted"],
+        "selected_account_id": "fixture-a",
+        "revoked_account_ids": []
+      },
+      "checks": {
+        "aligned-synthetic-id-token": [
+          ["result", "/lease_id", "=", "fixture-lease-fresh"],
+          ["calls", "login-pool.lease_cloud_account", "=", 1],
+          ["calls", "fs.unlink", "=", 1]
+        ]
+      }
+    }
+  ]
+}

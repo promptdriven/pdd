@@ -19,8 +19,8 @@ use crate::cloud::state::{
 };
 use crate::codex_proxy::{purge_all_codex_catalog_cache, purge_codex_catalog_cache_for_account};
 use crate::config::codex_gateway::{
-    build_gateway_auth_json_for_seat, codex_seat_scoped_ids_enabled,
-    resolve_codex_gateway_endpoints, stop_codex_app_server_daemon,
+    build_gateway_auth_json_for_seat, codex_runtime_auth_matches_lease,
+    codex_seat_scoped_ids_enabled, resolve_codex_gateway_endpoints, stop_codex_app_server_daemon,
     stop_codex_app_server_daemon_if_running, sync_managed_codex_home_links,
     validate_codex_config_overrides,
 };
@@ -635,6 +635,9 @@ fn read_reusable_runtime_lease(
     if meta.get("auto_rotate").and_then(Value::as_bool) != Some(true) {
         return None;
     }
+    if !codex_runtime_auth_matches_lease(&meta, &auth) {
+        return None;
+    }
     let lease_id = meta
         .get("lease_id")
         .and_then(Value::as_str)
@@ -687,7 +690,7 @@ fn read_reusable_runtime_lease(
         grant_token,
         is_paid_credits,
         preferred_unavailable_fallback: None,
-        seat_scoped_ids: meta.get("codex_seat_scoped_ids").and_then(Value::as_bool) == Some(true),
+        seat_scoped_ids: false,
     })
 }
 
@@ -739,7 +742,7 @@ fn write_codex_lease_files(
         .get("label")
         .and_then(Value::as_str)
         .map(String::from);
-    let seat_scoped_ids = codex_seat_scoped_ids_enabled(lease_reply);
+    let seat_scoped_ids = !auto_rotate && codex_seat_scoped_ids_enabled(lease_reply);
     let auth_payload = build_gateway_auth_json_for_seat(
         ep.grant_token(),
         plan_type,
@@ -1029,10 +1032,17 @@ pub(super) fn acquire_shared_codex_session_with_options(
             .filter(|s| !s.is_empty());
 
         let existing_meta = read_safe_json_regular_file(&lease_path, Some(uid));
+        let existing_auth = read_safe_json_regular_file(&auth_path, Some(uid));
         let mut claimed_warm_grace = false;
         let stale = force_fresh
             || existing_meta.as_ref().is_none_or(|meta| {
                 if meta.get("invalidated").and_then(Value::as_bool) == Some(true) {
+                    return true;
+                }
+                if existing_auth
+                    .as_ref()
+                    .is_none_or(|auth| !codex_runtime_auth_matches_lease(meta, auth))
+                {
                     return true;
                 }
                 let Some(lease_id) = meta
@@ -1405,11 +1415,13 @@ pub(super) fn release_shared_codex_session_for_lease(
         {
             if let Some(mut meta) = current_meta.clone() {
                 let now_ms = now_epoch_ms();
-                let auth_ok = fs::symlink_metadata(runtime_dir.join("auth.json")).is_ok_and(|st| {
-                    !st.file_type().is_symlink()
-                        && st.file_type().is_file()
-                        && uid.is_none_or(|u| metadata_uid(&st) == u)
-                });
+                let auth_ok =
+                    fs::symlink_metadata(runtime_dir.join("auth.json")).is_ok_and(|st| {
+                        !st.file_type().is_symlink()
+                            && st.file_type().is_file()
+                            && uid.is_none_or(|u| metadata_uid(&st) == u)
+                    }) && read_safe_json_regular_file(&runtime_dir.join("auth.json"), uid)
+                        .is_some_and(|auth| codex_runtime_auth_matches_lease(&meta, &auth));
                 let expires_ms = meta
                     .get("expires_at")
                     .and_then(Value::as_str)
